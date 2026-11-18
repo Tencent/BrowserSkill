@@ -12,6 +12,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- `bsk doctor` 在 skill 更新暂停时分行显示恢复命令，优先推荐保留本地修改，并明确标注会覆盖本地修改的命令（#396）。
 - 在 `target` 策略下，指针动作在主输入发出前因 `target_moved` 或 `target_covered` 被拒绝时（`click` 带 `press_sent: false`，`hover`/`drag` 带 `dispatched: false`），扩展与守护进程隐式上下文缓存均保留可复用的控制上下文，并上报 `context_valid`（对依赖严格观察的无目标动作同时上报 `observation_valid`），后续动作不再被误报为 `control_context_invalid`。recovery 与 CLI/MCP hint 会明确区分可复用上下文、已失效上下文以及已消耗的严格观察；人工介入、文档/路由变化以及已发出的输入仍会撤销控制权（#940、#944）。
 - MCP 的 `bsk_interact`（开启 `sync_after` 或 `until_visible`）与 `bsk_plan` 在动作、就绪等待或后置同步失败时，现改为按 MCP 错误结构输出并保留 `hint` 字段（#940、#944）。
 - 未归属的用户标签页改为返回 `agent_window_scope`（不再返回 `cooperation_sync_required`）并给出可执行的 MCP 恢复指引（`list(scope='agent')`、`borrow`、`create`、`open`）；为 `extract_target_ambiguous`、`selector_not_found`、`target_focus_lost` 以及未共享 Agent Window 导航多余传入 `observation`（`agent_navigation_observation_optional`）补充针对性 CLI/MCP 提示；共享指针目标检查的 `target_moved` recovery 改为动作中立，适配 `hover` 与 `drag`（#940、#944）。
