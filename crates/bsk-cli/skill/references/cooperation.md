@@ -26,8 +26,9 @@ VOM labels can be inferred, so compare the actual DOM fact rather than assuming 
 Visual refs and screenshot captures retain their separate freshness rules.
 
 DOM actions check their target and control authority instead of recapturing and comparing the
-whole page. A hidden, disabled or read-only target can wait within the command's timeout before
-execution. Missing/ambiguous targets and failed business conditions return immediately; no input
+whole page. A hidden or disabled target can wait up to 5 seconds within the command's timeout
+before execution. `fill` returns `target_readonly` as soon as it detects a read-only field.
+Missing/ambiguous targets and failed business conditions return immediately; no input
 is replayed to wait for success. Untargeted keys, visual clicks and other actions without a DOM recipient
 retain strict observation checks. For these, pass `--observation ID` from the sync alongside
 `--context ID`. Supplementary reads do not replace that strict baseline. Read the returned

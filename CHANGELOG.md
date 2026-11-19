@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- In cooperative control, `fill` now reports `target_readonly` on the first check, saving up to 5 seconds. Hidden or disabled fields still wait for readiness.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
