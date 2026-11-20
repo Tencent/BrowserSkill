@@ -9,6 +9,13 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- **Release-test reachability preflight**: `release_audit.py preflight` records
+  each real-site HTTP status, redirect chain, latency, proxy mode, and transport
+  error class from `run.json.site_urls`; `gate` embeds the summary as environment
+  evidence without changing pass criteria ([#791](https://github.com/Tencent/BrowserSkill/issues/791)).
+
 ### Fixed
 
 - Fixed `x86_64-unknown-linux-musl` CLI release binaries crashing with `SIGILL` on pre-Haswell x86-64 CPUs lacking AVX2/BMI2 (such as Intel Xeon E5-2609): GitHub Actions' `ubuntu-latest` moved to `ubuntu-26.04` with the `amd64v3` APT variant enabled, causing GCC 15 to compile C dependencies (`aws-lc-sys`, `ring`, including `.init_array` startup constructor `OPENSSL_cpuid_setup`) with `-march=x86-64-v3`. Pinned the Linux x86-64 release build in `.github/workflows/release-cli.yml` to `ubuntu-24.04`, explicitly set `-march=x86-64 -mtune=generic` (`.cargo/config.toml` and release workflow) and `-C target-cpu=x86-64`, and added `scripts/check-x86-64-baseline.py` to gate both the C toolchain and the final ELF binary against non-baseline x86-64 instructions.
