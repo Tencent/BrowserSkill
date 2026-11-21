@@ -103,7 +103,7 @@ async function capture(
 }
 
 /** Runs on each embedding element, in its parent's isolated world. */
-function frameOwnerVisible(this: Element): boolean {
+export function frameOwnerVisible(this: Element): boolean {
   if (!this.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
   let element: Element | null = this;
   while (element) {

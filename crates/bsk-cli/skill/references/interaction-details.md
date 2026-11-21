@@ -11,6 +11,12 @@
   occlusion. `wheel` sends signed deltas (at least one nonzero), not a guaranteed
   scroll distance. An optional target is scrolled into view first; without one,
   input lands at the viewport centre. Observe to check the page's response.
+- **Firefox input fidelity**: On Firefox, `click`, `hover`, `press`, `drag`, `wheel`,
+  and `fill` dispatch synthetic DOM events by default and return
+  `input_fidelity: "synthetic"`. If a site checks `event.isTrusted` or CSS `:hover`,
+  retry with `--trusted` (or MCP `params.trusted: true`), which uses WebDriver BiDi
+  in Firefox enhanced mode (`bsk browser enhance --wait`). `--trusted` is ignored on
+  Chromium where input is always browser-trusted.
 
 ### Dragging
 

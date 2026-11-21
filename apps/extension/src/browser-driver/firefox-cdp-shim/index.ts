@@ -1,0 +1,882 @@
+/**
+ * Production Firefox CDP Compatibility Driver (S-01, S-03 ~ S-10, R-11).
+ *
+ * Implements the full `CdpRunner & NetworkCdpRunner & EmulateCdpRunner` surface
+ * consumed by `ToolDispatcher`, `DebugManager`, `VideoManager`, and all tools,
+ * translating CDP calls to WebExtension APIs + isolated content script (`page-runtime.ts`)
+ * + optional WebDriver BiDi backend (`bidi-backend.ts`) when enhanced mode is active.
+ */
+
+import type {
+  CdpDispatchGuard,
+  DeviceMetricsOverride,
+  DialogCursor,
+  UserAgentOverride,
+} from "@/browser-driver/chromium-cdp";
+import {
+  type FrameDocumentGraph,
+  type FrameDocumentGraphOptions,
+  type FrameDocumentHandle,
+  type FrameDocumentInfo,
+  type FrameNodeHandle,
+  type TabEventSource,
+  toFrameDocumentHandle,
+  type UnavailableFrameDocument,
+} from "@/browser-driver/frame-handles";
+import type { NativeInputTimestamp } from "@/browser-driver/native-input-clock";
+import { getFirefoxMajorVersion } from "@/lib/browser-runtime";
+import type { EmulateCdpRunner } from "@/tools/emulate";
+import type { NetworkCdpRunner } from "@/tools/network";
+import type { CdpRunner } from "@/tools/shared";
+import type {
+  ConsoleEntry,
+  ConsoleResult,
+  InputFidelity,
+  JavaScriptDialogInfo,
+  NetworkResult,
+  PendingJavaScriptDialog,
+} from "@/transport/types";
+import type { FirefoxBidiBackend } from "./bidi-backend";
+import { FirefoxCaptureDomain } from "./domains/capture-domain";
+import { FirefoxNavigationDomain } from "./domains/navigation-domain";
+import { FirefoxNetworkDomain } from "./domains/network-domain";
+import { createExtensionShimTransport, injectFirefoxAgentScript } from "./extension-transport";
+import {
+  BSK_HOOK_BRIDGE_MSG,
+  type HookBridgePayload,
+  injectControlledTabHooks,
+  restoreControlledTabHooks,
+} from "./page-hooks";
+import { createFirefoxCdpShim } from "./shim";
+
+export interface FirefoxRequestContext {
+  sessionId?: string;
+  trusted?: boolean;
+  usedFidelity?: InputFidelity;
+}
+
+export interface FirefoxCdpDriverOptions {
+  bidi?: FirefoxBidiBackend;
+  onDocumentChanged?: (tabId: number) => void;
+  onRouteChanged?: (tabId: number, url?: string) => void;
+  onChildFramesInvalidated?: (tabId: number, staleFrameIds: ReadonlySet<string>) => void;
+  canControlDialog?: (tabId: number) => Promise<boolean>;
+}
+
+type EventHandler = (source: TabEventSource, method: string, params: unknown) => void;
+type DialogChangedHandler = (
+  tabId: number,
+  dialog: PendingJavaScriptDialog | null,
+  reason?: "decision_timeout",
+) => void;
+
+const MAX_CONSOLE_ENTRIES = 500;
+const FRAME_ROUTED_METHODS = new Set([
+  "Accessibility.getFullAXTree",
+  "DOM.getDocument",
+  "DOM.getNodeForLocation",
+  "Page.getLayoutMetrics",
+  "Runtime.evaluate",
+]);
+
+export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdpRunner {
+  private readonly shims = new Map<number, ReturnType<typeof createFirefoxCdpShim>>();
+  private readonly sessionTabs = new Map<string, Set<number>>();
+  private readonly tabEventHandlers = new Map<number, Set<EventHandler>>();
+  private readonly dialogListeners = new Set<DialogChangedHandler>();
+  private readonly dialogsByTab = new Map<number, JavaScriptDialogInfo[]>();
+  private readonly dialogSeqByTab = new Map<number, number>();
+  private readonly pendingDialogsById = new Map<string, PendingJavaScriptDialog>();
+  private readonly consoleByTab = new Map<number, ConsoleEntry[]>();
+  private readonly consoleSeqByTab = new Map<number, number>();
+  private readonly consoleStartedAtByTab = new Map<number, number>();
+  private readonly controlledTabs = new Set<number>();
+  private readonly network: FirefoxNetworkDomain;
+  private readonly capture: FirefoxCaptureDomain;
+  private readonly navigation: FirefoxNavigationDomain;
+  private readonly bidi?: FirefoxBidiBackend;
+  private readonly options: FirefoxCdpDriverOptions;
+  private activeContext: FirefoxRequestContext | undefined;
+
+  constructor(options: FirefoxCdpDriverOptions = {}) {
+    this.options = options;
+    this.bidi = options.bidi;
+
+    const emit = (tabId: number, method: string, params: Record<string, unknown>) => {
+      this.emitTabEvent(tabId, method, params);
+    };
+
+    this.network = new FirefoxNetworkDomain(emit);
+    this.capture = new FirefoxCaptureDomain(emit);
+    this.navigation = new FirefoxNavigationDomain(emit, {
+      onDocumentCommitted: (tabId, frameId) => {
+        if (frameId === 0) {
+          this.shims.delete(tabId);
+          this.options.onDocumentChanged?.(tabId);
+        }
+        // D10 (Plan B): Re-inject controlled-tab hooks and agent content script on commit.
+        if (this.controlledTabs.has(tabId)) {
+          void injectFirefoxAgentScript(tabId, [frameId]).catch(() => {});
+          if (!this.bidi?.isEnhanced()) {
+            void injectControlledTabHooks(tabId, [frameId])
+              .then((startedAt) => {
+                if (frameId === 0) this.consoleStartedAtByTab.set(tabId, startedAt);
+              })
+              .catch(() => {});
+          }
+        }
+      },
+      onRouteChanged: (tabId, url) => {
+        this.options.onRouteChanged?.(tabId, url);
+      },
+      onChildFrameCommitted: (tabId, frameId) => {
+        this.options.onChildFramesInvalidated?.(tabId, new Set([String(frameId)]));
+      },
+    });
+
+    this.capture.attachDownloadObserver(() => {
+      // Attribute page-initiated download to the most recently tracked controlled tab.
+      let last: number | undefined;
+      for (const tabId of this.controlledTabs) last = tabId;
+      return last;
+    });
+
+    this.attachHookBridgeListener();
+    this.attachBidiEventListener();
+  }
+
+  /** Run one tool invocation with request-scoped `trusted` / `sessionId` metadata. */
+  async withRequestContext<T>(
+    ctx: FirefoxRequestContext,
+    fn: () => Promise<T>,
+  ): Promise<{ result: T; inputFidelity?: InputFidelity }> {
+    const prev = this.activeContext;
+    this.activeContext = ctx;
+    try {
+      const result = await fn();
+      return { result, inputFidelity: ctx.usedFidelity };
+    } finally {
+      this.activeContext = prev;
+    }
+  }
+
+  isEnhanced(): boolean {
+    return this.bidi?.isEnhanced() ?? false;
+  }
+
+  consoleCaptureStartedAt(tabId: number): number | undefined {
+    return this.consoleStartedAtByTab.get(tabId);
+  }
+
+  async prepareInputTimestamp(): Promise<NativeInputTimestamp> {
+    return {
+      timestamp: Date.now(),
+      nativeTimestamp: performance.now() / 1000,
+      deliveryWindowMs: 2000,
+      assertValid: () => {},
+    };
+  }
+
+  private getShim(tabId: number) {
+    let entry = this.shims.get(tabId);
+    if (!entry) {
+      entry = createFirefoxCdpShim(createExtensionShimTransport(tabId), tabId);
+      this.shims.set(tabId, entry);
+    }
+    return entry;
+  }
+
+  async send<T = unknown>(
+    tabId: number,
+    method: string,
+    params?: object,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    signal?.throwIfAborted();
+    const p = (params ?? {}) as Record<string, unknown>;
+    this.navigation.trackTab(tabId);
+
+    switch (method) {
+      // --- Navigation domain ---
+      case "Page.navigate":
+        return (await this.navigation.navigate(tabId, String(p.url ?? ""))) as T;
+      case "Page.reload":
+        await this.navigation.reload(tabId, Boolean(p.ignoreCache));
+        return {} as T;
+      case "Page.getNavigationHistory":
+        return (await this.navigation.getNavigationHistory(tabId)) as T;
+      case "Page.navigateToHistoryEntry":
+        await this.navigation.navigateToHistoryEntry(tabId, Number(p.entryId));
+        return {} as T;
+      case "Page.setLifecycleEventsEnabled":
+      case "Target.setAutoAttach":
+      case "Log.enable":
+      case "Log.disable":
+      case "Network.disable":
+      case "Page.setDownloadBehavior":
+      case "Browser.setDownloadBehavior":
+        return {} as T;
+
+      // --- Capture & Screencast domain ---
+      case "Page.captureScreenshot":
+        return (await this.capture.captureScreenshot(tabId, p)) as T;
+      case "Page.startScreencast": {
+        const major = await getFirefoxMajorVersion();
+        const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+        // D8: BiDi screencast requires Firefox >= 154 and enhanced mode.
+        if (this.bidi?.isEnhanced() && sessionId && (major === null || major >= 154)) {
+          await this.bidi.send(sessionId, tabId, "browsingContext.startScreencast", {
+            ...(major === null || major >= 158 ? {} : {}),
+          });
+        } else {
+          this.capture.startPollingScreencast(tabId, {
+            format: p.format === "png" ? "png" : "jpeg",
+            quality: typeof p.quality === "number" ? p.quality : 75,
+          });
+        }
+        return {} as T;
+      }
+      case "Page.stopScreencast": {
+        this.capture.stopPollingScreencast(tabId);
+        const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+        if (this.bidi?.isEnhanced() && sessionId) {
+          await this.bidi
+            .send(sessionId, tabId, "browsingContext.stopScreencast", {})
+            .catch(() => {});
+        }
+        return {} as T;
+      }
+      case "Page.screencastFrameAck":
+        return {} as T;
+
+      // --- Network & Fetch domain ---
+      case "Network.enable":
+        await this.network.ensureCapture(tabId);
+        return {} as T;
+      case "Network.getResponseBody":
+        return this.network.getResponseBody(String(p.requestId ?? "")) as T;
+      case "Fetch.enable":
+        this.network.enableFetch(tabId);
+        return {} as T;
+      case "Fetch.disable":
+        this.network.disableFetch(tabId);
+        return {} as T;
+      case "Fetch.continueRequest":
+        this.network.continueRequest(
+          String(p.requestId ?? ""),
+          p.headers as Array<{ name: string; value: string }> | undefined,
+        );
+        return {} as T;
+      case "Fetch.failRequest":
+        this.network.failRequest(String(p.requestId ?? ""));
+        return {} as T;
+      case "Fetch.fulfillRequest":
+        this.network.fulfillRequest(String(p.requestId ?? ""), {
+          responseHeaders: p.responseHeaders as Array<{ name: string; value: string }> | undefined,
+          body: typeof p.body === "string" ? p.body : undefined,
+        });
+        return {} as T;
+
+      // --- Input domain: D7 synthetic by default, BiDi when --trusted ---
+      case "Input.dispatchMouseEvent": {
+        if (this.activeContext?.trusted) {
+          const sessionId = this.activeContext.sessionId ?? this.sessionForTab(tabId);
+          if (!this.bidi?.isEnhanced() || !sessionId) {
+            throw createEnhancedModeRequiredError("trusted_input");
+          }
+          await this.bidi.dispatchTrustedMouse(sessionId, tabId, p);
+          this.activeContext.usedFidelity = "trusted";
+          return {} as T;
+        }
+        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+      }
+      case "Input.dispatchKeyEvent": {
+        if (this.activeContext?.trusted) {
+          const sessionId = this.activeContext.sessionId ?? this.sessionForTab(tabId);
+          if (!this.bidi?.isEnhanced() || !sessionId) {
+            throw createEnhancedModeRequiredError("trusted_input");
+          }
+          await this.bidi.dispatchTrustedKey(sessionId, tabId, p);
+          this.activeContext.usedFidelity = "trusted";
+          return {} as T;
+        }
+        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+      }
+      case "Input.insertText": {
+        if (this.activeContext?.trusted) {
+          const sessionId = this.activeContext.sessionId ?? this.sessionForTab(tabId);
+          if (!this.bidi?.isEnhanced() || !sessionId) {
+            throw createEnhancedModeRequiredError("trusted_input");
+          }
+          await this.bidi.dispatchTrustedInsertText(sessionId, tabId, String(p.text ?? ""));
+          this.activeContext.usedFidelity = "trusted";
+          return {} as T;
+        }
+        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+      }
+      case "Input.dispatchDragEvent": {
+        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+      }
+
+      // --- Dialog & File Chooser ---
+      case "Page.handleJavaScriptDialog": {
+        const accept = Boolean(p.accept);
+        const promptText = typeof p.promptText === "string" ? p.promptText : undefined;
+        const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+        if (this.bidi?.isEnhanced() && sessionId) {
+          await this.bidi.send(sessionId, tabId, "browsingContext.handleUserPrompt", {
+            accept,
+            ...(promptText !== undefined ? { userText: promptText } : {}),
+          });
+        }
+        return {} as T;
+      }
+      case "Page.setInterceptFileChooserDialog": {
+        if (Boolean(p.enabled) && !this.bidi?.isEnhanced()) {
+          // Pure extension mode assigns `<input type="file">.files` directly without native chooser interception.
+          return {} as T;
+        }
+        return {} as T;
+      }
+
+      default:
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+    }
+  }
+
+  async sendToEventSource<T = unknown>(
+    source: TabEventSource,
+    method: string,
+    params?: object,
+    signal?: AbortSignal,
+  ): Promise<T> {
+    return this.send<T>(source.tabId, method, params, signal);
+  }
+
+  async sendToFrame<T = unknown>(
+    handle: FrameDocumentHandle | FrameNodeHandle,
+    method: string,
+    params?: object,
+    guard?: CdpDispatchGuard,
+  ): Promise<T> {
+    guard?.signal?.throwIfAborted();
+    if (guard?.attachmentId !== undefined) {
+      const current = this.getAttachmentId(handle.tabId);
+      if (current !== guard.attachmentId) {
+        throw new Error("Debugger attachment changed before dispatch");
+      }
+    }
+    guard?.onDispatch?.();
+    const baseParams = (params ?? {}) as Record<string, unknown>;
+    const enrichedParams =
+      handle.frameId && FRAME_ROUTED_METHODS.has(method) && !("frameId" in baseParams)
+        ? { ...baseParams, frameId: handle.frameId }
+        : params;
+    return this.send<T>(handle.tabId, method, enrichedParams, guard?.signal);
+  }
+
+  async getMainFrameHandle(tabId: number, signal?: AbortSignal): Promise<FrameDocumentHandle> {
+    signal?.throwIfAborted();
+    return toFrameDocumentHandle(tabId, {
+      frameId: "0",
+      loaderId: this.navigation.currentLoaderId(tabId),
+    });
+  }
+
+  async getFrameDocuments(
+    tabId: number,
+    signal?: AbortSignal,
+    _options?: FrameDocumentGraphOptions,
+  ): Promise<FrameDocumentGraph> {
+    signal?.throwIfAborted();
+    const graph = await this.getShim(tabId).runner.getFrameGraph();
+    signal?.throwIfAborted();
+    const loaderId = this.navigation.currentLoaderId(tabId);
+    const unavailableIds = new Set<string>();
+    const frames: FrameDocumentInfo[] = [];
+    const unavailableFrames: UnavailableFrameDocument[] = [];
+    for (const frame of graph.frames) {
+      const isRoot = frame.frameId === graph.rootFrameId;
+      const parentUnavailable =
+        frame.parentFrameId !== undefined && unavailableIds.has(frame.parentFrameId);
+      const missingOwner = !isRoot && frame.ownerBackendNodeId === undefined;
+      if (parentUnavailable || missingOwner) {
+        unavailableIds.add(frame.frameId);
+        unavailableFrames.push({
+          frameId: frame.frameId,
+          ...(frame.parentFrameId ? { parentFrameId: frame.parentFrameId } : {}),
+          ...(frame.url ? { url: frame.url } : {}),
+          processKey: isRoot ? "root" : `frame-${frame.frameId}`,
+          isOutOfProcess: false,
+        });
+        continue;
+      }
+      frames.push({
+        handle: toFrameDocumentHandle(tabId, { frameId: frame.frameId, loaderId }),
+        frameId: frame.frameId,
+        loaderId,
+        ...(frame.parentFrameId ? { parentFrameId: frame.parentFrameId } : {}),
+        ...(frame.ownerBackendNodeId !== undefined
+          ? { ownerBackendNodeId: frame.ownerBackendNodeId }
+          : {}),
+        ...(frame.url ? { url: frame.url } : {}),
+        processKey: isRoot ? "root" : `frame-${frame.frameId}`,
+        isOutOfProcess: false,
+      });
+    }
+    return {
+      attachmentId: this.getAttachmentId(tabId),
+      rootFrameId: graph.rootFrameId,
+      frames,
+      ...(unavailableFrames.length > 0 ? { unavailableFrames } : {}),
+    };
+  }
+
+  isEventFromFrame(source: TabEventSource, handle: FrameDocumentHandle): boolean {
+    return (
+      source.tabId === handle.tabId &&
+      (!handle.frameId || handle.frameId === "0" ? source.isRootTarget : true)
+    );
+  }
+
+  hasOwnFrameTarget(): boolean {
+    return false;
+  }
+
+  recordFrameDocumentElement(): void {
+    // Tracked per-frame inside `page-runtime.ts`.
+  }
+
+  async detach(tabId: number): Promise<void> {
+    this.shims.delete(tabId);
+    this.capture.stopPollingScreencast(tabId);
+  }
+
+  async detachSession(sessionId: string): Promise<void> {
+    const tabs = this.sessionTabs.get(sessionId);
+    if (!tabs) return;
+    this.sessionTabs.delete(sessionId);
+    for (const tabId of tabs) {
+      await this.releaseSessionTab(sessionId, tabId);
+    }
+  }
+
+  async syncSessions(liveSessionIds: ReadonlySet<string>): Promise<void> {
+    for (const sessionId of [...this.sessionTabs.keys()]) {
+      if (!liveSessionIds.has(sessionId)) {
+        await this.detachSession(sessionId);
+      }
+    }
+  }
+
+  getAttachmentId(tabId: number): string {
+    return `firefox-shim-${tabId}`;
+  }
+
+  retainTabAttachment(): () => void {
+    return () => {};
+  }
+
+  async ensureAttachedToUrl(tabId: number, _expectedUrl: string | undefined): Promise<void> {
+    this.navigation.trackTab(tabId);
+    await injectFirefoxAgentScript(tabId).catch(() => {});
+  }
+
+  async acquireBackgroundExecution(sessionId: string, tabId: number): Promise<void> {
+    this.trackSessionTab(sessionId, tabId);
+  }
+
+  async releaseBackgroundExecution(): Promise<void> {
+    // Firefox has no focus emulation override.
+  }
+
+  getSessionClaimId(sessionId: string, tabId: number): object | undefined {
+    return this.sessionTabs.get(sessionId)?.has(tabId) ? { sessionId, tabId } : undefined;
+  }
+
+  trackSessionTab(sessionId: string, tabId: number): void {
+    let set = this.sessionTabs.get(sessionId);
+    if (!set) {
+      set = new Set();
+      this.sessionTabs.set(sessionId, set);
+    }
+    set.add(tabId);
+    const wasControlled = this.controlledTabs.has(tabId);
+    this.controlledTabs.add(tabId);
+    this.navigation.trackTab(tabId);
+    if (!wasControlled && !this.bidi?.isEnhanced()) {
+      // D10 (Plan B): Inject dialog/console hooks immediately when tab enters session scope.
+      void injectControlledTabHooks(tabId)
+        .then((startedAt) => {
+          this.consoleStartedAtByTab.set(tabId, startedAt);
+        })
+        .catch(() => {});
+    }
+  }
+
+  async releaseSessionTab(
+    sessionId: string,
+    tabId: number,
+    _options?: { ifClaim?: object },
+  ): Promise<void> {
+    this.sessionTabs.get(sessionId)?.delete(tabId);
+    const stillOwned = [...this.sessionTabs.values()].some((tabs) => tabs.has(tabId));
+    if (!stillOwned) {
+      this.controlledTabs.delete(tabId);
+      // D10: Restore original page functions when tab leaves session scope.
+      await restoreControlledTabHooks(tabId).catch(() => {});
+      this.capture.stopPollingScreencast(tabId);
+    }
+  }
+
+  forgetClosedTab(tabId: number): void {
+    this.shims.delete(tabId);
+    this.controlledTabs.delete(tabId);
+    this.network.forgetTab(tabId);
+    this.capture.forgetTab(tabId);
+    this.navigation.forgetTab(tabId);
+    this.dialogsByTab.delete(tabId);
+    this.consoleByTab.delete(tabId);
+    this.consoleSeqByTab.delete(tabId);
+    this.consoleStartedAtByTab.delete(tabId);
+    this.tabEventHandlers.delete(tabId);
+    for (const [id, dlg] of this.pendingDialogsById) {
+      if (dlg.tab_id === tabId) this.pendingDialogsById.delete(id);
+    }
+  }
+
+  onEvent(tabId: number, handler: EventHandler): { dispose(): void } {
+    let set = this.tabEventHandlers.get(tabId);
+    if (!set) {
+      set = new Set();
+      this.tabEventHandlers.set(tabId, set);
+    }
+    set.add(handler);
+    return {
+      dispose: () => {
+        set?.delete(handler);
+      },
+    };
+  }
+
+  // --- Dialogs (S-09 & BiDi) ---
+  dialogCursor(tabId: number): DialogCursor {
+    return (this.dialogsByTab.get(tabId)?.length ?? 0) as DialogCursor;
+  }
+
+  dialogsSince(tabId: number, cursor: DialogCursor): JavaScriptDialogInfo[] {
+    const list = this.dialogsByTab.get(tabId) ?? [];
+    return list.slice(Number(cursor));
+  }
+
+  pendingDialogs(tabId?: number): PendingJavaScriptDialog[] {
+    const all = [...this.pendingDialogsById.values()];
+    return tabId === undefined ? all : all.filter((d) => d.tab_id === tabId);
+  }
+
+  async resolveDialog(
+    id: string,
+    accept: boolean,
+    text?: string,
+    guard?: Pick<CdpDispatchGuard, "signal" | "onDispatch">,
+  ): Promise<JavaScriptDialogInfo> {
+    guard?.signal?.throwIfAborted();
+    const pending = this.pendingDialogsById.get(id);
+    if (!pending) {
+      throw new Error(`No pending JavaScript dialog with id ${id}`);
+    }
+    guard?.onDispatch?.();
+    const sessionId = this.sessionForTab(pending.tab_id);
+    if (this.bidi?.isEnhanced() && sessionId) {
+      await this.bidi.send(sessionId, pending.tab_id, "browsingContext.handleUserPrompt", {
+        accept,
+        ...(text !== undefined ? { userText: text } : {}),
+      });
+    }
+    this.pendingDialogsById.delete(id);
+    const info: JavaScriptDialogInfo = {
+      type: pending.type,
+      message: pending.message,
+      ...(pending.default_prompt !== undefined ? { default_prompt: pending.default_prompt } : {}),
+      ...(pending.url !== undefined ? { url: pending.url } : {}),
+      tab_id: pending.tab_id,
+      sequence: pending.sequence,
+      handled: accept ? "accepted" : "dismissed",
+    };
+    const history = this.dialogsByTab.get(pending.tab_id) ?? [];
+    history.push(info);
+    this.dialogsByTab.set(pending.tab_id, history);
+    this.notifyDialogChanged(pending.tab_id, null);
+    return info;
+  }
+
+  onDialogChanged(handler: DialogChangedHandler): { dispose(): void } {
+    this.dialogListeners.add(handler);
+    return {
+      dispose: () => {
+        this.dialogListeners.delete(handler);
+      },
+    };
+  }
+
+  // --- Console (S-09 & BiDi log.entryAdded) ---
+  async ensureConsoleCapture(tabId: number, signal?: AbortSignal): Promise<void> {
+    signal?.throwIfAborted();
+    if (!this.consoleStartedAtByTab.has(tabId)) {
+      const startedAt = await injectControlledTabHooks(tabId);
+      this.consoleStartedAtByTab.set(tabId, startedAt);
+    }
+  }
+
+  consoleEntriesSince(
+    tabId: number,
+    since: number | undefined,
+    limit: number,
+    maxTextChars: number,
+    _includeStack: boolean,
+  ): ConsoleResult {
+    const all = this.consoleByTab.get(tabId) ?? [];
+    const filtered = since === undefined ? all : all.filter((e) => e.sequence > since);
+    const truncated = filtered.length > limit;
+    const entries = filtered.slice(0, limit).map((e) => {
+      const clipped = e.text.length > maxTextChars;
+      return {
+        ...e,
+        text: clipped ? e.text.slice(0, maxTextChars) : e.text,
+        truncated: e.truncated || clipped,
+      };
+    });
+    const next_since =
+      entries.length > 0
+        ? entries[entries.length - 1]!.sequence
+        : (since ?? this.consoleSeqByTab.get(tabId) ?? 0);
+    const startedAt = this.consoleStartedAtByTab.get(tabId);
+    return {
+      tab_id: tabId,
+      entries,
+      next_since,
+      truncated,
+      ...(startedAt !== undefined ? { capture_started_at: startedAt } : {}),
+    };
+  }
+
+  // --- NetworkCdpRunner (S-08) ---
+  async ensureNetworkCapture(tabId: number): Promise<void> {
+    await this.network.ensureCapture(tabId);
+  }
+
+  networkEntriesSince(
+    tabId: number,
+    since: number | undefined,
+    limit: number,
+    maxTextChars: number,
+  ): NetworkResult {
+    return this.network.entriesSince(tabId, since, limit, maxTextChars);
+  }
+
+  // --- EmulateCdpRunner (7.9) ---
+  async setDeviceMetricsOverride(tabId: number, metrics: DeviceMetricsOverride): Promise<void> {
+    const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+    if (!this.bidi?.isEnhanced() || !sessionId) {
+      throw createEnhancedModeRequiredError("emulate");
+    }
+    await this.bidi.send(sessionId, tabId, "browsingContext.setViewport", {
+      viewport: { width: metrics.width, height: metrics.height },
+      ...(metrics.deviceScaleFactor > 0 ? { devicePixelRatio: metrics.deviceScaleFactor } : {}),
+    });
+  }
+
+  async clearDeviceMetricsOverride(tabId: number): Promise<void> {
+    const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+    if (!this.bidi?.isEnhanced() || !sessionId) return;
+    await this.bidi.send(sessionId, tabId, "browsingContext.setViewport", {
+      viewport: null,
+      devicePixelRatio: null,
+    });
+  }
+
+  async setUserAgentOverride(tabId: number, override: UserAgentOverride): Promise<void> {
+    const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+    if (!this.bidi?.isEnhanced() || !sessionId) {
+      throw createEnhancedModeRequiredError("emulate");
+    }
+    await this.bidi.send(sessionId, tabId, "emulation.setUserAgentOverride", {
+      userAgent: override.userAgent || null,
+    });
+    if (override.acceptLanguage) {
+      await this.bidi
+        .send(sessionId, tabId, "emulation.setLocaleOverride", {
+          locale: override.acceptLanguage.split(",")[0]?.trim() || null,
+        })
+        .catch(() => {});
+    }
+  }
+
+  async setTouchEmulationEnabled(
+    _tabId: number,
+    enabled: boolean,
+    _maxTouchPoints?: number,
+  ): Promise<void> {
+    // 7.9: Touch emulation is unsupported on Firefox in both standard and enhanced modes.
+    if (enabled) {
+      const err = new Error("Touch emulation is not supported on Firefox") as Error & {
+        code?: string;
+        reason?: string;
+      };
+      err.code = "unsupported";
+      err.reason = "touch_unsupported";
+      throw err;
+    }
+  }
+
+  // --- Internal event plumbing ---
+  private sessionForTab(tabId: number): string | undefined {
+    for (const [sessionId, tabs] of this.sessionTabs) {
+      if (tabs.has(tabId)) return sessionId;
+    }
+    return undefined;
+  }
+
+  private emitTabEvent(tabId: number, method: string, params: Record<string, unknown>): void {
+    const handlers = this.tabEventHandlers.get(tabId);
+    if (!handlers || handlers.size === 0) return;
+    const source: TabEventSource = { tabId, targetKey: "root", isRootTarget: true };
+    for (const handler of handlers) {
+      try {
+        handler(source, method, params);
+      } catch {
+        // Never break event fanout on listener errors.
+      }
+    }
+  }
+
+  private notifyDialogChanged(
+    tabId: number,
+    dialog: PendingJavaScriptDialog | null,
+    reason?: "decision_timeout",
+  ): void {
+    for (const listener of this.dialogListeners) {
+      try {
+        listener(tabId, dialog, reason);
+      } catch {
+        // Ignore.
+      }
+    }
+  }
+
+  private appendConsoleEntry(tabId: number, entry: Omit<ConsoleEntry, "sequence">): void {
+    const seq = (this.consoleSeqByTab.get(tabId) ?? 0) + 1;
+    this.consoleSeqByTab.set(tabId, seq);
+    const list = this.consoleByTab.get(tabId) ?? [];
+    list.push({ ...entry, sequence: seq });
+    if (list.length > MAX_CONSOLE_ENTRIES) {
+      list.splice(0, list.length - MAX_CONSOLE_ENTRIES);
+    }
+    this.consoleByTab.set(tabId, list);
+  }
+
+  private attachHookBridgeListener(): void {
+    if (typeof chrome === "undefined" || !chrome.runtime?.onMessage) return;
+    chrome.runtime.onMessage.addListener((raw, sender) => {
+      const msg = raw as { kind?: string; payload?: HookBridgePayload } | null;
+      if (msg?.kind !== BSK_HOOK_BRIDGE_MSG || !msg.payload) return false;
+      const tabId = sender.tab?.id;
+      if (typeof tabId !== "number" || !this.controlledTabs.has(tabId)) return false;
+      const payload = msg.payload;
+      if (payload.kind === "console") {
+        this.appendConsoleEntry(tabId, {
+          kind: payload.entryKind,
+          level: payload.level,
+          text: payload.text,
+          ...(payload.url ? { url: payload.url } : {}),
+          ...(payload.line !== undefined ? { line: payload.line } : {}),
+          ...(payload.column !== undefined ? { column: payload.column } : {}),
+          timestamp: payload.timestamp / 1000,
+          stack_trace: [],
+          truncated: false,
+        });
+      } else if (payload.kind === "dialog_opened") {
+        const seq = (this.dialogSeqByTab.get(tabId) ?? 0) + 1;
+        this.dialogSeqByTab.set(tabId, seq);
+        const info: JavaScriptDialogInfo = {
+          type: payload.dialogType,
+          message: payload.message,
+          ...(payload.defaultPrompt ? { default_prompt: payload.defaultPrompt } : {}),
+          url: payload.url,
+          tab_id: tabId,
+          sequence: seq,
+          handled: "dismissed",
+        };
+        const list = this.dialogsByTab.get(tabId) ?? [];
+        list.push(info);
+        this.dialogsByTab.set(tabId, list);
+      }
+      return false;
+    });
+  }
+
+  private attachBidiEventListener(): void {
+    this.bidi?.onEvent((event) => {
+      const tabId = event.tab_id;
+      if (typeof tabId !== "number") return;
+      if (event.method === "browsingContext.userPromptOpened") {
+        const seq = (this.dialogSeqByTab.get(tabId) ?? 0) + 1;
+        this.dialogSeqByTab.set(tabId, seq);
+        const dialogId = `bidi-dlg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+        const rawType = String(event.params.type ?? "alert");
+        const type =
+          rawType === "confirm" || rawType === "prompt" || rawType === "beforeunload"
+            ? rawType
+            : "alert";
+        const pending: PendingJavaScriptDialog = {
+          id: dialogId,
+          tab_id: tabId,
+          sequence: seq,
+          decision_deadline: Date.now() + 30_000,
+          type,
+          message: String(event.params.message ?? ""),
+          ...(typeof event.params.defaultValue === "string"
+            ? { default_prompt: event.params.defaultValue }
+            : {}),
+        };
+        this.pendingDialogsById.set(dialogId, pending);
+        this.notifyDialogChanged(tabId, pending);
+      } else if (event.method === "browsingContext.userPromptClosed") {
+        for (const [id, dlg] of this.pendingDialogsById) {
+          if (dlg.tab_id === tabId) {
+            this.pendingDialogsById.delete(id);
+            this.notifyDialogChanged(tabId, null);
+          }
+        }
+      } else if (event.method === "log.entryAdded") {
+        const level = String(event.params.level ?? "info");
+        const text = String(event.params.text ?? "");
+        const type = String(event.params.type ?? "console");
+        this.appendConsoleEntry(tabId, {
+          kind: type === "javascript" ? "exception" : type === "console" ? "console" : "log",
+          level,
+          text,
+          timestamp:
+            typeof event.params.timestamp === "number"
+              ? event.params.timestamp / 1000
+              : Date.now() / 1000,
+          stack_trace: [],
+          truncated: false,
+        });
+      }
+    });
+  }
+}
+
+function createEnhancedModeRequiredError(capability: string): Error {
+  const err = new Error(
+    `Capability '${capability}' requires Firefox enhanced mode (run 'bsk browser enhance --wait')`,
+  ) as Error & { code?: string; data?: Record<string, unknown> };
+  err.code = "enhanced_mode_required";
+  err.data = { capability };
+  return err;
+}

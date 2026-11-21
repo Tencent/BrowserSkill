@@ -174,6 +174,9 @@ pub struct VideoRecording {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub exported: bool,
+    /// True when recorded via degraded screenshot polling (e.g. Firefox < 154 or user declined enhance).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

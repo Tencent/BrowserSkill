@@ -150,6 +150,10 @@ pub struct ClickArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_click(
@@ -185,6 +189,7 @@ pub fn dispatch_click(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     crate::cli::orchestration::validate_click_params(&params)
         .map_err(|msg| CliError::invalid_params(anyhow::anyhow!(msg)))?;
@@ -254,6 +259,10 @@ pub struct HoverArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_hover(
@@ -286,6 +295,7 @@ pub fn dispatch_hover(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: HoverResult = call(
         info.sock_path,
@@ -495,6 +505,10 @@ pub struct FillArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_fill(
@@ -521,6 +535,7 @@ pub fn dispatch_fill(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: FillResult = call(
         info.sock_path,
@@ -582,6 +597,10 @@ pub struct PressArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_press(
@@ -610,6 +629,7 @@ pub fn dispatch_press(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: PressResult = call(
         info.sock_path,
@@ -800,6 +820,7 @@ mod tests {
             actual_value: actual_value.map(Into::into),
             formatted,
             dialogs: Vec::new(),
+            input_fidelity: None,
         };
         assert_eq!(
             fill_summary(&reply(None, None)),

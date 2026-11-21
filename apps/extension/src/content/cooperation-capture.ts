@@ -1153,9 +1153,13 @@ export function attachCooperationCapture() {
             // DOM timestamps add independent precision loss in either direction.
             if (after - before <= 0.5) {
               const offset = expectation.timestamp - wallTime;
+              const forwardWindow =
+                typeof expectation.deliveryWindowMs === "number" && expectation.deliveryWindowMs > 0
+                  ? expectation.deliveryWindowMs
+                  : 0;
               nativeTime = {
                 earliest: before + offset - 1 - INPUT_CLOCK_PRECISION_MS,
-                latest: after + offset + INPUT_CLOCK_PRECISION_MS,
+                latest: after + offset + INPUT_CLOCK_PRECISION_MS + forwardWindow,
               };
               // Native and renderer wall clocks are sampled in different processes.
               // Apply the same clock precision to the epoch projection: native wall-clock

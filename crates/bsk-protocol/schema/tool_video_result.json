@@ -167,6 +167,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "degraded": {
+          "description": "True when recorded via degraded screenshot polling (e.g. Firefox < 154 or user declined enhance).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "dropped_frames": {
           "format": "uint64",
           "minimum": 0,

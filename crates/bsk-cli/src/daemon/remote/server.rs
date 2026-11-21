@@ -425,6 +425,7 @@ async fn handle(
             ws,
             crate::daemon::peer_authorization::PeerAuthorization::Remote(authorization),
             None,
+            String::new(),
         )
         .await;
     });

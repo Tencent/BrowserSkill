@@ -1272,6 +1272,8 @@ mod link_tests {
             let (tx, rx) = mpsc::unbounded_channel();
             let client = Arc::new(BrowserClient {
                 id: BrowserId("browser".into()),
+                origin: String::new(),
+                engine: bsk_protocol::BrowserEngine::Chromium,
                 browser_name: "chrome".into(),
                 browser_version: "1".into(),
                 extension_version: "0.1.0".into(),
@@ -1283,6 +1285,7 @@ mod link_tests {
                 connected_at_ms: 0,
                 version_skew: false,
                 liveness,
+                enhance: std::sync::Mutex::new(Default::default()),
             });
             self.browsers.insert(Arc::clone(&client));
             (client, rx)

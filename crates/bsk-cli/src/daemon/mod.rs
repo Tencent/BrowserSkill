@@ -2,10 +2,13 @@
 
 pub mod abort;
 pub mod audit;
+pub mod bidi;
 pub mod browsers;
 mod cancel_forward;
 pub mod dialog_operations;
+pub mod enhance;
 pub mod file_transfer;
+pub mod firefox;
 pub mod inflight;
 pub mod info;
 pub mod intent_wal;

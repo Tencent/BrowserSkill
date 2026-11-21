@@ -28,7 +28,7 @@ const INVALID_REQUEST: i64 = bsk_protocol::JSONRPC_INVALID_REQUEST;
 const METHOD_NOT_FOUND: i64 = bsk_protocol::JSONRPC_METHOD_NOT_FOUND;
 const INVALID_PARAMS: i64 = bsk_protocol::JSONRPC_INVALID_PARAMS;
 
-const INSTRUCTIONS: &str = "BrowserSkill drives the user's signed-in Chrome or Edge in a separate Agent Window. \
+const INSTRUCTIONS: &str = "BrowserSkill drives the user's signed-in Chrome, Edge, or Firefox in a separate Agent Window. \
 Workflow: bsk_session open (or start, then bsk_page navigate and bsk_session sync), which returns context_id and a VOM observation with @eN refs; \
 then bsk_interact with refs from the latest observation and context set to that context_id; protect decision facts with expect. \
 Under target policy, send several supported actions already decided from one observation \

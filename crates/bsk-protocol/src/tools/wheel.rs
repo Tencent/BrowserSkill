@@ -3,7 +3,7 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use super::{ActionExpectation, JavaScriptDialogInfo, KeyModifier};
+use super::{ActionExpectation, InputFidelity, JavaScriptDialogInfo, KeyModifier};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +57,9 @@ pub struct WheelParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
     pub expect: Option<Vec<ActionExpectation>>,
+    /// Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -74,6 +77,8 @@ pub struct WheelResult {
     pub delta_y: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<JavaScriptDialogInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<InputFidelity>,
 }
 
 #[cfg(test)]

@@ -508,6 +508,7 @@ async fn stop_one_session(
     session_id: &SessionId,
     cancel: Option<AbortToken>,
 ) -> SessionStopReply {
+    let owner_browser = state.sessions.get(session_id).map(|s| s.browser_id);
     match state
         .stop_session_with_reason(
             session_id,
@@ -517,12 +518,20 @@ async fn stop_one_session(
         )
         .await
     {
-        Ok(stop) => Ok(CliSessionStopResult {
-            stopped: vec![session_id.0.clone()],
-            failed: Vec::new(),
-            returned_tab_ids: stop.returned_tab_ids,
-            return_failures: stop.return_failures,
-        }),
+        Ok(stop) => {
+            if let Some(browser_id) = owner_browser {
+                super::enhance::EnhanceCoordinator::on_session_ended(
+                    Arc::clone(state),
+                    &browser_id,
+                );
+            }
+            Ok(CliSessionStopResult {
+                stopped: vec![session_id.0.clone()],
+                failed: Vec::new(),
+                returned_tab_ids: stop.returned_tab_ids,
+                return_failures: stop.return_failures,
+            })
+        }
         Err(StopSessionError::ReturnFailures(stop)) => {
             let message = format!(
                 "failed to return borrowed tabs during session stop ({} failure(s)); session left running",
@@ -585,17 +594,18 @@ async fn handle_session_stop_all(
     state: &Arc<DaemonState>,
     cancel: Option<AbortToken>,
 ) -> Result<Value, RpcError> {
-    let ids: Vec<SessionId> = state
+    let snapshot: Vec<(SessionId, super::browsers::BrowserId)> = state
         .sessions
         .snapshot()
         .into_iter()
-        .map(|s| s.id)
+        .map(|s| (s.id, s.browser_id))
         .collect();
     let mut stopped = Vec::new();
     let mut failed = Vec::new();
     let mut returned_tab_ids = Vec::new();
     let mut return_failures = Vec::new();
-    for id in ids {
+    let mut stopped_browsers = std::collections::HashSet::new();
+    for (id, browser_id) in snapshot {
         if cancel.as_ref().is_some_and(AbortToken::is_cancelled) {
             return Err(RpcError {
                 code: ErrorCode::Cancelled,
@@ -614,6 +624,7 @@ async fn handle_session_stop_all(
         {
             Ok(stop) => {
                 stopped.push(id.0);
+                stopped_browsers.insert(browser_id);
                 returned_tab_ids.extend(stop.returned_tab_ids);
                 return_failures.extend(stop.return_failures);
             }
@@ -653,6 +664,9 @@ async fn handle_session_stop_all(
                 });
             }
         }
+    }
+    for browser_id in stopped_browsers {
+        super::enhance::EnhanceCoordinator::on_session_ended(Arc::clone(state), &browser_id);
     }
     let result = CliSessionStopResult {
         stopped,

@@ -495,6 +495,22 @@ pub(super) async fn execute_tool_rpc(
         operation_id: None,
     };
 
+    // D3 AMO Policy 4.2: Chromium (or non-Firefox) falls through to the standard extension dispatch.
+    if method == Method::ToolEvaluate
+        && let Some(sid_str) = params.get("session_id").and_then(Value::as_str)
+        && !sid_str.is_empty()
+        && let Some(body) = super::enhance::EnhanceCoordinator::try_execute_firefox_evaluate(
+            &state,
+            &SessionId(sid_str.to_owned()),
+            &params,
+        )
+        .await
+    {
+        let _ = reconcile_completed_tool_rpc(&state, &reconcile_plan, None, &body).await;
+        audit.finish(&body).await;
+        return (body, IpcResponseMeta::default());
+    }
+
     match method {
         Method::ToolWaitMs => {
             let wait_sid = req_meta
@@ -614,6 +630,39 @@ async fn handle_video(
             return (body, IpcResponseMeta::default());
         }
     };
+    if params.get("action").and_then(Value::as_str) == Some("start")
+        && browser.is_firefox()
+        && !browser.enhance_snapshot().enhanced
+    {
+        // D8: Screencast uses BiDi only on Firefox >= 154; on ESR 153 skip enhance and degrade
+        // directly to captureTab polling. On >= 154, trigger consent first and degrade if declined.
+        let major_version = browser
+            .browser_version
+            .split('.')
+            .next()
+            .and_then(|s| s.parse::<u32>().ok());
+        if major_version.is_none_or(|v| v >= 154)
+            && let Ok(started) = super::enhance::EnhanceCoordinator::handle_enhance(
+                Arc::clone(state),
+                bsk_protocol::enhance::BrowserEnhanceParams {
+                    browser_instance_id: Some(browser.id.0.clone()),
+                    session_id: opt_sid.as_ref().map(|s| s.0.clone()),
+                    capability: Some("video_screencast".into()),
+                    reason: Some("video recording prefers Firefox enhanced mode (BiDi screencast); declining degrades to screenshot polling".into()),
+                },
+            )
+            .await
+        {
+            let _ = super::enhance::EnhanceCoordinator::handle_enhance_await(
+                Arc::clone(state),
+                bsk_protocol::enhance::BrowserEnhanceAwaitParams {
+                    enhance_id: started.enhance_id,
+                    timeout_ms: Some(125_000),
+                },
+            )
+            .await;
+        }
+    }
     if Method::ToolVideo.dialog_gated_with_params(&params) {
         return handle_dialog_aware_dispatch(
             Arc::clone(state),
@@ -1118,6 +1167,21 @@ async fn handle_tool_dispatch(
         params = serde_json::to_value(download).unwrap_or(Value::Null);
     }
 
+    let firefox_remap_browser = state
+        .sessions
+        .get(&session_id)
+        .map(|s| s.browser_id)
+        .filter(|bid| state.enhance.has_tab_id_remap(bid));
+    if let Some(ref bid) = firefox_remap_browser
+        && let Some(obj) = params.as_object_mut()
+        && let Some(raw_tid) = obj.get("tab_id").and_then(Value::as_i64)
+    {
+        let mapped = state.enhance.resolve_tab_id(bid, raw_tid);
+        if mapped != raw_tid {
+            obj.insert("tab_id".into(), Value::from(mapped));
+        }
+    }
+
     let entry = inflight_guard.entry();
     let wal_ticket = if wal_mutating {
         Some(
@@ -1219,6 +1283,9 @@ async fn handle_tool_dispatch(
             }
         }
         Ok(mut v) => {
+            if let Some(ref bid) = firefox_remap_browser {
+                remap_response_tab_ids_to_external(&state.enhance, bid, &mut v);
+            }
             if method == Method::ToolVideo
                 && let Some(sess) = state.sessions.get(&session_id)
             {
@@ -1246,7 +1313,92 @@ async fn handle_tool_dispatch(
             {
                 obj.insert("tab_id".into(), Value::from(tid));
             }
+            if error.code == ErrorCode::EnhancedModeRequired {
+                // D6: Auto-initiate Firefox enhanced-mode consent when an agent directly invokes
+                // an enhanced capability without calling `bsk browser enhance` first.
+                let already_has_id = error
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("enhance_id"))
+                    .and_then(Value::as_str)
+                    .is_some();
+                if !already_has_id
+                    && let Some(sess) = state.sessions.get(&session_id)
+                {
+                    let capability = error
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("capability"))
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string)
+                        .unwrap_or_else(|| method.wire_name().to_string());
+                    let enhance_id = super::enhance::EnhanceCoordinator::handle_enhance(
+                        Arc::clone(state),
+                        bsk_protocol::enhance::BrowserEnhanceParams {
+                            browser_instance_id: Some(sess.browser_id.0.clone()),
+                            session_id: Some(session_id.0.clone()),
+                            capability: Some(capability.clone()),
+                            reason: Some(format!(
+                                "{} requires Firefox enhanced mode",
+                                method.wire_name()
+                            )),
+                        },
+                    )
+                    .await
+                    .ok()
+                    .map(|r| r.enhance_id);
+                    let mut data = error
+                        .data
+                        .take()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| serde_json::json!({}));
+                    if let Some(obj) = data.as_object_mut() {
+                        obj.entry("capability")
+                            .or_insert_with(|| Value::String(capability));
+                        if let Some(eid) = enhance_id {
+                            obj.insert("enhance_id".into(), Value::String(eid));
+                        }
+                        obj.entry("hint").or_insert_with(|| {
+                            Value::String(
+                                "approve the restart prompt in Firefox and run `bsk browser enhance --wait`, then re-observe and retry".into(),
+                            )
+                        });
+                    }
+                    error.data = Some(data);
+                }
+            }
             ResponseBody::Err(error)
+        }
+    }
+}
+
+fn remap_response_tab_ids_to_external(
+    enhance: &super::enhance::EnhanceCoordinator,
+    browser_id: &super::browsers::BrowserId,
+    value: &mut Value,
+) {
+    let Some(obj) = value.as_object_mut() else {
+        return;
+    };
+    if let Some(tid) = obj.get("tab_id").and_then(Value::as_i64) {
+        let ext = enhance.external_tab_id(browser_id, tid);
+        if ext != tid {
+            obj.insert("tab_id".into(), Value::from(ext));
+        }
+    }
+    if let Some(tabs) = obj.get_mut("tabs").and_then(Value::as_array_mut) {
+        for tab in tabs {
+            let Some(tab_obj) = tab.as_object_mut() else {
+                continue;
+            };
+            for key in ["tab_id", "id"] {
+                if let Some(tid) = tab_obj.get(key).and_then(Value::as_i64) {
+                    let ext = enhance.external_tab_id(browser_id, tid);
+                    if ext != tid {
+                        tab_obj.insert(key.into(), Value::from(ext));
+                    }
+                }
+            }
         }
     }
 }

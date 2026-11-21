@@ -40,6 +40,10 @@ pub struct ConsoleArgs {
     /// Include structured stack frames in JSON/human output.
     #[arg(long = "include-stack", default_value_t = false)]
     pub include_stack: bool,
+
+    /// Include browser-level console messages (Firefox enhanced mode).
+    #[arg(long = "include-browser", default_value_t = false)]
+    pub include_browser: bool,
 }
 
 pub fn dispatch(
@@ -65,6 +69,7 @@ fn run(
         limit: args.limit,
         max_text_chars: args.max_text_chars,
         include_stack: args.include_stack.then_some(true),
+        include_browser: args.include_browser.then_some(true),
         context_id: None,
     };
     let reply: ConsoleResult = call(sock, ctx, params)?;

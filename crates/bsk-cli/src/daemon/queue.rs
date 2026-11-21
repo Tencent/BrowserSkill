@@ -2039,6 +2039,8 @@ mod action_timeout_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = Arc::new(BrowserClient {
             id: BrowserId("timeout-browser".into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "chrome".into(),
             browser_version: "1".into(),
             extension_version: "0.4.1".into(),
@@ -2050,6 +2052,7 @@ mod action_timeout_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            enhance: Mutex::new(Default::default()),
         });
         browsers.insert(Arc::clone(&client));
         let sid = SessionId("timeout-session".into());

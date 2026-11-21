@@ -126,6 +126,16 @@ export function mergeEmulateOverrides(
  * reset them.
  */
 function cdpFailed(err: unknown): RpcError {
+  if (typeof err === "object" && err !== null && "code" in err) {
+    const tagged = err as { code?: unknown; message?: unknown; data?: Record<string, unknown> };
+    if (tagged.code === "enhanced_mode_required" || tagged.code === "unsupported") {
+      return {
+        code: tagged.code,
+        message: typeof tagged.message === "string" ? tagged.message : String(err),
+        ...(tagged.data ? { data: tagged.data } : {}),
+      };
+    }
+  }
   const cause = err instanceof Error ? err.message : String(err);
   return {
     code: "cdp_failed",
@@ -256,6 +266,11 @@ export async function handleEmulate(
     stored.attachmentId === attachmentId &&
     (attachmentId !== undefined || stored.cdp === deps.cdp);
   const merged = mergeEmulateOverrides(current ? stored.overrides : undefined, overrides);
+  const warnings: string[] = [];
+  const hasNonTouchOverride =
+    (merged.width !== undefined && merged.height !== undefined) ||
+    merged.user_agent !== undefined ||
+    merged.accept_language !== undefined;
   try {
     if (deps.signal?.aborted) return { code: "cancelled", message: "emulate aborted" };
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
@@ -284,11 +299,25 @@ export async function handleEmulate(
       }
     }
     if (merged.touch !== undefined || merged.max_touch_points !== undefined) {
-      await deps.cdp.setTouchEmulationEnabled(
-        target.tabId,
-        merged.touch ?? true,
-        merged.max_touch_points,
-      );
+      try {
+        await deps.cdp.setTouchEmulationEnabled(
+          target.tabId,
+          merged.touch ?? true,
+          merged.max_touch_points,
+        );
+      } catch (touchErr) {
+        const reason =
+          typeof touchErr === "object" && touchErr !== null && "reason" in touchErr
+            ? (touchErr as { reason?: unknown }).reason
+            : undefined;
+        // 7.9: Device presets that bundle touch overrides with viewport/UA succeed with a warning
+        // on Firefox, while explicit touch-only requests still fail with `unsupported`.
+        if (reason === "touch_unsupported" && hasNonTouchOverride) {
+          warnings.push("touch_unsupported");
+        } else {
+          throw touchErr;
+        }
+      }
     }
   } catch (err) {
     return cdpFailed(err);
@@ -305,5 +334,6 @@ export async function handleEmulate(
     cleared: false,
     applied: merged,
     note: EMULATE_SCOPE_NOTE,
+    ...(warnings.length > 0 ? { warnings } : {}),
   };
 }

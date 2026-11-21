@@ -41,6 +41,9 @@ importers:
       '@remixicon/react':
         specifier: ^4.9.0
         version: 4.9.0(react@19.2.6)
+      dom-accessibility-api:
+        specifier: ^0.5.16
+        version: 0.5.16
       mediabunny:
         specifier: 1.61.3
         version: 1.61.3

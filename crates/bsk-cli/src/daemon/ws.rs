@@ -38,14 +38,37 @@ use super::state::{DaemonState, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION, SERVE
 /// Origin is a filtering layer; local identity is established by HMAC below.
 pub(super) fn origin_allowed(origin: &str) -> bool {
     // MV3 extension ids are 32 a–p characters per Chrome spec.
-    let prefix = "chrome-extension://";
-    if let Some(rest) = origin.strip_prefix(prefix) {
-        if rest.len() == 32 && rest.bytes().all(|b| (b'a'..=b'p').contains(&b)) {
-            return true;
-        }
+    if let Some(rest) = origin.strip_prefix("chrome-extension://") {
+        return rest.len() == 32 && rest.bytes().all(|b| (b'a'..=b'p').contains(&b));
+    }
+    // Firefox WebExtensions use a per-profile random lowercase RFC 4122 UUID.
+    if let Some(rest) = origin.strip_prefix("moz-extension://") {
+        return is_lowercase_uuid(rest);
     }
     false
 }
+
+/// Validates a lowercase hyphenated UUID (`8-4-4-4-12` hex digits).
+fn is_lowercase_uuid(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    if bytes.len() != 36 {
+        return false;
+    }
+    for (idx, &b) in bytes.iter().enumerate() {
+        if matches!(idx, 8 | 13 | 18 | 23) {
+            if b != b'-' {
+                return false;
+            }
+        } else if !matches!(b, b'0'..=b'9' | b'a'..=b'f') {
+            return false;
+        }
+    }
+    true
+}
+
+/// Firefox MV3 event pages suspend after 30s of idle even with an open WS.
+/// Sending a daemon-originated heartbeat every 20s resets the idle timer (7.8 / V10).
+const FIREFOX_EVENT_PAGE_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(20);
 
 pub struct WsServer {
     state: Arc<DaemonState>,
@@ -151,7 +174,7 @@ async fn handle_connection(
         if !origin_allowed(&origin) {
             warn!(?origin, "rejecting WS upgrade with disallowed origin");
             let mut err = ErrorResponse::new(Some(
-                "Origin not in chrome-extension allow-list".to_string(),
+                "Origin not in extension allow-list".to_string(),
             ));
             *err.status_mut() = StatusCode::FORBIDDEN;
             return Err(err);
@@ -202,7 +225,7 @@ async fn handle_connection(
         }
     };
     read_limit.store(true, std::sync::atomic::Ordering::Release);
-    drive_connection(state, ws, authorization, first).await
+    drive_connection(state, ws, authorization, first, origin).await
 }
 
 /// Hard cap on how long the daemon will wait for a freshly-upgraded
@@ -217,6 +240,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     ws: WebSocketStream<S>,
     mut authorization: PeerAuthorization,
     first_message: Option<Message>,
+    origin: String,
 ) -> anyhow::Result<()> {
     let (mut writer, mut reader) = ws.split();
 
@@ -287,6 +311,9 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     let handshake: bsk_protocol::system::HandshakeRequest = serde_json::from_value(params_raw)
         .map_err(|err| anyhow!("invalid HandshakeRequest: {err}"))?;
     let audit_enabled = handshake.audit_enabled.unwrap_or(false);
+    let handshake_engine = handshake.engine;
+    let initial_enhanced = handshake.enhanced.unwrap_or(false);
+    let initial_bidi_mode = handshake.bidi_mode.clone();
     let params = handshake.identity;
 
     // Version compatibility (design §10, M10.4): protocol_version only.
@@ -344,25 +371,35 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
         ));
     }
     let browser_id = BrowserId(authorization.browser_id(&params.instance_id).to_owned());
-    // A fresh socket represents a fresh extension control plane. The
-    // extension tears down its local sessions before reconnecting, so any
-    // daemon-side sessions left under the same instance id are stale. Purge
-    // them before replacing the browser registration; otherwise an old WS
-    // cleanup racing with this handshake can preserve rows that no longer
-    // have an Agent Window on the extension side.
-    state.purge_sessions_of_browser(
-        &browser_id,
-        bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
-        "purged stale session before browser reconnect",
-    );
+    // A fresh socket represents a fresh extension control plane — unless this
+    // Firefox browser is inside its enhanced-mode restart grace period (7.4),
+    // where live sessions are intentionally preserved across the restart.
+    if !state.enhance.is_in_restart_grace(&browser_id) {
+        state.purge_sessions_of_browser(
+            &browser_id,
+            bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
+            "purged stale session before browser reconnect",
+        );
+    }
     let (tx, mut rx) = mpsc::unbounded_channel::<Frame>();
     let generation = super::browsers::next_browser_generation();
     let connected_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
+    let engine = handshake_engine.unwrap_or_else(|| {
+        if origin.starts_with("moz-extension://")
+            || params.browser.name.eq_ignore_ascii_case("firefox")
+        {
+            bsk_protocol::BrowserEngine::Firefox
+        } else {
+            bsk_protocol::BrowserEngine::Chromium
+        }
+    });
     let client = Arc::new(BrowserClient {
         id: browser_id.clone(),
+        origin: origin.clone(),
+        engine,
         browser_name: params.browser.name.clone(),
         browser_version: params.browser.version.clone(),
         extension_version: params.version.to_string(),
@@ -374,6 +411,17 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
         connected_at_ms,
         version_skew,
         liveness: super::browsers::Liveness::default(),
+        enhance: std::sync::Mutex::new(super::browsers::BrowserEnhanceRuntime {
+            state: if initial_enhanced {
+                bsk_protocol::EnhanceState::Enhanced
+            } else {
+                bsk_protocol::EnhanceState::Unavailable
+            },
+            enhanced: initial_enhanced,
+            bidi_mode: initial_bidi_mode.clone(),
+            bidi_port: None,
+            enhanced_since_ms: None,
+        }),
     });
     // Restore opt-in before making the browser available to CLI callers.
     let audit_ready = {
@@ -386,6 +434,10 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     state.browsers.insert(Arc::clone(&client));
     authorization.register(&client);
     drop(registration);
+    super::enhance::EnhanceCoordinator::on_firefox_connected(
+        Arc::clone(&state),
+        Arc::clone(&client),
+    );
     info!(
         id = %browser_id,
         name = %params.browser.name,
@@ -394,6 +446,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     );
 
     // Reply to handshake.
+    let enhance_snap = client.enhance_snapshot();
     let result = HandshakeResult {
         server: SERVER_NAME.to_string(),
         // These are compile-time constants; a parse failure is a
@@ -410,6 +463,12 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
         identity: result,
         audit_version: Some(1),
         audit_ready: Some(audit_ready),
+        enhanced: if client.is_firefox() {
+            Some(enhance_snap.enhanced)
+        } else {
+            None
+        },
+        bidi_mode: enhance_snap.bidi_mode,
     })?;
     let resp = ResponseFrame {
         id: request.id.clone(),
@@ -418,12 +477,28 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     // Pump loop: outbound frames from sink → ws; inbound from ws → resolve.
     let pump_state = Arc::clone(&state);
     let pump_browser = Arc::clone(&client);
+    let is_firefox = client.is_firefox();
     let pump = async {
         writer
             .send(Message::Text(serde_json::to_string(&resp)?))
             .await?;
+        let mut ff_keepalive = tokio::time::interval(FIREFOX_EVENT_PAGE_KEEPALIVE_INTERVAL);
+        ff_keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate first tick so the first keepalive fires after 20s.
+        ff_keepalive.tick().await;
         loop {
             tokio::select! {
+                _ = ff_keepalive.tick(), if is_firefox => {
+                    if !authorization.active() { break; }
+                    let beat = Frame::Event(EventFrame::SystemHeartbeat(
+                        bsk_protocol::EmptyEventPayload {},
+                    ));
+                    if let Ok(json) = serde_json::to_string(&beat)
+                        && writer.send(Message::Text(json)).await.is_err()
+                    {
+                        break;
+                    }
+                }
                 outbound = rx.recv() => {
                     if !authorization.active() { break; }
                     match outbound {
@@ -496,12 +571,20 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
         .remove_if_generation_matches(&browser_id, generation)
         .is_some()
     {
-        info!(id = %browser_id, generation, "browser disconnected");
-        state.purge_sessions_of_browser(
-            &browser_id,
-            bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
-            "purged session on browser disconnect",
-        );
+        if state.enhance.is_in_restart_grace(&browser_id) {
+            info!(
+                id = %browser_id,
+                generation,
+                "browser disconnected during Firefox restart grace period; preserving sessions"
+            );
+        } else {
+            info!(id = %browser_id, generation, "browser disconnected");
+            state.purge_sessions_of_browser(
+                &browser_id,
+                bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
+                "purged session on browser disconnect",
+            );
+        }
     } else {
         info!(
             id = %browser_id,
@@ -590,11 +673,36 @@ async fn handle_inbound_text(state: &Arc<DaemonState>, client: &Arc<BrowserClien
                     .await;
                 }
             }
-            other @ (EventFrame::BrowserConnected(_) | EventFrame::BrowserDisconnected(_)) => {
+            other
+            @ (EventFrame::BrowserConnected(_)
+            | EventFrame::BrowserDisconnected(_)
+            | EventFrame::BidiEvent(_)
+            | EventFrame::BrowserEnhanceProgress(_)) => {
                 debug!(event = ?other.kind(), "event received (no handler yet)");
             }
         },
         Frame::Request(req) => {
+            if req.method == bsk_protocol::Method::BidiSend {
+                // Spawn onto a background task so the WS reader loop keeps processing
+                // extension responses (e.g. `tool.tab_list` issued during browsingContext
+                // resolution) instead of deadlocking on the same connection.
+                let state = Arc::clone(state);
+                let client = Arc::clone(client);
+                let req_id = req.id;
+                let params = req.params.unwrap_or_default();
+                tokio::spawn(async move {
+                    let body = super::enhance::EnhanceCoordinator::handle_bidi_send(
+                        state,
+                        &client.id,
+                        params,
+                    )
+                    .await;
+                    let _ = client
+                        .sink
+                        .send(Frame::Response(ResponseFrame { id: req_id, body }));
+                });
+                return;
+            }
             let body = if req.method == bsk_protocol::Method::AuditRequest {
                 let state = Arc::clone(state);
                 let browser = client.id.0.clone();
@@ -701,6 +809,7 @@ fn handle_session_window_closed(
         bsk_protocol::RpcErrorReason::SessionWindowClosed.as_str(),
     ) {
         info!(session = %session_id, "session removed: user closed Agent Window");
+        super::enhance::EnhanceCoordinator::on_session_ended(Arc::clone(state), sender);
     } else {
         debug!(session = %session_id, "session.window_closed for unknown session id");
     }
@@ -736,6 +845,7 @@ fn handle_session_ended(state: &Arc<DaemonState>, sender: &BrowserId, ended: &Se
 
     if state.teardown_session(&sid, bsk_protocol::RpcErrorReason::UserMovedTab.as_str()) {
         info!(session = %sid, tab_id = ended.tab_id, "session ended: user moved a controlled tab");
+        super::enhance::EnhanceCoordinator::on_session_ended(Arc::clone(state), sender);
     }
 }
 
@@ -834,6 +944,28 @@ mod tests {
     #[test]
     fn origin_allowlist_rejects_local_web_pages() {
         assert!(!origin_allowed("http://localhost"));
+    }
+
+    #[test]
+    fn origin_allowlist_accepts_firefox_moz_extension_uuid() {
+        assert!(origin_allowed(
+            "moz-extension://123e4567-e89b-42d3-a456-426614174000"
+        ));
+    }
+
+    #[test]
+    fn origin_allowlist_rejects_invalid_moz_extension_origins() {
+        assert!(!origin_allowed("moz-extension://"));
+        assert!(!origin_allowed("moz-extension://not-a-uuid"));
+        assert!(!origin_allowed(
+            "moz-extension://123E4567-E89B-42D3-A456-426614174000"
+        ));
+        assert!(!origin_allowed(
+            "moz-extension://123e4567-e89b-42d3-a456-426614174000/popup.html"
+        ));
+        assert!(!origin_allowed(
+            "moz-extension://zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz"
+        ));
     }
 }
 
@@ -1069,6 +1201,8 @@ mod session_user_interrupt_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let browser = Arc::new(BrowserClient {
             id: owner.clone(),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "test".into(),
             browser_version: "1".into(),
             extension_version: "1".into(),
@@ -1080,6 +1214,7 @@ mod session_user_interrupt_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            enhance: Mutex::new(crate::daemon::browsers::BrowserEnhanceRuntime::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
         let sid = state.sessions.reserve_id(owner.clone(), 8, || 0).unwrap();

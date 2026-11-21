@@ -456,11 +456,16 @@ fn render(recording: &VideoRecording, out: Option<&Path>, format: Format) -> Res
         );
     } else {
         println!(
-            "{} · {:?} · {:.1}s · {} bytes",
+            "{} · {:?} · {:.1}s · {} bytes{}",
             recording.recording_id,
             recording.state,
             recording.duration_ms as f64 / 1000.0,
-            recording.byte_size
+            recording.byte_size,
+            if recording.degraded == Some(true) {
+                " · degraded"
+            } else {
+                ""
+            }
         );
         if let Some(reason) = &recording.stop_reason {
             println!(

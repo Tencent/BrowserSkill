@@ -53,7 +53,7 @@ export function buildDshSkillContent(bskPath?: string): string {
     "## First-time setup (`bsk` CLI not detected)\n\n" +
     "`bsk` was not found on this machine. Complete on-demand setup before running browser commands:\n\n" +
     `1. Install the \`bsk\` CLI (never use \`sudo\`): \`node ${JSON.stringify(INSTALLER_SCRIPT)}\`\n` +
-    `2. Follow \`${AGENT_INSTALL_GUIDE}\` (Steps 3-5): run \`bsk doctor\`, ask the user to install and enable the Chrome or Edge extension if \`extension connected\` fails, re-run \`bsk doctor\`, then proceed with the task.\n\n` +
+    `2. Follow \`${AGENT_INSTALL_GUIDE}\` (Steps 3-5): run \`bsk doctor\`, ask the user to install and enable the Chrome, Edge, or Firefox extension if \`extension connected\` fails, re-run \`bsk doctor\`, then proceed with the task.\n\n` +
     BSK_SKILL_MARKDOWN
   );
 }

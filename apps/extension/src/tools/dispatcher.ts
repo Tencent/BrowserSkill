@@ -110,6 +110,11 @@ type DispatcherCdpRunner = CdpRunner &
   NetworkCdpRunner &
   EmulateCdpRunner & {
     detachSession(sessionId: string): Promise<void>;
+    withRequestContext?<T>(
+      ctx: { sessionId?: string; trusted?: boolean; usedFidelity?: "synthetic" | "trusted" },
+      fn: () => Promise<T>,
+    ): Promise<{ result: T; inputFidelity?: "synthetic" | "trusted" }>;
+    isEnhanced?(): boolean;
   };
 
 interface ToolContext {
@@ -638,11 +643,29 @@ export class ToolDispatcher {
       code: "unsupported",
       message: "Shared-tab cooperation requires a compatible extension runtime",
     }),
-    "tool.video": async (params, { signal }) => {
+    "tool.video": async (params, { signal, cdp }) => {
       if (!this.video)
         return { code: "unsupported", message: "Video recording requires a compatible extension" };
       try {
-        return await this.video.rpc(params, signal);
+        const result = await this.video.rpc(params, signal);
+        if (!isRpcError(result) && typeof cdp?.isEnhanced === "function" && !cdp.isEnhanced()) {
+          if ("recording" in result && result.recording) {
+            return {
+              ...result,
+              recording: { ...result.recording, degraded: true },
+            };
+          }
+          if ("recordings" in result && Array.isArray(result.recordings)) {
+            return {
+              ...result,
+              recordings: result.recordings.map((grant) => ({
+                ...grant,
+                recording: { ...grant.recording, degraded: true },
+              })),
+            };
+          }
+        }
+        return result;
       } catch (error) {
         return videoError(error, signal?.aborted ? "cancelled" : "cdp_failed");
       }
@@ -813,7 +836,21 @@ export class ToolDispatcher {
     },
     "tool.console": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "console requires CDP" };
-      return handleConsole(this.sessions, params, { cdp, tabsApi: chromeTabsApi }, signal);
+      const result = await handleConsole(
+        this.sessions,
+        params,
+        { cdp, tabsApi: chromeTabsApi },
+        signal,
+      );
+      if (
+        !isRpcError(result) &&
+        params.include_browser === true &&
+        typeof cdp.isEnhanced === "function" &&
+        !cdp.isEnhanced()
+      ) {
+        return { ...result, degraded: true };
+      }
+      return result;
     },
     "tool.network": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "network requires CDP" };
@@ -1067,6 +1104,16 @@ export class ToolDispatcher {
     },
     "tool.evaluate": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "evaluate requires CDP" };
+      // D3 (AMO Policy 4.2): Firefox extension never evaluates arbitrary agent code.
+      // In enhanced mode, daemon handles `tool.evaluate` directly via BiDi `script.evaluate`.
+      if (typeof cdp.isEnhanced === "function") {
+        return {
+          code: "enhanced_mode_required",
+          message:
+            "tool.evaluate requires Firefox enhanced mode (run 'bsk browser enhance --wait')",
+          data: { capability: "evaluate" },
+        };
+      }
       return handleEvaluate(this.sessions, params, { cdp, tabsApi: chromeTabsApi, signal });
     },
     "tool.wait_for_navigation": async (params, { signal, cdp }) => {
@@ -1370,6 +1417,36 @@ export class ToolDispatcher {
       signal,
     );
     if (preparationError) return preparationError;
+
+    const trustedMethods = new Set<ExtensionToolMethod>([
+      "tool.click",
+      "tool.hover",
+      "tool.drag",
+      "tool.wheel",
+      "tool.fill",
+      "tool.press",
+    ]);
+    if (cdp?.withRequestContext && trustedMethods.has(req.method)) {
+      const trusted = Boolean((req.params as { trusted?: boolean }).trusted);
+      if (trusted && typeof cdp.isEnhanced === "function" && !cdp.isEnhanced()) {
+        return {
+          code: "enhanced_mode_required",
+          message:
+            "Trusted input requires Firefox enhanced mode (run 'bsk browser enhance --wait')",
+          data: { capability: "trusted_input" },
+        };
+      }
+      const { result, inputFidelity } = await cdp.withRequestContext({ sessionId, trusted }, () =>
+        this.handlers[req.method](req.params, { signal, onInputSent, cdp, completionSignal }),
+      );
+      if (!isRpcError(result) && result && typeof result === "object") {
+        return {
+          ...(result as Record<string, unknown>),
+          input_fidelity: inputFidelity ?? (trusted ? "trusted" : "synthetic"),
+        } as ResultOf<M>;
+      }
+      return result;
+    }
 
     return this.handlers[req.method](req.params, { signal, onInputSent, cdp, completionSignal });
   }

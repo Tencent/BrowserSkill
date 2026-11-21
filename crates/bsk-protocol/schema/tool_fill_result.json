@@ -1,6 +1,14 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "InputFidelity": {
+      "description": "Fidelity of input delivery on Firefox (`synthetic` JS events vs `trusted` BiDi input).",
+      "enum": [
+        "synthetic",
+        "trusted"
+      ],
+      "type": "string"
+    },
     "JavaScriptDialogHandledAction": {
       "description": "How the extension resolved the dialog so CDP could continue.",
       "enum": [
@@ -89,6 +97,16 @@
       "type": [
         "boolean",
         "null"
+      ]
+    },
+    "input_fidelity": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/InputFidelity"
+        },
+        {
+          "type": "null"
+        }
       ]
     },
     "tab_id": {

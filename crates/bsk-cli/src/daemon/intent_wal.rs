@@ -1525,6 +1525,8 @@ mod tests {
                     let browser_id = BrowserId("browser-wal-1".into());
                     let client = Arc::new(BrowserClient {
                         id: browser_id.clone(),
+                        origin: String::new(),
+                        engine: bsk_protocol::BrowserEngine::Chromium,
                         browser_name: "Chromium".into(),
                         browser_version: "136.0".into(),
                         extension_version: "0.5.0".into(),
@@ -1536,6 +1538,7 @@ mod tests {
                         connected_at_ms: 1,
                         version_skew: false,
                         liveness: Liveness::default(),
+                        enhance: Default::default(),
                     });
                     state.browsers.insert(Arc::clone(&client));
 

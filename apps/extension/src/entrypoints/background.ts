@@ -1,14 +1,19 @@
 import { i18n } from "@browser-skill/i18n";
 import { ChromiumCdp } from "@/browser-driver/chromium-cdp";
+import { FirefoxCdpDriver } from "@/browser-driver/firefox-cdp-shim";
+import { FirefoxBidiBackend } from "@/browser-driver/firefox-cdp-shim/bidi-backend";
 import { attachCooperation } from "@/cooperation/browser-bridge";
 import { LocalDebugArchive } from "@/debug/archive";
 import { attachDebugBridge } from "@/debug/bridge";
 import { DebugManager } from "@/debug/manager";
 import { getAuditEnabled } from "@/lib/audit";
 import { attachAuditBridge } from "@/lib/audit-bridge";
+import { isFirefoxRuntime, supportsNotificationButtons } from "@/lib/browser-runtime";
 import { ConnectionController } from "@/lib/connection-controller";
 import { watchDaemonConnection } from "@/lib/daemon-connection-preference";
 import { attachDaemonUpgradeNotice } from "@/lib/daemon-upgrade-notice";
+import { attachFirefoxEnhanceBridge } from "@/lib/firefox-enhance-bridge";
+import { ensureFirefoxSitePermissionsPrompt } from "@/lib/firefox-onboarding";
 import { startHeartbeat } from "@/lib/heartbeat";
 import {
   getConnectionEnabled,
@@ -75,11 +80,12 @@ import {
 } from "@/tools/record";
 import { cdpBlockedUrlReason, chromeTabsApi } from "@/tools/shared";
 import { chromeTabMutationApi } from "@/tools/tabs";
-import { detectBrowserMeta } from "@/transport/handshake";
+import { detectBrowserMeta, detectBrowserMetaAsync } from "@/transport/handshake";
 import { createLocalAuthenticator } from "@/transport/local-auth";
 import { watchRemoteAuthorization } from "@/transport/remote-authorization";
 import { type RemoteEndpoint, remoteSocket } from "@/transport/remote-endpoint";
 import type { Transport } from "@/transport/transport";
+import { isEventFrame } from "@/transport/types";
 import { WSTransport } from "@/transport/ws-transport";
 import { attachVideoBridge } from "@/video/bridge";
 import { browserVideoHost } from "@/video/host";
@@ -176,27 +182,56 @@ export default defineBackground(() => {
     isTabBusy: (tabId) => sessions.list().some((session) => isAgentControlledTab(session, tabId)),
   });
   attachAuditBridge(controller, transport);
-  const cdp = new ChromiumCdp(undefined, {
-    onDocumentChanged: (tabId) => {
+  const firefox = isFirefoxRuntime();
+  const firefoxBidi = firefox ? new FirefoxBidiBackend(transport) : undefined;
+  const cdpHooks = {
+    onDocumentChanged: (tabId: number) => {
       sessions.invalidateTabRefs(tabId);
       cooperation.invalidate(tabId);
     },
-    onRouteChanged: (tabId, url) => {
+    onRouteChanged: (tabId: number, url?: string) => {
       cooperation.invalidateRoute(tabId, url);
     },
-    onChildFramesInvalidated: (tabId, staleFrameIds) => {
+    onChildFramesInvalidated: (tabId: number, staleFrameIds: ReadonlySet<string>) => {
       sessions.invalidateTabChildFrames(tabId, staleFrameIds);
       cooperation.invalidateChildFrames(tabId);
     },
-    onSoftDetached: (tabId) => {
+    onSoftDetached: (tabId: number) => {
       cooperation.markAccessibilityNeedsEnable(tabId);
     },
-    canControlDialog: async (tabId) => {
+    canControlDialog: async (tabId: number) => {
       const tab = await chrome.tabs.get(tabId);
       const session = sessions.findByWindowId(tab.windowId);
       return session !== null && isAgentControlledTab(session, tabId);
     },
-  });
+  };
+  const cdp = firefox
+    ? new FirefoxCdpDriver({
+        bidi: firefoxBidi,
+        onDocumentChanged: cdpHooks.onDocumentChanged,
+        onRouteChanged: cdpHooks.onRouteChanged,
+        onChildFramesInvalidated: cdpHooks.onChildFramesInvalidated,
+        canControlDialog: cdpHooks.canControlDialog,
+      })
+    : new ChromiumCdp(undefined, cdpHooks);
+  if (firefoxBidi) {
+    attachFirefoxEnhanceBridge(transport, sessions);
+    controller.subscribe((snap) => {
+      const hs = snap.handshake as { enhanced?: boolean; bidi_mode?: string } | null;
+      firefoxBidi.setEnhancedState(hs?.enhanced === true, hs?.bidi_mode ?? null);
+    });
+    transport.onMessage((frame) => {
+      if (isEventFrame(frame) && frame.event === "browser.enhance_progress") {
+        const payload = frame.payload as { state?: string; detail?: string | null } | undefined;
+        const isEnhanced =
+          payload?.state === "enhanced" || payload?.state === "unexpected_enhanced";
+        firefoxBidi.setEnhancedState(
+          isEnhanced,
+          isEnhanced ? (payload?.detail ?? "restart_remote_agent") : null,
+        );
+      }
+    });
+  }
   const debug = new DebugManager(sessions, cdp, chrome.tabs, Date.now, new LocalDebugArchive());
   attachDebugBridge(sessions, debug);
   const videoHost = browserVideoHost;
@@ -268,11 +303,13 @@ export default defineBackground(() => {
     if (details.frameId === 0)
       void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
   });
-  chrome.debugger.onDetach.addListener((source) => {
-    if (source.tabId !== undefined) debug.stopTab(source.tabId, "debugger_detached");
-    if (source.tabId !== undefined)
-      void video.stopTab(source.tabId, "debugger_detached").catch(() => {});
-  });
+  if (typeof chrome.debugger?.onDetach?.addListener === "function") {
+    chrome.debugger.onDetach.addListener((source) => {
+      if (source.tabId !== undefined) debug.stopTab(source.tabId, "debugger_detached");
+      if (source.tabId !== undefined)
+        void video.stopTab(source.tabId, "debugger_detached").catch(() => {});
+    });
+  }
   const runtimeScripts = new RuntimeContentScriptCoordinator({
     liveSessions: () => sessions.list().length,
     activeRecordings: () => activeRecordingCount() ?? 0,
@@ -590,11 +627,14 @@ export default defineBackground(() => {
   // script was missing (extension just reloaded, page in BFCache, etc.).
   // Without this listener those button clicks would land nowhere and the
   // request would only resolve via the fail-closed background timeout.
-  if (typeof chrome.notifications?.onButtonClicked?.addListener === "function") {
+  if (
+    supportsNotificationButtons() &&
+    typeof chrome.notifications?.onButtonClicked?.addListener === "function"
+  ) {
     attachBorrowNotificationButtonHandler({
       onButtonClicked: chrome.notifications.onButtonClicked,
     });
-  } else {
+  } else if (supportsNotificationButtons()) {
     console.warn(
       "[browser-skill] chrome.notifications.onButtonClicked unavailable; borrow Allow/Deny buttons will be inactive",
     );
@@ -668,7 +708,11 @@ export default defineBackground(() => {
         );
       }
     };
-    await controller.attach(transport, detectBrowserMeta(), connectionEnabled, {
+    const browserMeta = firefox ? await detectBrowserMetaAsync() : detectBrowserMeta();
+    if (firefox) {
+      void ensureFirefoxSitePermissionsPrompt();
+    }
+    await controller.attach(transport, browserMeta, connectionEnabled, {
       beforeDisconnect: cleanup,
       onDisconnected: cleanup,
     });

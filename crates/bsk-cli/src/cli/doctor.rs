@@ -1268,6 +1268,10 @@ mod m2_tests {
             version_skew: false,
             extension_protocol_version: "2.0".into(),
             unresponsive: true,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         };
         let status = fake_status(vec![entry.clone()], Vec::new());
         let check = check_extension_connected(Some(&status));
@@ -1306,6 +1310,10 @@ mod m2_tests {
                 version_skew: false,
                 extension_protocol_version: "2.0".into(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             Vec::new(),
         );
@@ -1328,6 +1336,10 @@ mod m2_tests {
                 version_skew: true,
                 extension_protocol_version: "2.1".into(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             vec![VersionSkewEntry {
                 instance_id: "alpha".into(),
@@ -1367,6 +1379,10 @@ mod m2_tests {
                 version_skew: true,
                 extension_protocol_version: String::new(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             vec![VersionSkewEntry {
                 instance_id: "legacy".into(),

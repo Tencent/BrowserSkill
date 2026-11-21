@@ -444,6 +444,59 @@ export class SessionManager {
     }
   }
 
+  /**
+   * Reclaim an existing Agent Window and its tabs after a Firefox enhanced-mode
+   * restart (R-08 / 7.4). Idempotent if `sessionId` is already registered.
+   */
+  restoreSession(spec: {
+    sessionId: string;
+    agentWindowId: number;
+    agentCreatedTabIds: number[];
+    borrowedTabs?: Array<{ tabId: number; originalWindowId: number; originalIndex?: number }>;
+    incognito?: boolean;
+  }): SessionContext {
+    const existing = this.sessions.get(spec.sessionId);
+    if (existing) return existing;
+
+    let ledgerSyncEnabled = true;
+    const syncLedger = (tabs: ReadonlySet<number>) => {
+      if (!ledgerSyncEnabled) return;
+      void this.orphanLedger.upsertWindow(spec.agentWindowId, tabs);
+    };
+    const agentCreatedTabs = createLedgerBackedTabSet(syncLedger);
+    for (const tabId of spec.agentCreatedTabIds) agentCreatedTabs.add(tabId);
+
+    const borrowedTabs = new Map<number, BorrowedTab>();
+    for (const entry of spec.borrowedTabs ?? []) {
+      borrowedTabs.set(entry.tabId, {
+        tabId: entry.tabId,
+        originalWindowId: entry.originalWindowId,
+        originalIndex: entry.originalIndex ?? 0,
+      });
+    }
+
+    const ctx: SessionContext = {
+      incognito: spec.incognito ?? false,
+      ...(this.remote() ? { remote: true } : {}),
+      sessionId: spec.sessionId,
+      agentWindowId: spec.agentWindowId,
+      refStore: new RefStore(),
+      borrowedTabs,
+      agentCreatedTabs,
+      createdAtMs: this.now(),
+    };
+    this.detachLedgerWatchers.set(ctx, () => {
+      ledgerSyncEnabled = false;
+    });
+    this.activeAgentWindowIds.add(spec.agentWindowId);
+    this.sessions.set(spec.sessionId, ctx);
+    this.windowIndex.set(spec.agentWindowId, spec.sessionId);
+    if (this.orphanLedger.isAvailable()) {
+      void this.orphanLedger.upsertWindow(spec.agentWindowId, agentCreatedTabs);
+    }
+    return ctx;
+  }
+
   private controllerFor(
     sessionId: string,
     controller?: ControllerInfo,

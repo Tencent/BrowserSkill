@@ -66,6 +66,8 @@ pub struct DaemonState {
     pub scopes: super::scopes::ImplicitScopeRegistry,
     /// `<3ms` write-ahead intent ledger guarding against blind replay (`RM-03`).
     pub intent_wal: super::intent_wal::IntentWal,
+    /// Firefox enhanced-mode coordinator (state machine, BiDi client, restart grace).
+    pub enhance: Arc<super::enhance::EnhanceCoordinator>,
 }
 
 impl DaemonState {
@@ -279,6 +281,7 @@ impl DaemonState {
             run_logs: Default::default(),
             scopes: Default::default(),
             intent_wal: super::intent_wal::IntentWal::new(super::paths::intent_ledger_path().ok()),
+            enhance: Arc::new(super::enhance::EnhanceCoordinator::default()),
         }
     }
 }
@@ -324,6 +327,8 @@ impl DaemonHandle {
     /// Stop the WS server (and IPC if running). Returns once both join
     /// handles complete.
     pub async fn shutdown(self) {
+        // 7.13: Cleanly send `session.end` on every active Firefox BiDi connection.
+        self.state.enhance.shutdown_all_bidi().await;
         self.session_idle_task.abort();
         let _ = await_join(self.session_idle_task).await;
         self.browser_liveness_task.abort();

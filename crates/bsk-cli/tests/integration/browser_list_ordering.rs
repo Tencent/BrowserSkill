@@ -42,6 +42,8 @@ fn fake_client(id: &str, label: &str, connected_at_ms: i64) -> Arc<BrowserClient
     let (tx, _rx) = mpsc::unbounded_channel::<bsk_protocol::Frame>();
     Arc::new(BrowserClient {
         id: BrowserId(id.into()),
+        origin: String::new(),
+        engine: bsk_protocol::BrowserEngine::Chromium,
         browser_name: "chrome".into(),
         browser_version: "131.0".into(),
         extension_version: "0.1.0-dev.0".into(),
@@ -53,6 +55,7 @@ fn fake_client(id: &str, label: &str, connected_at_ms: i64) -> Arc<BrowserClient
         connected_at_ms,
         version_skew: false,
         liveness: bsk::daemon::browsers::Liveness::default(),
+        enhance: Mutex::new(Default::default()),
     })
 }
 

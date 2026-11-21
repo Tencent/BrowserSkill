@@ -5,6 +5,7 @@
 // even when the Agent Window has stolen focus.
 // ---------------------------------------------------------------------------
 
+import { supportsNotificationButtons } from "@/lib/browser-runtime";
 import { ensureOverlayInjected } from "@/lib/runtime-content-scripts";
 import type { RpcError } from "@/transport/types";
 import { rpcError } from "./errors";
@@ -551,7 +552,10 @@ export async function requestBorrowConfirmation(
         windowId: notificationAnchor.windowId,
         tabId: notificationAnchor.tabId,
       });
-      pendingBorrowDecisions.set(notificationId, settle);
+      const hasButtons = supportsNotificationButtons();
+      if (hasButtons) {
+        pendingBorrowDecisions.set(notificationId, settle);
+      }
       notificationsApi
         .create(notificationId, {
           type: "basic",
@@ -561,7 +565,9 @@ export async function requestBorrowConfirmation(
           priority: 2,
           requireInteraction: true,
           silent: false,
-          buttons: [{ title: copy.allowButton }, { title: copy.denyButton }],
+          ...(hasButtons
+            ? { buttons: [{ title: copy.allowButton }, { title: copy.denyButton }] }
+            : {}),
         })
         .then(() => {
           if (settled) cleanupNotification();
@@ -582,12 +588,67 @@ export async function requestBorrowConfirmation(
         });
     }
 
+    const openBorrowConfirmWindowFallback = (): boolean => {
+      if (
+        supportsNotificationButtons() ||
+        typeof chrome === "undefined" ||
+        typeof chrome.windows?.create !== "function" ||
+        typeof chrome.runtime?.getURL !== "function"
+      ) {
+        return false;
+      }
+      const query = new URLSearchParams({
+        requestId,
+        title: tabTitle,
+        heading: copy.title,
+        body: copy.body(tabTitle),
+        allow: copy.allowButton,
+        deny: copy.denyButton,
+      });
+      const url = chrome.runtime.getURL(`borrow-confirm.html?${query.toString()}`);
+      let popupWindowId: number | undefined;
+      const onDecision = (raw: unknown) => {
+        const msg = raw as { kind?: string; requestId?: string; allowed?: boolean } | null;
+        if (msg?.kind !== "bsk-borrow-window-decision" || msg.requestId !== requestId) return;
+        chrome.runtime.onMessage.removeListener(onDecision);
+        settle(msg.allowed === true);
+      };
+      const onWindowRemoved = (closedId: number) => {
+        if (popupWindowId !== undefined && closedId === popupWindowId) {
+          chrome.windows.onRemoved.removeListener(onWindowRemoved);
+          chrome.runtime.onMessage.removeListener(onDecision);
+          if (!settled) settle(false);
+        }
+      };
+      chrome.runtime.onMessage.addListener(onDecision);
+      chrome.windows.onRemoved.addListener(onWindowRemoved);
+      void chrome.windows
+        .create({ url, type: "popup", width: 460, height: 240, focused: true })
+        .then((win) => {
+          popupWindowId = win?.id;
+          if (settled && popupWindowId !== undefined) {
+            void chrome.windows.remove(popupWindowId).catch(() => {});
+          }
+        })
+        .catch(() => {
+          chrome.runtime.onMessage.removeListener(onDecision);
+          chrome.windows.onRemoved.removeListener(onWindowRemoved);
+          notificationUnavailable = true;
+          overlaysUnavailable = true;
+          checkUiUnavailable();
+        });
+      return true;
+    };
+
     const tryCandidate = (
       index: number,
       errorTrail: Array<{ candidate: ConfirmationCandidate; error: string }>,
     ): void => {
       if (settled) return;
       if (index >= candidates.length) {
+        if (openBorrowConfirmWindowFallback()) {
+          return;
+        }
         // A notification can still provide approval when no page has a listener.
         console.warn(
           "[bsk borrow] every candidate user window failed sendMessage — awaiting notification button or timeout",
@@ -597,6 +658,7 @@ export async function requestBorrowConfirmation(
           },
         );
         overlaysUnavailable = true;
+        if (!supportsNotificationButtons()) notificationUnavailable = true;
         checkUiUnavailable();
         return;
       }

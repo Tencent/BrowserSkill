@@ -1,0 +1,381 @@
+/**
+ * Firefox enhanced-mode restart bridge (R-08, R-10, R-12).
+ *
+ * Handles daemon -> extension control-plane RPCs:
+ *   - `enhance.consent`: opens `enhance-consent.html` popup window and returns user decision
+ *   - `enhance.prepare`: tags windows/tabs via `browser.sessions.setWindowValue` /
+ *     `setTabValue` (verified in V5) and returns an `EnhanceTabManifest`
+ *   - `enhance.recover`: claims restored Agent Windows/tabs via `getWindowValue` /
+ *     `getTabValue`, reopens any missing tabs from manifest, and reports `old -> new` tab IDs
+ */
+
+import { firefoxBrowserApi } from "@/lib/browser-runtime";
+import { isAgentControlledTab, type SessionManager } from "@/session-manager/manager";
+import type { Transport } from "@/transport/transport";
+import type {
+  EnhanceConsentRequestParams,
+  EnhanceConsentResult,
+  EnhancePrepareParams,
+  EnhancePrepareResult,
+  EnhanceRecoveredSession,
+  EnhanceRecoverParams,
+  EnhanceRecoverResult,
+  EnhanceTabIdMapping,
+  EnhanceTabManifest,
+  EnhanceTabRecord,
+  EnhanceWindowRecord,
+  ProtocolFrame,
+  RequestFrame,
+} from "@/transport/types";
+import { isRequestFrame } from "@/transport/types";
+
+const CONSENT_STORAGE_PREFIX = "bsk_enhance_consent:";
+const MANIFEST_STORAGE_KEY = "bsk_firefox_enhance_manifest";
+const SESSION_WINDOW_KEY = "bsk_session_id";
+const SESSION_TAB_KEY = "bsk_tab_meta";
+
+interface SavedTabMeta {
+  oldTabId: number;
+  sessionId?: string;
+  controlled: boolean;
+  borrowed: boolean;
+  originWindowId?: number;
+}
+
+export function attachFirefoxEnhanceBridge(
+  transport: Transport,
+  sessions: SessionManager,
+): { dispose(): void } {
+  const sub = transport.onMessage((frame: ProtocolFrame) => {
+    if (!isRequestFrame(frame)) return;
+    if (
+      frame.method !== "enhance.consent" &&
+      frame.method !== "enhance.prepare" &&
+      frame.method !== "enhance.recover"
+    ) {
+      return;
+    }
+    void handleEnhanceRpc(frame, transport, sessions);
+  });
+  return { dispose: () => sub.dispose() };
+}
+
+async function handleEnhanceRpc(
+  req: RequestFrame,
+  transport: Transport,
+  sessions: SessionManager,
+): Promise<void> {
+  try {
+    let result: unknown;
+    if (req.method === "enhance.consent") {
+      result = await handleConsent(req.params as unknown as EnhanceConsentRequestParams);
+    } else if (req.method === "enhance.prepare") {
+      result = await handlePrepare(req.params as unknown as EnhancePrepareParams, sessions);
+    } else if (req.method === "enhance.recover") {
+      result = await handleRecover(req.params as unknown as EnhanceRecoverParams, sessions);
+    }
+    transport.send({ id: req.id, result });
+  } catch (err) {
+    transport.send({
+      id: req.id,
+      error: {
+        code: "protocol_error",
+        message: err instanceof Error ? err.message : String(err),
+      },
+    });
+  }
+}
+
+async function handleConsent(params: EnhanceConsentRequestParams): Promise<EnhanceConsentResult> {
+  const requestId = params.enhance_id || crypto.randomUUID();
+  const storageKey = `${CONSENT_STORAGE_PREFIX}${requestId}`;
+  const timeoutMs = Math.max(5_000, Math.min(180_000, params.timeout_ms ?? 120_000));
+
+  await chrome.storage.session?.set?.({ [storageKey]: params }).catch(() => {});
+
+  return new Promise<EnhanceConsentResult>((resolve) => {
+    let settled = false;
+    let popupWindowId: number | undefined;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      chrome.runtime.onMessage.removeListener(onMessage);
+      chrome.windows.onRemoved.removeListener(onWindowRemoved);
+      void chrome.storage.session?.remove?.(storageKey).catch(() => {});
+    };
+
+    const finish = (res: EnhanceConsentResult) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(res);
+    };
+
+    const timer = setTimeout(() => {
+      if (popupWindowId !== undefined) {
+        void chrome.windows.remove(popupWindowId).catch(() => {});
+      }
+      finish({ approved: false, reason: "confirmation_timeout" });
+    }, timeoutMs);
+
+    const onMessage = (raw: unknown) => {
+      const msg = raw as {
+        kind?: string;
+        requestId?: string;
+        approved?: boolean;
+        reason?: string;
+      } | null;
+      if (msg?.kind !== "bsk-enhance-consent-decision" || msg.requestId !== requestId) return;
+      finish({
+        approved: msg.approved === true,
+        ...(msg.reason ? { reason: msg.reason } : {}),
+      });
+    };
+
+    const onWindowRemoved = (closedId: number) => {
+      if (popupWindowId !== undefined && closedId === popupWindowId) {
+        finish({ approved: false, reason: "enhance_declined" });
+      }
+    };
+
+    chrome.runtime.onMessage.addListener(onMessage);
+    chrome.windows.onRemoved.addListener(onWindowRemoved);
+
+    const url = chrome.runtime.getURL(
+      `enhance-consent.html?requestId=${encodeURIComponent(requestId)}`,
+    );
+    void chrome.windows
+      .create({ url, type: "popup", width: 560, height: 480, focused: true })
+      .then((win) => {
+        popupWindowId = win?.id;
+        if (settled && popupWindowId !== undefined) {
+          void chrome.windows.remove(popupWindowId).catch(() => {});
+        }
+      })
+      .catch((err) => {
+        finish({
+          approved: false,
+          reason: err instanceof Error ? err.message : "confirmation_ui_unavailable",
+        });
+      });
+  });
+}
+
+async function handlePrepare(
+  _params: EnhancePrepareParams,
+  sessions: SessionManager,
+): Promise<EnhancePrepareResult> {
+  const allWindows = await chrome.windows.getAll({ populate: true });
+  const ffSessions = firefoxBrowserApi()?.sessions;
+  const windows: EnhanceWindowRecord[] = [];
+  const tabs: EnhanceTabRecord[] = [];
+  let privateWindowCount = 0;
+
+  for (const win of allWindows) {
+    if (typeof win.id !== "number") continue;
+    if (win.incognito) privateWindowCount += 1;
+    const session = sessions.findByWindowId(win.id);
+    if (session && ffSessions?.setWindowValue) {
+      await ffSessions
+        .setWindowValue(win.id, SESSION_WINDOW_KEY, session.sessionId)
+        .catch(() => {});
+    }
+    windows.push({
+      window_id: win.id,
+      incognito: Boolean(win.incognito),
+      ...(session ? { session_id: session.sessionId } : {}),
+      focused: Boolean(win.focused),
+      ...(typeof win.width === "number" ? { width: win.width } : {}),
+      ...(typeof win.height === "number" ? { height: win.height } : {}),
+    });
+
+    for (const tab of win.tabs ?? []) {
+      if (typeof tab.id !== "number") continue;
+      const controlled = session ? isAgentControlledTab(session, tab.id) : false;
+      const borrowed = session ? session.borrowedTabs.has(tab.id) : false;
+      const originWindowId = session
+        ? session.borrowedTabs.get(tab.id)?.originalWindowId
+        : undefined;
+      if (ffSessions?.setTabValue) {
+        const meta: SavedTabMeta = {
+          oldTabId: tab.id,
+          ...(session ? { sessionId: session.sessionId } : {}),
+          controlled,
+          borrowed,
+          ...(originWindowId !== undefined ? { originWindowId } : {}),
+        };
+        await ffSessions.setTabValue(tab.id, SESSION_TAB_KEY, meta).catch(() => {});
+      }
+      tabs.push({
+        tab_id: tab.id,
+        window_id: win.id,
+        url: tab.url ?? "about:blank",
+        pinned: Boolean(tab.pinned),
+        active: Boolean(tab.active),
+        ...(typeof tab.groupId === "number" && tab.groupId >= 0 ? { group_id: tab.groupId } : {}),
+        ...(session ? { session_id: session.sessionId } : {}),
+        controlled,
+        borrowed,
+        ...(originWindowId !== undefined ? { origin_window_id: originWindowId } : {}),
+      });
+    }
+  }
+
+  const manifest: EnhanceTabManifest = {
+    windows,
+    tabs,
+    private_window_count: privateWindowCount,
+  };
+  await chrome.storage.local.set({ [MANIFEST_STORAGE_KEY]: manifest }).catch(() => {});
+  return { manifest };
+}
+
+async function handleRecover(
+  params: EnhanceRecoverParams,
+  sessions: SessionManager,
+): Promise<EnhanceRecoverResult> {
+  const ffSessions = firefoxBrowserApi()?.sessions;
+  const allWindows = await chrome.windows.getAll({ populate: true });
+  const tabMappings: EnhanceTabIdMapping[] = [];
+  const sessionWindowMap = new Map<string, { windowId: number; incognito: boolean }>();
+  const sessionTabMappings = new Map<string, EnhanceTabIdMapping[]>();
+  const sessionCreatedTabs = new Map<string, number[]>();
+  const sessionBorrowedTabs = new Map<
+    string,
+    Array<{ tabId: number; originalWindowId: number; originalIndex?: number }>
+  >();
+  const restoredOldTabIds = new Set<number>();
+
+  const recordSessionTab = (
+    sessionId: string,
+    newTabId: number,
+    borrowed: boolean,
+    originWindowId?: number,
+  ) => {
+    if (borrowed && typeof originWindowId === "number") {
+      const list = sessionBorrowedTabs.get(sessionId) ?? [];
+      list.push({ tabId: newTabId, originalWindowId: originWindowId });
+      sessionBorrowedTabs.set(sessionId, list);
+    } else {
+      const list = sessionCreatedTabs.get(sessionId) ?? [];
+      list.push(newTabId);
+      sessionCreatedTabs.set(sessionId, list);
+    }
+  };
+
+  for (const win of allWindows) {
+    if (typeof win.id !== "number") continue;
+    const savedSessionId = ffSessions?.getWindowValue
+      ? await ffSessions.getWindowValue(win.id, SESSION_WINDOW_KEY).catch(() => undefined)
+      : undefined;
+    if (typeof savedSessionId === "string" && savedSessionId.length > 0) {
+      sessionWindowMap.set(savedSessionId, {
+        windowId: win.id,
+        incognito: Boolean(win.incognito),
+      });
+    }
+    for (const tab of win.tabs ?? []) {
+      if (typeof tab.id !== "number") continue;
+      const savedMeta = ffSessions?.getTabValue
+        ? ((await ffSessions.getTabValue(tab.id, SESSION_TAB_KEY).catch(() => undefined)) as
+            | SavedTabMeta
+            | undefined)
+        : undefined;
+      if (savedMeta && typeof savedMeta.oldTabId === "number") {
+        restoredOldTabIds.add(savedMeta.oldTabId);
+        const mapping: EnhanceTabIdMapping = {
+          old_tab_id: savedMeta.oldTabId,
+          new_tab_id: tab.id,
+        };
+        tabMappings.push(mapping);
+        if (savedMeta.sessionId) {
+          const list = sessionTabMappings.get(savedMeta.sessionId) ?? [];
+          list.push(mapping);
+          sessionTabMappings.set(savedMeta.sessionId, list);
+          if (savedMeta.controlled) {
+            recordSessionTab(
+              savedMeta.sessionId,
+              tab.id,
+              savedMeta.borrowed,
+              savedMeta.originWindowId,
+            );
+          }
+        }
+      } else if (typeof savedSessionId === "string" && savedSessionId.length > 0) {
+        recordSessionTab(savedSessionId, tab.id, false);
+      }
+    }
+  }
+
+  // Fallback (7.3): Reopen any non-private tabs from manifest missing after session restore.
+  let reopenedTabCount = 0;
+  const reopenedBySession = new Map<string, string[]>();
+  const manifest = params.manifest;
+  for (const expected of manifest.tabs ?? []) {
+    if (restoredOldTabIds.has(expected.tab_id)) continue;
+    if (!expected.url || expected.url.startsWith("about:")) continue;
+    const targetWindow = expected.session_id
+      ? sessionWindowMap.get(expected.session_id)
+      : undefined;
+    try {
+      const created = await chrome.tabs.create({
+        url: expected.url,
+        pinned: expected.pinned,
+        active: expected.active,
+        ...(targetWindow !== undefined ? { windowId: targetWindow.windowId } : {}),
+      });
+      reopenedTabCount += 1;
+      if (typeof created.id === "number") {
+        const mapping: EnhanceTabIdMapping = {
+          old_tab_id: expected.tab_id,
+          new_tab_id: created.id,
+        };
+        tabMappings.push(mapping);
+        if (expected.session_id) {
+          const list = sessionTabMappings.get(expected.session_id) ?? [];
+          list.push(mapping);
+          sessionTabMappings.set(expected.session_id, list);
+          if (expected.controlled) {
+            recordSessionTab(
+              expected.session_id,
+              created.id,
+              Boolean(expected.borrowed),
+              expected.origin_window_id,
+            );
+          }
+          const urls = reopenedBySession.get(expected.session_id) ?? [];
+          urls.push(expected.url);
+          reopenedBySession.set(expected.session_id, urls);
+        }
+      }
+    } catch {
+      // Best-effort reopen.
+    }
+  }
+
+  // R-08: Re-register every reclaimed Agent Window and its tabs into SessionManager
+  // so subsequent tool RPCs can immediately act on the restored session without re-starting.
+  const recoveredSessions: EnhanceRecoveredSession[] = [];
+  for (const [sessionId, { windowId, incognito }] of sessionWindowMap) {
+    sessions.restoreSession({
+      sessionId,
+      agentWindowId: windowId,
+      agentCreatedTabIds: sessionCreatedTabs.get(sessionId) ?? [],
+      borrowedTabs: sessionBorrowedTabs.get(sessionId) ?? [],
+      incognito,
+    });
+    recoveredSessions.push({
+      session_id: sessionId,
+      agent_window_id: windowId,
+      tab_mappings: sessionTabMappings.get(sessionId) ?? [],
+      reopened_urls: reopenedBySession.get(sessionId) ?? [],
+    });
+  }
+
+  await chrome.storage.local.remove(MANIFEST_STORAGE_KEY).catch(() => {});
+  return {
+    recovered_sessions: recoveredSessions,
+    tab_mappings: tabMappings,
+    reopened_tab_count: reopenedTabCount,
+  };
+}
