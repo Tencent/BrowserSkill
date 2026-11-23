@@ -1088,6 +1088,66 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
   // navigation and form submission are performed when the page does not cancel them.
   let pointerTarget: Element | null = null;
   let pointerButtons = 0;
+  let activeHtml5Drag: {
+    source: Element;
+    dataTransfer: DataTransfer | null;
+    over: Element | null;
+    started: boolean;
+    startX: number;
+    startY: number;
+  } | null = null;
+  const createPageDataTransfer = (): DataTransfer => {
+    const pageWin = (
+      window as Window & { wrappedJSObject?: Window & { DataTransfer?: typeof DataTransfer } }
+    ).wrappedJSObject;
+    if (pageWin?.DataTransfer) {
+      try {
+        return new pageWin.DataTransfer();
+      } catch {
+        // Fall back to isolated-world DataTransfer.
+      }
+    }
+    return new DataTransfer();
+  };
+  const dispatchHtml5DragEvent = (
+    el: Element,
+    eventType: string,
+    x: number,
+    y: number,
+    dt: DataTransfer,
+  ): boolean => {
+    const pageWin = (
+      window as Window & { wrappedJSObject?: Window & { DragEvent?: typeof DragEvent } }
+    ).wrappedJSObject;
+    const cloneIntoFn = (
+      globalThis as unknown as {
+        cloneInto?: <T>(obj: T, targetScope: object, opts?: { cloneFunctions?: boolean }) => T;
+      }
+    ).cloneInto;
+    if (pageWin?.DragEvent && typeof cloneIntoFn === "function") {
+      try {
+        const pageInit = cloneIntoFn(
+          { bubbles: true, cancelable: true, composed: true, clientX: x, clientY: y },
+          pageWin,
+        ) as DragEventInit;
+        pageInit.dataTransfer = dt;
+        const pageTarget = (el as Element & { wrappedJSObject?: Element }).wrappedJSObject ?? el;
+        return pageTarget.dispatchEvent(new pageWin.DragEvent(eventType, pageInit));
+      } catch {
+        // Fall back to isolated-world DragEvent.
+      }
+    }
+    return el.dispatchEvent(
+      new DragEvent(eventType, {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        clientX: x,
+        clientY: y,
+        dataTransfer: dt,
+      }),
+    );
+  };
   const modifierState = (bit: number) => ({
     altKey: (bit & 1) !== 0,
     ctrlKey: (bit & 2) !== 0,
@@ -1118,9 +1178,22 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     }
     return el;
   };
+  const focusInitialValues = new WeakMap<Element, string>();
+  const dispatchSyntheticBlurIfNeeded = (el: Element, relatedTarget: EventTarget | null) => {
+    if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+      const prev = focusInitialValues.get(el);
+      if (prev !== undefined && prev !== el.value) {
+        focusInitialValues.set(el, el.value);
+        el.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+    }
+    el.dispatchEvent(new FocusEvent("blur", { bubbles: false, relatedTarget }));
+    el.dispatchEvent(new FocusEvent("focusout", { bubbles: true, composed: true, relatedTarget }));
+  };
   const typeText = (text: string) => {
     const target = activeElementDeep();
     if (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement) {
+      if (target.readOnly || target.disabled) return;
       let start = target.value.length;
       let end = start;
       try {
@@ -1129,18 +1202,42 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       } catch {
         // Input types like date/number/email may disallow selectionStart/selectionEnd.
       }
+      const before = target.value.slice(0, start);
+      const after = target.value.slice(end);
+      const maxLen = target.maxLength;
+      const inserted =
+        typeof maxLen === "number" && maxLen >= 0
+          ? text.slice(0, Math.max(0, maxLen - (before.length + after.length)))
+          : text;
+      const beforeInput = new InputEvent("beforeinput", {
+        bubbles: true,
+        cancelable: true,
+        composed: true,
+        data: inserted,
+        inputType: "insertText",
+      });
+      if (!target.dispatchEvent(beforeInput)) return;
       const proto =
         target instanceof HTMLTextAreaElement
           ? HTMLTextAreaElement.prototype
           : HTMLInputElement.prototype;
-      const next = target.value.slice(0, start) + text + target.value.slice(end);
+      const next = before + inserted + after;
       Object.getOwnPropertyDescriptor(proto, "value")?.set?.call(target, next);
-      const caret = start + text.length;
+      const caret = start + inserted.length;
       try {
         target.setSelectionRange(caret, caret);
       } catch {
         // Ignore InvalidStateError on input types that do not support selection ranges.
       }
+      target.dispatchEvent(
+        new InputEvent("input", {
+          bubbles: true,
+          cancelable: false,
+          composed: true,
+          data: inserted,
+          inputType: "insertText",
+        }),
+      );
       return;
     }
     if (target instanceof HTMLElement && target.isContentEditable)
@@ -1221,13 +1318,59 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     },
     focus(local) {
       const node = nodeOf(local);
-      if (node instanceof HTMLElement || node instanceof SVGElement) node.focus();
-      else throw new Error("Node does not support focus");
+      if (!(node instanceof HTMLElement || node instanceof SVGElement)) {
+        throw new Error("Node does not support focus");
+      }
+      const prev = activeElementDeep();
+      let fired = false;
+      const mark = () => {
+        fired = true;
+      };
+      node.addEventListener("focus", mark, { once: true });
+      try {
+        withSyntheticAgentInput(() => {
+          node.focus();
+          if (node instanceof HTMLInputElement || node instanceof HTMLTextAreaElement) {
+            focusInitialValues.set(node, node.value);
+          }
+          if (!fired && activeElementDeep() === node) {
+            if (prev && prev !== node && prev instanceof Element) {
+              dispatchSyntheticBlurIfNeeded(prev, node);
+            }
+            node.dispatchEvent(
+              new FocusEvent("focus", { bubbles: false, relatedTarget: prev ?? null }),
+            );
+            node.dispatchEvent(
+              new FocusEvent("focusin", {
+                bubbles: true,
+                composed: true,
+                relatedTarget: prev ?? null,
+              }),
+            );
+          }
+        });
+      } finally {
+        node.removeEventListener("focus", mark);
+      }
     },
     scrollIntoView(local) {
       const node = nodeOf(local);
       if (!(node instanceof Element)) throw new Error("Node is not an Element");
-      node.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const r = node.getBoundingClientRect();
+      const inView =
+        r.width > 0 &&
+        r.height > 0 &&
+        r.top >= 0 &&
+        r.left >= 0 &&
+        r.bottom <= window.innerHeight &&
+        r.right <= window.innerWidth;
+      if (inView) {
+        const cx = r.left + r.width / 2;
+        const cy = r.top + r.height / 2;
+        const hit = deepElementFromPoint(cx, cy);
+        if (hit && (hit === node || node.contains(hit))) return;
+      }
+      node.scrollIntoView({ block: "center", inline: "center" });
     },
     contentQuads(local) {
       const node = nodeOf(local);
@@ -1293,6 +1436,36 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
               );
           }
           target.dispatchEvent(new MouseEvent("mousemove", init));
+          if ((pointerButtons & 1) !== 0 && activeHtml5Drag) {
+            const dist = Math.hypot(x - activeHtml5Drag.startX, y - activeHtml5Drag.startY);
+            if (!activeHtml5Drag.started && dist >= 3) {
+              const dt = createPageDataTransfer();
+              const allowed = dispatchHtml5DragEvent(
+                activeHtml5Drag.source,
+                "dragstart",
+                activeHtml5Drag.startX,
+                activeHtml5Drag.startY,
+                dt,
+              );
+              if (!allowed) {
+                activeHtml5Drag = null;
+              } else {
+                activeHtml5Drag.dataTransfer = dt;
+                activeHtml5Drag.started = true;
+              }
+            }
+            if (activeHtml5Drag?.started && activeHtml5Drag.dataTransfer) {
+              const dt = activeHtml5Drag.dataTransfer;
+              if (activeHtml5Drag.over !== target) {
+                if (activeHtml5Drag.over) {
+                  dispatchHtml5DragEvent(activeHtml5Drag.over, "dragleave", x, y, dt);
+                }
+                dispatchHtml5DragEvent(target, "dragenter", x, y, dt);
+                activeHtml5Drag.over = target;
+              }
+              dispatchHtml5DragEvent(target, "dragover", x, y, dt);
+            }
+          }
           pointerTarget = target;
           return;
         }
@@ -1300,11 +1473,37 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
           target.dispatchEvent(
             new PointerEvent("pointerdown", { ...init, pointerId: 1, pointerType: "mouse" }),
           );
-          target.dispatchEvent(new MouseEvent("mousedown", init));
+          const downEvt = new MouseEvent("mousedown", init);
+          const notPrevented = target.dispatchEvent(downEvt);
+          if (button === 0 && notPrevented) {
+            const draggable = target.closest('[draggable="true"]');
+            activeHtml5Drag = draggable
+              ? {
+                  source: draggable,
+                  dataTransfer: null,
+                  over: null,
+                  started: false,
+                  startX: x,
+                  startY: y,
+                }
+              : null;
+          }
           pointerTarget = target;
           return;
         }
         if (type === "mouseReleased") {
+          const dragState = activeHtml5Drag;
+          activeHtml5Drag = null;
+          if (dragState?.started && dragState.dataTransfer) {
+            const dt = dragState.dataTransfer;
+            const notCanceledOver = dispatchHtml5DragEvent(target, "dragover", x, y, dt);
+            if (!notCanceledOver) {
+              dispatchHtml5DragEvent(target, "drop", x, y, dt);
+            }
+            dispatchHtml5DragEvent(dragState.source, "dragend", x, y, dt);
+            pointerTarget = target;
+            return;
+          }
           target.dispatchEvent(
             new PointerEvent("pointerup", { ...init, pointerId: 1, pointerType: "mouse" }),
           );
@@ -1427,7 +1626,29 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         const self = handle ? lookupHandle(handle) : undefined;
         const fn = compile(source, "function");
         const values = args.map((arg) => (arg.handle ? lookupHandle(arg.handle) : arg.value));
-        return fn.apply(self, values);
+        const blurTarget =
+          self instanceof Element &&
+          source.includes("this.blur()") &&
+          activeElementDeep() === self
+            ? self
+            : undefined;
+        if (!blurTarget) return fn.apply(self, values);
+        let blurFired = false;
+        const markBlur = () => {
+          blurFired = true;
+        };
+        blurTarget.addEventListener("blur", markBlur, { once: true });
+        try {
+          const result = fn.apply(self, values);
+          if (!blurFired && activeElementDeep() !== blurTarget) {
+            withSyntheticAgentInput(() => {
+              dispatchSyntheticBlurIfNeeded(blurTarget, null);
+            });
+          }
+          return result;
+        } finally {
+          blurTarget.removeEventListener("blur", markBlur);
+        }
       }, options);
     },
     boxModel(local) {

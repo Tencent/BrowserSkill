@@ -26,6 +26,23 @@ interface TabHistory {
   currentIndex: number;
   nextId: number;
   loaderSeq: number;
+  recordedLifecycles: string[];
+}
+
+function isSameDocumentHashUrl(currentUrl: string | undefined, nextUrl: string): boolean {
+  if (!currentUrl || !nextUrl.includes("#")) return false;
+  try {
+    const a = new URL(currentUrl);
+    const b = new URL(nextUrl);
+    return (
+      a.origin === b.origin &&
+      a.pathname === b.pathname &&
+      a.search === b.search &&
+      a.hash !== b.hash
+    );
+  } catch {
+    return false;
+  }
 }
 
 export class FirefoxNavigationDomain {
@@ -57,10 +74,47 @@ export class FirefoxNavigationDomain {
     return `ff-loader-${tabId}-${h?.loaderSeq ?? 1}`;
   }
 
-  async navigate(tabId: number, url: string): Promise<{ frameId: string; loaderId: string }> {
+  async setLifecycleEventsEnabled(tabId: number, enabled: boolean): Promise<void> {
+    this.trackTab(tabId);
+    if (!enabled) return;
+    const h = this.ensureHistory(tabId);
+    let phases = [...h.recordedLifecycles];
+    if (phases.length === 0 && typeof chrome !== "undefined" && chrome.tabs?.get) {
+      const tab = await chrome.tabs.get(tabId).catch(() => null);
+      if (tab?.status === "complete") {
+        phases = ["commit", "DOMContentLoaded", "load", "networkIdle"];
+        h.recordedLifecycles = [...phases];
+      }
+    }
+    if (phases.length === 0) return;
+    const loaderId = this.currentLoaderId(tabId);
+    const timestamp = Date.now() / 1000;
+    queueMicrotask(() => {
+      if (!this.trackedTabs.has(tabId)) return;
+      if (this.currentLoaderId(tabId) !== loaderId) return;
+      for (const name of phases) {
+        this.emitEvent(tabId, "Page.lifecycleEvent", {
+          frameId: "0",
+          loaderId,
+          name,
+          timestamp,
+        });
+      }
+    });
+  }
+
+  async navigate(tabId: number, url: string): Promise<{ frameId: string; loaderId?: string }> {
     this.trackTab(tabId);
     const history = this.ensureHistory(tabId);
+    const currentUrl =
+      history.entries[history.currentIndex]?.url ??
+      (await chrome.tabs.get(tabId).catch(() => null))?.url;
+    if (isSameDocumentHashUrl(currentUrl, url)) {
+      await chrome.tabs.update(tabId, { url });
+      return { frameId: "0" };
+    }
     history.loaderSeq += 1;
+    history.recordedLifecycles = [];
     await chrome.tabs.update(tabId, { url });
     return { frameId: "0", loaderId: this.currentLoaderId(tabId) };
   }
@@ -69,6 +123,7 @@ export class FirefoxNavigationDomain {
     this.trackTab(tabId);
     const history = this.ensureHistory(tabId);
     history.loaderSeq += 1;
+    history.recordedLifecycles = [];
     await chrome.tabs.reload(tabId, { bypassCache: ignoreCache });
   }
 
@@ -111,10 +166,17 @@ export class FirefoxNavigationDomain {
   private ensureHistory(tabId: number): TabHistory {
     let h = this.histories.get(tabId);
     if (!h) {
-      h = { entries: [], currentIndex: -1, nextId: 1, loaderSeq: 1 };
+      h = { entries: [], currentIndex: -1, nextId: 1, loaderSeq: 1, recordedLifecycles: [] };
       this.histories.set(tabId, h);
     }
     return h;
+  }
+
+  private recordLifecycle(tabId: number, name: string): void {
+    const h = this.ensureHistory(tabId);
+    if (!h.recordedLifecycles.includes(name)) {
+      h.recordedLifecycles.push(name);
+    }
   }
 
   private recordHistory(tabId: number, url: string, title = ""): void {
@@ -150,6 +212,7 @@ export class FirefoxNavigationDomain {
       if (details.frameId === 0) {
         const history = this.ensureHistory(details.tabId);
         history.loaderSeq += 1;
+        history.recordedLifecycles = ["commit"];
         this.recordHistory(details.tabId, details.url);
       } else {
         this.hooks.onChildFrameCommitted?.(details.tabId, details.frameId);
@@ -177,6 +240,7 @@ export class FirefoxNavigationDomain {
 
     chrome.webNavigation.onDOMContentLoaded.addListener((details) => {
       if (!this.trackedTabs.has(details.tabId)) return;
+      if (details.frameId === 0) this.recordLifecycle(details.tabId, "DOMContentLoaded");
       this.emitEvent(details.tabId, "Page.lifecycleEvent", {
         frameId: String(details.frameId),
         loaderId: this.currentLoaderId(details.tabId),
@@ -188,6 +252,10 @@ export class FirefoxNavigationDomain {
     chrome.webNavigation.onCompleted.addListener((details) => {
       if (!this.trackedTabs.has(details.tabId)) return;
       const loaderId = this.currentLoaderId(details.tabId);
+      if (details.frameId === 0) {
+        this.recordLifecycle(details.tabId, "load");
+        this.recordLifecycle(details.tabId, "networkIdle");
+      }
       this.emitEvent(details.tabId, "Page.lifecycleEvent", {
         frameId: String(details.frameId),
         loaderId,

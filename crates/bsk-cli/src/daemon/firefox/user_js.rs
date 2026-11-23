@@ -65,6 +65,9 @@ pub fn write_prepare_block(profile_dir: &Path, include_resume_once: bool) -> Res
     // `alertCheck`/`confirmCheck`/`promptCheck`, which Firefox WebDriver BiDi
     // rejects as unsupported and therefore never emits `userPromptOpened` for.
     block_lines.push("user_pref(\"dom.successive_dialog_time_limit\", 0);");
+    // Allow `beforeunload` prompts to fire during programmatic/synthetic sessions
+    // without requiring a prior trusted OS user gesture, matching Chromium CDP.
+    block_lines.push("user_pref(\"dom.require_user_interaction_for_beforeunload\", false);");
     block_lines.push(BLOCK_END);
     let block = block_lines.join("\n");
 
@@ -118,6 +121,7 @@ mod tests {
         assert_eq!(text.matches(BLOCK_START).count(), 1);
         assert!(text.contains("browser.sessionstore.resume_session_once"));
         assert!(text.contains("remote.prefs.recommended"));
+        assert!(text.contains("dom.require_user_interaction_for_beforeunload"));
         assert!(text.contains("arkenfox"));
         assert!(backup_path(tmp.path()).exists());
 

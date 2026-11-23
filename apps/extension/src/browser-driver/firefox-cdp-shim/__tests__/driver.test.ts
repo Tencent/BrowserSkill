@@ -477,4 +477,197 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     expect(videoFilename({ ...base, format: "webm" })).toMatch(/\.webm$/);
     expect(videoFilename(base)).toMatch(/\.mp4$/);
   });
+
+  it("replays recorded lifecycle events on Page.setLifecycleEventsEnabled with matching loaderId", async () => {
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onDom: Array<(d: Record<string, unknown>) => void> = [];
+    const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: (fn: (d: Record<string, unknown>) => void) => onDom.push(fn) },
+          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+          onErrorOccurred: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => ({ id: 7, url: "https://example.test/spa", status: "complete" })),
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(7);
+      onCommitted[0]!({ tabId: 7, frameId: 0, url: "https://example.test/spa", transitionType: "typed" });
+      onDom[0]!({ tabId: 7, frameId: 0, url: "https://example.test/spa" });
+      onCompleted[0]!({ tabId: 7, frameId: 0, url: "https://example.test/spa" });
+      const loaderId = nav.currentLoaderId(7);
+      events.length = 0;
+
+      await nav.setLifecycleEventsEnabled(7, true);
+      await Promise.resolve();
+
+      const names = events
+        .filter((e) => e.method === "Page.lifecycleEvent")
+        .map((e) => [e.params.name, e.params.loaderId]);
+      expect(names).toEqual([
+        ["commit", loaderId],
+        ["DOMContentLoaded", loaderId],
+        ["load", loaderId],
+        ["networkIdle", loaderId],
+      ]);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("awaits pending webRequest.filterResponseData completion in FirefoxNetworkDomain.getResponseBody", async () => {
+    const { FirefoxNetworkDomain } = await import("../domains/network-domain");
+    const prevBrowserDesc = Object.getOwnPropertyDescriptor(globalThis, "browser");
+    const prevChrome = globalThis.chrome;
+    let streamHandlers: {
+      ondata?: (e: { data: ArrayBuffer }) => void;
+      onstop?: () => void;
+      onerror?: () => void;
+      write: (d: ArrayBuffer) => void;
+      close: () => void;
+      disconnect: () => void;
+    } | null = null;
+    const beforeRequestListeners: Array<(details: Record<string, unknown>) => void> = [];
+    const mockWebRequest = {
+      onBeforeRequest: {
+        addListener: vi.fn((fn: (d: Record<string, unknown>) => void) => {
+          beforeRequestListeners.push(fn);
+        }),
+      },
+      onBeforeSendHeaders: { addListener: vi.fn() },
+      onSendHeaders: { addListener: vi.fn() },
+      onHeadersReceived: { addListener: vi.fn() },
+      onResponseStarted: { addListener: vi.fn() },
+      onCompleted: { addListener: vi.fn() },
+      onErrorOccurred: { addListener: vi.fn() },
+      filterResponseData: vi.fn(() => {
+        streamHandlers = {
+          write: vi.fn(),
+          close: vi.fn(),
+          disconnect: vi.fn(),
+        };
+        return streamHandlers;
+      }),
+    };
+
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: { webRequest: mockWebRequest },
+    });
+    Object.defineProperty(globalThis, "browser", {
+      configurable: true,
+      value: { webRequest: mockWebRequest },
+    });
+
+    try {
+      const domain = new FirefoxNetworkDomain(() => {});
+      await domain.ensureCapture(11);
+      beforeRequestListeners[0]!({
+        tabId: 11,
+        requestId: "req-async-1",
+        url: "https://example.test/api",
+        method: "GET",
+      });
+
+      const bodyPromise = domain.getResponseBody("req-async-1");
+      // Simulate filterResponseData finishing AFTER onCompleted/loadingFinished.
+      await new Promise((r) => setTimeout(r, 15));
+      const encoded = new TextEncoder().encode('{"ok":true}');
+      streamHandlers!.ondata?.({ data: encoded.buffer });
+      streamHandlers!.onstop?.();
+
+      await expect(bodyPromise).resolves.toEqual({
+        body: '{"ok":true}',
+        base64Encoded: false,
+      });
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+      if (prevBrowserDesc) {
+        Object.defineProperty(globalThis, "browser", prevBrowserDesc);
+      } else {
+        delete (globalThis as unknown as { browser?: unknown }).browser;
+      }
+    }
+  });
+
+  it("enforces readonly/disabled/maxLength and dispatches beforeinput/input in page-runtime insertText", async () => {
+    const { installPageRuntime } = await import("../page-runtime");
+    const runtime = installPageRuntime();
+    document.body.innerHTML = `
+      <input id="maxed" maxlength="4" value="" />
+      <input id="ro" readonly value="locked" />
+      <input id="dis" disabled value="off" />
+    `;
+    const maxed = document.querySelector("#maxed") as HTMLInputElement;
+    const ro = document.querySelector("#ro") as HTMLInputElement;
+    const dis = document.querySelector("#dis") as HTMLInputElement;
+    const events: string[] = [];
+    maxed.addEventListener("beforeinput", () => events.push("beforeinput"));
+    maxed.addEventListener("input", () => events.push("input"));
+
+    maxed.focus();
+    runtime.insertText("123456");
+    expect(maxed.value).toBe("1234");
+    expect(events).toEqual(["beforeinput", "input"]);
+
+    ro.focus();
+    runtime.insertText("hack");
+    expect(ro.value).toBe("locked");
+
+    Object.defineProperty(document, "activeElement", { configurable: true, value: dis });
+    runtime.insertText("hack");
+    expect(dis.value).toBe("off");
+    delete (document as unknown as { activeElement?: Element }).activeElement;
+  });
+
+  it("synthesizes HTML5 dragstart/drop/dragend for [draggable=true] targets in page-runtime mouse", async () => {
+    const { installPageRuntime } = await import("../page-runtime");
+    const runtime = installPageRuntime();
+    document.body.innerHTML = `
+      <div id="src" draggable="true">Drag me</div>
+      <div id="dst">Drop here</div>
+    `;
+    const src = document.querySelector("#src") as HTMLElement;
+    const dst = document.querySelector("#dst") as HTMLElement;
+    const log: string[] = [];
+    src.addEventListener("dragstart", () => log.push("dragstart"));
+    dst.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      log.push("dragenter");
+    });
+    dst.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      log.push("dragover");
+    });
+    dst.addEventListener("drop", (e) => {
+      e.preventDefault();
+      log.push("drop");
+    });
+    src.addEventListener("dragend", () => log.push("dragend"));
+
+    const prevElementFromPoint = document.elementFromPoint;
+    document.elementFromPoint = vi.fn((x: number) => (x < 50 ? src : dst));
+    try {
+      runtime.mouse({ type: "mousePressed", x: 10, y: 10, button: "left" });
+      runtime.mouse({ type: "mouseMoved", x: 100, y: 10, button: "left" });
+      runtime.mouse({ type: "mouseReleased", x: 100, y: 10, button: "left" });
+      expect(log).toEqual(["dragstart", "dragenter", "dragover", "dragover", "drop", "dragend"]);
+    } finally {
+      document.elementFromPoint = prevElementFromPoint;
+    }
+  });
 });

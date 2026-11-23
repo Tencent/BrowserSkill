@@ -2601,7 +2601,16 @@ export class CooperationController implements ControlAuthority {
       }
       // Wait only before execution, and only for transient element readiness.
       // Business facts, missing nodes and ambiguous selectors fail immediately.
-      const deadline = Date.now() + (params.timeout_ms ?? 30_000);
+      // Reserve transport headroom below the daemon's RPC timeout (both for
+      // explicit --timeout and the 30s default) so structured readiness reasons
+      // (target_readonly / target_disabled / target_hidden) beat generic action_timeout.
+      const rawTimeoutMs = params.timeout_ms ?? 30_000;
+      const readinessBudgetMs =
+        rawTimeoutMs >= 1_000
+          ? Math.max(200, rawTimeoutMs - Math.min(2_000, Math.round(rawTimeoutMs * 0.25)))
+          : rawTimeoutMs;
+      const deadline = Date.now() + rawTimeoutMs;
+      const readinessDeadline = Date.now() + readinessBudgetMs;
       while (true) {
         try {
           await verifyDecision();
@@ -2615,11 +2624,13 @@ export class CooperationController implements ControlAuthority {
             )
           )
             throw error;
-          if (Date.now() >= deadline) {
+          if (Date.now() >= readinessDeadline) {
             checkFailure = { ...error.rpcError, code: "timeout" };
             throw new ActionCheckError(checkFailure);
           }
-          await new Promise((resolve) => setTimeout(resolve, Math.min(50, deadline - Date.now())));
+          await new Promise((resolve) =>
+            setTimeout(resolve, Math.min(50, readinessDeadline - Date.now())),
+          );
           // Push events revoke control while waiting. The dispatch guard still
           // refreshes every frame before any effect, including missed events.
           checkFailure = undefined;
@@ -2627,7 +2638,10 @@ export class CooperationController implements ControlAuthority {
         }
       }
       if (targeted && params.timeout_ms !== undefined)
-        req.params = { ...(req.params as object), timeout_ms: Math.max(1, deadline - Date.now()) };
+        req.params = {
+          ...(req.params as object),
+          timeout_ms: Math.max(1, deadline - Date.now()),
+        };
       if (!targetPolicy) state.context = undefined;
       else if (!targeted && !context.consumed) {
         context.consumed = true;

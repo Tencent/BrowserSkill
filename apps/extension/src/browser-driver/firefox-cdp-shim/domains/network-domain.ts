@@ -54,6 +54,7 @@ export class FirefoxNetworkDomain {
   private readonly entriesByTab = new Map<number, NetworkEntry[]>();
   private readonly seqByTab = new Map<number, number>();
   private readonly bodies = new Map<string, StoredResponseBody>();
+  private readonly pendingBodies = new Map<string, Promise<StoredResponseBody | undefined>>();
   private readonly inflightCountByTab = new Map<number, number>();
   private readonly pendingFetch = new Map<string, PendingFetchRule>();
   private attached = false;
@@ -81,8 +82,18 @@ export class FirefoxNetworkDomain {
     }
   }
 
-  getResponseBody(requestId: string): StoredResponseBody {
-    const found = this.bodies.get(requestId);
+  async getResponseBody(requestId: string): Promise<StoredResponseBody> {
+    let found = this.bodies.get(requestId);
+    if (!found) {
+      const pending = this.pendingBodies.get(requestId);
+      if (pending) {
+        found = await Promise.race([
+          pending,
+          new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), 500)),
+        ]);
+      }
+      found ??= this.bodies.get(requestId);
+    }
     if (!found) {
       throw new Error(`No response body recorded for request ${requestId}`);
     }
@@ -308,34 +319,47 @@ export class FirefoxNetworkDomain {
       const stream = filterApi(requestId);
       const chunks: Uint8Array[] = [];
       let total = 0;
+      let resolvePending!: (body: StoredResponseBody | undefined) => void;
+      const pendingPromise = new Promise<StoredResponseBody | undefined>((resolve) => {
+        resolvePending = resolve;
+      });
+      this.pendingBodies.set(requestId, pendingPromise);
+      const settle = (body: StoredResponseBody | undefined) => {
+        this.pendingBodies.delete(requestId);
+        resolvePending(body);
+      };
       stream.ondata = (event) => {
         const chunk = new Uint8Array(event.data);
         if (total < MAX_BODY_BYTES) {
           const take = Math.min(chunk.byteLength, MAX_BODY_BYTES - total);
-          chunks.push(chunk.subarray(0, take));
+          chunks.push(chunk.slice(0, take));
           total += take;
         }
         stream.write(event.data);
       };
       stream.onstop = () => {
+        let stored: StoredResponseBody | undefined;
         try {
           const combined = concatBytes(chunks, total);
           try {
             const text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
-            this.bodies.set(requestId, { body: text, base64Encoded: false });
+            stored = { body: text, base64Encoded: false };
           } catch {
-            this.bodies.set(requestId, { body: bytesToBase64(combined), base64Encoded: true });
+            stored = { body: bytesToBase64(combined), base64Encoded: true };
           }
-          if (this.bodies.size > 200) {
+          this.bodies.set(requestId, stored);
+          if (this.bodies.size > MAX_BUFFERED_ENTRIES_PER_TAB) {
             const oldest = this.bodies.keys().next().value;
             if (oldest !== undefined) this.bodies.delete(oldest);
           }
         } finally {
           stream.close();
+          settle(stored);
         }
       };
       stream.onerror = () => {
         stream.disconnect();
+        settle(undefined);
       };
     } catch {
       // Some internal requests reject filterResponseData.

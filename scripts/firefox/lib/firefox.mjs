@@ -31,6 +31,8 @@ export const BASE_PREFS = {
   // Keep rapid successive JS dialogs in standard alert/confirm/prompt types so
   // Firefox WebDriver BiDi emits `browsingContext.userPromptOpened` reliably.
   "dom.successive_dialog_time_limit": 0,
+  // Allow `beforeunload` prompts to fire without requiring a prior trusted OS gesture.
+  "dom.require_user_interaction_for_beforeunload": false,
 };
 
 export function defaultFirefoxPath() {

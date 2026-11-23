@@ -3419,4 +3419,82 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("wraps input tools with withRequestContext outside cooperation.run so guardedRunner is preserved", async () => {
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 4242, initialTabIds: [] })),
+        remove: vi.fn(),
+        ensureActiveTab: vi.fn(async () => 1),
+      },
+    });
+    await sessions.start("fx1");
+
+    const callOrder: string[] = [];
+    const baseCdp = stubDispatcherCdp({
+      send: vi.fn(async () => ({})),
+    });
+    baseCdp.withRequestContext = async (ctx, fn) => {
+      callOrder.push("withRequestContext");
+      ctx.usedFidelity = "synthetic";
+      // Mirror FirefoxCdpDriver: return a Proxy backed by the underlying driver.
+      const scoped = new Proxy(baseCdp, {});
+      return { result: await fn(scoped), inputFidelity: "synthetic" };
+    };
+
+    const fakeCooperation = {
+      sync: vi.fn(),
+      status: vi.fn(),
+      resume: vi.fn(),
+      release: vi.fn(),
+      run: vi.fn(async (_req, runner, _signal, execute) => {
+        callOrder.push("cooperation.run");
+        const guarded = {
+          ...runner,
+          verifyPointerTarget: vi.fn(async () => undefined),
+        };
+        return execute(guarded);
+      }),
+      isManaged: vi.fn(() => true),
+      onNavigation: vi.fn(),
+      onTabClosed: vi.fn(),
+      onTabReplaced: vi.fn(),
+      onCdpDetach: vi.fn(),
+      onDebuggerDetach: vi.fn(),
+      onDialogChanged: vi.fn(),
+      handleUserInput: vi.fn(),
+    };
+
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      cdp: baseCdp,
+      cooperation: fakeCooperation as unknown as ConstructorParameters<
+        typeof ToolDispatcher
+      >[0]["cooperation"],
+    });
+    // Spy on invokeTool to verify it receives the guarded runner intact (NOT unwrapped by withRequestContext).
+    let receivedVerifyPointerTarget = false;
+    (
+      dispatcher as unknown as { invokeTool: (...args: unknown[]) => Promise<unknown> }
+    ).invokeTool = async (...args: unknown[]) => {
+      const passedCdp = args[3] as { verifyPointerTarget?: unknown };
+      receivedVerifyPointerTarget = typeof passedCdp.verifyPointerTarget === "function";
+      return { tab_id: 1, x: 10, y: 20 };
+    };
+
+    dispatcher.start();
+    try {
+      deliver(makeRequest("tool.click", { session_id: "fx1", selector: "#btn" }));
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      expect(callOrder).toEqual(["withRequestContext", "cooperation.run"]);
+      expect(receivedVerifyPointerTarget).toBe(true);
+      expect(sent[0]).toMatchObject({
+        result: { tab_id: 1, x: 10, y: 20, input_fidelity: "synthetic" },
+      });
+    } finally {
+      dispatcher.stop();
+    }
+  });
 });

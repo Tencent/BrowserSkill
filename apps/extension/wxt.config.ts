@@ -86,7 +86,7 @@ export default defineConfig({
           "webNavigation",
           "webRequest",
           "webRequestBlocking",
-          "windows",
+          "webRequestFilterResponse",
         ],
         // Explicit CSP without upgrade-insecure-requests so ws://127.0.0.1:52800 connects on Firefox MV3.
         content_security_policy: {

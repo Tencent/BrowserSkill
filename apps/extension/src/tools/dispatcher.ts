@@ -1346,9 +1346,12 @@ export class ToolDispatcher {
     return { borrowed: borrowResult as TabBorrowResult };
   }
 
-  private cdpForSession(sessionId: string | undefined): DispatcherCdpRunner | undefined {
-    if (!this.cdp || !sessionId) return this.cdp;
-    return sessionCdpRunner(this.cdp, sessionId, () => this.sessions.has(sessionId));
+  private cdpForSession(
+    sessionId: string | undefined,
+    baseCdp: DispatcherCdpRunner | undefined = this.cdp,
+  ): DispatcherCdpRunner | undefined {
+    if (!baseCdp || !sessionId) return baseCdp;
+    return sessionCdpRunner(baseCdp, sessionId, () => this.sessions.has(sessionId));
   }
 
   private invoke(
@@ -1364,34 +1367,64 @@ export class ToolDispatcher {
       req.method !== "tool.session_stop"
         ? rawSessionId
         : undefined;
-    const sessionCdp = this.cdpForSession(sessionId);
-    const run = (cdp = sessionCdp, operationSignal = signal, completionSignal = operationSignal) =>
-      this.invokeTool(req, operationSignal, onInputSent, cdp, completionSignal);
-    // Modal control uses cached authority checks, without blocked renderer preparation.
-    if (TOOL_POLICIES[req.method].cooperation === "dialog") return run();
-    const dispatchMain = (): Promise<unknown> => {
-      if (req.method === "tool.cooperate" && this.cooperation && sessionCdp) {
-        const cdp = sessionCdp;
-        return this.releaseHoverLatch((req.params as { session_id: string }).session_id).then(() =>
-          this.cooperation!.run(req, cdp, signal, run),
-        );
-      }
-      return this.cooperation && sessionCdp
-        ? this.cooperation.run(req, sessionCdp, signal, run)
-        : run();
+    const dispatchWithBaseCdp = (baseCdp: DispatcherCdpRunner | undefined): Promise<unknown> => {
+      const sessionCdp = this.cdpForSession(sessionId, baseCdp);
+      const run = (
+        cdp = sessionCdp,
+        operationSignal = signal,
+        completionSignal = operationSignal,
+      ) => this.invokeTool(req, operationSignal, onInputSent, cdp, completionSignal);
+      // Modal control uses cached authority checks, without blocked renderer preparation.
+      if (TOOL_POLICIES[req.method].cooperation === "dialog") return run();
+      const dispatchMain = (): Promise<unknown> => {
+        if (req.method === "tool.cooperate" && this.cooperation && sessionCdp) {
+          const cdp = sessionCdp;
+          return this.releaseHoverLatch((req.params as { session_id: string }).session_id).then(
+            () => this.cooperation!.run(req, cdp, signal, run),
+          );
+        }
+        return this.cooperation && sessionCdp
+          ? this.cooperation.run(req, sessionCdp, signal, run)
+          : run();
+      };
+      const autoBorrow = this.tryStartAutoBorrow(req, signal);
+      if (!autoBorrow) return dispatchMain();
+      return autoBorrow.then((outcome) => {
+        if (outcome && "error" in outcome) return outcome.error;
+        if (outcome && "borrowed" in outcome && req.method === "tool.tab_select") {
+          return {
+            tab_id: outcome.borrowed.tab_id,
+            window_id: outcome.borrowed.agent_window_id,
+          };
+        }
+        return dispatchMain();
+      });
     };
-    const autoBorrow = this.tryStartAutoBorrow(req, signal);
-    if (!autoBorrow) return dispatchMain();
-    return autoBorrow.then((outcome) => {
-      if (outcome && "error" in outcome) return outcome.error;
-      if (outcome && "borrowed" in outcome && req.method === "tool.tab_select") {
-        return {
-          tab_id: outcome.borrowed.tab_id,
-          window_id: outcome.borrowed.agent_window_id,
-        };
-      }
-      return dispatchMain();
-    });
+    const trustedMethods = new Set<ExtensionToolMethod>([
+      "tool.click",
+      "tool.hover",
+      "tool.drag",
+      "tool.wheel",
+      "tool.fill",
+      "tool.press",
+    ]);
+    if (this.cdp?.withRequestContext && trustedMethods.has(req.method)) {
+      const trusted = Boolean((req.params as { trusted?: boolean }).trusted);
+      return this.cdp
+        .withRequestContext({ sessionId, trusted }, (scopedCdp) =>
+          dispatchWithBaseCdp(scopedCdp as DispatcherCdpRunner),
+        )
+        .then(({ result, inputFidelity }) => {
+          if (!isRpcError(result) && result && typeof result === "object") {
+            return {
+              ...(result as Record<string, unknown>),
+              input_fidelity: inputFidelity ?? (trusted ? "trusted" : "synthetic"),
+            };
+          }
+          return result;
+        });
+    }
+    return dispatchWithBaseCdp(this.cdp);
   }
 
   private async invokeTool<M extends ExtensionToolMethod>(
@@ -1429,9 +1462,9 @@ export class ToolDispatcher {
       "tool.fill",
       "tool.press",
     ]);
-    if (cdp?.withRequestContext && trustedMethods.has(req.method)) {
+    if (trustedMethods.has(req.method)) {
       const trusted = Boolean((req.params as { trusted?: boolean }).trusted);
-      if (trusted && typeof cdp.isEnhanced === "function" && !cdp.isEnhanced()) {
+      if (trusted && typeof cdp?.isEnhanced === "function" && !cdp.isEnhanced()) {
         return {
           code: "enhanced_mode_required",
           message:
@@ -1439,23 +1472,6 @@ export class ToolDispatcher {
           data: { capability: "trusted_input" },
         };
       }
-      const { result, inputFidelity } = await cdp.withRequestContext(
-        { sessionId, trusted },
-        (scopedCdp) =>
-          this.handlers[req.method](req.params, {
-            signal,
-            onInputSent,
-            cdp: scopedCdp,
-            completionSignal,
-          }),
-      );
-      if (!isRpcError(result) && result && typeof result === "object") {
-        return {
-          ...(result as Record<string, unknown>),
-          input_fidelity: inputFidelity ?? (trusted ? "trusted" : "synthetic"),
-        } as ResultOf<M>;
-      }
-      return result;
     }
 
     return this.handlers[req.method](req.params, { signal, onInputSent, cdp, completionSignal });

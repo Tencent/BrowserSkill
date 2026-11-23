@@ -68,6 +68,7 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
   const stats: ShimStats = { methods: new Map(), sources: new Map(), unsupported: new Map() };
   const attachmentId = `firefox-shim-${tabId}`;
   let rootFrameId: string | undefined;
+  let focusEmulationEnabled = false;
 
   const bump = (map: Map<string, number>, key: string) => map.set(key, (map.get(key) ?? 0) + 1);
   const ordinalOf = (frameId: string): number => {
@@ -425,15 +426,28 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         return { executionContextId };
       }
       case "Runtime.evaluate": {
+        const expr = String(p.expression);
+        // Firefox suspends requestAnimationFrame on hidden/occluded tabs even
+        // after Emulation.setFocusEmulationEnabled(true) (unlike Blink's CDP
+        // focus emulation). When input-readiness probes two rAF frames under
+        // focus emulation, yield a frame-tick instead of stalling 4s.
+        if (
+          focusEmulationEnabled &&
+          expr.includes("requestAnimationFrame") &&
+          expr.includes("cancelAnimationFrame")
+        ) {
+          await new Promise((r) => setTimeout(r, 16));
+          return { result: { type: "boolean", value: true } };
+        }
         const frameId =
           (typeof p.contextId === "number" ? contexts.get(p.contextId) : undefined) ??
           (typeof p.frameId === "string" ? p.frameId : undefined) ??
           (await root());
-        bump(stats.sources, String(p.expression));
+        bump(stats.sources, expr);
         await syncFrameMaps(await frames());
         return evaluationReply(
           frameId,
-          await transport.call(frameId, "evaluate", [String(p.expression), evalOptions(p)]),
+          await transport.call(frameId, "evaluate", [expr, evalOptions(p)]),
         );
       }
       case "Runtime.callFunctionOn": {
@@ -607,7 +621,9 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         return {};
       }
       case "Input.cancelDragging":
+        return {};
       case "Emulation.setFocusEmulationEnabled":
+        focusEmulationEnabled = Boolean(p.enabled);
         return {};
       case "Page.getLayoutMetrics": {
         const frameId = (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root());

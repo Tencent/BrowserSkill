@@ -266,6 +266,17 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
         await this.navigation.navigateToHistoryEntry(tabId, Number(p.entryId));
         return {} as T;
       case "Page.setLifecycleEventsEnabled":
+        await this.navigation.setLifecycleEventsEnabled(tabId, Boolean(p.enabled));
+        return {} as T;
+      case "Page.getFrameTree": {
+        const tree = await this.getShim(tabId).runner.send<{
+          frameTree?: { frame?: { loaderId?: string } };
+        }>(tabId, method, p);
+        if (tree?.frameTree?.frame) {
+          tree.frameTree.frame.loaderId = this.navigation.currentLoaderId(tabId);
+        }
+        return tree as T;
+      }
       case "Target.setAutoAttach":
       case "Log.enable":
       case "Log.disable":
@@ -300,7 +311,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
         await this.network.ensureCapture(tabId);
         return {} as T;
       case "Network.getResponseBody":
-        return this.network.getResponseBody(String(p.requestId ?? "")) as T;
+        return (await this.network.getResponseBody(String(p.requestId ?? ""))) as T;
       case "Fetch.enable":
         this.network.enableFetch(tabId);
         return {} as T;
@@ -335,7 +346,22 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
           return {} as T;
         }
         if (ctx) ctx.usedFidelity = "synthetic";
-        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        const result = await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        // Synthetic DOM mousemove cannot activate CSS `:hover` pseudo-classes.
+        // In enhanced mode, mirror non-negative pointer moves via BiDi so CSS
+        // `:hover` menus open naturally before the following action.
+        if (
+          p.type === "mouseMoved" &&
+          this.bidi?.isEnhanced() &&
+          Number(p.x) >= 0 &&
+          Number(p.y) >= 0
+        ) {
+          const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
+          if (sessionId) {
+            await this.bidi.dispatchTrustedMouse(sessionId, tabId, p).catch(() => {});
+          }
+        }
+        return result;
       }
       case "Input.dispatchKeyEvent": {
         if (ctx?.trusted) {
@@ -941,9 +967,21 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
             : {}),
         };
         this.pendingDialogsById.set(dialogId, pending);
+        this.emitTabEvent(tabId, "Page.javascriptDialogOpening", {
+          type,
+          message,
+          url: pending.url ?? "",
+          ...(pending.default_prompt !== undefined
+            ? { defaultPrompt: pending.default_prompt }
+            : {}),
+        });
         this.notifyDialogChanged(tabId, pending);
       } else if (event.method === "browsingContext.userPromptClosed") {
         this.pendingDialogContextByTab.delete(tabId);
+        this.emitTabEvent(tabId, "Page.javascriptDialogClosed", {
+          result: Boolean(event.params.accepted),
+          userInput: typeof event.params.userText === "string" ? event.params.userText : "",
+        });
         for (const [id, dlg] of this.pendingDialogsById) {
           if (dlg.tab_id === tabId) {
             this.pendingDialogsById.delete(id);
