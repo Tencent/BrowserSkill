@@ -1252,7 +1252,6 @@ impl EnhanceCoordinator {
             }));
         };
 
-        let tab_id = params.tab_id.unwrap_or(0);
         let requested_tab_id = params
             .tab_id
             .map(|tid| state.enhance.resolve_tab_id(&client.id, tid))
@@ -1282,6 +1281,12 @@ impl EnhanceCoordinator {
                 }));
             }
         };
+        let tab_id = params.tab_id.unwrap_or_else(|| {
+            context_map
+                .tab_for_context(&ctx_info.context)
+                .map(|phys| state.enhance.external_tab_id(&client.id, phys))
+                .unwrap_or(0)
+        });
 
         // Section 13.1: BiDi cannot run script in privileged `about:` pages (except about:blank).
         if ctx_info.url.starts_with("about:") && ctx_info.url != "about:blank" {
@@ -1822,22 +1827,47 @@ fn spawn_bidi_event_forwarder(
 ) {
     let mut rx = bidi.subscribe_events();
     tokio::spawn(async move {
-        while let Ok(ev) = rx.recv().await {
+        loop {
+            let ev = match rx.recv().await {
+                Ok(ev) => ev,
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                    warn!(browser = %browser_id, skipped, "BiDi event forwarder lagged; continuing");
+                    continue;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            };
             let ctx_id = ev
                 .params
                 .get("context")
                 .or_else(|| ev.params.get("source").and_then(|s| s.get("context")))
-                .and_then(Value::as_str);
+                .and_then(Value::as_str)
+                .map(ToString::to_string);
             if ev.method == "browsingContext.contextDestroyed"
-                && let Some(c) = ctx_id
+                && let Some(ref c) = ctx_id
             {
                 context_map.invalidate_context(c);
             }
-            let tab_id = ctx_id.and_then(|c| context_map.tab_for_context(c));
             let Some(client) = state.browsers.get(&browser_id) else {
                 continue;
             };
             let sessions = state.sessions.ids_for_browser(&browser_id);
+            if sessions.is_empty() {
+                continue;
+            }
+            let mut tab_id = ctx_id.as_deref().and_then(|c| context_map.tab_for_context(c));
+            if tab_id.is_none()
+                && let Some(ref cid) = ctx_id
+                && ev.method != "browsingContext.contextDestroyed"
+            {
+                tab_id = resolve_tab_id_for_bidi_context(
+                    &client,
+                    &sessions,
+                    &bidi,
+                    &context_map,
+                    cid,
+                )
+                .await;
+            }
             for sid in sessions {
                 let payload = BidiEventPayload {
                     session_id: sid.0,
@@ -1851,6 +1881,56 @@ fn spawn_bidi_event_forwarder(
             }
         }
     });
+}
+
+/// Resolve an uncached BiDi `browsingContext` id back to an agent-owned Firefox `tab_id`
+/// so early BiDi events (such as `browsingContext.userPromptOpened` before any prior
+/// `evaluate` / `bidi.send`) are never dropped by the extension.
+async fn resolve_tab_id_for_bidi_context(
+    client: &BrowserClient,
+    sessions: &[SessionId],
+    bidi: &BidiClient,
+    context_map: &ContextMap,
+    ctx_id: &str,
+) -> Option<i64> {
+    if let Some(cached) = context_map.tab_for_context(ctx_id) {
+        return Some(cached);
+    }
+    let contexts = ContextMap::list_top_level_contexts(bidi).await.ok()?;
+    let target_ctx = contexts.iter().find(|c| c.context == ctx_id)?;
+
+    let mut all_agent_tabs: Vec<ExtensionTabSummary> = Vec::new();
+    for sid in sessions {
+        if let Some(tabs) = query_session_tabs(client, &sid.0).await {
+            all_agent_tabs.extend(tabs);
+        }
+    }
+    if all_agent_tabs.is_empty() {
+        return None;
+    }
+    let exact: Vec<&ExtensionTabSummary> = all_agent_tabs
+        .iter()
+        .filter(|t| !t.url.is_empty() && t.url == target_ctx.url)
+        .collect();
+    let matched = if exact.len() == 1 {
+        Some(exact[0].tab_id)
+    } else {
+        let compat: Vec<&ExtensionTabSummary> = all_agent_tabs
+            .iter()
+            .filter(|t| !t.url.is_empty() && urls_compatible(&t.url, &target_ctx.url))
+            .collect();
+        if compat.len() == 1 {
+            Some(compat[0].tab_id)
+        } else if compat.len() > 1 {
+            compat.iter().find(|t| t.active).map(|t| t.tab_id)
+        } else {
+            None
+        }
+    };
+    if let Some(tid) = matched {
+        context_map.bind(tid, ctx_id.to_string());
+    }
+    matched
 }
 
 async fn request_extension_consent(
@@ -2361,10 +2441,21 @@ fn decode_bidi_remote_value(remote: Option<&Value>) -> (Option<Value>, Option<St
     }
 }
 
+fn urls_compatible(a: &str, b: &str) -> bool {
+    if a == b {
+        return true;
+    }
+    fn strip_frag(u: &str) -> &str {
+        u.split('#').next().unwrap_or(u)
+    }
+    let (sa, sb) = (strip_frag(a), strip_frag(b));
+    !sa.is_empty() && sa == sb
+}
+
 /// R-07 (7.7 / V9): Resolve a Firefox physical `tab_id` (or `0` for the active session tab)
 /// to its BiDi `BidiContextInfo` via:
-///   1. Cached `ContextMap` entry
-///   2. Unique URL match against extension `tool.tab_list`
+///   1. Cached `ContextMap` entry (URL-verified against the live session tab)
+///   2. Unique URL match against extension `tool.tab_list` (`scope: "agent"`)
 ///   3. Activation probe (`browsingContext.activate` + observing active tab in the Agent Window)
 async fn resolve_browsing_context_with_probe(
     client: Option<&BrowserClient>,
@@ -2378,15 +2469,25 @@ async fn resolve_browsing_context_with_probe(
         return Ok(None);
     }
 
-    // 1. Fast path: already bound in cache (verified against session ownership below
-    // when physical_tab_id was resolved by caller, or checked after session tab lookup).
-    // 2. Always query session tabs from the extension first so we prove `target` belongs
-    // to `session_id` before binding or returning any BiDi context — even when only a
-    // single top-level browsingContext exists in Firefox.
+    // 1. Always query agent-scoped session tabs from the extension first so we prove
+    // `target` belongs to `session_id` before binding or returning any BiDi context —
+    // even when only a single top-level browsingContext exists in Firefox.
     let Some(browser) = client else {
         return Ok(None);
     };
     let Some(tabs) = query_session_tabs(browser, session_id).await else {
+        // When a native JS dialog is blocking the session, the extension's tool
+        // dispatcher rejects non-dialog tools (including `tool.tab_list`) with
+        // `dialog_pending`. Fall back to an already-established `context_map`
+        // binding for an explicit `physical_tab_id` if that context is still
+        // present in the live BiDi tree so `browsingContext.handleUserPrompt`
+        // can still dismiss/accept the prompt.
+        if physical_tab_id > 0
+            && let Some(cached) = context_map.context_for_tab(physical_tab_id)
+            && let Some(info) = contexts.iter().find(|c| c.context == cached).cloned()
+        {
+            return Ok(Some(info));
+        }
         return Ok(None);
     };
     let target_tab = if physical_tab_id > 0 {
@@ -2401,24 +2502,78 @@ async fn resolve_browsing_context_with_probe(
     if let Some(cached) = context_map.context_for_tab(target.tab_id)
         && let Some(info) = contexts.iter().find(|c| c.context == cached).cloned()
     {
-        return Ok(Some(info));
+        if target.url.is_empty() || info.url.is_empty() || urls_compatible(&info.url, &target.url) {
+            return Ok(Some(info));
+        }
+        // Cached mapping drifted (e.g. tab navigated or stale cross-window binding): re-resolve.
+        context_map.invalidate_tab(target.tab_id);
     }
 
-    let url_candidates: Vec<_> = contexts
+    let exact_candidates: Vec<_> = contexts
         .iter()
         .filter(|c| c.url == target.url)
         .cloned()
         .collect();
+    let mut url_candidates = if !exact_candidates.is_empty() {
+        exact_candidates
+    } else if !target.url.is_empty() {
+        contexts
+            .iter()
+            .filter(|c| urls_compatible(&c.url, &target.url))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    // Prefer candidates not already bound to a different live tab in this session.
+    let filtered: Vec<_> = url_candidates
+        .iter()
+        .filter(|c| {
+            context_map
+                .tab_for_context(&c.context)
+                .is_none_or(|t| t == target.tab_id)
+        })
+        .cloned()
+        .collect();
+    if !filtered.is_empty() {
+        url_candidates = filtered;
+    }
+
     if url_candidates.len() == 1 {
         context_map.bind(target.tab_id, url_candidates[0].context.clone());
         return Ok(Some(url_candidates[0].clone()));
     }
 
+    // If another tab in this session is already mapped, narrow by its BiDi `client_window`.
+    if url_candidates.len() > 1 {
+        let session_client_window = tabs.iter().find_map(|t| {
+            let cid = context_map.context_for_tab(t.tab_id)?;
+            contexts
+                .iter()
+                .find(|c| c.context == cid)
+                .and_then(|c| c.client_window.clone())
+        });
+        if let Some(ref cw) = session_client_window {
+            let same_win: Vec<_> = url_candidates
+                .iter()
+                .filter(|c| c.client_window.as_ref() == Some(cw))
+                .cloned()
+                .collect();
+            if same_win.len() == 1 {
+                context_map.bind(target.tab_id, same_win[0].context.clone());
+                return Ok(Some(same_win[0].clone()));
+            }
+            if !same_win.is_empty() {
+                url_candidates = same_win;
+            }
+        }
+    }
+
     // 3. Activation probe (V9): disambiguate identical-URL tabs inside the Agent Window.
     // Note: if the session has only a single tab (already `active: true` in its window),
     // activating a foreign window's context leaves the session tab `active: true` too,
-    // so only allow probing URL-matching candidates when activation cannot observe a
-    // tab-switch transition inside the Agent Window.
+    // so we cannot rely on `tabs.active` transitions to distinguish cross-window duplicates.
     let can_observe_tab_switch = tabs.len() > 1;
     let probe_pool = if url_candidates.is_empty() {
         if can_observe_tab_switch {
@@ -2426,12 +2581,18 @@ async fn resolve_browsing_context_with_probe(
         } else {
             return Ok(None);
         }
+    } else if !can_observe_tab_switch {
+        // Multiple tabs across windows share the exact same URL (e.g. `about:blank`) and
+        // the Agent Window only has 1 tab: do not blindly bind cand[0] (often the user window).
+        // Prefer the newest/last context only if none is distinguishable; actually avoid
+        // unsafe cross-window binding and return the non-first candidate? Better: refuse
+        // ambiguous binding only when unsafe, or wait—when only 1 session tab exists and
+        // contexts are ordered oldest-first in Firefox, we should NOT bind a foreign window.
+        return Ok(None);
     } else {
         url_candidates
     };
     let original_active = tabs.iter().find(|t| t.active).map(|t| t.tab_id);
-    // If the target tab is already active and another tab exists in the session window,
-    // temporarily activate a sibling context (if known) or observe before/after state.
     let mut matched = None;
     for cand in &probe_pool {
         if let Some(known_tab) = context_map.tab_for_context(&cand.context)
@@ -2450,8 +2611,7 @@ async fn resolve_browsing_context_with_probe(
             && let Some(active_now) = after_tabs.iter().find(|t| t.active)
         {
             let observed_switch = before_active != Some(active_now.tab_id);
-            let url_matches = !target.url.is_empty() && cand.url == target.url;
-            if observed_switch || (url_matches && active_now.tab_id == target.tab_id) {
+            if observed_switch {
                 context_map.bind(active_now.tab_id, cand.context.clone());
                 if active_now.tab_id == target.tab_id {
                     matched = Some(cand.clone());
@@ -2486,7 +2646,7 @@ async fn query_session_tabs(
     let req = RequestFrame {
         id: format!("bidi-ctx-probe-{}", uuid::Uuid::new_v4()),
         method: Method::ToolTabList,
-        params: Some(json!({ "session_id": session_id })),
+        params: Some(json!({ "session_id": session_id, "scope": "agent" })),
         audit_id: None,
         operation_id: None,
     };
@@ -2501,6 +2661,10 @@ async fn query_session_tabs(
     let arr = val.get("tabs").and_then(Value::as_array)?;
     let mut out = Vec::with_capacity(arr.len());
     for entry in arr {
+        // Defensive filter: never treat user-window tabs as belonging to the session.
+        if entry.get("scope").and_then(Value::as_str) == Some("user") {
+            continue;
+        }
         let Some(tab_id) = entry
             .get("tab_id")
             .or_else(|| entry.get("id"))
@@ -3172,6 +3336,227 @@ mod tests {
         .await
         .unwrap();
         assert!(foreign.is_none(), "must reject tab_id outside session");
+
+        ext_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_browsing_context_ignores_user_scope_tabs_and_revalidates_drifted_cache() {
+        use crate::daemon::browsers::{BrowserSink, Liveness, Pending, next_browser_generation};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap_or("");
+                let result = match method {
+                    "session.new" => json!({ "sessionId": "scope-filter", "capabilities": {} }),
+                    "browsingContext.getTree" => json!({
+                        "contexts": [
+                            { "context": "ctx-user-blank", "url": "about:blank", "clientWindow": "win-user" },
+                            { "context": "ctx-agent-page", "url": "https://example.com/", "clientWindow": "win-agent" }
+                        ]
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "type": "success", "id": id, "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let bidi = BidiClient::connect(format!("ws://127.0.0.1:{port}/session"), port)
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Arc::new(BrowserClient {
+            id: BrowserId("ff-scope-filter".into()),
+            origin: "moz-extension://11111111-2222-3333-4444-555555555555".into(),
+            engine: bsk_protocol::BrowserEngine::Firefox,
+            browser_name: "firefox".into(),
+            browser_version: "160.0.1".into(),
+            extension_version: "0.5.0".into(),
+            extension_protocol_version: "2.1".into(),
+            label: "Firefox".into(),
+            sink: BrowserSink { tx },
+            pending: Mutex::new(Pending::default()),
+            generation: next_browser_generation(),
+            connected_at_ms: 0,
+            version_skew: false,
+            liveness: Liveness::default(),
+            enhance: Mutex::new(Default::default()),
+        });
+        let ext_client = Arc::clone(&client);
+        let ext_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if let Frame::Request(req) = frame
+                    && req.method == Method::ToolTabList
+                {
+                    assert_eq!(
+                        req.params.as_ref().and_then(|p| p.get("scope")).and_then(Value::as_str),
+                        Some("agent"),
+                        "query_session_tabs must request scope=agent"
+                    );
+                    // Even if an older extension/mock returns user-scoped tabs alongside agent tabs,
+                    // user-scoped tabs must be filtered out.
+                    let _ = ext_client.pending.lock().unwrap().resolve(
+                        bsk_protocol::ResponseFrame {
+                            id: req.id,
+                            body: ResponseBody::Ok(json!({
+                                "tabs": [
+                                    { "tab_id": 1, "url": "about:blank", "title": "New Tab", "active": true, "scope": "user" },
+                                    { "tab_id": 169, "url": "https://example.com/", "title": "Example", "active": true, "scope": "agent" }
+                                ]
+                            })),
+                        },
+                    );
+                }
+            }
+        });
+
+        let ctx_map = ContextMap::new();
+        // Seed a stale/poisoned binding to simulate previous mis-binding to about:blank.
+        ctx_map.bind(169, "ctx-user-blank".into());
+
+        let resolved = resolve_browsing_context_with_probe(
+            Some(client.as_ref()),
+            "sess-agent",
+            &bidi,
+            &ctx_map,
+            0,
+        )
+        .await
+        .unwrap()
+        .expect("must resolve active agent tab");
+        assert_eq!(resolved.context, "ctx-agent-page");
+        assert_eq!(ctx_map.tab_for_context("ctx-agent-page"), Some(169));
+
+        ext_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_browsing_context_falls_back_to_cached_binding_when_dialog_blocks_tab_list() {
+        use crate::daemon::browsers::{BrowserSink, Liveness, Pending, next_browser_generation};
+        use futures_util::{SinkExt, StreamExt};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+        use tokio_tungstenite::tungstenite::Message;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let result = match method {
+                    "session.new" => json!({ "sessionId": "s-dialog", "capabilities": {} }),
+                    "browsingContext.getTree" => json!({
+                        "contexts": [
+                            { "context": "ctx-agent-9", "url": "http://127.0.0.1/dialogs", "parent": null, "children": [] }
+                        ]
+                    }),
+                    _ => json!({}),
+                };
+                let reply = json!({ "type": "success", "id": id, "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let bidi = BidiClient::connect(format!("ws://127.0.0.1:{port}/session"), port)
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Arc::new(BrowserClient {
+            id: BrowserId("ff-dialog-fallback".into()),
+            origin: "moz-extension://11111111-2222-3333-4444-555555555555".into(),
+            engine: bsk_protocol::BrowserEngine::Firefox,
+            browser_name: "firefox".into(),
+            browser_version: "160.0.1".into(),
+            extension_version: "0.5.0".into(),
+            extension_protocol_version: "2.1".into(),
+            label: "Firefox".into(),
+            sink: BrowserSink { tx },
+            pending: Mutex::new(Pending::default()),
+            generation: next_browser_generation(),
+            connected_at_ms: 0,
+            version_skew: false,
+            liveness: Liveness::default(),
+            enhance: Mutex::new(Default::default()),
+        });
+        let ext_client = Arc::clone(&client);
+        let ext_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                if let Frame::Request(req) = frame
+                    && req.method == Method::ToolTabList
+                {
+                    let _ = ext_client.pending.lock().unwrap().resolve(
+                        bsk_protocol::ResponseFrame {
+                            id: req.id,
+                            body: ResponseBody::Err(bsk_protocol::RpcError {
+                                code: bsk_protocol::ErrorCode::DialogPending,
+                                message: "JavaScript dialog pending".into(),
+                                data: None,
+                            }),
+                        },
+                    );
+                }
+            }
+        });
+
+        let ctx_map = ContextMap::new();
+        ctx_map.bind(9, "ctx-agent-9".into());
+
+        // Known bound tab resolves even while `tool.tab_list` is blocked by dialog_pending.
+        let resolved = resolve_browsing_context_with_probe(
+            Some(client.as_ref()),
+            "sess-dialog",
+            &bidi,
+            &ctx_map,
+            9,
+        )
+        .await
+        .unwrap()
+        .expect("cached binding for explicit tab must survive dialog_pending");
+        assert_eq!(resolved.context, "ctx-agent-9");
+
+        // Unbound tab or tab_id=0 still fail closed to avoid cross-window leakage.
+        assert!(
+            resolve_browsing_context_with_probe(
+                Some(client.as_ref()),
+                "sess-dialog",
+                &bidi,
+                &ctx_map,
+                0,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            resolve_browsing_context_with_probe(
+                Some(client.as_ref()),
+                "sess-dialog",
+                &bidi,
+                &ctx_map,
+                99,
+            )
+            .await
+            .unwrap()
+            .is_none()
+        );
 
         ext_task.abort();
         server.abort();

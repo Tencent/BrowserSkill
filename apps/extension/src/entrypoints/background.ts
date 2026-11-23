@@ -647,6 +647,14 @@ export default defineBackground(() => {
   // daemon also uses these beats to reap a silently-dead browser.
   const heartbeat = startHeartbeat({
     send: (frame) => transport.send(frame),
+    onBeat: firefox
+      ? () => {
+          // Firefox MV3 event pages do not reset their 30s idle timer on WebSocket
+          // traffic alone; issue a cheap WebExtension API call on each 20s beat to
+          // keep the daemon socket alive without 60s periodic disconnect churn.
+          void chrome.runtime?.getPlatformInfo?.().catch(() => {});
+        }
+      : undefined,
     onActiveChange: (cb) =>
       controller.subscribe((snap) =>
         cb(snap.state === "connected" || snap.state === "version_skew"),

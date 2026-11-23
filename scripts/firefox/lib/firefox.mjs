@@ -28,6 +28,9 @@ export const BASE_PREFS = {
   "startup.homepage_welcome_url.additional": "",
   "datareporting.policy.dataSubmissionPolicyBypassNotification": true,
   "toolkit.telemetry.reportingpolicy.firstRun": false,
+  // Keep rapid successive JS dialogs in standard alert/confirm/prompt types so
+  // Firefox WebDriver BiDi emits `browsingContext.userPromptOpened` reliably.
+  "dom.successive_dialog_time_limit": 0,
 };
 
 export function defaultFirefoxPath() {

@@ -1376,22 +1376,64 @@ async fn handle_tool_dispatch(
         let ids: Vec<String> = upload.files.iter().map(|f| f.transfer_id.clone()).collect();
         let transfers = Arc::clone(&state.transfers);
         let sid_owned = session_id.0.clone();
-        let paths =
-            match tokio::task::spawn_blocking(move || transfers.resolve_uploads(&sid_owned, &ids))
-                .await
-            {
-                Ok(Ok(v)) => v,
-                Ok(Err(err)) => return ResponseBody::Err(err),
-                Err(join_err) => {
-                    return ResponseBody::Err(RpcError {
-                        code: ErrorCode::ProtocolError,
-                        message: format!("upload staging worker failed: {join_err}"),
+        let is_firefox = state
+            .sessions
+            .get(&session_id)
+            .and_then(|s| state.browsers.get(&s.browser_id))
+            .is_some_and(|b| b.is_firefox());
+        let resolved_uploads = match tokio::task::spawn_blocking(move || -> Result<Vec<(std::path::PathBuf, Option<String>)>, RpcError> {
+            let paths = transfers.resolve_uploads(&sid_owned, &ids)?;
+            if !is_firefox {
+                return Ok(paths.into_iter().map(|p| (p, None)).collect());
+            }
+            const MAX_FIREFOX_INLINE_UPLOAD_BYTES: u64 = 16 * 1024 * 1024;
+            let mut total_bytes: u64 = 0;
+            let mut out = Vec::with_capacity(paths.len());
+            for path in paths {
+                let meta = std::fs::metadata(&path).map_err(|err| RpcError {
+                    code: ErrorCode::ProtocolError,
+                    message: format!("failed to stat staged upload file: {err}"),
+                    data: None,
+                })?;
+                total_bytes = total_bytes.saturating_add(meta.len());
+                if total_bytes > MAX_FIREFOX_INLINE_UPLOAD_BYTES {
+                    return Err(RpcError {
+                        code: ErrorCode::InvalidParams,
+                        message: format!(
+                            "Firefox upload exceeds inline transfer limit ({MAX_FIREFOX_INLINE_UPLOAD_BYTES} bytes)"
+                        ),
                         data: None,
                     });
                 }
-            };
-        for (file, path) in upload.files.iter_mut().zip(paths) {
+                let raw = std::fs::read(&path).map_err(|err| RpcError {
+                    code: ErrorCode::ProtocolError,
+                    message: format!("failed to read staged upload file: {err}"),
+                    data: None,
+                })?;
+                use base64::Engine as _;
+                let b64 = base64::engine::general_purpose::STANDARD.encode(raw);
+                out.push((path, Some(b64)));
+            }
+            Ok(out)
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(err)) => return ResponseBody::Err(err),
+            Err(join_err) => {
+                return ResponseBody::Err(RpcError {
+                    code: ErrorCode::ProtocolError,
+                    message: format!("upload staging worker failed: {join_err}"),
+                    data: None,
+                });
+            }
+        };
+        for (file, (path, bytes_base64)) in upload.files.iter_mut().zip(resolved_uploads) {
             file.staged_path = Some(path.to_string_lossy().into_owned());
+            if let Some(b64) = bytes_base64 {
+                file.bytes_base64 = Some(b64);
+                file.mime_type = Some(infer_upload_mime(&file.name).to_string());
+            }
         }
         params = serde_json::to_value(upload).unwrap_or(Value::Null);
     } else if method == Method::ToolDownload {
@@ -1634,6 +1676,29 @@ async fn handle_tool_dispatch(
             }
             ResponseBody::Err(error)
         }
+    }
+}
+
+fn infer_upload_mime(name: &str) -> &'static str {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_default();
+    match ext.as_str() {
+        "txt" | "log" | "md" => "text/plain",
+        "csv" => "text/csv",
+        "json" => "application/json",
+        "html" | "htm" => "text/html",
+        "xml" => "application/xml",
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "svg" => "image/svg+xml",
+        "pdf" => "application/pdf",
+        "zip" => "application/zip",
+        _ => "application/octet-stream",
     }
 }
 

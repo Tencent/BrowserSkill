@@ -1,6 +1,7 @@
 import type { CdpFrame, CdpFrameGraph } from "@/browser-driver/frame-graph";
 import { type CdpRunner, createStubCdpRunner } from "@/tools/shared";
 import { normalizeDirectFunctionSource } from "./direct-registry";
+import { resolveStagedFilePayload } from "./file-payload-registry";
 import type {
   LocalId,
   PageRuntime,
@@ -9,6 +10,21 @@ import type {
   WireRemote,
   WireSnapshotDocument,
 } from "./page-runtime";
+
+function normalizeUploadFiles(
+  files: Array<{ name: string; mimeType: string; bytesBase64: string } | string>,
+): Array<{ name: string; mimeType: string; bytesBase64: string }> {
+  return files.map((entry) => {
+    if (typeof entry !== "string") return entry;
+    const staged = resolveStagedFilePayload(entry);
+    if (staged) return staged;
+    return {
+      name: entry.split(/[\\/]/).pop() ?? "file",
+      mimeType: "application/octet-stream",
+      bytesBase64: "",
+    };
+  });
+}
 
 /** One frame of the tab, in tree order. `childIndex` is the index in the parent's `window.frames`. */
 export interface ShimFrame {
@@ -542,17 +558,15 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         const files =
           (p.files as Array<{ name: string; mimeType: string; bytesBase64: string } | string>) ??
           [];
-        const normalized = files.map((entry) =>
-          typeof entry === "string"
-            ? {
-                name: entry.split(/[\\/]/).pop() ?? "file",
-                mimeType: "application/octet-stream",
-                bytesBase64: "",
-              }
-            : entry,
-        );
-        await transport.call(frameId, "setFileInputFiles", [local, normalized]);
+        await transport.call(frameId, "setFileInputFiles", [local, normalizeUploadFiles(files)]);
         return {};
+      }
+      case "Page.readBlobUrl": {
+        const frameId = (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root());
+        return await transport.call(frameId, "readBlobUrl", [
+          String(p.url ?? ""),
+          typeof p.maxBytes === "number" ? p.maxBytes : undefined,
+        ]);
       }
       case "Input.dispatchMouseEvent": {
         const frameId = await root();
@@ -564,7 +578,23 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         return {};
       }
       case "Input.dispatchDragEvent": {
-        await transport.call(await root(), "drag", [p]);
+        const rawData = p.data as
+          | {
+              items?: Array<{ mimeType: string; data: string }>;
+              files?: Array<{ name: string; mimeType: string; bytesBase64: string } | string>;
+            }
+          | undefined;
+        const normalizedEvent =
+          rawData && Array.isArray(rawData.files)
+            ? {
+                ...p,
+                data: {
+                  ...rawData,
+                  files: normalizeUploadFiles(rawData.files),
+                },
+              }
+            : p;
+        await transport.call(await root(), "drag", [normalizedEvent]);
         return {};
       }
       case "Input.dispatchKeyEvent": {

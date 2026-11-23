@@ -1,4 +1,5 @@
 import { computeAccessibleDescription, computeAccessibleName } from "dom-accessibility-api";
+import { withSyntheticAgentInput } from "@/content/dom-primitives";
 
 /**
  * Per-frame page runtime for the Firefox CDP shim. In the extension this runs
@@ -105,6 +106,10 @@ export interface PageRuntime {
     local: LocalId,
     files: Array<{ name: string; mimeType: string; bytesBase64: string }>,
   ): void;
+  readBlobUrl(
+    url: string,
+    maxBytes?: number,
+  ): Promise<{ bytesBase64: string; mimeType: string; byteLength: number }>;
   /** Test probe: input value, otherwise rendered text. */
   text(selector: string): string | undefined;
   resolve(local: LocalId, group?: string): WireRemote | undefined;
@@ -1247,117 +1252,127 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       return el ? idOf(el) : undefined;
     },
     mouse(event) {
-      const x = Number(event.x) || 0;
-      const y = Number(event.y) || 0;
-      const type = String(event.type);
-      const target = elementAt(x, y);
-      const button = buttonCode(event.button);
-      const buttonsBit = button === 1 ? 4 : button === 2 ? 2 : 1;
-      if (type === "mousePressed") pointerButtons |= buttonsBit;
-      if (type === "mouseReleased") pointerButtons &= ~buttonsBit;
-      const init = {
-        bubbles: true,
-        cancelable: true,
-        view: window,
-        clientX: x,
-        clientY: y,
-        button,
-        buttons: pointerButtons,
-        detail: Number(event.clickCount) || 0,
-        ...modifierState(Number(event.modifiers) || 0),
-      };
-      if (type === "mouseMoved") {
-        const previous = pointerTarget;
-        if (previous !== target) {
-          const left = ancestors(previous).filter((node) => !ancestors(target).includes(node));
-          const entered = ancestors(target).filter((node) => !ancestors(previous).includes(node));
-          previous?.dispatchEvent(new MouseEvent("mouseout", { ...init, relatedTarget: target }));
-          for (const node of left)
-            node.dispatchEvent(
-              new MouseEvent("mouseleave", { ...init, bubbles: false, relatedTarget: target }),
+      withSyntheticAgentInput(() => {
+        const x = Number(event.x) || 0;
+        const y = Number(event.y) || 0;
+        const type = String(event.type);
+        const target = elementAt(x, y);
+        const button = buttonCode(event.button);
+        const buttonsBit = button === 1 ? 4 : button === 2 ? 2 : 1;
+        if (type === "mousePressed") pointerButtons |= buttonsBit;
+        if (type === "mouseReleased") pointerButtons &= ~buttonsBit;
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          clientX: x,
+          clientY: y,
+          button,
+          buttons: pointerButtons,
+          detail: Number(event.clickCount) || 0,
+          ...modifierState(Number(event.modifiers) || 0),
+        };
+        if (type === "mouseMoved") {
+          const previous = pointerTarget;
+          if (previous !== target) {
+            const left = ancestors(previous).filter((node) => !ancestors(target).includes(node));
+            const entered = ancestors(target).filter((node) => !ancestors(previous).includes(node));
+            previous?.dispatchEvent(
+              new MouseEvent("mouseout", { ...init, relatedTarget: target }),
             );
-          target.dispatchEvent(new MouseEvent("mouseover", { ...init, relatedTarget: previous }));
-          for (const node of entered.reverse())
-            node.dispatchEvent(
-              new MouseEvent("mouseenter", { ...init, bubbles: false, relatedTarget: previous }),
+            for (const node of left)
+              node.dispatchEvent(
+                new MouseEvent("mouseleave", { ...init, bubbles: false, relatedTarget: target }),
+              );
+            target.dispatchEvent(
+              new MouseEvent("mouseover", { ...init, relatedTarget: previous }),
             );
+            for (const node of entered.reverse())
+              node.dispatchEvent(
+                new MouseEvent("mouseenter", { ...init, bubbles: false, relatedTarget: previous }),
+              );
+          }
+          target.dispatchEvent(new MouseEvent("mousemove", init));
+          pointerTarget = target;
+          return;
         }
-        target.dispatchEvent(new MouseEvent("mousemove", init));
-        pointerTarget = target;
-        return;
-      }
-      if (type === "mousePressed") {
-        target.dispatchEvent(
-          new PointerEvent("pointerdown", { ...init, pointerId: 1, pointerType: "mouse" }),
-        );
-        target.dispatchEvent(new MouseEvent("mousedown", init));
-        pointerTarget = target;
-        return;
-      }
-      if (type === "mouseReleased") {
-        target.dispatchEvent(
-          new PointerEvent("pointerup", { ...init, pointerId: 1, pointerType: "mouse" }),
-        );
-        target.dispatchEvent(new MouseEvent("mouseup", init));
-        const click = new MouseEvent("click", init);
-        target.dispatchEvent(click);
-        defaultActivation(target, click);
-        pointerTarget = target;
-        return;
-      }
-      if (type === "mouseWheel") {
-        target.dispatchEvent(
-          new WheelEvent("wheel", {
-            ...init,
-            deltaX: Number(event.deltaX) || 0,
-            deltaY: Number(event.deltaY) || 0,
-          }),
-        );
-        window.scrollBy(Number(event.deltaX) || 0, Number(event.deltaY) || 0);
-      }
+        if (type === "mousePressed") {
+          target.dispatchEvent(
+            new PointerEvent("pointerdown", { ...init, pointerId: 1, pointerType: "mouse" }),
+          );
+          target.dispatchEvent(new MouseEvent("mousedown", init));
+          pointerTarget = target;
+          return;
+        }
+        if (type === "mouseReleased") {
+          target.dispatchEvent(
+            new PointerEvent("pointerup", { ...init, pointerId: 1, pointerType: "mouse" }),
+          );
+          target.dispatchEvent(new MouseEvent("mouseup", init));
+          const click = new MouseEvent("click", init);
+          target.dispatchEvent(click);
+          defaultActivation(target, click);
+          pointerTarget = target;
+          return;
+        }
+        if (type === "mouseWheel") {
+          target.dispatchEvent(
+            new WheelEvent("wheel", {
+              ...init,
+              deltaX: Number(event.deltaX) || 0,
+              deltaY: Number(event.deltaY) || 0,
+            }),
+          );
+          window.scrollBy(Number(event.deltaX) || 0, Number(event.deltaY) || 0);
+        }
+      });
     },
     key(event) {
-      const type = String(event.type);
-      const active = activeElementDeep();
-      const target = active instanceof Element ? active : document.body;
-      const keyName = typeof event.key === "string" ? event.key : "";
-      const init = {
-        bubbles: true,
-        cancelable: true,
-        view: window,
-        key: keyName,
-        code: typeof event.code === "string" ? event.code : "",
-        keyCode: Number(event.windowsVirtualKeyCode) || 0,
-        ...modifierState(Number(event.modifiers) || 0),
-      };
-      const commands = Array.isArray(event.commands) ? (event.commands as string[]) : [];
-      if (
-        commands.includes("moveToEndOfDocument") &&
-        (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)
-      ) {
-        const end = target.value.length;
-        try {
-          target.setSelectionRange(end, end);
-        } catch {
-          // Ignore InvalidStateError on input types that do not support selection ranges.
+      withSyntheticAgentInput(() => {
+        const type = String(event.type);
+        const active = activeElementDeep();
+        const target = active instanceof Element ? active : document.body;
+        const keyName = typeof event.key === "string" ? event.key : "";
+        const init = {
+          bubbles: true,
+          cancelable: true,
+          view: window,
+          key: keyName,
+          code: typeof event.code === "string" ? event.code : "",
+          keyCode: Number(event.windowsVirtualKeyCode) || 0,
+          ...modifierState(Number(event.modifiers) || 0),
+        };
+        const commands = Array.isArray(event.commands) ? (event.commands as string[]) : [];
+        if (
+          commands.includes("moveToEndOfDocument") &&
+          (target instanceof HTMLInputElement || target instanceof HTMLTextAreaElement)
+        ) {
+          const end = target.value.length;
+          try {
+            target.setSelectionRange(end, end);
+          } catch {
+            // Ignore InvalidStateError on input types that do not support selection ranges.
+          }
         }
-      }
-      if (type === "keyDown" || type === "rawKeyDown") {
-        const down = new KeyboardEvent("keydown", init);
-        target.dispatchEvent(down);
-        if (type === "keyDown") target.dispatchEvent(new KeyboardEvent("keypress", init));
-        defaultActivation(target, down);
-        return;
-      }
-      if (type === "char" && typeof event.text === "string") {
-        typeText(event.text);
-        target.dispatchEvent(new KeyboardEvent("keypress", init));
-        return;
-      }
-      if (type === "keyUp") target.dispatchEvent(new KeyboardEvent("keyup", init));
+        if (type === "keyDown" || type === "rawKeyDown") {
+          const down = new KeyboardEvent("keydown", init);
+          target.dispatchEvent(down);
+          if (type === "keyDown") target.dispatchEvent(new KeyboardEvent("keypress", init));
+          defaultActivation(target, down);
+          return;
+        }
+        if (type === "char" && typeof event.text === "string") {
+          typeText(event.text);
+          target.dispatchEvent(new KeyboardEvent("keypress", init));
+          return;
+        }
+        if (type === "keyUp") target.dispatchEvent(new KeyboardEvent("keyup", init));
+      });
     },
     insertText(text) {
-      typeText(text);
+      withSyntheticAgentInput(() => {
+        typeText(text);
+      });
     },
     text(selector) {
       const el = document.querySelector(selector);
@@ -1510,102 +1525,230 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       node.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
       node.dispatchEvent(new Event("change", { bubbles: true }));
     },
-    wheel(event) {
-      const x = Number(event.x) || 0;
-      const y = Number(event.y) || 0;
-      const deltaX = Number(event.deltaX) || 0;
-      const deltaY = Number(event.deltaY) || 0;
-      const modifiers = Number(event.modifiers) || 0;
-      const target =
-        (document.elementFromPoint(x, y) as Element | null) ?? document.documentElement;
-      const wheelEvt = new WheelEvent("wheel", {
-        bubbles: true,
-        cancelable: true,
-        composed: true,
-        clientX: x,
-        clientY: y,
-        deltaX,
-        deltaY,
-        deltaMode: WheelEvent.DOM_DELTA_PIXEL,
-        altKey: (modifiers & 1) !== 0,
-        ctrlKey: (modifiers & 2) !== 0,
-        metaKey: (modifiers & 4) !== 0,
-        shiftKey: (modifiers & 8) !== 0,
+    async readBlobUrl(url, maxBytes) {
+      if (typeof url !== "string" || !url.startsWith("blob:")) {
+        throw new Error("readBlobUrl requires a blob: URL");
+      }
+      const contentWin = (globalThis as { content?: { fetch?: typeof fetch } }).content;
+      let resp: Response;
+      try {
+        resp = await fetch(url);
+      } catch (firstErr) {
+        if (contentWin && typeof contentWin.fetch === "function") {
+          resp = await contentWin.fetch(url);
+        } else {
+          throw firstErr;
+        }
+      }
+      if (!resp.ok) {
+        throw new Error(`blob fetch failed with status ${resp.status}`);
+      }
+      const blob = await resp.blob();
+      if (typeof maxBytes === "number" && blob.size > maxBytes) {
+        throw new Error(`download exceeds transfer limit ${maxBytes}`);
+      }
+      const dataUrl = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onload = () => {
+          if (typeof reader.result === "string") resolve(reader.result);
+          else reject(new Error("FileReader returned non-string result"));
+        };
+        reader.onerror = () =>
+          reject(reader.error ?? new Error("FileReader failed to read blob download"));
+        reader.readAsDataURL(blob);
       });
-      const notPrevented = target.dispatchEvent(wheelEvt);
-      if (!notPrevented) return;
-      // Synthetic WheelEvent does not scroll natively in Firefox; walk scrollable ancestors then window.
-      let cur: Element | null = target;
-      while (cur && cur !== document.documentElement && cur !== document.body) {
-        const style = getComputedStyle(cur);
-        const canY =
-          deltaY !== 0 &&
-          (style.overflowY === "auto" || style.overflowY === "scroll") &&
-          cur.scrollHeight > cur.clientHeight;
-        const canX =
-          deltaX !== 0 &&
-          (style.overflowX === "auto" || style.overflowX === "scroll") &&
-          cur.scrollWidth > cur.clientWidth;
-        if (canY || canX) {
-          const prevTop = cur.scrollTop;
-          const prevLeft = cur.scrollLeft;
-          cur.scrollBy(deltaX, deltaY);
-          if (cur.scrollTop !== prevTop || cur.scrollLeft !== prevLeft) return;
-        }
-        cur = cur.parentElement;
-      }
-      window.scrollBy(deltaX, deltaY);
+      const commaIdx = dataUrl.indexOf(",");
+      const bytesBase64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : "";
+      return {
+        bytesBase64,
+        mimeType: blob.type || resp.headers.get("content-type") || "application/octet-stream",
+        byteLength: blob.size,
+      };
     },
-    drag(event) {
-      const type = String(event.type ?? "");
-      const x = Number(event.x) || 0;
-      const y = Number(event.y) || 0;
-      const target =
-        (document.elementFromPoint(x, y) as Element | null) ??
-        document.body ??
-        document.documentElement;
-      const dt = new DataTransfer();
-      const data = event.data as
-        | {
-            items?: Array<{ mimeType: string; data: string }>;
-            files?: Array<{ name: string; mimeType: string; bytesBase64: string }>;
-          }
-        | undefined;
-      for (const item of data?.items ?? []) {
-        try {
-          dt.setData(item.mimeType, item.data);
-        } catch {
-          // Ignore unsupported mime types in synthetic DataTransfer.
-        }
-      }
-      for (const file of data?.files ?? []) {
-        const binary = atob(file.bytesBase64);
-        const bytes = new Uint8Array(binary.length);
-        for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
-        dt.items.add(
-          new File([bytes], file.name, { type: file.mimeType || "application/octet-stream" }),
-        );
-      }
-      const domType =
-        type === "dragEnter"
-          ? "dragenter"
-          : type === "dragOver"
-            ? "dragover"
-            : type === "drop"
-              ? "drop"
-              : type === "dragCancel"
-                ? "dragleave"
-                : type;
-      target.dispatchEvent(
-        new DragEvent(domType, {
+    wheel(event) {
+      withSyntheticAgentInput(() => {
+        const x = Number(event.x) || 0;
+        const y = Number(event.y) || 0;
+        const deltaX = Number(event.deltaX) || 0;
+        const deltaY = Number(event.deltaY) || 0;
+        const modifiers = Number(event.modifiers) || 0;
+        const target =
+          (document.elementFromPoint(x, y) as Element | null) ?? document.documentElement;
+        const wheelEvt = new WheelEvent("wheel", {
           bubbles: true,
           cancelable: true,
           composed: true,
           clientX: x,
           clientY: y,
-          dataTransfer: dt,
-        }),
-      );
+          deltaX,
+          deltaY,
+          deltaMode: WheelEvent.DOM_DELTA_PIXEL,
+          altKey: (modifiers & 1) !== 0,
+          ctrlKey: (modifiers & 2) !== 0,
+          metaKey: (modifiers & 4) !== 0,
+          shiftKey: (modifiers & 8) !== 0,
+        });
+        const notPrevented = target.dispatchEvent(wheelEvt);
+        if (!notPrevented) return;
+        // Synthetic WheelEvent does not scroll natively in Firefox; walk scrollable ancestors then window.
+        let cur: Element | null = target;
+        while (cur && cur !== document.documentElement && cur !== document.body) {
+          const style = getComputedStyle(cur);
+          const canY =
+            deltaY !== 0 &&
+            (style.overflowY === "auto" || style.overflowY === "scroll") &&
+            cur.scrollHeight > cur.clientHeight;
+          const canX =
+            deltaX !== 0 &&
+            (style.overflowX === "auto" || style.overflowX === "scroll") &&
+            cur.scrollWidth > cur.clientWidth;
+          if (canY || canX) {
+            const prevTop = cur.scrollTop;
+            const prevLeft = cur.scrollLeft;
+            cur.scrollBy(deltaX, deltaY);
+            if (cur.scrollTop !== prevTop || cur.scrollLeft !== prevLeft) return;
+          }
+          cur = cur.parentElement;
+        }
+        window.scrollBy(deltaX, deltaY);
+      });
+    },
+    drag(event) {
+      withSyntheticAgentInput(() => {
+        const type = String(event.type ?? "");
+        const x = Number(event.x) || 0;
+        const y = Number(event.y) || 0;
+        const target =
+          (document.elementFromPoint(x, y) as Element | null) ??
+          document.body ??
+          document.documentElement;
+        const data = event.data as
+          | {
+              items?: Array<{ mimeType: string; data: string }>;
+              files?: Array<{ name: string; mimeType: string; bytesBase64: string } | string>;
+            }
+          | undefined;
+        const domType =
+          type === "dragEnter"
+            ? "dragenter"
+            : type === "dragOver"
+              ? "dragover"
+              : type === "drop"
+                ? "drop"
+                : type === "dragCancel"
+                  ? "dragleave"
+                  : type;
+
+        const decodedFiles = (data?.files ?? []).map((rawFile) => {
+          const file =
+            typeof rawFile === "string"
+              ? {
+                  name: rawFile.split(/[\\/]/).pop() || "file",
+                  mimeType: "application/octet-stream",
+                  bytesBase64: "",
+                }
+              : rawFile;
+          const b64 = typeof file?.bytesBase64 === "string" ? file.bytesBase64 : "";
+          const binary = b64 ? atob(b64) : "";
+          const bytes = new Uint8Array(binary.length);
+          for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+          return {
+            name: file?.name || "file",
+            mimeType: file?.mimeType || "application/octet-stream",
+            bytes,
+          };
+        });
+
+        // In Firefox content scripts, DragEvent / DataTransfer created in the
+        // isolated world have their `dataTransfer.files` stripped across the
+        // Xray boundary when observed by page-world `ondrop` handlers. Construct
+        // the DataTransfer, File objects, and DragEvent in the page compartment
+        // via `window.wrappedJSObject` + `cloneInto` when available.
+        const pageWin = (
+          window as Window & {
+            wrappedJSObject?: Window & {
+              Array?: typeof Array;
+              DataTransfer?: typeof DataTransfer;
+              File?: typeof File;
+              DragEvent?: typeof DragEvent;
+              Uint8Array?: typeof Uint8Array;
+            };
+          }
+        ).wrappedJSObject;
+        const cloneIntoFn = (
+          globalThis as unknown as {
+            cloneInto?: <T>(obj: T, targetScope: object, opts?: { cloneFunctions?: boolean }) => T;
+          }
+        ).cloneInto;
+
+        if (
+          pageWin &&
+          typeof cloneIntoFn === "function" &&
+          pageWin.Array &&
+          pageWin.DataTransfer &&
+          pageWin.File &&
+          pageWin.DragEvent &&
+          pageWin.Uint8Array
+        ) {
+          try {
+            const pageDt = new pageWin.DataTransfer();
+            for (const item of data?.items ?? []) {
+              try {
+                pageDt.setData(item.mimeType, item.data);
+              } catch {
+                // Ignore unsupported mime types in synthetic DataTransfer.
+              }
+            }
+            for (const f of decodedFiles) {
+              const pageBytes = new pageWin.Uint8Array(f.bytes.length);
+              for (let i = 0; i < f.bytes.length; i++) pageBytes[i] = f.bytes[i];
+              const parts = new pageWin.Array();
+              parts.push(pageBytes);
+              const opts = cloneIntoFn({ type: f.mimeType }, pageWin);
+              pageDt.items.add(new pageWin.File(parts, f.name, opts));
+            }
+            const pageInit = cloneIntoFn(
+              {
+                bubbles: true,
+                cancelable: true,
+                composed: true,
+                clientX: x,
+                clientY: y,
+              },
+              pageWin,
+            ) as DragEventInit;
+            pageInit.dataTransfer = pageDt;
+            const pageTarget =
+              (target as Element & { wrappedJSObject?: Element }).wrappedJSObject ?? target;
+            pageTarget.dispatchEvent(new pageWin.DragEvent(domType, pageInit));
+            return;
+          } catch {
+            // Fall back to standard isolated-world DragEvent below.
+          }
+        }
+
+        const dt = new DataTransfer();
+        for (const item of data?.items ?? []) {
+          try {
+            dt.setData(item.mimeType, item.data);
+          } catch {
+            // Ignore unsupported mime types in synthetic DataTransfer.
+          }
+        }
+        for (const f of decodedFiles) {
+          dt.items.add(new File([f.bytes], f.name, { type: f.mimeType }));
+        }
+        target.dispatchEvent(
+          new DragEvent(domType, {
+            bubbles: true,
+            cancelable: true,
+            composed: true,
+            clientX: x,
+            clientY: y,
+            dataTransfer: dt,
+          }),
+        );
+      });
     },
   };
   globalThis.__bskShim = runtime;

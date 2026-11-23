@@ -5788,6 +5788,12 @@ export interface TransferReleaseResult {
  * via the `definition` "UploadFile".
  */
 export interface UploadFile {
+  /**
+   * Inline base64 payload injected by the daemon only for Firefox extensions
+   * (which cannot read local filesystem paths directly via CDP).
+   */
+  bytes_base64?: string;
+  mime_type?: string;
   name: string;
   staged_path?: string;
   transfer_id: string;

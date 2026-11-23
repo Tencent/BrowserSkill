@@ -24,6 +24,7 @@ import {
   isInternalBskMutation,
   isPasswordTypeMutation,
   isSensitiveFormField,
+  isSyntheticAgentInputActive,
   openOrClosedShadowRoot,
   primaryEventTarget,
   resolveDeepActiveElement,
@@ -754,6 +755,19 @@ export function attachCooperationCapture() {
   };
   const onEvent = (event: Event) => {
     if (!enabled) return;
+    const syntheticAgent = isSyntheticAgentInputActive();
+    if (syntheticAgent && eventAgent === undefined) {
+      // Attribute browser-generated trusted side effects of an extension-owned
+      // synthetic input (e.g. checkbox/radio activation input/change, <label>
+      // click forwarding, or execCommand("insertText") on contenteditable) to
+      // the agent within this event task only. Never override an active human
+      // eventAgent === false.
+      eventAgent = true;
+      clearTimeout(eventTimer);
+      eventTimer = setTimeout(() => {
+        eventAgent = undefined;
+      }, 0);
+    }
     const release =
       (dragging && ["dragend", "drop"].includes(event.type)) ||
       (pointer && !pointer.released && ["pointerup", "pointercancel"].includes(event.type)) ||
@@ -777,8 +791,12 @@ export function attachCooperationCapture() {
       if (target instanceof HTMLElement && target.isContentEditable) previous = undefined;
       if (inputSource?.target === target) previous = inputSource.before;
       const source =
-        inputSource?.target === target ? inputSource.agent : (eventAgent ?? pointer?.agent);
-      const agent = eventAgent !== false && source === true;
+        syntheticAgent
+          ? true
+          : inputSource?.target === target
+            ? inputSource.agent
+            : (eventAgent ?? pointer?.agent);
+      const agent = syntheticAgent || (eventAgent !== false && source === true);
       if (target instanceof Element && value !== undefined) {
         const fieldValue =
           target instanceof HTMLElement && target.isContentEditable
@@ -848,7 +866,8 @@ export function attachCooperationCapture() {
         input.inputType === "insertText" &&
         input.data === expected.text;
       const human = eventAgent === false || pointer?.agent === false;
-      const agent = !human && (insert || (eventAgent ?? pointer?.agent ?? false));
+      const agent =
+        syntheticAgent || (!human && (insert || (eventAgent ?? pointer?.agent ?? false)));
       if (insert && agent) expectation = undefined;
       inputSource = { target, agent, before: inputValue(target) };
       clearTimeout(inputTimer);
@@ -949,9 +968,11 @@ export function attachCooperationCapture() {
       event.type === "submit"
     ) {
       const agent =
-        (event as MouseEvent).detail === 0
-          ? (eventAgent ?? pointer?.agent ?? false)
-          : (pointer?.agent ?? false);
+        syntheticAgent
+          ? true
+          : (event as MouseEvent).detail === 0
+            ? (eventAgent ?? pointer?.agent ?? false)
+            : (pointer?.agent ?? false);
       if (event.type === "dragstart") dragAgent = agent;
       if (agent) return;
       if (event.type === "dragstart") dragging = true;

@@ -87,6 +87,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   private readonly dialogsByTab = new Map<number, JavaScriptDialogInfo[]>();
   private readonly dialogSeqByTab = new Map<number, number>();
   private readonly pendingDialogsById = new Map<string, PendingJavaScriptDialog>();
+  private readonly pendingDialogContextByTab = new Map<number, string>();
   private readonly consoleByTab = new Map<number, ConsoleEntry[]>();
   private readonly consoleSeqByTab = new Map<number, number>();
   private readonly consoleStartedAtByTab = new Map<number, number>();
@@ -373,10 +374,13 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
         const promptText = typeof p.promptText === "string" ? p.promptText : undefined;
         const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
         if (this.bidi?.isEnhanced() && sessionId) {
+          const context = this.pendingDialogContextByTab.get(tabId);
           await this.bidi.send(sessionId, tabId, "browsingContext.handleUserPrompt", {
+            ...(context ? { context } : {}),
             accept,
             ...(promptText !== undefined ? { userText: promptText } : {}),
           });
+          this.pendingDialogContextByTab.delete(tabId);
         }
         return {} as T;
       }
@@ -647,10 +651,13 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     guard?.onDispatch?.();
     const sessionId = this.sessionForTab(pending.tab_id);
     if (this.bidi?.isEnhanced() && sessionId) {
+      const context = this.pendingDialogContextByTab.get(pending.tab_id);
       await this.bidi.send(sessionId, pending.tab_id, "browsingContext.handleUserPrompt", {
+        ...(context ? { context } : {}),
         accept,
         ...(text !== undefined ? { userText: text } : {}),
       });
+      this.pendingDialogContextByTab.delete(pending.tab_id);
     }
     this.pendingDialogsById.delete(id);
     const info: JavaScriptDialogInfo = {
@@ -902,21 +909,33 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       const tabId = event.tab_id;
       if (typeof tabId !== "number") return;
       if (event.method === "browsingContext.userPromptOpened") {
-        const seq = (this.dialogSeqByTab.get(tabId) ?? 0) + 1;
-        this.dialogSeqByTab.set(tabId, seq);
-        const dialogId = `bidi-dlg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const rawType = String(event.params.type ?? "alert");
         const type =
           rawType === "confirm" || rawType === "prompt" || rawType === "beforeunload"
             ? rawType
             : "alert";
+        const message = String(event.params.message ?? "");
+        const bidiContext =
+          typeof event.params.context === "string" && event.params.context.length > 0
+            ? event.params.context
+            : undefined;
+        if (bidiContext) {
+          this.pendingDialogContextByTab.set(tabId, bidiContext);
+        }
+        const alreadyPending = [...this.pendingDialogsById.values()].some(
+          (d) => d.tab_id === tabId && d.type === type && d.message === message,
+        );
+        if (alreadyPending) return;
+        const seq = (this.dialogSeqByTab.get(tabId) ?? 0) + 1;
+        this.dialogSeqByTab.set(tabId, seq);
+        const dialogId = `bidi-dlg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
         const pending: PendingJavaScriptDialog = {
           id: dialogId,
           tab_id: tabId,
           sequence: seq,
           decision_deadline: Date.now() + 30_000,
           type,
-          message: String(event.params.message ?? ""),
+          message,
           ...(typeof event.params.defaultValue === "string"
             ? { default_prompt: event.params.defaultValue }
             : {}),
@@ -924,6 +943,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
         this.pendingDialogsById.set(dialogId, pending);
         this.notifyDialogChanged(tabId, pending);
       } else if (event.method === "browsingContext.userPromptClosed") {
+        this.pendingDialogContextByTab.delete(tabId);
         for (const [id, dlg] of this.pendingDialogsById) {
           if (dlg.tab_id === tabId) {
             this.pendingDialogsById.delete(id);

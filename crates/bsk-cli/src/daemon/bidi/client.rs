@@ -156,17 +156,66 @@ impl BidiClient {
             events_tx,
         });
 
-        let new_res = client
-            .send_command("session.new", json!({ "capabilities": {} }), Duration::from_secs(10))
-            .await
-            .map_err(|err| match err {
-                BidiCommandError::Remote { error, message }
-                    if error == "session not created" || message.contains("Maximum number of active sessions") =>
-                {
-                    BidiConnectError::SessionOrphaned(message)
+        let capability_attempts = [
+            json!({
+                "capabilities": {
+                    "alwaysMatch": {
+                        "unhandledPromptBehavior": {
+                            "default": "ignore",
+                            "alert": "ignore",
+                            "confirm": "ignore",
+                            "prompt": "ignore",
+                            "beforeUnload": "ignore"
+                        }
+                    }
                 }
-                other => BidiConnectError::Protocol(other.to_string()),
-            })?;
+            }),
+            json!({
+                "capabilities": {
+                    "alwaysMatch": {
+                        "unhandledPromptBehavior": "ignore"
+                    }
+                }
+            }),
+            json!({ "capabilities": {} }),
+        ];
+        let mut new_res = None;
+        let mut last_err = None;
+        for (idx, caps) in capability_attempts.into_iter().enumerate() {
+            match client
+                .send_command("session.new", caps, Duration::from_secs(10))
+                .await
+            {
+                Ok(res) => {
+                    new_res = Some(res);
+                    break;
+                }
+                Err(BidiCommandError::Remote { ref error, .. })
+                    if idx < 2 && (error == "invalid argument" || error == "unsupported operation") =>
+                {
+                    continue;
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                    break;
+                }
+            }
+        }
+        let new_res = match new_res {
+            Some(res) => res,
+            None => {
+                let err = last_err.unwrap_or(BidiCommandError::Disconnected);
+                return Err(match err {
+                    BidiCommandError::Remote { error, message }
+                        if error == "session not created"
+                            || message.contains("Maximum number of active sessions") =>
+                    {
+                        BidiConnectError::SessionOrphaned(message)
+                    }
+                    other => BidiConnectError::Protocol(other.to_string()),
+                });
+            }
+        };
 
         let session_id = new_res
             .get("sessionId")

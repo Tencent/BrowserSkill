@@ -61,6 +61,10 @@ pub fn write_prepare_block(profile_dir: &Path, include_resume_once: bool) -> Res
         block_lines.push("user_pref(\"browser.sessionstore.resume_session_once\", true);");
     }
     block_lines.push("user_pref(\"remote.prefs.recommended\", false);");
+    // Prevent Firefox from turning rapid successive dialogs (within 3s) into
+    // `alertCheck`/`confirmCheck`/`promptCheck`, which Firefox WebDriver BiDi
+    // rejects as unsupported and therefore never emits `userPromptOpened` for.
+    block_lines.push("user_pref(\"dom.successive_dialog_time_limit\", 0);");
     block_lines.push(BLOCK_END);
     let block = block_lines.join("\n");
 

@@ -2,6 +2,7 @@
 // target, then delegate the browser protocol transaction to the file-input
 // transaction module.
 
+import { registerStagedFilePayloads } from "@/browser-driver/firefox-cdp-shim/file-payload-registry";
 import {
   type CaptureSuppressSendToTab,
   withExtensionOverlayHidden,
@@ -54,46 +55,51 @@ export async function handleUpload(
   const mode = params.mode ?? "input";
   let usedRef = address.usedRef;
   let usedSelector = address.usedSelector;
-  if (mode === "drop") {
-    deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-    const transaction = await uploadThroughFileDrop({
-      cdp: deps.cdp,
-      actionTarget: address,
-      files,
-      timeoutMs,
-      signal: deps.signal,
-      withOverlayHidden: (operation) =>
-        withExtensionOverlayHidden(target.tabId, operation, deps.sendToTab),
-    });
-    if (isRpcError(transaction)) return transaction;
-  } else {
-    const trigger = pointerTransactionDeps(deps, deps.signal);
-    const transaction = await uploadThroughActivatedFileInput({
-      cdp: deps.cdp,
-      actionTarget: address,
-      files,
-      timeoutMs,
-      signal: deps.signal,
-      trigger: () =>
-        withInputReady(
-          ctx,
-          target.tabId,
-          {
-            cdp: deps.cdp,
-            signal: deps.signal,
-            deadline,
-            preserveWindowFocus: true,
-            registerCleanup: trigger.deps.registerClickCleanup,
-          },
-          (input) => clickResolvedTarget(ctx, address, {}, trigger.deps, input.markSent),
-        ),
-      cleanupTrigger: (deadline) => trigger.cleanup(deadline),
-    });
-    if (isRpcError(transaction)) return transaction;
-    if (transaction.click) {
-      usedRef = transaction.click.used_ref;
-      usedSelector = transaction.click.used_selector;
+  const releasePayloads = registerStagedFilePayloads(params.files);
+  try {
+    if (mode === "drop") {
+      deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
+      const transaction = await uploadThroughFileDrop({
+        cdp: deps.cdp,
+        actionTarget: address,
+        files,
+        timeoutMs,
+        signal: deps.signal,
+        withOverlayHidden: (operation) =>
+          withExtensionOverlayHidden(target.tabId, operation, deps.sendToTab),
+      });
+      if (isRpcError(transaction)) return transaction;
+    } else {
+      const trigger = pointerTransactionDeps(deps, deps.signal);
+      const transaction = await uploadThroughActivatedFileInput({
+        cdp: deps.cdp,
+        actionTarget: address,
+        files,
+        timeoutMs,
+        signal: deps.signal,
+        trigger: () =>
+          withInputReady(
+            ctx,
+            target.tabId,
+            {
+              cdp: deps.cdp,
+              signal: deps.signal,
+              deadline,
+              preserveWindowFocus: true,
+              registerCleanup: trigger.deps.registerClickCleanup,
+            },
+            (input) => clickResolvedTarget(ctx, address, {}, trigger.deps, input.markSent),
+          ),
+        cleanupTrigger: (deadline) => trigger.cleanup(deadline),
+      });
+      if (isRpcError(transaction)) return transaction;
+      if (transaction.click) {
+        usedRef = transaction.click.used_ref;
+        usedSelector = transaction.click.used_selector;
+      }
     }
+  } finally {
+    releasePayloads();
   }
   return {
     tab_id: target.tabId,

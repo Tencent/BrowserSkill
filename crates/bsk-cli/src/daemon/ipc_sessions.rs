@@ -31,6 +31,10 @@ use super::state::DaemonState;
 use super::tool_pipeline::invalid_params;
 
 pub(super) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Extension round-trip budget for `tool.session_start`. Creating a fresh
+/// Agent Window on a cold/App-Napped Firefox instance plus syncing dynamic
+/// content scripts can occasionally exceed the general 15s RPC timeout.
+pub(super) const SESSION_START_RPC_TIMEOUT: Duration = Duration::from_secs(25);
 /// Upper bound on `wait_for_browser_ms` accepted over IPC.
 const MAX_BROWSER_WAIT: Duration = Duration::from_secs(60);
 // `session.stop` fast-fails while another tool is active; this budget
@@ -236,7 +240,7 @@ pub(super) async fn handle_session_start_scoped(
             focused: params.focused,
         },
         state.config.extension_connect_wait,
-        DEFAULT_RPC_TIMEOUT,
+        SESSION_START_RPC_TIMEOUT,
         Some(cancel),
         recoverable,
     )

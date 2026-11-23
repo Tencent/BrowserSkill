@@ -148,6 +148,8 @@ export class FirefoxCaptureDomain {
     }
     this.downloadListenerAttached = true;
     chrome.downloads.onCreated.addListener((item) => {
+      // Ignore extension-initiated rerouted downloads (Firefox download-capture fallback).
+      if (item.byExtensionId && item.byExtensionId === chrome.runtime?.id) return;
       const tabId = resolveTabIdForDownload(item);
       if (tabId === undefined) return;
       this.emitEvent(tabId, "Page.downloadWillBegin", {

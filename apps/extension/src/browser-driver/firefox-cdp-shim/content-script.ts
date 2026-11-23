@@ -37,7 +37,12 @@ export function startContentScript(
       .then(() => op.apply(runtime, m.args ?? []))
       .then(
         (value): ShimReply => ({ value: value ?? null }),
-        (error): ShimReply => ({ error: String((error as Error)?.stack ?? error) }),
+        (error): ShimReply => ({
+          error:
+            error instanceof Error
+              ? error.message || error.stack || String(error)
+              : String(error),
+        }),
       );
   });
 }
