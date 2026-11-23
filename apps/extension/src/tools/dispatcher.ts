@@ -112,7 +112,7 @@ type DispatcherCdpRunner = CdpRunner &
     detachSession(sessionId: string): Promise<void>;
     withRequestContext?<T>(
       ctx: { sessionId?: string; trusted?: boolean; usedFidelity?: "synthetic" | "trusted" },
-      fn: () => Promise<T>,
+      fn: (scopedCdp: DispatcherCdpRunner) => Promise<T>,
     ): Promise<{ result: T; inputFidelity?: "synthetic" | "trusted" }>;
     isEnhanced?(): boolean;
   };
@@ -648,7 +648,10 @@ export class ToolDispatcher {
         return { code: "unsupported", message: "Video recording requires a compatible extension" };
       try {
         const result = await this.video.rpc(params, signal);
-        if (!isRpcError(result) && typeof cdp?.isEnhanced === "function" && !cdp.isEnhanced()) {
+        // Any Firefox recording served by the extension VideoManager uses `tabs.captureTab`
+        // screenshot polling (native Firefox >=154 BiDi `.webm` screencasts are handled directly
+        // in the daemon), so always mark extension-side Firefox recordings as `degraded: true`.
+        if (!isRpcError(result) && typeof cdp?.isEnhanced === "function") {
           if ("recording" in result && result.recording) {
             return {
               ...result,
@@ -1436,8 +1439,15 @@ export class ToolDispatcher {
           data: { capability: "trusted_input" },
         };
       }
-      const { result, inputFidelity } = await cdp.withRequestContext({ sessionId, trusted }, () =>
-        this.handlers[req.method](req.params, { signal, onInputSent, cdp, completionSignal }),
+      const { result, inputFidelity } = await cdp.withRequestContext(
+        { sessionId, trusted },
+        (scopedCdp) =>
+          this.handlers[req.method](req.params, {
+            signal,
+            onInputSent,
+            cdp: scopedCdp,
+            completionSignal,
+          }),
       );
       if (!isRpcError(result) && result && typeof result === "object") {
         return {

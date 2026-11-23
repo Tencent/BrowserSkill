@@ -3,6 +3,7 @@
 pub mod abort;
 pub mod audit;
 pub mod bidi;
+pub mod bidi_video;
 pub mod browsers;
 mod cancel_forward;
 pub mod dialog_operations;

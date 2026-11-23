@@ -24,7 +24,7 @@ import {
   type UnavailableFrameDocument,
 } from "@/browser-driver/frame-handles";
 import type { NativeInputTimestamp } from "@/browser-driver/native-input-clock";
-import { getFirefoxMajorVersion } from "@/lib/browser-runtime";
+import { shareScreencasts } from "@/browser-driver/screencast-coordinator";
 import type { EmulateCdpRunner } from "@/tools/emulate";
 import type { NetworkCdpRunner } from "@/tools/network";
 import type { CdpRunner } from "@/tools/shared";
@@ -145,15 +145,61 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     this.attachBidiEventListener();
   }
 
-  /** Run one tool invocation with request-scoped `trusted` / `sessionId` metadata. */
+  /**
+   * Run one tool invocation with request-scoped `trusted` / `sessionId` metadata.
+   * Returns a concurrency-isolated scoped driver proxy to `fn` so parallel tool
+   * calls in different sessions never overwrite each other's context.
+   */
   async withRequestContext<T>(
     ctx: FirefoxRequestContext,
-    fn: () => Promise<T>,
+    fn: (scopedCdp: FirefoxCdpDriver) => Promise<T>,
   ): Promise<{ result: T; inputFidelity?: InputFidelity }> {
+    const scoped = new Proxy(this, {
+      get: (target, prop, receiver) => {
+        if (prop === "send") {
+          return <R = unknown>(
+            tabId: number,
+            method: string,
+            params?: object,
+            signal?: AbortSignal,
+          ): Promise<R> => target.sendWithContext<R>(ctx, tabId, method, params, signal);
+        }
+        if (prop === "sendToEventSource") {
+          return <R = unknown>(
+            source: TabEventSource,
+            method: string,
+            params?: object,
+            signal?: AbortSignal,
+          ): Promise<R> => target.sendWithContext<R>(ctx, source.tabId, method, params, signal);
+        }
+        if (prop === "sendToFrame") {
+          return <R = unknown>(
+            handle: FrameDocumentHandle | FrameNodeHandle,
+            method: string,
+            params?: object,
+            guard?: CdpDispatchGuard,
+          ): Promise<R> => target.sendToFrameWithContext<R>(ctx, handle, method, params, guard);
+        }
+        if (prop === "setDeviceMetricsOverride") {
+          return (tabId: number, metrics: DeviceMetricsOverride) =>
+            target.setDeviceMetricsOverrideWithContext(ctx, tabId, metrics);
+        }
+        if (prop === "clearDeviceMetricsOverride") {
+          return (tabId: number) => target.clearDeviceMetricsOverrideWithContext(ctx, tabId);
+        }
+        if (prop === "setUserAgentOverride") {
+          return (tabId: number, override: UserAgentOverride) =>
+            target.setUserAgentOverrideWithContext(ctx, tabId, override);
+        }
+        const value = Reflect.get(target, prop, receiver);
+        return typeof value === "function" ? value.bind(target) : value;
+      },
+    });
+    shareScreencasts(this, scoped);
     const prev = this.activeContext;
     this.activeContext = ctx;
     try {
-      const result = await fn();
+      const result = await fn(scoped);
       return { result, inputFidelity: ctx.usedFidelity };
     } finally {
       this.activeContext = prev;
@@ -192,6 +238,16 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     params?: object,
     signal?: AbortSignal,
   ): Promise<T> {
+    return this.sendWithContext<T>(this.activeContext, tabId, method, params, signal);
+  }
+
+  private async sendWithContext<T = unknown>(
+    ctx: FirefoxRequestContext | undefined,
+    tabId: number,
+    method: string,
+    params?: object,
+    signal?: AbortSignal,
+  ): Promise<T> {
     signal?.throwIfAborted();
     const p = (params ?? {}) as Record<string, unknown>;
     this.navigation.trackTab(tabId);
@@ -221,29 +277,18 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       case "Page.captureScreenshot":
         return (await this.capture.captureScreenshot(tabId, p)) as T;
       case "Page.startScreencast": {
-        const major = await getFirefoxMajorVersion();
-        const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
-        // D8: BiDi screencast requires Firefox >= 154 and enhanced mode.
-        if (this.bidi?.isEnhanced() && sessionId && (major === null || major >= 154)) {
-          await this.bidi.send(sessionId, tabId, "browsingContext.startScreencast", {
-            ...(major === null || major >= 158 ? {} : {}),
-          });
-        } else {
-          this.capture.startPollingScreencast(tabId, {
-            format: p.format === "png" ? "png" : "jpeg",
-            quality: typeof p.quality === "number" ? p.quality : 75,
-          });
-        }
+        // Degraded/extension-side screencast path (`tabs.captureTab` polling -> `Page.screencastFrame`).
+        // Native Firefox >= 154 enhanced video recording runs directly in the daemon via BiDi
+        // `browsingContext.startScreencast` (.webm).
+        this.capture.startPollingScreencast(tabId, {
+          format: p.format === "png" ? "png" : "jpeg",
+          quality: typeof p.quality === "number" ? p.quality : 75,
+          intervalMs: 200,
+        });
         return {} as T;
       }
       case "Page.stopScreencast": {
         this.capture.stopPollingScreencast(tabId);
-        const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
-        if (this.bidi?.isEnhanced() && sessionId) {
-          await this.bidi
-            .send(sessionId, tabId, "browsingContext.stopScreencast", {})
-            .catch(() => {});
-        }
         return {} as T;
       }
       case "Page.screencastFrameAck":
@@ -279,46 +324,46 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
 
       // --- Input domain: D7 synthetic by default, BiDi when --trusted ---
       case "Input.dispatchMouseEvent": {
-        if (this.activeContext?.trusted) {
-          const sessionId = this.activeContext.sessionId ?? this.sessionForTab(tabId);
+        if (ctx?.trusted) {
+          const sessionId = ctx.sessionId ?? this.sessionForTab(tabId);
           if (!this.bidi?.isEnhanced() || !sessionId) {
             throw createEnhancedModeRequiredError("trusted_input");
           }
           await this.bidi.dispatchTrustedMouse(sessionId, tabId, p);
-          this.activeContext.usedFidelity = "trusted";
+          ctx.usedFidelity = "trusted";
           return {} as T;
         }
-        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        if (ctx) ctx.usedFidelity = "synthetic";
         return await this.getShim(tabId).runner.send<T>(tabId, method, p);
       }
       case "Input.dispatchKeyEvent": {
-        if (this.activeContext?.trusted) {
-          const sessionId = this.activeContext.sessionId ?? this.sessionForTab(tabId);
+        if (ctx?.trusted) {
+          const sessionId = ctx.sessionId ?? this.sessionForTab(tabId);
           if (!this.bidi?.isEnhanced() || !sessionId) {
             throw createEnhancedModeRequiredError("trusted_input");
           }
           await this.bidi.dispatchTrustedKey(sessionId, tabId, p);
-          this.activeContext.usedFidelity = "trusted";
+          ctx.usedFidelity = "trusted";
           return {} as T;
         }
-        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        if (ctx) ctx.usedFidelity = "synthetic";
         return await this.getShim(tabId).runner.send<T>(tabId, method, p);
       }
       case "Input.insertText": {
-        if (this.activeContext?.trusted) {
-          const sessionId = this.activeContext.sessionId ?? this.sessionForTab(tabId);
+        if (ctx?.trusted) {
+          const sessionId = ctx.sessionId ?? this.sessionForTab(tabId);
           if (!this.bidi?.isEnhanced() || !sessionId) {
             throw createEnhancedModeRequiredError("trusted_input");
           }
           await this.bidi.dispatchTrustedInsertText(sessionId, tabId, String(p.text ?? ""));
-          this.activeContext.usedFidelity = "trusted";
+          ctx.usedFidelity = "trusted";
           return {} as T;
         }
-        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        if (ctx) ctx.usedFidelity = "synthetic";
         return await this.getShim(tabId).runner.send<T>(tabId, method, p);
       }
       case "Input.dispatchDragEvent": {
-        if (this.activeContext) this.activeContext.usedFidelity = "synthetic";
+        if (ctx) ctx.usedFidelity = "synthetic";
         return await this.getShim(tabId).runner.send<T>(tabId, method, p);
       }
 
@@ -326,7 +371,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       case "Page.handleJavaScriptDialog": {
         const accept = Boolean(p.accept);
         const promptText = typeof p.promptText === "string" ? p.promptText : undefined;
-        const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+        const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
         if (this.bidi?.isEnhanced() && sessionId) {
           await this.bidi.send(sessionId, tabId, "browsingContext.handleUserPrompt", {
             accept,
@@ -363,6 +408,16 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     params?: object,
     guard?: CdpDispatchGuard,
   ): Promise<T> {
+    return this.sendToFrameWithContext<T>(this.activeContext, handle, method, params, guard);
+  }
+
+  private async sendToFrameWithContext<T = unknown>(
+    ctx: FirefoxRequestContext | undefined,
+    handle: FrameDocumentHandle | FrameNodeHandle,
+    method: string,
+    params?: object,
+    guard?: CdpDispatchGuard,
+  ): Promise<T> {
     guard?.signal?.throwIfAborted();
     if (guard?.attachmentId !== undefined) {
       const current = this.getAttachmentId(handle.tabId);
@@ -376,7 +431,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       handle.frameId && FRAME_ROUTED_METHODS.has(method) && !("frameId" in baseParams)
         ? { ...baseParams, frameId: handle.frameId }
         : params;
-    return this.send<T>(handle.tabId, method, enrichedParams, guard?.signal);
+    return this.sendWithContext<T>(ctx, handle.tabId, method, enrichedParams, guard?.signal);
   }
 
   async getMainFrameHandle(tabId: number, signal?: AbortSignal): Promise<FrameDocumentHandle> {
@@ -680,7 +735,15 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
 
   // --- EmulateCdpRunner (7.9) ---
   async setDeviceMetricsOverride(tabId: number, metrics: DeviceMetricsOverride): Promise<void> {
-    const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+    return this.setDeviceMetricsOverrideWithContext(this.activeContext, tabId, metrics);
+  }
+
+  private async setDeviceMetricsOverrideWithContext(
+    ctx: FirefoxRequestContext | undefined,
+    tabId: number,
+    metrics: DeviceMetricsOverride,
+  ): Promise<void> {
+    const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
     if (!this.bidi?.isEnhanced() || !sessionId) {
       throw createEnhancedModeRequiredError("emulate");
     }
@@ -691,7 +754,14 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   }
 
   async clearDeviceMetricsOverride(tabId: number): Promise<void> {
-    const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+    return this.clearDeviceMetricsOverrideWithContext(this.activeContext, tabId);
+  }
+
+  private async clearDeviceMetricsOverrideWithContext(
+    ctx: FirefoxRequestContext | undefined,
+    tabId: number,
+  ): Promise<void> {
+    const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
     if (!this.bidi?.isEnhanced() || !sessionId) return;
     await this.bidi.send(sessionId, tabId, "browsingContext.setViewport", {
       viewport: null,
@@ -700,7 +770,15 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   }
 
   async setUserAgentOverride(tabId: number, override: UserAgentOverride): Promise<void> {
-    const sessionId = this.activeContext?.sessionId ?? this.sessionForTab(tabId);
+    return this.setUserAgentOverrideWithContext(this.activeContext, tabId, override);
+  }
+
+  private async setUserAgentOverrideWithContext(
+    ctx: FirefoxRequestContext | undefined,
+    tabId: number,
+    override: UserAgentOverride,
+  ): Promise<void> {
+    const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
     if (!this.bidi?.isEnhanced() || !sessionId) {
       throw createEnhancedModeRequiredError("emulate");
     }

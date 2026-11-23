@@ -218,7 +218,8 @@ export default defineBackground(() => {
     attachFirefoxEnhanceBridge(transport, sessions);
     controller.subscribe((snap) => {
       const hs = snap.handshake as { enhanced?: boolean; bidi_mode?: string } | null;
-      firefoxBidi.setEnhancedState(hs?.enhanced === true, hs?.bidi_mode ?? null);
+      const enhanced = hs?.enhanced === true;
+      firefoxBidi.setEnhancedState(enhanced, hs?.bidi_mode ?? null);
     });
     transport.onMessage((frame) => {
       if (isEventFrame(frame) && frame.event === "browser.enhance_progress") {

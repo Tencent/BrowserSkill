@@ -42,10 +42,12 @@ fn send_graceful_quit_signal(pid: u32, profile_dir: &Path) -> Result<()> {
         let _ = profile_dir;
         // V6 verified: NSRunningApplication.terminate by PID cleanly saves all windows & tab groups
         // in 0.4–1.4s without prompting for Accessibility permissions.
+        // Note: In JXA ObjC bridge, zero-argument ObjC selectors (`app.terminate`) are invoked
+        // on property access and return a boolean; calling `app.terminate()` throws TypeError.
         let script = format!(
             "ObjC.import('AppKit'); \
              const app = $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}); \
-             if (app && !app.isNil()) {{ app.terminate; }}"
+             (!app || app.isNil()) ? 'missing' : (app.terminate ? 'sent' : 'refused')"
         );
         let output = std::process::Command::new("osascript")
             .args(["-l", "JavaScript", "-e", &script])
@@ -55,7 +57,17 @@ fn send_graceful_quit_signal(pid: u32, profile_dir: &Path) -> Result<()> {
             let stderr = String::from_utf8_lossy(&output.stderr);
             return Err(anyhow!("macOS terminate failed for pid {pid}: {stderr}"));
         }
-        Ok(())
+        let outcome = String::from_utf8_lossy(&output.stdout).trim().to_string();
+        match outcome.as_str() {
+            "sent" => Ok(()),
+            "missing" => Err(anyhow!("macOS NSRunningApplication not found for pid {pid}")),
+            "refused" => Err(anyhow!(
+                "macOS refused NSRunningApplication.terminate for pid {pid}"
+            )),
+            other => Err(anyhow!(
+                "unexpected macOS terminate result for pid {pid}: {other}"
+            )),
+        }
     }
 
     #[cfg(all(unix, not(target_os = "macos")))]

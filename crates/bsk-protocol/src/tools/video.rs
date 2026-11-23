@@ -177,6 +177,9 @@ pub struct VideoRecording {
     /// True when recorded via degraded screenshot polling (e.g. Firefox < 154 or user declined enhance).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded: Option<bool>,
+    /// Container format when it differs from the default `"mp4"` (e.g. `"webm"` for Firefox BiDi screencast).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]

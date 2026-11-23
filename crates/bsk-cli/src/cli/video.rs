@@ -476,8 +476,12 @@ fn render(recording: &VideoRecording, out: Option<&Path>, format: Format) -> Res
         if let Some(path) = out {
             println!("saved: {}", path.display());
         } else if recording.state == VideoState::Ready {
+            let ext = match recording.format.as_deref() {
+                Some("webm") => "webm",
+                _ => "mp4",
+            };
             println!(
-                "Waiting to save: bsk video save --recording {} --out <file.mp4>",
+                "Waiting to save: bsk video save --recording {} --out <file.{ext}>",
                 recording.recording_id
             );
         }

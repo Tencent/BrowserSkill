@@ -5867,6 +5867,10 @@ export interface VideoRecording {
   error?: string;
   expires_at: number;
   exported: boolean;
+  /**
+   * Container format when it differs from the default `"mp4"` (e.g. `"webm"` for Firefox BiDi screencast).
+   */
+  format?: string;
   frames: number;
   height: number;
   max_duration_ms: number;

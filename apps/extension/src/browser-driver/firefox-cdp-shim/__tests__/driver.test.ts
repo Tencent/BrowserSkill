@@ -216,4 +216,265 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       delete (globalThis as { __bskShim?: unknown }).__bskShim;
     }
   });
+
+  it("isolates concurrent withRequestContext calls across sessions", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const trustedCalls: Array<{ sessionId: string; tabId: number }> = [];
+    const fakeBidi = {
+      isEnhanced: () => true,
+      onEvent: () => ({ dispose: () => {} }),
+      send: vi.fn(async () => ({})),
+      dispatchTrustedMouse: vi.fn(async (sessionId: string, tabId: number) => {
+        trustedCalls.push({ sessionId, tabId });
+      }),
+      dispatchTrustedKey: vi.fn(async () => {}),
+      dispatchTrustedInsertText: vi.fn(async () => {}),
+    };
+    const driver = new FirefoxCdpDriver({
+      bidi: fakeBidi as unknown as import("../bidi-backend").FirefoxBidiBackend,
+    });
+
+    let releaseTrusted!: () => void;
+    const trustedReady = new Promise<void>((r) => {
+      releaseTrusted = r;
+    });
+
+    const trustedTask = driver.withRequestContext(
+      { sessionId: "sess-trusted", trusted: true },
+      async (scoped) => {
+        await trustedReady;
+        await scoped.send(11, "Input.dispatchMouseEvent", { type: "mousePressed", x: 5, y: 6 });
+        return "trusted-ok";
+      },
+    );
+
+    const syntheticTask = driver.withRequestContext(
+      { sessionId: "sess-synth", trusted: false },
+      async (scoped) => {
+        // Release trustedTask while syntheticTask is active on the same driver singleton.
+        releaseTrusted();
+        await Promise.resolve();
+        // Calling a non-input method keeps syntheticTask overlapping without touching DOM shim.
+        await scoped.send(22, "Page.setLifecycleEventsEnabled", { enabled: true });
+        return "synth-ok";
+      },
+    );
+
+    const [tRes, sRes] = await Promise.all([trustedTask, syntheticTask]);
+    expect(tRes).toEqual({ result: "trusted-ok", inputFidelity: "trusted" });
+    expect(sRes).toEqual({ result: "synth-ok", inputFidelity: undefined });
+    expect(trustedCalls).toEqual([{ sessionId: "sess-trusted", tabId: 11 }]);
+  });
+
+  it("drives extension-side Page.startScreencast via captureTab polling without calling frameless BiDi startScreencast", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const prevBrowser = (globalThis as { browser?: unknown }).browser;
+    const captureTab = vi.fn(async () => "data:image/jpeg;base64,ZmFrZQ==");
+    Object.defineProperty(globalThis, "browser", {
+      configurable: true,
+      value: {
+        tabs: { captureTab },
+      },
+    });
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        tabs: { get: async () => ({ width: 800, height: 600 }) },
+      },
+    });
+
+    try {
+      const fakeBidi = {
+        enhanced: true,
+        isEnhanced() {
+          return this.enhanced;
+        },
+        onEvent: () => ({ dispose: () => {} }),
+        send: vi.fn(async () => ({})),
+      };
+      const driver = new FirefoxCdpDriver({
+        bidi: fakeBidi as unknown as import("../bidi-backend").FirefoxBidiBackend,
+      });
+
+      const frames: unknown[] = [];
+      const sub = driver.onEvent(7, (_src, method, params) => {
+        if (method === "Page.screencastFrame") frames.push(params);
+      });
+      await driver.send(7, "Page.startScreencast", { format: "jpeg", quality: 75 });
+      await new Promise((r) => setTimeout(r, 250));
+      await driver.send(7, "Page.stopScreencast");
+      sub.dispose();
+
+      expect(fakeBidi.send).not.toHaveBeenCalledWith(
+        expect.anything(),
+        expect.anything(),
+        "browsingContext.startScreencast",
+        expect.anything(),
+      );
+      expect(captureTab).toHaveBeenCalled();
+      expect(frames.length).toBeGreaterThanOrEqual(1);
+    } finally {
+      Object.defineProperty(globalThis, "browser", { configurable: true, value: prevBrowser });
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("deduplicates concurrent recovery consent prompts and auto-approves degraded_recovery on timeout", async () => {
+    vi.useFakeTimers();
+    const prevChrome = (globalThis as { chrome?: unknown }).chrome;
+    const createWindow = vi.fn(async () => ({ id: 901 }));
+    const removeWindow = vi.fn(async () => {});
+    const messageListeners = new Set<(msg: unknown) => void>();
+    const removedListeners = new Set<(id: number) => void>();
+
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        storage: { session: { set: vi.fn(async () => {}), remove: vi.fn(async () => {}) } },
+        runtime: {
+          getURL: (p: string) => `moz-extension://test/${p}`,
+          onMessage: {
+            addListener: (fn: (msg: unknown) => void) => messageListeners.add(fn),
+            removeListener: (fn: (msg: unknown) => void) => messageListeners.delete(fn),
+          },
+        },
+        windows: {
+          getAll: vi.fn(async () => []),
+          create: createWindow,
+          remove: removeWindow,
+          onRemoved: {
+            addListener: (fn: (id: number) => void) => removedListeners.add(fn),
+            removeListener: (fn: (id: number) => void) => removedListeners.delete(fn),
+          },
+        },
+      },
+    });
+
+    try {
+      const { attachFirefoxEnhanceBridge } = await import("@/lib/firefox-enhance-bridge");
+      const sent: unknown[] = [];
+      let handler: ((frame: unknown) => void) | undefined;
+      const transport = {
+        onMessage: (fn: (frame: unknown) => void) => {
+          handler = fn;
+          return { dispose: () => {} };
+        },
+        send: (frame: unknown) => {
+          sent.push(frame);
+        },
+      };
+      const sessions = {} as import("@/session-manager/manager").SessionManager;
+      attachFirefoxEnhanceBridge(
+        transport as unknown as import("@/transport/transport").Transport,
+        sessions,
+      );
+
+      // Dispatch two concurrent degraded_recovery prompts: only ONE window may be created.
+      handler?.({
+        id: "req-1",
+        method: "enhance.consent",
+        params: {
+          enhance_id: "rec-1",
+          action: "degraded_recovery",
+          timeout_ms: 5_000,
+        },
+      });
+      handler?.({
+        id: "req-2",
+        method: "enhance.consent",
+        params: {
+          enhance_id: "rec-2",
+          action: "degraded_recovery",
+          timeout_ms: 5_000,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(createWindow).toHaveBeenCalledTimes(1);
+
+      // Advance past timeout -> degraded_recovery auto-approves to restore normal mode.
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(sent).toEqual(
+        expect.arrayContaining([
+          {
+            id: "req-1",
+            result: { approved: true, reason: "degraded_default_timeout" },
+          },
+          {
+            id: "req-2",
+            result: { approved: true, reason: "degraded_default_timeout" },
+          },
+        ]),
+      );
+
+      // Meanwhile a regular `enhance` prompt still defaults to declined on timeout,
+      // and distinct enhance_ids do NOT share another request's consent decision.
+      sent.length = 0;
+      createWindow.mockClear();
+      handler?.({
+        id: "req-3",
+        method: "enhance.consent",
+        params: {
+          enhance_id: "enh-3",
+          action: "enhance",
+          timeout_ms: 5_000,
+        },
+      });
+      handler?.({
+        id: "req-4",
+        method: "enhance.consent",
+        params: {
+          enhance_id: "enh-4",
+          action: "enhance",
+          timeout_ms: 5_000,
+        },
+      });
+      await vi.advanceTimersByTimeAsync(10);
+      // Only the first enhance_id opens initially; second waits in serial chain.
+      expect(createWindow).toHaveBeenCalledTimes(1);
+      // Approve req-3 explicitly; req-4 must open its own window rather than reusing req-3's approval.
+      for (const listener of messageListeners) {
+        listener({
+          kind: "bsk-enhance-consent-decision",
+          requestId: "enh-3",
+          approved: true,
+        });
+      }
+      await vi.advanceTimersByTimeAsync(10);
+      expect(createWindow).toHaveBeenCalledTimes(2);
+      // Let req-4 time out -> declined independently of req-3's approval.
+      await vi.advanceTimersByTimeAsync(5_100);
+      expect(sent).toEqual([
+        { id: "req-3", result: { approved: true } },
+        { id: "req-4", result: { approved: false, reason: "confirmation_timeout" } },
+      ]);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("uses .webm extension in videoFilename when recording format is webm", async () => {
+    const { videoFilename } = await import("@/video/types");
+    const base = {
+      recording_id: "vid_0123456789abcdef0123456789abcdef",
+      session_id: "s1",
+      tab_id: 1,
+      title: "Firefox Demo",
+      state: "ready" as const,
+      quality: "standard" as const,
+      created_at: Date.UTC(2026, 10, 22, 12, 0, 0),
+      expires_at: Date.UTC(2026, 10, 23, 12, 0, 0),
+      max_duration_ms: 60_000,
+      duration_ms: 3_000,
+      byte_size: 1024,
+      width: 0,
+      height: 0,
+      frames: 0,
+      dropped_frames: 0,
+      exported: false,
+    };
+    expect(videoFilename({ ...base, format: "webm" })).toMatch(/\.webm$/);
+    expect(videoFilename(base)).toMatch(/\.mp4$/);
+  });
 });

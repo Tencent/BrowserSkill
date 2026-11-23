@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { EnhanceConsentRequestParams } from "@/transport/types";
 
@@ -8,6 +8,7 @@ function EnhanceConsentPage() {
   const params = new URLSearchParams(window.location.search);
   const requestId = params.get("requestId") ?? "";
   const [payload, setPayload] = useState<EnhanceConsentRequestParams | null>(null);
+  const payloadRef = useRef<EnhanceConsentRequestParams | null>(null);
   const [remainingSecs, setRemainingSecs] = useState<number>(120);
 
   useEffect(() => {
@@ -17,6 +18,7 @@ function EnhanceConsentPage() {
       .then((res) => {
         const data = (res as Record<string, EnhanceConsentRequestParams | undefined>)?.[key];
         if (data) {
+          payloadRef.current = data;
           setPayload(data);
           setRemainingSecs(Math.max(1, Math.ceil((data.timeout_ms ?? 120_000) / 1000)));
         }
@@ -29,7 +31,8 @@ function EnhanceConsentPage() {
       setRemainingSecs((prev) => {
         if (prev <= 1) {
           clearInterval(timer);
-          void decide(false, "timeout");
+          const autoApprove = payloadRef.current?.action === "degraded_recovery";
+          void decide(autoApprove, autoApprove ? "degraded_default_timeout" : "timeout");
           return 0;
         }
         return prev - 1;
@@ -61,11 +64,22 @@ function EnhanceConsentPage() {
 
   const isRestore = payload.action === "restore_normal";
   const isDegraded = payload.action === "degraded_recovery";
+  const isUnexpected = payload.action === "unexpected_enhanced";
+  const isReturningToNormal = isRestore || isDegraded || isUnexpected;
   const heading = isRestore
     ? "Restart Firefox back to Normal Mode?"
     : isDegraded
-      ? "Enhanced Mode Failed — Restart Firefox?"
-      : "Restart Firefox in Enhanced Mode?";
+      ? "Enhanced Mode Failed — Restart Firefox to Normal Mode?"
+      : isUnexpected
+        ? "Firefox Is Still Running in Enhanced Mode"
+        : "Restart Firefox in Enhanced Mode?";
+  const cancelLabel =
+    isRestore || isUnexpected
+      ? "Keep Enhanced Mode"
+      : isDegraded
+        ? "Keep Current Window"
+        : "Cancel";
+  const confirmLabel = isReturningToNormal ? "Restart to Normal Mode" : "Confirm Restart";
 
   return (
     <main
@@ -91,7 +105,7 @@ function EnhanceConsentPage() {
         </p>
       ) : null}
 
-      {!isRestore ? (
+      {!isReturningToNormal ? (
         <ul
           style={{
             fontSize: "13px",
@@ -102,13 +116,35 @@ function EnhanceConsentPage() {
           }}
         >
           <li>Firefox will quit gracefully and restart with WebDriver BiDi enabled.</li>
-          <li>Your open windows and tabs will be restored automatically; please save unsaved forms first.</li>
           <li>
-            Websites can detect automation in Enhanced Mode (<code>navigator.webdriver = true</code>).
+            Your open windows and tabs will be restored automatically; please save unsaved forms
+            first.
+          </li>
+          <li>
+            Websites can detect automation in Enhanced Mode (<code>navigator.webdriver = true</code>
+            ).
           </li>
           <li>Your other non-Agent tabs will also restart with the browser.</li>
         </ul>
-      ) : null}
+      ) : (
+        <ul
+          style={{
+            fontSize: "13px",
+            lineHeight: 1.5,
+            color: "#374151",
+            paddingLeft: "18px",
+            margin: "0 0 14px",
+          }}
+        >
+          <li>
+            Firefox currently exposes automation flags (<code>navigator.webdriver = true</code>).
+          </li>
+          <li>
+            Restarting to Normal Mode removes remote-debugging flags and restores your open windows
+            and tabs.
+          </li>
+        </ul>
+      )}
 
       {payload.affected_sessions && payload.affected_sessions.length > 0 ? (
         <div
@@ -163,7 +199,9 @@ function EnhanceConsentPage() {
         }}
       >
         <span style={{ fontSize: "12px", color: "#6b7280" }}>
-          Auto-cancels in {remainingSecs}s
+          {isDegraded
+            ? `Auto-restarting to Normal Mode in ${remainingSecs}s`
+            : `Auto-cancels in ${remainingSecs}s`}
         </span>
         <div style={{ display: "flex", gap: "10px" }}>
           <button
@@ -178,7 +216,7 @@ function EnhanceConsentPage() {
               fontSize: "13px",
             }}
           >
-            Cancel
+            {cancelLabel}
           </button>
           <button
             type="button"
@@ -194,7 +232,7 @@ function EnhanceConsentPage() {
               fontWeight: 500,
             }}
           >
-            {isRestore ? "Restart to Normal Mode" : "Confirm Restart"}
+            {confirmLabel}
           </button>
         </div>
       </div>

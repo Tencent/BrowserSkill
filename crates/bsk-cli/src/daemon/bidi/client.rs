@@ -65,7 +65,7 @@ pub struct BidiClient {
     port: u16,
     session_id: String,
     next_id: AtomicU64,
-    closed: AtomicBool,
+    closed: Arc<AtomicBool>,
     tx: mpsc::UnboundedSender<String>,
     pending: Arc<Mutex<PendingBidiMap>>,
     events_tx: broadcast::Sender<BidiIncomingEvent>,
@@ -77,7 +77,7 @@ impl std::fmt::Debug for BidiClient {
             .field("ws_url", &self.ws_url)
             .field("port", &self.port)
             .field("session_id", &self.session_id)
-            .field("closed", &self.closed.load(Ordering::Relaxed))
+            .field("closed", &self.is_closed())
             .finish()
     }
 }
@@ -97,9 +97,11 @@ impl BidiClient {
         let (mut writer, mut reader) = ws_stream.split();
         let (tx, mut rx) = mpsc::unbounded_channel::<String>();
         let pending: Arc<Mutex<PendingBidiMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let closed = Arc::new(AtomicBool::new(false));
         let (events_tx, _) = broadcast::channel(256);
 
         let pending_reader = Arc::clone(&pending);
+        let closed_reader = Arc::clone(&closed);
         let events_reader = events_tx.clone();
 
         tokio::spawn(async move {
@@ -136,6 +138,7 @@ impl BidiClient {
                     }
                 }
             }
+            closed_reader.store(true, Ordering::Release);
             let mut guard = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
             for (_, waiter) in guard.drain() {
                 let _ = waiter.send(Err(BidiCommandError::Disconnected));
@@ -147,7 +150,7 @@ impl BidiClient {
             port,
             session_id: String::new(),
             next_id: AtomicU64::new(1),
-            closed: AtomicBool::new(false),
+            closed: Arc::clone(&closed),
             tx,
             pending,
             events_tx,
@@ -185,7 +188,7 @@ impl BidiClient {
             port: client.port,
             session_id,
             next_id: AtomicU64::new(client.next_id.load(Ordering::Relaxed)),
-            closed: AtomicBool::new(false),
+            closed,
             tx: client.tx.clone(),
             pending: Arc::clone(&client.pending),
             events_tx: client.events_tx.clone(),
@@ -202,7 +205,7 @@ impl BidiClient {
     }
 
     pub fn is_closed(&self) -> bool {
-        self.closed.load(Ordering::Relaxed)
+        self.closed.load(Ordering::Acquire) || self.tx.is_closed()
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<BidiIncomingEvent> {
@@ -215,7 +218,7 @@ impl BidiClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Map<String, Value>, BidiCommandError> {
-        if self.closed.load(Ordering::Relaxed) {
+        if self.is_closed() {
             return Err(BidiCommandError::Disconnected);
         }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
@@ -322,5 +325,68 @@ fn handle_bidi_frame(
             }
         }
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn socket_disconnect_marks_client_closed() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (drop_tx, drop_rx) = oneshot::channel::<()>();
+
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            let mut drop_rx = drop_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut drop_rx => {
+                        let _ = ws.send(Message::Close(None)).await;
+                        break;
+                    }
+                    msg = ws.next() => {
+                        let Some(Ok(Message::Text(text))) = msg else { break };
+                        let req: Value = serde_json::from_str(&text).unwrap();
+                        let id = req["id"].as_u64().unwrap();
+                        let method = req["method"].as_str().unwrap_or("");
+                        let result = if method == "session.new" {
+                            json!({ "sessionId": "test-bidi-1", "capabilities": {} })
+                        } else {
+                            json!({})
+                        };
+                        let reply = json!({ "type": "success", "id": id, "result": result });
+                        let _ = ws.send(Message::Text(reply.to_string())).await;
+                    }
+                }
+            }
+        });
+
+        let client = BidiClient::connect(format!("ws://127.0.0.1:{port}/session"), port)
+            .await
+            .unwrap();
+        assert!(!client.is_closed());
+        assert_eq!(client.session_id(), "test-bidi-1");
+
+        let _ = drop_tx.send(());
+        let _ = server.await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while !client.is_closed() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            client.is_closed(),
+            "BidiClient must report is_closed() after WebSocket disconnects"
+        );
+        let err = client
+            .send_command("session.status", json!({}), Duration::from_secs(1))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, BidiCommandError::Disconnected));
     }
 }

@@ -42,9 +42,14 @@ interface SavedTabMeta {
   originWindowId?: number;
 }
 
+export interface FirefoxEnhanceBridgeOptions {
+  onConsentDecision?: (params: EnhanceConsentRequestParams, result: EnhanceConsentResult) => void;
+}
+
 export function attachFirefoxEnhanceBridge(
   transport: Transport,
   sessions: SessionManager,
+  options?: FirefoxEnhanceBridgeOptions,
 ): { dispose(): void } {
   const sub = transport.onMessage((frame: ProtocolFrame) => {
     if (!isRequestFrame(frame)) return;
@@ -55,7 +60,7 @@ export function attachFirefoxEnhanceBridge(
     ) {
       return;
     }
-    void handleEnhanceRpc(frame, transport, sessions);
+    void handleEnhanceRpc(frame, transport, sessions, options);
   });
   return { dispose: () => sub.dispose() };
 }
@@ -64,11 +69,15 @@ async function handleEnhanceRpc(
   req: RequestFrame,
   transport: Transport,
   sessions: SessionManager,
+  options?: FirefoxEnhanceBridgeOptions,
 ): Promise<void> {
   try {
     let result: unknown;
     if (req.method === "enhance.consent") {
-      result = await handleConsent(req.params as unknown as EnhanceConsentRequestParams);
+      const consentParams = req.params as unknown as EnhanceConsentRequestParams;
+      const consentResult = await handleConsent(consentParams);
+      options?.onConsentDecision?.(consentParams, consentResult);
+      result = consentResult;
     } else if (req.method === "enhance.prepare") {
       result = await handlePrepare(req.params as unknown as EnhancePrepareParams, sessions);
     } else if (req.method === "enhance.recover") {
@@ -86,12 +95,99 @@ async function handleEnhanceRpc(
   }
 }
 
-async function handleConsent(params: EnhanceConsentRequestParams): Promise<EnhanceConsentResult> {
-  const requestId = params.enhance_id || crypto.randomUUID();
-  const storageKey = `${CONSENT_STORAGE_PREFIX}${requestId}`;
-  const timeoutMs = Math.max(5_000, Math.min(180_000, params.timeout_ms ?? 120_000));
+async function enrichConsentPrivacyWarnings(
+  params: EnhanceConsentRequestParams,
+): Promise<EnhanceConsentRequestParams> {
+  if (params.action !== "enhance") {
+    return params;
+  }
+  const existing = params.privacy_warnings ?? [];
+  if (existing.some((w) => w.code === "private_windows_open")) {
+    return params;
+  }
+  try {
+    const allWindows = await chrome.windows.getAll();
+    const privateWindowCount = allWindows.filter((w) => Boolean(w.incognito)).length;
+    if (privateWindowCount > 0) {
+      return {
+        ...params,
+        privacy_warnings: [
+          ...existing,
+          {
+            code: "private_windows_open",
+            message: `${privateWindowCount} Private Browsing window(s) are currently open and will NOT be restored after restart.`,
+            severity: "high",
+          },
+        ],
+      };
+    }
+  } catch {
+    // Ignore if windows API is unavailable in test environments.
+  }
+  return params;
+}
 
-  await chrome.storage.session?.set?.({ [storageKey]: params }).catch(() => {});
+const activeConsentRequests = new Map<string, Promise<EnhanceConsentResult>>();
+const consentActionChains = new Map<string, Promise<void>>();
+
+async function handleConsent(params: EnhanceConsentRequestParams): Promise<EnhanceConsentResult> {
+  const action = params.action || "enhance";
+  const isRecovery = action === "degraded_recovery" || action === "unexpected_enhanced";
+  // Recovery prompts represent one shared browser recovery state and are deduplicated
+  // per action. Explicit `enhance` / `restore_normal` prompts deduplicate only identical
+  // `enhance_id`s and serialize distinct `enhance_id`s so one request's decision is never
+  // reused for a different workflow.
+  const dedupKey = isRecovery
+    ? action
+    : params.enhance_id
+      ? `${action}:${params.enhance_id}`
+      : `${action}:${crypto.randomUUID()}`;
+  const existing = activeConsentRequests.get(dedupKey);
+  if (existing) {
+    return existing;
+  }
+
+  const run = async (): Promise<EnhanceConsentResult> => {
+    if (!isRecovery) {
+      const prior = consentActionChains.get(action);
+      if (prior) {
+        await prior.catch(() => {});
+      }
+    }
+    return runConsentDialog(params);
+  };
+
+  const promise = run().finally(() => {
+    if (activeConsentRequests.get(dedupKey) === promise) {
+      activeConsentRequests.delete(dedupKey);
+    }
+  });
+  activeConsentRequests.set(dedupKey, promise);
+  if (!isRecovery) {
+    const chainTail = promise.then(
+      () => undefined,
+      () => undefined,
+    );
+    consentActionChains.set(action, chainTail);
+    void chainTail.finally(() => {
+      if (consentActionChains.get(action) === chainTail) {
+        consentActionChains.delete(action);
+      }
+    });
+  }
+  return promise;
+}
+
+async function runConsentDialog(
+  params: EnhanceConsentRequestParams,
+): Promise<EnhanceConsentResult> {
+  const enrichedParams = await enrichConsentPrivacyWarnings(params);
+  const requestId = enrichedParams.enhance_id || crypto.randomUUID();
+  const storageKey = `${CONSENT_STORAGE_PREFIX}${requestId}`;
+  const timeoutMs = Math.max(5_000, Math.min(180_000, enrichedParams.timeout_ms ?? 120_000));
+  const defaultApproveOnTimeout = enrichedParams.action === "degraded_recovery";
+
+  await chrome.storage.session?.set?.({ [storageKey]: enrichedParams }).catch(() => {});
 
   return new Promise<EnhanceConsentResult>((resolve) => {
     let settled = false;
@@ -115,7 +211,10 @@ async function handleConsent(params: EnhanceConsentRequestParams): Promise<Enhan
       if (popupWindowId !== undefined) {
         void chrome.windows.remove(popupWindowId).catch(() => {});
       }
-      finish({ approved: false, reason: "confirmation_timeout" });
+      finish({
+        approved: defaultApproveOnTimeout,
+        reason: defaultApproveOnTimeout ? "degraded_default_timeout" : "confirmation_timeout",
+      });
     }, timeoutMs);
 
     const onMessage = (raw: unknown) => {
