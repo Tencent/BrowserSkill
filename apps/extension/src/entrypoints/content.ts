@@ -117,6 +117,8 @@ export default defineContentScript({
     let hostLossReported = false;
     let remountInProgress = false;
     let isMounted = false;
+    let mountFailed = false;
+    let videoDiscoveryExhausted = false;
     let hostObserver: MutationObserver | null = null;
     const videoOverlay = new VideoOverlayGate(
       async (action) => {
@@ -192,6 +194,14 @@ export default defineContentScript({
         overlayState.activeHelp !== null ||
         overlayState.activeRecord !== null;
       const showInteractive = videoOverlay.canRenderInteractive(interactiveOverlayVisible);
+      // Borrow confirmation only runs on uncontrolled user tabs, which VideoManager
+      // never records. Wait while initial video discovery is in flight or prerendering,
+      // but do not leave the prompt permanently invisible if discovery fails all retries.
+      const showBorrowInteractive =
+        showInteractive ||
+        (videoDiscoveryExhausted &&
+          overlayState.activeSessionId === null &&
+          !(document as Document & { prerendering?: boolean }).prerendering);
       const cooperationState =
         controlVisible && !interactiveOverlayVisible ? activeAgentState?.cooperation : undefined;
       const cardVisible = controlOverlayVisible || !!cooperationState;
@@ -214,7 +224,7 @@ export default defineContentScript({
               React.Fragment,
               null,
               React.createElement(BorrowConfirmationOverlay, {
-                requests: showInteractive ? overlayState.borrowRequests : [],
+                requests: showBorrowInteractive ? overlayState.borrowRequests : [],
               }),
               React.createElement(HelpRequestOverlay, {
                 request: showInteractive ? overlayState.activeHelp : null,
@@ -336,6 +346,7 @@ export default defineContentScript({
       ) => void,
     ) => {
       if ((message as { type?: string }).type === VIDEO_OVERLAY) {
+        videoDiscoveryExhausted = false;
         void videoOverlay.set((message as unknown as VideoOverlayMessage).recording_id).then(() => {
           const state = overlays.snapshot();
           (sendResponse as (value: unknown) => void)({
@@ -605,10 +616,16 @@ export default defineContentScript({
       // Prerendered documents are not the captured page. Discover their state
       // on activation, when the bridge can validate the active document.
       if ((document as Document & { prerendering?: boolean }).prerendering) return;
+      videoDiscoveryExhausted = false;
       void videoOverlay
         .initialize()
-        .then(() => videoOverlay.clean())
+        .then(() => {
+          videoDiscoveryExhausted = false;
+          return videoOverlay.clean();
+        })
         .catch((error) => {
+          videoDiscoveryExhausted = videoOverlay.needsDiscovery();
+          if (videoDiscoveryExhausted) renderAll();
           console.debug(
             "[bsk overlay] video discovery failed; will retry on activation or request",
             error,
@@ -687,6 +704,13 @@ export default defineContentScript({
       if (!alive) return;
 
       chrome.storage.onChanged.addListener(onStorageChange);
+      if (
+        !document.head &&
+        !document.body &&
+        document.documentElement?.namespaceURI === "http://www.w3.org/1999/xhtml"
+      ) {
+        document.documentElement.prepend(document.createElement("head"));
+      }
       ui.mount();
       isMounted = true;
       // Start the handshake after mounting/listening; it never delays page setup.
@@ -717,14 +741,17 @@ export default defineContentScript({
         }
       });
       hostObserver.observe(document.documentElement, { childList: true, subtree: false });
-    })();
+    })().catch((err) => {
+      mountFailed = true;
+      console.warn("[bsk overlay] failed to mount shadow-root UI", err);
+    });
 
     const onMessage: Parameters<typeof chrome.runtime.onMessage.addListener>[0] = (
       message,
       sender,
       sendResponse,
     ) => {
-      if (!isHandledOverlayMessage(message)) return false;
+      if (!isHandledOverlayMessage(message) || mountFailed) return false;
       if (isMounted) {
         return dispatchOverlayMessage(
           message as Parameters<typeof dispatchOverlayMessage>[0],
@@ -732,20 +759,25 @@ export default defineContentScript({
           sendResponse,
         );
       }
-      void mountReady.then(() => {
-        if (!alive) {
+      void mountReady.then(
+        () => {
+          if (!alive || mountFailed) {
+            (sendResponse as (value?: unknown) => void)(undefined);
+            return;
+          }
+          const asyncReply = dispatchOverlayMessage(
+            message as Parameters<typeof dispatchOverlayMessage>[0],
+            sender,
+            sendResponse,
+          );
+          if (!asyncReply) {
+            (sendResponse as (value?: unknown) => void)(undefined);
+          }
+        },
+        () => {
           (sendResponse as (value?: unknown) => void)(undefined);
-          return;
-        }
-        const asyncReply = dispatchOverlayMessage(
-          message as Parameters<typeof dispatchOverlayMessage>[0],
-          sender,
-          sendResponse,
-        );
-        if (!asyncReply) {
-          (sendResponse as (value?: unknown) => void)(undefined);
-        }
-      });
+        },
+      );
       return true;
     };
 
