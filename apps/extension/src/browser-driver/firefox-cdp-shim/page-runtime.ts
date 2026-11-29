@@ -101,6 +101,8 @@ export interface PageRuntime {
   drag(event: Record<string, unknown>): void;
   key(event: Record<string, unknown>): void;
   insertText(text: string): void;
+  childFrameAtPoint(x: number, y: number): { frameId: string; x: number; y: number } | null;
+  focusedChildFrame(): string | null;
   outerHTML(local: LocalId): string | undefined;
   setFileInputFiles(
     local: LocalId,
@@ -177,7 +179,8 @@ function cssStrings(list: string): string {
 
 function pseudoText(el: Element, pseudo: "::before" | "::after"): string {
   const style = getComputedStyle(el, pseudo);
-  if (style.display === "none" || style.visibility === "hidden") return "";
+  if (style.display === "none" || style.visibility === "hidden" || style.visibility === "collapse")
+    return "";
   const match = CSS_CONTENT.exec(style.content.trim());
   if (!match) return "";
   return cssStrings(match[2] ?? match[1]);
@@ -207,6 +210,7 @@ function renderedText(node: Node, flat = true, root = true): string {
   if (
     style.display === "none" ||
     style.visibility === "hidden" ||
+    style.visibility === "collapse" ||
     node.getAttribute("aria-hidden") === "true" ||
     node.localName === "style" ||
     node.localName === "script"
@@ -567,7 +571,8 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         n.attributes.push([]);
         markers.push({ li: node, index: markerIndex });
       }
-      const isFrameOwner = node instanceof HTMLIFrameElement || node instanceof HTMLFrameElement;
+      const isFrameOwner =
+        node instanceof Element && (node.localName === "iframe" || node.localName === "frame");
       if (!isFrameOwner) for (const child of childrenOf(node)) visit(child, index);
     };
     visit(document, -1);
@@ -586,6 +591,8 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       return computedStyles.map((prop) => style.getPropertyValue(prop));
     };
     const range = document.createRange();
+    const clipChainByIndex = new Map<number, readonly OverflowClipFrame[]>();
+    const clippedIndices = new Set<number>();
     for (const { node, index } of order) {
       const l = doc.layout;
       if (node.nodeType === Node.DOCUMENT_NODE) {
@@ -594,25 +601,47 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         l.bounds.push([0, 0, window.innerWidth, window.innerHeight]);
         l.clientRects.push([]);
         l.paintOrders.push(0);
+        clipChainByIndex.set(index, EMPTY_OVERFLOW_CLIP_CHAIN);
         continue;
       }
+      const parentIdx = doc.nodes.parentIndex[index] ?? -1;
+      const parentChain = clipChainByIndex.get(parentIdx) ?? EMPTY_OVERFLOW_CLIP_CHAIN;
       if (node instanceof Element) {
         const style = styleOf.get(node)!;
-        if (style.display === "none" || style.display === "contents") continue;
-        if (!node.getClientRects().length && node !== document.documentElement) continue;
+        if (style.display === "none") continue;
+        if (style.display === "contents") {
+          clipChainByIndex.set(index, parentChain);
+          continue;
+        }
+        const hasLayoutRect = node.getClientRects().length > 0;
+        if (!hasLayoutRect && node !== document.documentElement) {
+          clipChainByIndex.set(index, parentChain);
+          continue;
+        }
         const r = node.getBoundingClientRect();
+        const tag = node.localName;
+        const zeroClipped =
+          tag !== "option" &&
+          tag !== "optgroup" &&
+          isZeroVisibleAreaByOverflowClip(node, style, r, hasLayoutRect, parentChain);
+        if (zeroClipped) clippedIndices.add(index);
         l.nodeIndex.push(index);
         l.styles.push(styleRow(node));
-        l.bounds.push([r.x + sx, r.y + sy, r.width, r.height]);
+        l.bounds.push(
+          zeroClipped ? [r.x + sx, r.y + sy, 0, 0] : [r.x + sx, r.y + sy, r.width, r.height],
+        );
         l.clientRects.push(
           node instanceof HTMLElement
             ? [node.clientLeft, node.clientTop, node.clientWidth, node.clientHeight]
             : [],
         );
         l.paintOrders.push(paintOrder(node));
+        const nextFrame = buildOverflowClipFrame(node, style, r, hasLayoutRect);
+        clipChainByIndex.set(index, nextFrame ? [...parentChain, nextFrame] : parentChain);
         continue;
       }
       if (node.nodeType === Node.TEXT_NODE && node.parentElement && node.nodeValue?.trim()) {
+        if (clippedIndices.has(parentIdx)) continue;
         const parent = node.parentElement;
         const style = styleOf.get(parent);
         if (!style || style.display === "none") continue;
@@ -625,6 +654,8 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         l.bounds.push([r.x + sx, r.y + sy, r.width, r.height]);
         l.clientRects.push([]);
         l.paintOrders.push(paintOrder(parent));
+      } else {
+        clipChainByIndex.set(index, parentChain);
       }
     }
     for (const { li, index } of markers) {
@@ -639,6 +670,131 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       doc.layout.paintOrders.push(paintOrder(li));
     }
     return doc;
+  };
+
+  // ---- overflow visibility clipping ---------------------------------------
+  interface OverflowClipFrame {
+    rect: DOMRect;
+    clipsX: boolean;
+    clipsY: boolean;
+    isContainingBlock: boolean;
+    isFixedContainingBlock: boolean;
+  }
+
+  const EMPTY_OVERFLOW_CLIP_CHAIN: readonly OverflowClipFrame[] = [];
+
+  const isOverflowClipValue = (value: string): boolean => value === "hidden" || value === "clip";
+
+  const establishesFixedContainingBlock = (style: CSSStyleDeclaration): boolean => {
+    const transform = style.transform;
+    if (transform && transform !== "none") return true;
+    const filter = style.filter;
+    if (filter && filter !== "none") return true;
+    const perspective = style.perspective;
+    if (perspective && perspective !== "none") return true;
+    const backdrop = (style as CSSStyleDeclaration & { backdropFilter?: string }).backdropFilter;
+    if (backdrop && backdrop !== "none") return true;
+    const contain = (style as CSSStyleDeclaration & { contain?: string }).contain ?? "";
+    if (/\b(paint|layout|strict|content)\b/.test(contain)) return true;
+    const willChange = style.willChange ?? "";
+    if (/\b(transform|filter|perspective)\b/.test(willChange)) return true;
+    return false;
+  };
+
+  const buildOverflowClipFrame = (
+    el: Element,
+    style: CSSStyleDeclaration,
+    rect: DOMRect,
+    hasLayoutRect: boolean,
+  ): OverflowClipFrame | null => {
+    if (
+      !hasLayoutRect ||
+      style.display === "contents" ||
+      el === document.documentElement ||
+      el === document.body ||
+      el.localName === "select"
+    ) {
+      return null;
+    }
+    const clipsX = isOverflowClipValue(style.overflowX || style.overflow);
+    const clipsY = isOverflowClipValue(style.overflowY || style.overflow);
+    const isFixedContainingBlock = establishesFixedContainingBlock(style);
+    const isContainingBlock = isFixedContainingBlock || style.position !== "static";
+    if (!clipsX && !clipsY && !isContainingBlock) return null;
+    return { rect, clipsX, clipsY, isContainingBlock, isFixedContainingBlock };
+  };
+
+  /**
+   * Returns `true` when `el` has zero visible area due to its own or an
+   * applicable non-scrollable (`overflow: hidden | clip`) ancestor's clipping
+   * box under CSS containing-block rules.
+   */
+  const isZeroVisibleAreaByOverflowClip = (
+    el: Element,
+    style: CSSStyleDeclaration,
+    rect: DOMRect,
+    hasLayoutRect: boolean,
+    ancestors: readonly OverflowClipFrame[],
+  ): boolean => {
+    if (!hasLayoutRect || style.display === "contents") return false;
+    if (el === document.documentElement || el === document.body) return false;
+    const ownClipsX = isOverflowClipValue(style.overflowX || style.overflow);
+    const ownClipsY = isOverflowClipValue(style.overflowY || style.overflow);
+    if ((ownClipsX && rect.width <= 0) || (ownClipsY && rect.height <= 0)) {
+      return true;
+    }
+    if (ancestors.length === 0) return false;
+
+    const pos = style.position;
+    let clipStartIndex = ancestors.length - 1;
+    if (pos === "fixed") {
+      clipStartIndex = -1;
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        if (ancestors[i]!.isFixedContainingBlock) {
+          clipStartIndex = i;
+          break;
+        }
+      }
+      if (clipStartIndex < 0) return false;
+    } else if (pos === "absolute") {
+      clipStartIndex = -1;
+      for (let i = ancestors.length - 1; i >= 0; i--) {
+        if (ancestors[i]!.isContainingBlock) {
+          clipStartIndex = i;
+          break;
+        }
+      }
+      if (clipStartIndex < 0) return false;
+    }
+
+    let left = rect.left;
+    let right = rect.right;
+    let top = rect.top;
+    let bottom = rect.bottom;
+    for (let i = clipStartIndex; i >= 0; i--) {
+      const frame = ancestors[i]!;
+      if (frame.clipsX) {
+        if (frame.rect.width <= 0) return true;
+        if (rect.width > 0) {
+          left = Math.max(left, frame.rect.left);
+          right = Math.min(right, frame.rect.right);
+          if (right <= left) return true;
+        } else if (rect.right < frame.rect.left || rect.left > frame.rect.right) {
+          return true;
+        }
+      }
+      if (frame.clipsY) {
+        if (frame.rect.height <= 0) return true;
+        if (rect.height > 0) {
+          top = Math.max(top, frame.rect.top);
+          bottom = Math.min(bottom, frame.rect.bottom);
+          if (bottom <= top) return true;
+        } else if (rect.bottom < frame.rect.top || rect.top > frame.rect.bottom) {
+          return true;
+        }
+      }
+    }
+    return false;
   };
 
   // ---- accessibility ------------------------------------------------------
@@ -816,18 +972,26 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     };
     out.push(root);
 
-    const add = (node: Node, parent: WireAxNode, hiddenByAria: boolean, quietText = false) => {
+    const add = (
+      node: Node,
+      parent: WireAxNode,
+      hiddenByAria: boolean,
+      quietText = false,
+      clipChain: readonly OverflowClipFrame[] = EMPTY_OVERFLOW_CLIP_CHAIN,
+      parentClipped = false,
+    ) => {
       if (node instanceof ShadowRoot) {
         for (const child of Array.from(node.childNodes))
-          add(child, parent, hiddenByAria, quietText);
+          add(child, parent, hiddenByAria, quietText, clipChain, parentClipped);
         return;
       }
       if (node.nodeType === Node.TEXT_NODE) {
+        if (parentClipped) return;
         let text = (node.nodeValue ?? "").replace(/\s+/g, " ");
         if (!text.trim()) return;
         const parentEl = node.parentElement;
         const parentStyle = parentEl ? getComputedStyle(parentEl) : undefined;
-        if (parentStyle?.visibility === "hidden") return;
+        if (parentStyle?.visibility === "hidden" || parentStyle?.visibility === "collapse") return;
         if (parentStyle) text = transformText(text, parentStyle.textTransform);
         const id = idOf(node);
         const silent = hiddenByAria || quietText;
@@ -861,6 +1025,15 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       if (style.display === "none") return;
       // Covers closed <details> content and content-visibility:hidden subtrees.
       if (style.display !== "contents" && el.checkVisibility && !el.checkVisibility()) return;
+      const hasLayoutRect = style.display !== "contents" && el.getClientRects().length > 0;
+      const rect = hasLayoutRect ? el.getBoundingClientRect() : null;
+      const clippedByOverflow =
+        tag !== "option" &&
+        tag !== "optgroup" &&
+        rect !== null &&
+        isZeroVisibleAreaByOverflowClip(el, style, rect, hasLayoutRect, clipChain);
+      const nextFrame = rect !== null ? buildOverflowClipFrame(el, style, rect, hasLayoutRect) : null;
+      const nextClipChain = nextFrame ? [...clipChain, nextFrame] : clipChain;
       const ariaHidden = hiddenByAria || el.getAttribute("aria-hidden") === "true";
       const labelForToggle =
         tag === "label" &&
@@ -876,7 +1049,10 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       if (ariaHidden) {
         ignored = true;
         reason = "ariaHiddenSubtree";
-      } else if (style.visibility === "hidden") {
+      } else if (style.visibility === "hidden" || style.visibility === "collapse") {
+        ignored = true;
+        reason = "hiddenByCSS";
+      } else if (clippedByOverflow) {
         ignored = true;
         reason = "hiddenByCSS";
       } else if (presentational && !focusable) {
@@ -1026,7 +1202,7 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         };
         out.push(popup);
         for (const option of Array.from((el as HTMLSelectElement).options))
-          add(option, popup, ariaHidden);
+          add(option, popup, ariaHidden, false, nextClipChain, clippedByOverflow);
         return;
       }
       const quiet = quietText || labelForToggle;
@@ -1039,18 +1215,19 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
           if (child instanceof HTMLSlotElement) {
             const assigned = child.assignedNodes({ flatten: true });
             for (const a of assigned.length ? assigned : Array.from(child.childNodes))
-              add(a, entry, ariaHidden, quiet);
-          } else add(child, entry, ariaHidden, quiet);
+              add(a, entry, ariaHidden, quiet, nextClipChain, clippedByOverflow);
+          } else add(child, entry, ariaHidden, quiet, nextClipChain, clippedByOverflow);
         }
         return;
       }
       if (el instanceof HTMLSlotElement) {
         const assigned = el.assignedNodes({ flatten: true });
         for (const a of assigned.length ? assigned : Array.from(el.childNodes))
-          add(a, entry, ariaHidden, quiet);
+          add(a, entry, ariaHidden, quiet, nextClipChain, clippedByOverflow);
         return;
       }
-      for (const child of Array.from(el.childNodes)) add(child, entry, ariaHidden, quiet);
+      for (const child of Array.from(el.childNodes))
+        add(child, entry, ariaHidden, quiet, nextClipChain, clippedByOverflow);
     };
     const html = document.documentElement;
     const modal = html?.querySelector(":modal");
@@ -1162,8 +1339,10 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
   };
   const deepElementFromPoint = (vx: number, vy: number): Element | null => {
     let el = document.elementFromPoint(vx, vy);
-    while (el?.shadowRoot) {
-      const inner = el.shadowRoot.elementFromPoint(vx, vy);
+    while (el) {
+      const sr = shadowRootOf(el);
+      if (!sr) break;
+      const inner = sr.elementFromPoint(vx, vy);
       if (!inner || inner === el) break;
       el = inner;
     }
@@ -1173,8 +1352,10 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     deepElementFromPoint(x, y) ?? document.documentElement;
   const activeElementDeep = (): Element | null => {
     let el = document.activeElement;
-    while (el?.shadowRoot?.activeElement && el.shadowRoot.activeElement !== el) {
-      el = el.shadowRoot.activeElement;
+    while (el) {
+      const sr = shadowRootOf(el);
+      if (!sr?.activeElement || sr.activeElement === el) break;
+      el = sr.activeElement;
     }
     return el;
   };
@@ -1294,10 +1475,11 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         if (matches(owner)) return idOf(owner);
       const searchShadow = (scope: Document | ShadowRoot): Element | undefined => {
         for (const el of Array.from(scope.querySelectorAll("*"))) {
-          if (!el.shadowRoot) continue;
-          for (const owner of Array.from(el.shadowRoot.querySelectorAll("iframe,frame")))
+          const sr = shadowRootOf(el);
+          if (!sr) continue;
+          for (const owner of Array.from(sr.querySelectorAll("iframe,frame")))
             if (matches(owner)) return owner;
-          const nested = searchShadow(el.shadowRoot);
+          const nested = searchShadow(sr);
           if (nested) return nested;
         }
         return undefined;
@@ -1310,7 +1492,10 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     },
     query(local, selector, all) {
       const node = nodeOf(local);
-      const root = node instanceof Document || node instanceof Element ? node : undefined;
+      const root =
+        node && (node.nodeType === Node.DOCUMENT_NODE || node instanceof Element)
+          ? (node as Document | Element)
+          : undefined;
       if (!root) return all ? [] : 0;
       if (all) return Array.from(root.querySelectorAll(selector)).map(idOf);
       const found = root.querySelector(selector);
@@ -1370,7 +1555,11 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         const hit = deepElementFromPoint(cx, cy);
         if (hit && (hit === node || node.contains(hit))) return;
       }
-      node.scrollIntoView({ block: "center", inline: "center" });
+      try {
+        node.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
+      } catch {
+        node.scrollIntoView({ block: "center", inline: "center" });
+      }
     },
     contentQuads(local) {
       const node = nodeOf(local);
@@ -1618,6 +1807,57 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         }
       });
     },
+    childFrameAtPoint(x, y) {
+      const el = deepElementFromPoint(x, y);
+      if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME") || !host.frameIdOf) {
+        return null;
+      }
+      let frameId: string | undefined;
+      try {
+        frameId = host.frameIdOf(el);
+      } catch {
+        // Fall back to contentWindow lookup.
+      }
+      if (!frameId) {
+        const cw = (el as HTMLIFrameElement).contentWindow;
+        if (cw) {
+          try {
+            frameId = host.frameIdOf(cw);
+          } catch {
+            // Unreachable frame.
+          }
+        }
+      }
+      if (!frameId) return null;
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      const ox =
+        r.left + (Number.parseFloat(cs.borderLeftWidth) || 0) + (Number.parseFloat(cs.paddingLeft) || 0);
+      const oy =
+        r.top + (Number.parseFloat(cs.borderTopWidth) || 0) + (Number.parseFloat(cs.paddingTop) || 0);
+      return { frameId, x: x - ox, y: y - oy };
+    },
+    focusedChildFrame() {
+      const el = activeElementDeep();
+      if (!el || (el.tagName !== "IFRAME" && el.tagName !== "FRAME") || !host.frameIdOf) {
+        return null;
+      }
+      try {
+        const id = host.frameIdOf(el);
+        if (id) return id;
+      } catch {
+        // Fall back to contentWindow lookup.
+      }
+      const cw = (el as HTMLIFrameElement).contentWindow;
+      if (cw) {
+        try {
+          return host.frameIdOf(cw) ?? null;
+        } catch {
+          // Unreachable frame.
+        }
+      }
+      return null;
+    },
     evaluate(source, options) {
       return settle(() => compile(source, "expression")(), options);
     },
@@ -1811,27 +2051,52 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         });
         const notPrevented = target.dispatchEvent(wheelEvt);
         if (!notPrevented) return;
-        // Synthetic WheelEvent does not scroll natively in Firefox; walk scrollable ancestors then window.
+        const instantScrollBy = (scroller: Element | Window, dx: number, dy: number) => {
+          try {
+            scroller.scrollBy({ left: dx, top: dy, behavior: "instant" });
+          } catch {
+            scroller.scrollBy(dx, dy);
+          }
+        };
+        const isScrollableOverflow = (value: string) =>
+          value === "auto" || value === "scroll" || value === "overlay";
+        // Synthetic WheelEvent does not scroll natively in Firefox; walk scrollable ancestors
+        // (crossing shadow roots and including body/documentElement) then fall back to window.
         let cur: Element | null = target;
-        while (cur && cur !== document.documentElement && cur !== document.body) {
+        while (cur) {
+          const isRoot = cur === document.documentElement || cur === document.body;
           const style = getComputedStyle(cur);
           const canY =
             deltaY !== 0 &&
-            (style.overflowY === "auto" || style.overflowY === "scroll") &&
+            (isScrollableOverflow(style.overflowY) ||
+              (isRoot && style.overflowY !== "hidden" && style.overflowY !== "clip")) &&
             cur.scrollHeight > cur.clientHeight;
           const canX =
             deltaX !== 0 &&
-            (style.overflowX === "auto" || style.overflowX === "scroll") &&
+            (isScrollableOverflow(style.overflowX) ||
+              (isRoot && style.overflowX !== "hidden" && style.overflowX !== "clip")) &&
             cur.scrollWidth > cur.clientWidth;
           if (canY || canX) {
             const prevTop = cur.scrollTop;
             const prevLeft = cur.scrollLeft;
-            cur.scrollBy(deltaX, deltaY);
+            instantScrollBy(cur, deltaX, deltaY);
             if (cur.scrollTop !== prevTop || cur.scrollLeft !== prevLeft) return;
           }
-          cur = cur.parentElement;
+          if (cur.parentElement) {
+            cur = cur.parentElement;
+          } else {
+            const root = cur.getRootNode?.();
+            cur = root instanceof ShadowRoot ? root.host : null;
+          }
         }
-        window.scrollBy(deltaX, deltaY);
+        const docScroller = document.scrollingElement;
+        if (docScroller) {
+          const prevTop = docScroller.scrollTop;
+          const prevLeft = docScroller.scrollLeft;
+          instantScrollBy(docScroller, deltaX, deltaY);
+          if (docScroller.scrollTop !== prevTop || docScroller.scrollLeft !== prevLeft) return;
+        }
+        instantScrollBy(window, deltaX, deltaY);
       });
     },
     drag(event) {

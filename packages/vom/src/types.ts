@@ -75,6 +75,7 @@ export interface VomNode {
   expanded?: boolean;
   sensitive?: boolean;
   disabled?: boolean;
+  readonly?: boolean;
   inert?: boolean;
   hasNativeDescendant?: boolean;
   insideNative?: boolean;

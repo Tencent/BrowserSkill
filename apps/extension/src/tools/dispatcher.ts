@@ -464,6 +464,7 @@ export class ToolDispatcher {
           },
         };
       } else if (
+        !stopsSession &&
         requestSessionId &&
         rawOperationId &&
         this.activeDialogOperations.has(requestSessionId)
@@ -488,7 +489,14 @@ export class ToolDispatcher {
           },
         };
       } else {
-        if (requestSessionId && rawOperationId) {
+        if (stopsSession && requestSessionId) {
+          for (const [rpcId, owner] of this.requestSessions) {
+            if (owner === requestSessionId && rpcId !== req.id) {
+              this.inflightAbortControllers.get(rpcId)?.abort();
+            }
+          }
+        }
+        if (!stopsSession && requestSessionId && rawOperationId) {
           this.activeDialogOperations.set(requestSessionId, {
             request: req,
             operationId: rawOperationId,
@@ -1423,6 +1431,13 @@ export class ToolDispatcher {
           }
           return result;
         });
+    }
+    if (this.cdp?.withRequestContext && req.method === "tool.emulate") {
+      return this.cdp
+        .withRequestContext({ sessionId, trusted: false }, (scopedCdp) =>
+          dispatchWithBaseCdp(scopedCdp as DispatcherCdpRunner),
+        )
+        .then(({ result }) => result);
     }
     return dispatchWithBaseCdp(this.cdp);
   }

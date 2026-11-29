@@ -1083,7 +1083,7 @@ export class CooperationController implements ControlAuthority {
       if (state.held || state.working || this.humanActive(state))
         return failure("The user is still operating this tab; wait for hand-back");
       if (!cdpBlockedUrlReason(target.url))
-        await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
+        await cdp.ensureAttachedToUrl?.(state.tabId, target.url, signal);
       if (state.stopped) return stopped();
       const previousRefs = session.refStore;
       const previousRefRevision = previousRefs.revision;
@@ -2512,7 +2512,7 @@ export class CooperationController implements ControlAuthority {
         context.epoch === state.epoch &&
         !cdpBlockedUrlReason(target.url)
       ) {
-        await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
+        await cdp.ensureAttachedToUrl?.(state.tabId, target.url, signal);
         assert();
       }
       if (
@@ -2601,16 +2601,21 @@ export class CooperationController implements ControlAuthority {
       }
       // Wait only before execution, and only for transient element readiness.
       // Business facts, missing nodes and ambiguous selectors fail immediately.
-      // Reserve transport headroom below the daemon's RPC timeout (both for
-      // explicit --timeout and the 30s default) so structured readiness reasons
-      // (target_readonly / target_disabled / target_hidden) beat generic action_timeout.
+      // Reserve transport headroom below the daemon's RPC timeout and cap
+      // pre-action target readiness at 3s so permanently disabled / readonly /
+      // hidden controls fail structurally and promptly instead of polling for
+      // 28s and flooding content-script IPC. Callers that need longer waits
+      // should use explicit wait / cooperate sync --wait-for conditions.
+      const MAX_READINESS_WAIT_MS = 3_000;
       const rawTimeoutMs = params.timeout_ms ?? 30_000;
-      const readinessBudgetMs =
+      const effectiveTimeoutMs =
         rawTimeoutMs >= 1_000
           ? Math.max(200, rawTimeoutMs - Math.min(2_000, Math.round(rawTimeoutMs * 0.25)))
           : rawTimeoutMs;
+      const readinessBudgetMs = Math.min(MAX_READINESS_WAIT_MS, effectiveTimeoutMs);
       const deadline = Date.now() + rawTimeoutMs;
       const readinessDeadline = Date.now() + readinessBudgetMs;
+      let readinessAttempts = 0;
       while (true) {
         try {
           await verifyDecision();
@@ -2628,9 +2633,24 @@ export class CooperationController implements ControlAuthority {
             checkFailure = { ...error.rpcError, code: "timeout" };
             throw new ActionCheckError(checkFailure);
           }
-          await new Promise((resolve) =>
-            setTimeout(resolve, Math.min(50, readinessDeadline - Date.now())),
-          );
+          const pollStepMs = readinessAttempts < 4 ? 50 : readinessAttempts < 8 ? 100 : 200;
+          readinessAttempts += 1;
+          const waitMs = Math.max(0, Math.min(pollStepMs, readinessDeadline - Date.now()));
+          await new Promise<void>((resolve, reject) => {
+            if (operationSignal?.aborted) {
+              reject(operationSignal.reason ?? new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(operationSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+            };
+            const timer = setTimeout(() => {
+              operationSignal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, waitMs);
+            operationSignal?.addEventListener("abort", onAbort, { once: true });
+          });
           // Push events revoke control while waiting. The dispatch guard still
           // refreshes every frame before any effect, including missed events.
           checkFailure = undefined;
@@ -2885,6 +2905,12 @@ export class CooperationController implements ControlAuthority {
                 : "Inspect the reported target or parameter before choosing another action."),
           },
         };
+      }
+      if (req.method === "tool.hover") {
+        // CSS `:hover` pseudo-classes can reveal popups/menus without triggering
+        // DOM mutations; drop the cached baseline so the next cooperate sync
+        // re-captures VOM with the newly visible hover surface.
+        state.baseline = undefined;
       }
       return withUsedSelector(result);
     } catch (error) {

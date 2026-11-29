@@ -278,6 +278,65 @@ describe("ToolDispatcher", () => {
     dispatcher.stop();
   });
 
+  it("allows tool.session_stop to abort a settling operation and complete instead of returning operation_settling", async () => {
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 1, initialTabIds: [] })),
+        remove: vi.fn(async () => {}),
+        ensureActiveTab: vi.fn(async () => 10),
+      },
+    });
+    await sessions.start("owner");
+    const cdp = stubDispatcherCdp({
+      detachSession: vi.fn(async () => {}),
+    });
+    let captureAborted = false;
+    const debug = {
+      before: vi.fn(
+        async (_req: unknown, signal: AbortSignal) =>
+          new Promise<undefined>((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              captureAborted = true;
+              reject(new DOMException("aborted", "AbortError"));
+            });
+          }),
+      ),
+      after: vi.fn(),
+      sync: vi.fn(),
+      releaseSession: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      cdp,
+      debug: debug as never,
+    });
+    dispatcher.start();
+
+    deliver({
+      id: "stuck-op",
+      method: "tool.screenshot",
+      operation_id: "op-stuck",
+      params: { session_id: "owner" },
+    });
+    await vi.waitFor(() => expect(debug.before).toHaveBeenCalled());
+
+    deliver({
+      id: "stop-op",
+      method: "tool.session_stop",
+      operation_id: "op-stop",
+      params: { session_id: "owner" },
+    });
+    await vi.waitFor(() => expect(sent.some((m) => "id" in m && m.id === "stop-op")).toBe(true));
+    const stopReply = sent.find((m) => "id" in m && m.id === "stop-op")!;
+    expect(stopReply).toEqual({ id: "stop-op", result: {} });
+    expect(captureAborted).toBe(true);
+    expect(sessions.has("owner")).toBe(false);
+    dispatcher.stop();
+  });
+
   afterEach(() => {
     resetBrowserObservationForTests();
     vi.unstubAllGlobals();

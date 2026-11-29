@@ -191,7 +191,7 @@ export async function handleExtract(
     );
     if (isRpcError(tab)) return tab;
     deps.cdp.trackSessionTab(ctx.sessionId, tab.tabId);
-    await deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url);
+    await deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url, signal);
     throwIfAborted(signal);
     const attachmentId = deps.cdp.getAttachmentId(tab.tabId);
     if (!attachmentId)

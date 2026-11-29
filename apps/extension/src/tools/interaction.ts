@@ -904,6 +904,7 @@ type SelectMutationResult =
       reason: "option_not_found" | "option_ambiguous" | "target_disabled";
       missing?: string;
       ambiguous?: string;
+      disabled_option?: string;
       count?: number;
       available?: string[];
     };
@@ -997,7 +998,7 @@ const FILL_EDITABLE_FUNCTION = `function() {
   if (!this || this.nodeType !== 1) return false;
   const tag = this.tagName.toLowerCase();
   const supported = tag === 'input'
-    ? ['text', 'search', 'tel', 'url', 'email', 'password', 'number', ...${FILL_DATE_LIKE_TYPES}].includes(this.type)
+    ? ['text', 'search', 'tel', 'url', 'email', 'password', 'number', 'range', ...${FILL_DATE_LIKE_TYPES}].includes(this.type)
     : tag === 'textarea' || (this.isContentEditable && !this.parentElement?.isContentEditable);
   return this.isConnected && supported && !this.readOnly && !this.matches(':disabled');
 }`;
@@ -1074,13 +1075,16 @@ const FILL_VALUE_FUNCTION = `function() {
 // Read-only validation shared by Step 1 preflight and post-focus revalidation.
 // Note: maxlength truncation is allowed optimistically and surfaced via actual_value + formatted.
 const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
-  if (!(${FILL_EDITABLE_FUNCTION}).call(this)) return { reason: 'target_not_fillable', error: 'fill requires an enabled text input, textarea, date/time control, or contenteditable editing host; target the editor root rather than an internal paragraph or span' };
+  if (!(${FILL_EDITABLE_FUNCTION}).call(this)) return { reason: 'target_not_fillable', error: 'fill requires an enabled text input, textarea, date/time control, range slider, or contenteditable editing host; target the editor root rather than an internal paragraph or span' };
   const tag = this.tagName.toLowerCase();
   const native = tag === 'input' || tag === 'textarea';
   const dateLike = tag === 'input' && ${FILL_DATE_LIKE_TYPES}.includes(this.type);
-  // Appending to a date/time value only concatenates strings; always replace.
-  if (dateLike && !clearBefore) return { reason: 'fill_value_invalid', error: 'fill --no-clear is not supported for date/time inputs; omit it to replace the value' };
-  const before = clearBefore ? '' : (${FILL_VALUE_FUNCTION}).call(this);
+  const rangeLike = tag === 'input' && this.type === 'range';
+  const valueOnly = dateLike || rangeLike;
+  // Appending to a date/time or range value only concatenates strings; always replace.
+  if (valueOnly && !clearBefore) return { reason: 'fill_value_invalid', error: rangeLike ? 'fill --no-clear is not supported for range inputs; omit it to replace the value' : 'fill --no-clear is not supported for date/time inputs; omit it to replace the value' };
+  const currentValue = (${FILL_VALUE_FUNCTION}).call(this);
+  const before = clearBefore ? '' : currentValue;
   let expected = before + value;
   if (native) {
     // Use the browser's own value sanitization (e.g. textarea
@@ -1091,7 +1095,24 @@ const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
       normalizer.multiple = this.multiple;
     }
     // insertText treats line breaks in a single-line input as spaces.
-    if (tag === 'input' && !dateLike) expected = expected.replace(/\\r\\n|\\r|\\n/g, ' ');
+    if (tag === 'input' && !valueOnly) expected = expected.replace(/\\r\\n|\\r|\\n/g, ' ');
+    if (rangeLike) {
+      const trimmed = expected.trim();
+      const num = Number(trimmed);
+      if (trimmed === '' || !Number.isFinite(num)) {
+        return { reason: 'fill_value_invalid', error: 'fill value is not valid for a range input' };
+      }
+      if (this.min !== '') normalizer.min = this.min;
+      if (this.max !== '') normalizer.max = this.max;
+      if (this.step !== '') normalizer.step = this.step;
+      const minVal = this.min !== '' && Number.isFinite(Number(this.min)) ? Number(this.min) : 0;
+      const maxVal = this.max !== '' && Number.isFinite(Number(this.max)) ? Number(this.max) : 100;
+      if (maxVal >= minVal && (num < minVal || num > maxVal)) {
+        const bounds = ['min ' + minVal, 'max ' + maxVal].join(', ');
+        return { reason: 'fill_value_invalid', error: 'fill value ' + trimmed + ' is outside the allowed range of this range input (' + bounds + ')' };
+      }
+      expected = trimmed;
+    }
     normalizer.value = expected;
     if (expected !== '' && normalizer.value === '' && (this.type === 'number' || dateLike)) {
       return { reason: 'fill_value_invalid', error: dateLike
@@ -1112,7 +1133,7 @@ const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
     expected = expected.replace(/\\r\\n?/g, '\\n');
     if (${FILL_COLLAPSES_WHITESPACE}) expected = expected.replace(/\\u00a0/g, ' ');
   }
-  return { before, expected, write: dateLike ? 'value' : 'insert' };
+  return { before: rangeLike ? currentValue : before, expected, write: valueOnly ? 'value' : 'insert' };
 }`;
 
 // Step 1: Merged validation, conditional viewport scroll, focus, and clearing/caret setup.
@@ -1167,7 +1188,8 @@ const FILL_STEP1_FUNCTION = `async function(value, clearBefore, scrollInPage) {
     };
   }
   let cleared = false;
-  if (clearBefore) {
+  const shouldClear = clearBefore && !(tag === 'input' && this.type === 'range');
+  if (shouldClear) {
     if (native) {
       const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
@@ -1536,7 +1558,7 @@ export async function handleFill(
             if (this.getRootNode().activeElement !== this) return { reason: 'fill_focus_lost', error: 'fill target does not have focus' };
             const tag = this.tagName.toLowerCase();
             const native = tag === 'input' || tag === 'textarea';
-            if (clearBefore) {
+            if (clearBefore && !(tag === 'input' && this.type === 'range')) {
               if (native) {
                 const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                 Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
@@ -2133,6 +2155,7 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
     return (o.value === '' ? '""' : o.value) + '=' + JSON.stringify(lbl);
   };
   const available = opts.slice(0, 12).map(formatCandidate);
+  const isDisabledOption = (o) => Boolean(o.disabled || o.matches(':disabled'));
   const selectedIndices = new Set();
   for (const v of values) {
     const byValue = [];
@@ -2140,7 +2163,11 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
       if (opts[i].value === v) byValue.push(i);
     }
     if (byValue.length > 0) {
-      for (const idx of byValue) selectedIndices.add(idx);
+      const enabledByValue = byValue.filter((idx) => !isDisabledOption(opts[idx]));
+      if (enabledByValue.length === 0) {
+        return { ok: false, reason: 'target_disabled', disabled_option: v, available };
+      }
+      for (const idx of enabledByValue) selectedIndices.add(idx);
       continue;
     }
     const vTrim = norm(v);
@@ -2154,6 +2181,9 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
         }
       }
       if (byExactLabel.length === 1) {
+        if (isDisabledOption(opts[byExactLabel[0]])) {
+          return { ok: false, reason: 'target_disabled', disabled_option: v, available };
+        }
         selectedIndices.add(byExactLabel[0]);
         continue;
       }
@@ -2176,6 +2206,9 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
         }
       }
       if (byLowerLabel.length === 1) {
+        if (isDisabledOption(opts[byLowerLabel[0]])) {
+          return { ok: false, reason: 'target_disabled', disabled_option: v, available };
+        }
         selectedIndices.add(byLowerLabel[0]);
         continue;
       }
@@ -2360,7 +2393,10 @@ function selectFailure(
   if (mutation?.reason === "target_disabled") {
     return {
       code: "invalid_params",
-      message: "select requires an enabled <select>",
+      message:
+        mutation.disabled_option !== undefined
+          ? `option ${JSON.stringify(mutation.disabled_option)} is disabled in <select>`
+          : "select requires an enabled <select>",
       data: { reason: "target_disabled", ...effect },
     };
   }

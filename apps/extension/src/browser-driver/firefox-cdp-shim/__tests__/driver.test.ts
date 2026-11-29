@@ -670,4 +670,812 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       document.elementFromPoint = prevElementFromPoint;
     }
   });
+
+  it("pierces openOrClosedShadowRoot in nodeForLocation for Firefox closed shadow DOM", async () => {
+    const { installPageRuntime } = await import("../page-runtime");
+    const runtime = installPageRuntime();
+    document.body.innerHTML = `<div id="closed-host"></div>`;
+    const host = document.querySelector("#closed-host") as HTMLElement;
+    const closed = host.attachShadow({ mode: "closed" });
+    const btn = document.createElement("button");
+    btn.textContent = "Closed Action";
+    closed.appendChild(btn);
+    // Simulate Firefox privileged content-script `openOrClosedShadowRoot`.
+    Object.defineProperty(host, "openOrClosedShadowRoot", {
+      configurable: true,
+      value: closed,
+    });
+    const prevDocEfp = document.elementFromPoint;
+    const prevShadowEfp = closed.elementFromPoint;
+    document.elementFromPoint = vi.fn(() => host);
+    closed.elementFromPoint = vi.fn(() => btn);
+    try {
+      const hitId = runtime.nodeForLocation(50, 50);
+      expect(typeof hitId).toBe("number");
+      expect(runtime.outerHTML(hitId!)).toContain("Closed Action");
+    } finally {
+      document.elementFromPoint = prevDocEfp;
+      closed.elementFromPoint = prevShadowEfp;
+      delete (host as unknown as { openOrClosedShadowRoot?: ShadowRoot }).openOrClosedShadowRoot;
+    }
+  });
+
+  it("does not leak activeContext across interleaved concurrent withRequestContext calls", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const bidiCalls: Array<{ sessionId: string; method: string }> = [];
+    const driver = new FirefoxCdpDriver({
+      bidi: {
+        isEnhanced: () => true,
+        send: vi.fn(async (sessionId: string, _tabId: number, method: string) => {
+          bidiCalls.push({ sessionId, method });
+          return {};
+        }),
+        dispatchTrustedMouse: vi.fn(async () => {}),
+        dispatchTrustedKey: vi.fn(async () => {}),
+        dispatchTrustedWheel: vi.fn(async () => {}),
+        handleUserPrompt: vi.fn(async () => {}),
+        onEvent: () => () => {},
+      } as unknown as import("../bidi-backend").FirefoxBidiBackend,
+    });
+    driver.trackSessionTab("sess-new", 42);
+
+    let resolveA!: () => void;
+    let resolveB!: () => void;
+    const pA = driver.withRequestContext(
+      { sessionId: "sess-old", trusted: false },
+      () => new Promise<void>((r) => { resolveA = r; }),
+    );
+    const pB = driver.withRequestContext(
+      { sessionId: "sess-mid", trusted: false },
+      () => new Promise<void>((r) => { resolveB = r; }),
+    );
+    // Finish A before B (out-of-order completion used to leave activeContext = sess-old).
+    resolveA();
+    await pA;
+    resolveB();
+    await pB;
+
+    await driver.setDeviceMetricsOverride(42, {
+      width: 390,
+      height: 844,
+      deviceScaleFactor: 3,
+      mobile: true,
+    });
+    expect(bidiCalls).toEqual([{ sessionId: "sess-new", method: "browsingContext.setViewport" }]);
+  });
+
+  it("aborts an in-flight FirefoxCdpDriver.send immediately when signal fires", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const never = new Promise<never>(() => {});
+    const driver = new FirefoxCdpDriver({
+      bidi: {
+        isEnhanced: () => true,
+        send: vi.fn(() => never),
+        dispatchTrustedMouse: vi.fn(() => never),
+        dispatchTrustedKey: vi.fn(() => never),
+        dispatchTrustedWheel: vi.fn(() => never),
+        handleUserPrompt: vi.fn(() => never),
+        onEvent: () => () => {},
+      } as unknown as import("../bidi-backend").FirefoxBidiBackend,
+    });
+    driver.trackSessionTab("sess-abort", 77);
+    const ac = new AbortController();
+    const pending = driver.send(
+      77,
+      "Runtime.evaluate",
+      { expression: "1+1" },
+      ac.signal,
+    );
+    ac.abort(new DOMException("cancelled", "AbortError"));
+    await expect(pending).rejects.toThrow(/cancelled|Abort/i);
+  });
+
+  it("preserves loaderId across SPA pushState navigateToHistoryEntry back so lifecycle replay matches", async () => {
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onDom: Array<(d: Record<string, unknown>) => void> = [];
+    const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
+    const onHistoryStateUpdated: Array<(d: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: (fn: (d: Record<string, unknown>) => void) => onDom.push(fn) },
+          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onHistoryStateUpdated: { addListener: (fn: (d: Record<string, unknown>) => void) => onHistoryStateUpdated.push(fn) },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => ({ id: 9, url: "https://example.test/spa", status: "complete" })),
+          goBack: vi.fn(async () => {}),
+          goForward: vi.fn(async () => {}),
+          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(9);
+      onCommitted[0]!({ tabId: 9, frameId: 0, url: "https://example.test/spa", timeStamp: 1000 });
+      onDom[0]!({ tabId: 9, frameId: 0, url: "https://example.test/spa", timeStamp: 1100 });
+      onCompleted[0]!({ tabId: 9, frameId: 0, url: "https://example.test/spa", timeStamp: 1200 });
+      const initialLoaderId = nav.currentLoaderId(9);
+
+      // SPA pushState forward.
+      onHistoryStateUpdated[0]!({ tabId: 9, frameId: 0, url: "https://example.test/spa/step-2" });
+      const history = await nav.getNavigationHistory(9);
+      expect(history.currentIndex).toBe(1);
+      events.length = 0;
+
+      // Navigate back via history entry (goBack): same-document popstate must preserve loaderId.
+      await nav.navigateToHistoryEntry(9, history.entries[0]!.id);
+      onHistoryStateUpdated[0]!({ tabId: 9, frameId: 0, url: "https://example.test/spa" });
+      expect(nav.currentLoaderId(9)).toBe(initialLoaderId);
+
+      // Replaying lifecycle events must emit `load` with the original `loaderId`.
+      events.length = 0;
+      await nav.setLifecycleEventsEnabled(9, true);
+      await Promise.resolve();
+      const loadEvents = events.filter(
+        (e) => e.method === "Page.lifecycleEvent" && e.params.name === "load",
+      );
+      expect(loadEvents).toHaveLength(1);
+      expect(loadEvents[0]!.params.loaderId).toBe(initialLoaderId);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("synthesizes new loaderId and load lifecycle on BFCache back navigation when tabs.onUpdated completes without webNavigation", async () => {
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => ({ id: 12, url: "https://example.test/a", status: "complete" })),
+          goBack: vi.fn(async () => {}),
+          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(12);
+      onCommitted[0]!({ tabId: 12, frameId: 0, url: "https://example.test/a", timeStamp: 1000 });
+      onCompleted[0]!({ tabId: 12, frameId: 0, url: "https://example.test/a", timeStamp: 1100 });
+      onCommitted[0]!({ tabId: 12, frameId: 0, url: "https://example.test/b", timeStamp: 2000 });
+      onCompleted[0]!({ tabId: 12, frameId: 0, url: "https://example.test/b", timeStamp: 2100 });
+      const beforeLoaderId = nav.currentLoaderId(12);
+      const history = await nav.getNavigationHistory(12);
+      events.length = 0;
+
+      await nav.navigateToHistoryEntry(12, history.entries[0]!.id);
+      // BFCache restore fires tabs.onUpdated(complete) without webNavigation.onCommitted/onCompleted.
+      onUpdated[0]!(12, { status: "complete" }, { url: "https://example.test/a" });
+
+      const afterLoaderId = nav.currentLoaderId(12);
+      expect(afterLoaderId).not.toBe(beforeLoaderId);
+      expect(events.some((e) => e.method === "Page.frameNavigated" && (e.params.frame as { loaderId: string }).loaderId === afterLoaderId)).toBe(true);
+      expect(events.some((e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.loaderId === afterLoaderId)).toBe(true);
+      expect(events.some((e) => e.method === "Page.loadEventFired")).toBe(true);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("synthesizes load completion when Firefox BFCache back fires onCommitted without onCompleted or tabs.onUpdated(complete)", async () => {
+    vi.useFakeTimers();
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
+    let currentTab = { id: 27, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => currentTab),
+          goBack: vi.fn(async () => {}),
+          onUpdated: { addListener: vi.fn() },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(27);
+      onCommitted[0]!({ tabId: 27, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1000 });
+      onCompleted[0]!({ tabId: 27, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1100 });
+      currentTab = { id: 27, url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json", status: "complete" };
+      onCommitted[0]!({ tabId: 27, frameId: 0, url: currentTab.url, timeStamp: 2000 });
+      onCompleted[0]!({ tabId: 27, frameId: 0, url: currentTab.url, timeStamp: 2100 });
+      const history = await nav.getNavigationHistory(27);
+      events.length = 0;
+
+      // Navigate back: Firefox fires onCommitted on the BFCache-restored page,
+      // tab.status is already "complete", and neither onCompleted nor tabs.onUpdated fires.
+      await nav.navigateToHistoryEntry(27, history.entries[0]!.id);
+      currentTab = { id: 27, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+      onCommitted[0]!({ tabId: 27, frameId: 0, url: currentTab.url, timeStamp: 3000 });
+      const committedLoaderId = nav.currentLoaderId(27);
+
+      await vi.advanceTimersByTimeAsync(150);
+
+      expect(
+        events.some(
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "DOMContentLoaded" &&
+            e.params.loaderId === committedLoaderId,
+        ),
+      ).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "load" &&
+            e.params.loaderId === committedLoaderId,
+        ),
+      ).toBe(true);
+      expect(events.some((e) => e.method === "Page.loadEventFired")).toBe(true);
+      nav.forgetTab(27);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("synthesizes history back completion when tabs.get reaches complete target URL without webNavigation or tabs.onUpdated", async () => {
+    vi.useFakeTimers();
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
+    let currentTab = { id: 28, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => currentTab),
+          goBack: vi.fn(async () => {}),
+          onUpdated: { addListener: vi.fn() },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(28);
+      onCommitted[0]!({ tabId: 28, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1000 });
+      onCompleted[0]!({ tabId: 28, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1100 });
+      currentTab = { id: 28, url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json", status: "complete" };
+      onCommitted[0]!({ tabId: 28, frameId: 0, url: currentTab.url, timeStamp: 2000 });
+      onCompleted[0]!({ tabId: 28, frameId: 0, url: currentTab.url, timeStamp: 2100 });
+      const beforeLoaderId = nav.currentLoaderId(28);
+      const history = await nav.getNavigationHistory(28);
+      events.length = 0;
+
+      await nav.navigateToHistoryEntry(28, history.entries[0]!.id);
+      currentTab = { id: 28, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+
+      await vi.advanceTimersByTimeAsync(300);
+
+      expect(nav.currentLoaderId(28)).not.toBe(beforeLoaderId);
+      expect(
+        events.some(
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "load" &&
+            e.params.loaderId === nav.currentLoaderId(28),
+        ),
+      ).toBe(true);
+      expect(events.some((e) => e.method === "Page.loadEventFired")).toBe(true);
+      nav.forgetTab(28);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("ignores stale about:blank tabs.onUpdated(complete) before navigate commits", async () => {
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: vi.fn() },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => ({ id: 15, url: "about:blank", status: "loading" })),
+          update: vi.fn(async () => ({})),
+          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      await nav.navigate(15, "http://127.0.0.1:51976/arena-joint-forms");
+      events.length = 0;
+
+      // Freshly created tab finishes about:blank before real navigation commits.
+      onUpdated[0]!(15, { status: "complete" }, { url: "about:blank" });
+      expect(events).toEqual([]);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("closeAgentTab uses BiDi browsingContext.close with promptUnload=false in enhanced mode", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const send = vi.fn(async () => ({}));
+    const enhancedDriver = new FirefoxCdpDriver({
+      bidi: {
+        isEnhanced: () => true,
+        send,
+        dispatchTrustedMouse: vi.fn(async () => {}),
+        dispatchTrustedKey: vi.fn(async () => {}),
+        dispatchTrustedWheel: vi.fn(async () => {}),
+        handleUserPrompt: vi.fn(async () => {}),
+        onEvent: () => () => {},
+      } as unknown as import("../bidi-backend").FirefoxBidiBackend,
+    });
+    expect(await enhancedDriver.closeAgentTab("sess-1", 88)).toBe(true);
+    expect(send).toHaveBeenCalledWith(
+      "sess-1",
+      88,
+      "browsingContext.close",
+      { promptUnload: false },
+      5_000,
+    );
+
+    const basicDriver = new FirefoxCdpDriver();
+    expect(await basicDriver.closeAgentTab("sess-1", 88)).toBe(false);
+  });
+
+  it("ensureAttachedToUrl injects immediately and aborts promptly when executeScript stalls on a loading page", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const prevChrome = globalThis.chrome;
+    const executeScript = vi.fn(() => new Promise<never>(() => {}));
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        scripting: { executeScript },
+        webNavigation: {
+          onCommitted: { addListener: vi.fn() },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: { onUpdated: { addListener: vi.fn() } },
+      },
+    });
+    try {
+      const driver = new FirefoxCdpDriver();
+      const ac = new AbortController();
+      const pending = driver.ensureAttachedToUrl(91, "https://github.com/Tencent/BrowserSkill", ac.signal);
+      expect(executeScript).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: { tabId: 91, allFrames: true },
+          injectImmediately: true,
+        }),
+      );
+      ac.abort(new DOMException("cancelled", "AbortError"));
+      await expect(pending).rejects.toThrow(/cancelled|Abort/i);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("releaseSessionTab skips restoreControlledTabHooks in BiDi enhanced mode where Plan B hooks were never injected", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const prevChrome = globalThis.chrome;
+    const executeScript = vi.fn(async () => []);
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        scripting: { executeScript },
+        webNavigation: {
+          onCommitted: { addListener: vi.fn() },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: { onUpdated: { addListener: vi.fn() } },
+      },
+    });
+    try {
+      const enhancedDriver = new FirefoxCdpDriver({
+        bidi: {
+          isEnhanced: () => true,
+          send: vi.fn(async () => ({})),
+          dispatchTrustedMouse: vi.fn(async () => {}),
+          dispatchTrustedKey: vi.fn(async () => {}),
+          dispatchTrustedWheel: vi.fn(async () => {}),
+          handleUserPrompt: vi.fn(async () => {}),
+          onEvent: () => () => {},
+        } as unknown as import("../bidi-backend").FirefoxBidiBackend,
+      });
+      enhancedDriver.trackSessionTab("sess-enh", 92);
+      await enhancedDriver.releaseSessionTab("sess-enh", 92);
+      expect(executeScript).not.toHaveBeenCalled();
+
+      const basicDriver = new FirefoxCdpDriver();
+      basicDriver.trackSessionTab("sess-basic", 93);
+      executeScript.mockClear();
+      await basicDriver.releaseSessionTab("sess-basic", 93);
+      expect(executeScript).toHaveBeenCalledWith(
+        expect.objectContaining({
+          target: { tabId: 93, allFrames: true },
+          world: "MAIN",
+          injectImmediately: true,
+        }),
+      );
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("keeps navigate loaderId aligned with onCommitted, ignores late about:blank commits, and retries dropped blank tabs.update", async () => {
+    vi.useFakeTimers();
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    let currentTab = { id: 25, url: "about:blank", status: "complete" };
+    const tabsUpdate = vi.fn(async () => ({}));
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => currentTab),
+          update: tabsUpdate,
+          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      const res = await nav.navigate(25, "http://127.0.0.1:52102/minimal");
+      expect(tabsUpdate).toHaveBeenCalledTimes(1);
+
+      // Late initial about:blank commit must not consume the pre-allocated loaderId.
+      onCommitted[0]!({ tabId: 25, frameId: 0, url: "about:blank", timeStamp: 100 });
+      expect(events).toEqual([]);
+
+      // If Firefox dropped the first tabs.update while about:blank settled, watchdog retries it.
+      await vi.advanceTimersByTimeAsync(350);
+      expect(tabsUpdate).toHaveBeenCalledTimes(2);
+
+      // Real commit must reuse the exact loaderId returned by navigate().
+      currentTab = { id: 25, url: "http://127.0.0.1:52102/minimal", status: "loading" };
+      onCommitted[0]!({ tabId: 25, frameId: 0, url: "http://127.0.0.1:52102/minimal", timeStamp: 200 });
+      const navEvent = events.find((e) => e.method === "Page.frameNavigated");
+      expect((navEvent?.params.frame as { loaderId?: string })?.loaderId).toBe(res.loaderId);
+      const commitEvent = events.find((e) => e.method === "Page.lifecycleEvent" && e.params.name === "commit");
+      expect(commitEvent?.params.loaderId).toBe(res.loaderId);
+
+      // No further retries after commit.
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(tabsUpdate).toHaveBeenCalledTimes(2);
+      nav.forgetTab(25);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("skips leaf setFrameMap IPC, fetches frames once in captureSnapshot, and forwards AbortSignal to extension transport", async () => {
+    const { createFirefoxCdpShim } = await import("../shim");
+    const { createExtensionShimTransport } = await import("../extension-transport");
+
+    const framesMock = vi.fn(async () => [
+      { frameId: "0", url: "https://example.test/" },
+      { frameId: "1", parentFrameId: "0", childIndex: 0, url: "https://child.test/" },
+    ]);
+    const callMock = vi.fn(async (frameId: string, op: string) => {
+      if (op === "setFrameMap") {
+        if (frameId !== "0") throw new Error("leaf frame must not receive setFrameMap");
+        return undefined;
+      }
+      if (op === "snapshot") {
+        return {
+          documentURL: frameId === "0" ? "https://example.test/" : "https://child.test/",
+          title: "t",
+          scrollOffsetX: 0,
+          scrollOffsetY: 0,
+          contentWidth: 100,
+          contentHeight: 100,
+          nodes: {
+            parentIndex: [-1],
+            nodeType: [9],
+            nodeName: ["#document"],
+            nodeValue: [null],
+            localId: [1],
+            attributes: [[]],
+            shadowRootType: [],
+            inputValue: [],
+            textValue: [],
+            inputChecked: [],
+            optionSelected: [],
+            isClickable: [],
+            frameOwners: [],
+          },
+          layout: { nodeIndex: [], styles: [], bounds: [], clientRects: [], paintOrders: [] },
+        };
+      }
+      return { result: { type: "number", value: 42 } };
+    });
+
+    const shim = createFirefoxCdpShim(
+      { frames: framesMock, call: callMock as unknown as import("../shim").ShimTransport["call"] },
+      44,
+    );
+    await shim.runner.send(44, "DOMSnapshot.captureSnapshot", { computedStyles: [] });
+    // frames() called once (not twice) and setFrameMap sent only to parent frame "0".
+    expect(framesMock).toHaveBeenCalledTimes(1);
+    const setMapCalls = callMock.mock.calls.filter(([, op]) => op === "setFrameMap");
+    expect(setMapCalls).toHaveLength(1);
+    expect(setMapCalls[0]![0]).toBe("0");
+
+    // Repeated Runtime.evaluate with unchanged frame map does not resend setFrameMap.
+    await shim.runner.send(44, "Runtime.evaluate", { expression: "1+1", returnByValue: true });
+    expect(callMock.mock.calls.filter(([, op]) => op === "setFrameMap")).toHaveLength(1);
+
+    // Extension transport aborts stalled getAllFrames promptly when AbortSignal fires.
+    const prevChrome = globalThis.chrome;
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: { getAllFrames: vi.fn(() => new Promise<never>(() => {})) },
+        tabs: { sendMessage: vi.fn(() => new Promise<never>(() => {})) },
+      },
+    });
+    try {
+      const transport = createExtensionShimTransport(44);
+      const ac = new AbortController();
+      const pending = transport.frames(ac.signal);
+      ac.abort(new DOMException("aborted", "AbortError"));
+      await expect(pending).rejects.toThrow(/aborted|Abort/i);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("prefers native BiDi mouseWheel in enhanced mode and falls back to synthetic shim on BiDi failure", async () => {
+    const { FirefoxCdpDriver } = await import("../index");
+    const wheelCalls: Array<{ sessionId: string; tabId: number; params: Record<string, unknown> }> =
+      [];
+    let failBidi = false;
+    const fakeBidi = {
+      isEnhanced: () => true,
+      onEvent: () => ({ dispose: () => {} }),
+      send: vi.fn(async () => ({})),
+      dispatchTrustedMouse: vi.fn(
+        async (sessionId: string, tabId: number, params: Record<string, unknown>) => {
+          if (failBidi) throw new Error("BiDi context missing");
+          wheelCalls.push({ sessionId, tabId, params });
+        },
+      ),
+      dispatchTrustedKey: vi.fn(async () => {}),
+      dispatchTrustedInsertText: vi.fn(async () => {}),
+    };
+    const driver = new FirefoxCdpDriver({
+      bidi: fakeBidi as unknown as import("../bidi-backend").FirefoxBidiBackend,
+    });
+    const fakeShimSend = vi.fn(async () => ({}));
+    vi.spyOn(
+      driver as unknown as { getShim: (tabId: number) => { runner: { send: typeof fakeShimSend } } },
+      "getShim",
+    ).mockReturnValue({ runner: { send: fakeShimSend } });
+
+    const bidiResult = await driver.withRequestContext(
+      { sessionId: "sess-wheel", trusted: false },
+      async (scoped) => {
+        await scoped.send(51, "Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: 512,
+          y: 342,
+          deltaX: 0,
+          deltaY: 500,
+          modifiers: 0,
+        });
+        return "ok";
+      },
+    );
+    expect(bidiResult).toEqual({ result: "ok", inputFidelity: "trusted" });
+    expect(wheelCalls).toHaveLength(1);
+    expect(wheelCalls[0]).toMatchObject({
+      sessionId: "sess-wheel",
+      tabId: 51,
+      params: { type: "mouseWheel", deltaY: 500 },
+    });
+    expect(fakeShimSend).not.toHaveBeenCalled();
+
+    // When BiDi fails transiently, mouseWheel falls back cleanly to synthetic shim.
+    failBidi = true;
+    const fallbackResult = await driver.withRequestContext(
+      { sessionId: "sess-wheel", trusted: false },
+      async (scoped) => {
+        await scoped.send(51, "Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: 512,
+          y: 342,
+          deltaX: 0,
+          deltaY: 500,
+          modifiers: 0,
+        });
+        return "fallback";
+      },
+    );
+    expect(fallbackResult).toEqual({ result: "fallback", inputFidelity: "synthetic" });
+    expect(fakeShimSend).toHaveBeenCalledTimes(1);
+  });
+
+  it("scrolls instantly in scrollIntoView and clips zero-visible-area overflow:hidden nodes in domSnapshot and axTree", async () => {
+    const { installPageRuntime } = await import("../page-runtime");
+    delete (globalThis as { __bskShim?: unknown }).__bskShim;
+    const runtime = installPageRuntime();
+
+    const makeRect = (x: number, y: number, w: number, h: number): DOMRect =>
+      ({
+        x,
+        y,
+        width: w,
+        height: h,
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+        toJSON: () => ({ x, y, width: w, height: h }),
+      }) as DOMRect;
+    const setRect = (el: Element, rect: DOMRect) => {
+      Object.defineProperty(el, "getBoundingClientRect", {
+        configurable: true,
+        value: () => rect,
+      });
+      Object.defineProperty(el, "getClientRects", {
+        configurable: true,
+        value: () => [rect],
+      });
+    };
+
+    const container = document.createElement("div");
+    container.innerHTML = `
+      <div id="collapsed-drawer" style="height: 0px; overflow-y: hidden;">
+        <button id="collapsed-btn">Collapsed Action</button>
+        <button id="escaped-fixed" style="position: fixed;">Fixed Escape</button>
+      </div>
+      <div id="clipped-carousel" style="width: 200px; height: 100px; overflow: hidden; position: relative;">
+        <a id="offscreen-slide" href="https://example.test/slide2">Offscreen Slide</a>
+        <a id="visible-slide" href="https://example.test/slide1">Visible Slide</a>
+      </div>
+      <div id="scroll-box" style="width: 200px; height: 100px; overflow: auto;">
+        <button id="scroll-item">Scrollable Item</button>
+      </div>
+      <button id="collapse-vis" style="visibility: collapse;">Collapsed Vis</button>
+      <button id="below-fold">Below Fold</button>
+    `;
+    document.body.appendChild(container);
+    try {
+      const drawer = container.querySelector("#collapsed-drawer")!;
+      const collapsedBtn = container.querySelector("#collapsed-btn")!;
+      const escapedFixed = container.querySelector("#escaped-fixed")!;
+      const carousel = container.querySelector("#clipped-carousel")!;
+      const offscreenSlide = container.querySelector("#offscreen-slide")!;
+      const visibleSlide = container.querySelector("#visible-slide")!;
+      const scrollBox = container.querySelector("#scroll-box")!;
+      const scrollItem = container.querySelector("#scroll-item")!;
+      const collapseVis = container.querySelector("#collapse-vis")!;
+      const belowFold = container.querySelector("#below-fold")!;
+
+      setRect(drawer, makeRect(0, 0, 300, 0));
+      setRect(collapsedBtn, makeRect(10, 0, 120, 32));
+      setRect(escapedFixed, makeRect(10, 10, 100, 30));
+      setRect(carousel, makeRect(0, 100, 200, 100));
+      setRect(offscreenSlide, makeRect(250, 110, 100, 30));
+      setRect(visibleSlide, makeRect(20, 110, 100, 30));
+      setRect(scrollBox, makeRect(0, 220, 200, 100));
+      setRect(scrollItem, makeRect(20, 500, 120, 30));
+      setRect(collapseVis, makeRect(20, 60, 100, 30));
+      setRect(belowFold, makeRect(20, 1200, 100, 30));
+
+      const docId = runtime.documentId();
+      const scrollSpy = vi.fn();
+      belowFold.scrollIntoView = scrollSpy;
+      const belowId = runtime.query(docId, "#below-fold", false) as number;
+      runtime.scrollIntoView(belowId);
+      expect(scrollSpy).toHaveBeenCalledWith({
+        block: "center",
+        inline: "center",
+        behavior: "instant",
+      });
+
+      const ax = runtime.axTree();
+      const byName = new Map(ax.filter((n) => !n.ignored && n.name).map((n) => [n.name, n]));
+      // Clipped or visibility:collapse interactive nodes must be ignored in AX tree.
+      expect(byName.has("Collapsed Action")).toBe(false);
+      expect(byName.has("Offscreen Slide")).toBe(false);
+      expect(byName.has("Collapsed Vis")).toBe(false);
+      // Visible, fixed-escaped, and overflow:auto scrollable controls remain actionable.
+      expect(byName.has("Fixed Escape")).toBe(true);
+      expect(byName.has("Visible Slide")).toBe(true);
+      expect(byName.has("Scrollable Item")).toBe(true);
+
+      const snap = runtime.snapshot(["overflow-x", "overflow-y", "visibility"]);
+      const layoutBoundsByLocalId = new Map<number, number[]>();
+      for (let i = 0; i < snap.layout.nodeIndex.length; i++) {
+        const nodeIdx = snap.layout.nodeIndex[i]!;
+        const localId = snap.nodes.localId[nodeIdx]!;
+        layoutBoundsByLocalId.set(localId, snap.layout.bounds[i]!);
+      }
+      const collapsedId = runtime.query(docId, "#collapsed-btn", false) as number;
+      const offscreenId = runtime.query(docId, "#offscreen-slide", false) as number;
+      const visibleId = runtime.query(docId, "#visible-slide", false) as number;
+      expect(layoutBoundsByLocalId.get(collapsedId)?.slice(2)).toEqual([0, 0]);
+      expect(layoutBoundsByLocalId.get(offscreenId)?.slice(2)).toEqual([0, 0]);
+      expect(layoutBoundsByLocalId.get(visibleId)?.slice(2)).toEqual([100, 30]);
+    } finally {
+      container.remove();
+      delete (globalThis as { __bskShim?: unknown }).__bskShim;
+    }
+  });
 });

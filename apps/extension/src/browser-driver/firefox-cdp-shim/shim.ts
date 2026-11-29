@@ -35,11 +35,12 @@ export interface ShimFrame {
 }
 
 export interface ShimTransport {
-  frames(): Promise<ShimFrame[]>;
+  frames(signal?: AbortSignal): Promise<ShimFrame[]>;
   call<K extends keyof PageRuntime>(
     frameId: string,
     op: K,
     args: Parameters<PageRuntime[K]>,
+    signal?: AbortSignal,
   ): Promise<Awaited<ReturnType<PageRuntime[K]>>>;
 }
 
@@ -93,16 +94,19 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
     return { frameId: id.slice(0, at), handle: id.slice(at + 1) };
   };
 
-  const frames = async () => {
-    const list = await transport.frames();
+  const frames = async (signal?: AbortSignal) => {
+    const list = await transport.frames(signal);
     for (const frame of list) ordinalOf(frame.frameId);
     rootFrameId = list[0]?.frameId;
     return list;
   };
-  const root = async () => rootFrameId ?? (await frames())[0]!.frameId;
+  const root = async (signal?: AbortSignal) => rootFrameId ?? (await frames(signal))[0]!.frameId;
+
+  const lastFrameMapByFrame = new Map<string, string>();
 
   /** Every runtime learns the window paths of its descendants so it can name foreign nodes. */
-  const syncFrameMaps = async (list: ShimFrame[]) => {
+  const syncFrameMaps = async (list: ShimFrame[], signal?: AbortSignal) => {
+    if (list.length <= 1) return;
     const byId = new Map(list.map((frame) => [frame.frameId, frame]));
     const pathFrom = (ancestor: string, frame: ShimFrame): number[] | undefined => {
       const path: number[] = [];
@@ -114,43 +118,68 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
       }
       return current ? path : undefined;
     };
-    await Promise.all(
-      list.map((frame) =>
-        transport.call(frame.frameId, "setFrameMap", [
-          list
-            .filter((other) => other !== frame)
-            .flatMap((other) => {
-              const path = pathFrom(frame.frameId, other);
-              return path?.length ? [{ path, frameId: other.frameId }] : [];
-            }),
-        ]),
-      ),
+    const updates: Array<{ frameId: string; map: { path: number[]; frameId: string }[]; serialized: string }> = [];
+    for (const frame of list) {
+      const map = list
+        .filter((other) => other !== frame)
+        .flatMap((other) => {
+          const path = pathFrom(frame.frameId, other);
+          return path?.length ? [{ path, frameId: other.frameId }] : [];
+        });
+      // Leaf frames have no descendants; skip useless IPC to unreachable/sandboxed child frames.
+      if (map.length === 0) continue;
+      const serialized = JSON.stringify(map);
+      if (lastFrameMapByFrame.get(frame.frameId) === serialized) continue;
+      updates.push({ frameId: frame.frameId, map, serialized });
+    }
+    if (updates.length === 0) return;
+    const settled = await Promise.allSettled(
+      updates.map((u) => transport.call(u.frameId, "setFrameMap", [u.map], signal)),
     );
+    signal?.throwIfAborted();
+    for (let i = 0; i < settled.length; i++) {
+      if (settled[i]!.status === "fulfilled") {
+        lastFrameMapByFrame.set(updates[i]!.frameId, updates[i]!.serialized);
+      }
+    }
   };
 
-  const nodeRefToBackendId = async (frameId: string, ref: WireNodeRef) => {
+  const nodeRefToBackendId = async (frameId: string, ref: WireNodeRef, signal?: AbortSignal) => {
     if (ref.local !== undefined) return globalId(frameId, ref.local);
     if (!ref.foreign) return undefined;
-    const local = await transport.call(ref.foreign.frameId, "localIdForPath", [ref.foreign.path]);
+    const local = await transport.call(
+      ref.foreign.frameId,
+      "localIdForPath",
+      [ref.foreign.path],
+      signal,
+    );
     return local == null ? undefined : globalId(ref.foreign.frameId, local);
   };
 
-  const describedNode = async (frameId: string, node: NonNullable<WireRemote["node"]>) => ({
+  const describedNode = async (
+    frameId: string,
+    node: NonNullable<WireRemote["node"]>,
+    signal?: AbortSignal,
+  ) => ({
     nodeType: node.nodeType,
     nodeName: node.nodeName,
     localName: node.localName,
     ...(node.attributes ? { attributes: node.attributes } : {}),
-    backendNodeId: await nodeRefToBackendId(frameId, node),
+    backendNodeId: await nodeRefToBackendId(frameId, node, signal),
   });
 
-  const deepValue = async (frameId: string, value: unknown): Promise<unknown> => {
+  const deepValue = async (
+    frameId: string,
+    value: unknown,
+    signal?: AbortSignal,
+  ): Promise<unknown> => {
     const v = value as { type: string; value?: unknown; node?: WireRemote["node"] };
     if (v.type === "node" && v.node)
-      return { type: "node", value: await describedNode(frameId, v.node) };
+      return { type: "node", value: await describedNode(frameId, v.node, signal) };
     if (v.type === "array" && Array.isArray(v.value))
       return {
         type: "array",
-        value: await Promise.all(v.value.map((item) => deepValue(frameId, item))),
+        value: await Promise.all(v.value.map((item) => deepValue(frameId, item, signal))),
       };
     if (v.type === "object" && Array.isArray(v.value))
       return {
@@ -158,27 +187,28 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         value: await Promise.all(
           (v.value as [string, unknown][]).map(async ([k, item]) => [
             k,
-            await deepValue(frameId, item),
+            await deepValue(frameId, item, signal),
           ]),
         ),
       };
     return v;
   };
 
-  const remoteObject = async (frameId: string, wire: WireRemote) => {
+  const remoteObject = async (frameId: string, wire: WireRemote, signal?: AbortSignal) => {
     const out: Record<string, unknown> = { type: wire.type };
     if (wire.subtype) out.subtype = wire.subtype;
     if (wire.className) out.className = wire.className;
     if (wire.description) out.description = wire.description;
     if ("value" in wire) out.value = wire.value;
     if (wire.handle) out.objectId = objectId(frameId, wire.handle);
-    if (wire.deep) out.deepSerializedValue = await deepValue(frameId, wire.deep);
+    if (wire.deep) out.deepSerializedValue = await deepValue(frameId, wire.deep, signal);
     return out;
   };
 
   const evaluationReply = async (
     frameId: string,
     reply: { result?: WireRemote; exception?: string },
+    signal?: AbortSignal,
   ) =>
     reply.exception !== undefined
       ? {
@@ -191,7 +221,7 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
             exception: { type: "object", subtype: "error", description: reply.exception },
           },
         }
-      : { result: await remoteObject(frameId, reply.result ?? { type: "undefined" }) };
+      : { result: await remoteObject(frameId, reply.result ?? { type: "undefined" }, signal) };
 
   const evalOptions = (params: Record<string, unknown>) => {
     const ser = params.serializationOptions as
@@ -217,7 +247,7 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
     return id;
   };
 
-  const nodeTarget = async (params: Record<string, unknown>) => {
+  const nodeTarget = async (params: Record<string, unknown>, signal?: AbortSignal) => {
     if (typeof params.nodeId === "number" && params.nodeId !== 0) {
       const found = nodesById.get(params.nodeId);
       if (!found) throw new Error("No node with given id found");
@@ -226,15 +256,19 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
     if (typeof params.backendNodeId === "number") return decode(params.backendNodeId);
     if (typeof params.objectId === "string") {
       const { frameId, handle } = splitObjectId(params.objectId);
-      const node = await transport.call(frameId, "describe", [handle]);
+      const node = await transport.call(frameId, "describe", [handle], signal);
       if (node?.local === undefined) throw new Error("Node is not owned by this frame");
       return { frameId, local: node.local };
     }
     throw new Error("Either nodeId, backendNodeId or objectId must be specified");
   };
 
-  const captureSnapshot = async (computedStyles: string[]) => {
-    const all = await frames();
+  const captureSnapshot = async (
+    computedStyles: string[],
+    prefetchedFrames?: ShimFrame[],
+    signal?: AbortSignal,
+  ) => {
+    const all = prefetchedFrames ?? (await frames(signal));
     const strings: string[] = [];
     const index = new Map<string, number>();
     const s = (value: string | null | undefined) => {
@@ -248,8 +282,9 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
       return i;
     };
     const settled = await Promise.allSettled(
-      all.map((frame) => transport.call(frame.frameId, "snapshot", [computedStyles])),
+      all.map((frame) => transport.call(frame.frameId, "snapshot", [computedStyles], signal)),
     );
+    signal?.throwIfAborted();
     if (settled[0]?.status === "rejected") throw settled[0].reason;
     // A child frame that cannot answer is left out like an unreachable OOPIF, with its subtree.
     const kept = new Set<string>();
@@ -319,8 +354,8 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
     return { documents, strings };
   };
 
-  const axTree = async (frameId: string) => {
-    const nodes = await transport.call(frameId, "axTree", []);
+  const axTree = async (frameId: string, signal?: AbortSignal) => {
+    const nodes = await transport.call(frameId, "axTree", [], signal);
     const id = (value: LocalId | string) =>
       typeof value === "number"
         ? String(globalId(frameId, value))
@@ -381,21 +416,29 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
     return { frameTree: build(list[0]!) };
   };
 
-  const ownerOf = async (list: ShimFrame[], frameId: string) => {
+  const ownerOf = async (list: ShimFrame[], frameId: string, signal?: AbortSignal) => {
     const frame = list.find((f) => f.frameId === frameId);
     if (!frame?.parentFrameId) return undefined;
     try {
-      const local = await transport.call(frame.parentFrameId, "frameOwner", [
-        frame.childIndex ?? -1,
-        frameId,
-      ]);
+      const local = await transport.call(
+        frame.parentFrameId,
+        "frameOwner",
+        [frame.childIndex ?? -1, frameId],
+        signal,
+      );
       return local == null ? undefined : globalId(frame.parentFrameId, local);
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
       return undefined;
     }
   };
 
-  const dispatch = async (method: string, p: Record<string, unknown>): Promise<unknown> => {
+  const dispatch = async (
+    method: string,
+    p: Record<string, unknown>,
+    signal?: AbortSignal,
+  ): Promise<unknown> => {
+    signal?.throwIfAborted();
     switch (method) {
       case "Page.enable":
       case "DOM.enable":
@@ -406,19 +449,19 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
       case "Accessibility.disable":
         return {};
       case "Page.getFrameTree":
-        return frameTree(await frames());
+        return frameTree(await frames(signal));
       case "DOM.getFrameOwner": {
-        const backendNodeId = await ownerOf(await frames(), p.frameId as string);
+        const backendNodeId = await ownerOf(await frames(signal), p.frameId as string, signal);
         if (backendNodeId === undefined) throw new Error("Frame with the given id was not found.");
         return { backendNodeId };
       }
       case "DOMSnapshot.captureSnapshot": {
-        const list = await frames();
-        await syncFrameMaps(list);
-        return captureSnapshot((p.computedStyles as string[]) ?? []);
+        const list = await frames(signal);
+        await syncFrameMaps(list, signal);
+        return captureSnapshot((p.computedStyles as string[]) ?? [], list, signal);
       }
       case "Accessibility.getFullAXTree":
-        return axTree((p.frameId as string | undefined) ?? (await root()));
+        return axTree((p.frameId as string | undefined) ?? (await root(signal)), signal);
       case "Page.createIsolatedWorld": {
         const frameId = p.frameId as string;
         const executionContextId = 1000 + ordinalOf(frameId);
@@ -442,12 +485,14 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         const frameId =
           (typeof p.contextId === "number" ? contexts.get(p.contextId) : undefined) ??
           (typeof p.frameId === "string" ? p.frameId : undefined) ??
-          (await root());
+          (await root(signal));
         bump(stats.sources, expr);
-        await syncFrameMaps(await frames());
+        const list = await frames(signal);
+        await syncFrameMaps(list, signal);
         return evaluationReply(
           frameId,
-          await transport.call(frameId, "evaluate", [expr, evalOptions(p)]),
+          await transport.call(frameId, "evaluate", [expr, evalOptions(p)], signal),
+          signal,
         );
       }
       case "Runtime.callFunctionOn": {
@@ -457,7 +502,7 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
           (typeof p.executionContextId === "number"
             ? contexts.get(p.executionContextId)
             : undefined) ??
-          (await root());
+          (await root(signal));
         const fnSource = normalizeDirectFunctionSource(String(p.functionDeclaration));
         bump(stats.sources, fnSource);
         const args = (
@@ -467,54 +512,57 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         );
         return evaluationReply(
           frameId,
-          await transport.call(frameId, "callFunctionOn", [
-            owner?.handle ?? "",
-            fnSource,
-            args,
-            evalOptions(p),
-          ]),
+          await transport.call(
+            frameId,
+            "callFunctionOn",
+            [owner?.handle ?? "", fnSource, args, evalOptions(p)],
+            signal,
+          ),
+          signal,
         );
       }
       case "Runtime.releaseObject": {
         const { frameId, handle } = splitObjectId(p.objectId as string);
-        await transport.call(frameId, "release", [handle]);
+        await transport.call(frameId, "release", [handle], signal);
         return {};
       }
       case "Runtime.releaseObjectGroup": {
         await Promise.all(
           [...ordinals.keys()].map((frameId) =>
             transport
-              .call(frameId, "releaseGroup", [p.objectGroup as string])
+              .call(frameId, "releaseGroup", [p.objectGroup as string], signal)
               .catch(() => undefined),
           ),
         );
         return {};
       }
       case "DOM.resolveNode": {
-        const { frameId, local } = await nodeTarget(p);
-        const wire = await transport.call(frameId, "resolve", [
-          local,
-          p.objectGroup as string | undefined,
-        ]);
+        const { frameId, local } = await nodeTarget(p, signal);
+        const wire = await transport.call(
+          frameId,
+          "resolve",
+          [local, p.objectGroup as string | undefined],
+          signal,
+        );
         if (!wire) throw new Error("No node with given id found");
-        return { object: await remoteObject(frameId, wire) };
+        return { object: await remoteObject(frameId, wire, signal) };
       }
       case "DOM.describeNode": {
-        const { frameId, local } = await nodeTarget(p);
-        const node = await transport.call(frameId, "describe", [local]);
+        const { frameId, local } = await nodeTarget(p, signal);
+        const node = await transport.call(frameId, "describe", [local], signal);
         if (!node) throw new Error("No node with given id found");
-        return { node: { ...(await describedNode(frameId, node)), nodeId: 0 } };
+        return { node: { ...(await describedNode(frameId, node, signal)), nodeId: 0 } };
       }
       case "DOM.getBoxModel": {
-        const { frameId, local } = await nodeTarget(p);
-        const model = await transport.call(frameId, "boxModel", [local]);
+        const { frameId, local } = await nodeTarget(p, signal);
+        const model = await transport.call(frameId, "boxModel", [local], signal);
         if (!model) throw new Error("Could not compute box model.");
         const [content, padding, border, margin, size] = model;
         return { model: { content, padding, border, margin, width: size![0], height: size![1] } };
       }
       case "DOM.getDocument": {
-        const frameId = (p.frameId as string | undefined) ?? (await root());
-        const local = await transport.call(frameId, "documentId", []);
+        const frameId = (p.frameId as string | undefined) ?? (await root(signal));
+        const local = await transport.call(frameId, "documentId", [], signal);
         return {
           root: {
             nodeId: nodeIdFor(frameId, local),
@@ -528,66 +576,97 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
       case "DOM.querySelectorAll": {
         const owner = nodesById.get(p.nodeId as number);
         if (!owner) return method.endsWith("All") ? { nodeIds: [] } : { nodeId: 0 };
-        const found = await transport.call(owner.frameId, "query", [
-          owner.local,
-          String(p.selector),
-          method.endsWith("All"),
-        ]);
+        const found = await transport.call(
+          owner.frameId,
+          "query",
+          [owner.local, String(p.selector), method.endsWith("All")],
+          signal,
+        );
         if (Array.isArray(found))
           return { nodeIds: found.map((local) => nodeIdFor(owner.frameId, local)) };
         return { nodeId: found ? nodeIdFor(owner.frameId, found) : 0 };
       }
       case "DOM.focus": {
-        const { frameId, local } = await nodeTarget(p);
-        await transport.call(frameId, "focus", [local]);
+        const { frameId, local } = await nodeTarget(p, signal);
+        await transport.call(frameId, "focus", [local], signal);
         return {};
       }
       case "DOM.scrollIntoViewIfNeeded": {
-        const { frameId, local } = await nodeTarget(p);
-        await transport.call(frameId, "scrollIntoView", [local]);
+        const { frameId, local } = await nodeTarget(p, signal);
+        await transport.call(frameId, "scrollIntoView", [local], signal);
         return {};
       }
       case "DOM.getContentQuads": {
-        const { frameId, local } = await nodeTarget(p);
-        return { quads: await transport.call(frameId, "contentQuads", [local]) };
+        const { frameId, local } = await nodeTarget(p, signal);
+        return { quads: await transport.call(frameId, "contentQuads", [local], signal) };
       }
       case "DOM.getNodeForLocation": {
-        const frameId = (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root());
-        const local = await transport.call(frameId, "nodeForLocation", [
-          Number(p.x) || 0,
-          Number(p.y) || 0,
-        ]);
+        const frameId =
+          (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root(signal));
+        const local = await transport.call(
+          frameId,
+          "nodeForLocation",
+          [Number(p.x) || 0, Number(p.y) || 0],
+          signal,
+        );
         return local == null
           ? {}
           : { backendNodeId: globalId(frameId, local), frameId, nodeId: nodeIdFor(frameId, local) };
       }
       case "DOM.getOuterHTML": {
-        const { frameId, local } = await nodeTarget(p);
-        const outerHTML = await transport.call(frameId, "outerHTML", [local]);
+        const { frameId, local } = await nodeTarget(p, signal);
+        const outerHTML = await transport.call(frameId, "outerHTML", [local], signal);
         if (outerHTML == null) throw new Error("Could not read outerHTML for node");
         return { outerHTML };
       }
       case "DOM.setFileInputFiles": {
-        const { frameId, local } = await nodeTarget(p);
+        const { frameId, local } = await nodeTarget(p, signal);
         const files =
           (p.files as Array<{ name: string; mimeType: string; bytesBase64: string } | string>) ??
           [];
-        await transport.call(frameId, "setFileInputFiles", [local, normalizeUploadFiles(files)]);
+        await transport.call(
+          frameId,
+          "setFileInputFiles",
+          [local, normalizeUploadFiles(files)],
+          signal,
+        );
         return {};
       }
       case "Page.readBlobUrl": {
-        const frameId = (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root());
-        return await transport.call(frameId, "readBlobUrl", [
-          String(p.url ?? ""),
-          typeof p.maxBytes === "number" ? p.maxBytes : undefined,
-        ]);
+        const frameId =
+          (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root(signal));
+        return await transport.call(
+          frameId,
+          "readBlobUrl",
+          [String(p.url ?? ""), typeof p.maxBytes === "number" ? p.maxBytes : undefined],
+          signal,
+        );
       }
       case "Input.dispatchMouseEvent": {
-        const frameId = await root();
+        let frameId = await root(signal);
+        let x = Number(p.x) || 0;
+        let y = Number(p.y) || 0;
+        if (x >= 0 && y >= 0) {
+          const seen = new Set<string>([frameId]);
+          for (let depth = 0; depth < 8; depth++) {
+            const next = await transport
+              .call(frameId, "childFrameAtPoint", [x, y], signal)
+              .catch((error) => {
+                if (signal?.aborted) throw error;
+                return null;
+              });
+            if (!next || !next.frameId || seen.has(next.frameId)) break;
+            seen.add(next.frameId);
+            frameId = next.frameId;
+            x = next.x;
+            y = next.y;
+          }
+        }
+        const localized = { ...p, x, y };
         if (p.type === "mouseWheel") {
-          await transport.call(frameId, "wheel", [p]);
+          await transport.call(frameId, "wheel", [localized], signal);
         } else {
-          await transport.call(frameId, "mouse", [p]);
+          await transport.call(frameId, "mouse", [localized], signal);
         }
         return {};
       }
@@ -608,16 +687,41 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
                 },
               }
             : p;
-        await transport.call(await root(), "drag", [normalizedEvent]);
+        await transport.call(await root(signal), "drag", [normalizedEvent], signal);
         return {};
       }
       case "Input.dispatchKeyEvent": {
-        const frameId = await root();
-        await transport.call(frameId, "key", [p]);
+        let frameId = await root(signal);
+        const seen = new Set<string>([frameId]);
+        for (let depth = 0; depth < 8; depth++) {
+          const next = await transport
+            .call(frameId, "focusedChildFrame", [], signal)
+            .catch((error) => {
+              if (signal?.aborted) throw error;
+              return null;
+            });
+          if (!next || seen.has(next)) break;
+          seen.add(next);
+          frameId = next;
+        }
+        await transport.call(frameId, "key", [p], signal);
         return {};
       }
       case "Input.insertText": {
-        await transport.call(await root(), "insertText", [String(p.text ?? "")]);
+        let frameId = await root(signal);
+        const seen = new Set<string>([frameId]);
+        for (let depth = 0; depth < 8; depth++) {
+          const next = await transport
+            .call(frameId, "focusedChildFrame", [], signal)
+            .catch((error) => {
+              if (signal?.aborted) throw error;
+              return null;
+            });
+          if (!next || seen.has(next)) break;
+          seen.add(next);
+          frameId = next;
+        }
+        await transport.call(frameId, "insertText", [String(p.text ?? "")], signal);
         return {};
       }
       case "Input.cancelDragging":
@@ -626,8 +730,9 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         focusEmulationEnabled = Boolean(p.enabled);
         return {};
       case "Page.getLayoutMetrics": {
-        const frameId = (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root());
-        const m = await transport.call(frameId, "layoutMetrics", []);
+        const frameId =
+          (typeof p.frameId === "string" ? p.frameId : undefined) ?? (await root(signal));
+        const m = await transport.call(frameId, "layoutMetrics", [], signal);
         const layoutViewport = {
           pageX: m.scrollX,
           pageY: m.scrollY,
@@ -660,21 +765,26 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
     }
   };
 
-  const send = async <T>(method: string, params?: object): Promise<T> => {
+  const send = async <T>(method: string, params?: object, signal?: AbortSignal): Promise<T> => {
     bump(stats.methods, method);
-    return (await dispatch(method, (params ?? {}) as Record<string, unknown>)) as T;
+    return (await dispatch(method, (params ?? {}) as Record<string, unknown>, signal)) as T;
   };
 
   const runner = createStubCdpRunner({
-    send: (_tabId, method, params) => send(method, params),
+    send: (_tabId, method, params, signal) => send(method, params, signal),
     getAttachmentId: () => attachmentId,
   }) as CdpRunner & {
-    sendToTarget: (target: unknown, method: string, params?: object) => Promise<unknown>;
-    getFrameGraph: () => Promise<CdpFrameGraph>;
+    sendToTarget: (
+      target: unknown,
+      method: string,
+      params?: object,
+      signal?: AbortSignal,
+    ) => Promise<unknown>;
+    getFrameGraph: (signal?: AbortSignal) => Promise<CdpFrameGraph>;
   };
-  runner.sendToTarget = (_target, method, params) => send(method, params);
-  runner.getFrameGraph = async (): Promise<CdpFrameGraph> => {
-    const list = await frames();
+  runner.sendToTarget = (_target, method, params, signal) => send(method, params, signal);
+  runner.getFrameGraph = async (signal?: AbortSignal): Promise<CdpFrameGraph> => {
+    const list = await frames(signal);
     if (list.length === 0) return { rootFrameId: "0", frames: [] };
     const out: CdpFrame[] = [];
     for (const frame of list)
@@ -683,7 +793,7 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         parentFrameId: frame.parentFrameId,
         target: { tabId },
         url: frame.url,
-        ownerBackendNodeId: await ownerOf(list, frame.frameId),
+        ownerBackendNodeId: await ownerOf(list, frame.frameId, signal),
       });
     return { rootFrameId: list[0]!.frameId, frames: out };
   };

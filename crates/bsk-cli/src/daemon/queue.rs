@@ -1227,6 +1227,11 @@ async fn forward_one(
         }
         WaitOutcome::Timeout => {
             client.pending.lock().unwrap().cancel(&rpc_id);
+            // Best-effort cancel for ordinary tools that do not block the queue on
+            // cleanup: without notifying the extension, its in-flight handler stays
+            // registered in `activeDialogOperations` and causes subsequent commands
+            // on the same session to fail with "Previous operation is still settling".
+            let _ = send_deadline_cancel();
             match policy.outcome {
                 Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::Timeout)),
                 Outcome::FileTransfer => {
@@ -2237,5 +2242,12 @@ mod action_timeout_tests {
                 assert_eq!(data["phase"], phase);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_read_timeout_sends_best_effort_cancel_to_release_extension_slot() {
+        let error = timeout_action(Method::ToolSnapshot, None).await;
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("tool RPC timed out after"));
     }
 }

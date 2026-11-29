@@ -202,11 +202,7 @@ pub fn dispatch(cmd: DaemonCmd) -> anyhow::Result<()> {
     match cmd {
         DaemonCmd::Start(args) => daemon::start::run_start(args),
         DaemonCmd::Stop => daemon::start::run_stop(),
-        DaemonCmd::Restart(args) => {
-            args.server_config()?;
-            daemon::start::run_stop().map_err(|e| e.context("restart failed during stop phase"))?;
-            daemon::start::run_start(args)
-        }
+        DaemonCmd::Restart(args) => daemon::start::run_restart(args),
         DaemonCmd::Pair { replace } => {
             super::ensure_daemon::ensure_daemon()?;
             let value = maintain(

@@ -898,4 +898,34 @@ describe("computed-style stealth prompt-injection stripper", () => {
       15, 16, 17, 18, 19, 40, 41,
     ]);
   });
+
+  it("excludes zero-height or zero-width overflow:hidden/clip containers with hidden text", async () => {
+    const nodes: DecodedNode[] = [
+      styledNode(1, null, "body", { bounds: [0, 0, 1000, 800] }),
+      // Collapsed height:0 overflow:hidden container
+      styledNode(10, 1, "div", {
+        bounds: [10, 10, 300, 0],
+        styles: { "overflow-x": "visible", "overflow-y": "hidden" },
+        textContent: "COLLAPSED_HIDDEN_TEXT",
+      }),
+      styledNode(11, 10, "#text", { textContent: "COLLAPSED_HIDDEN_TEXT" }),
+      // Zero-width overflow:clip container
+      styledNode(20, 1, "div", {
+        bounds: [10, 40, 0, 24],
+        styles: { "overflow-x": "clip", "overflow-y": "visible" },
+        textContent: "CLIPPED_WIDTH_ZERO_TEXT",
+      }),
+      styledNode(21, 20, "#text", { textContent: "CLIPPED_WIDTH_ZERO_TEXT" }),
+      // Zero-height overflow:visible container (does NOT clip overflowing visible child)
+      styledNode(30, 1, "div", {
+        bounds: [10, 80, 300, 0],
+        styles: { "overflow-x": "visible", "overflow-y": "visible" },
+        textContent: "OVERFLOWING_VISIBLE_TEXT",
+      }),
+      styledNode(31, 30, "#text", { textContent: "OVERFLOWING_VISIBLE_TEXT" }),
+    ];
+
+    const index = await buildDocumentIndex(nodes);
+    expect([...index.excludedBackendNodeIds].sort((a, b) => a - b)).toEqual([10, 11, 20, 21]);
+  });
 });

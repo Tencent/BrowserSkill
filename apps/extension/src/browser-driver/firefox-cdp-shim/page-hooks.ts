@@ -257,43 +257,78 @@ export function installIsolatedHookBridgeInPage(
   });
 }
 
+const HOOK_INJECT_TIMEOUT_MS = 3_000;
+const HOOK_RESTORE_TIMEOUT_MS = 2_000;
+
+function raceHookTimeout<T>(promise: Promise<T>, timeoutMs: number, fallback: T): Promise<T> {
+  return new Promise<T>((resolve) => {
+    let settled = false;
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      resolve(fallback);
+    }, timeoutMs);
+    promise.then(
+      (value) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      },
+      () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(fallback);
+      },
+    );
+  });
+}
+
 export async function injectControlledTabHooks(
   tabId: number,
   frameIds?: number[],
 ): Promise<number> {
   const target = frameIds ? { tabId, frameIds } : { tabId, allFrames: true };
   // Inject isolated bridge first so no early events are dropped.
-  await chrome.scripting
-    .executeScript({
+  await raceHookTimeout(
+    chrome.scripting.executeScript({
       target,
       world: "ISOLATED",
       injectImmediately: true,
       func: installIsolatedHookBridgeInPage,
       args: [BSK_HOOK_EVENT_TO_ISOLATED, BSK_HOOK_BRIDGE_MSG],
-    } as chrome.scripting.ScriptInjection<[string, string], void>)
-    .catch(() => {});
-  const results = await chrome.scripting
-    .executeScript({
+    } as chrome.scripting.ScriptInjection<[string, string], void>),
+    HOOK_INJECT_TIMEOUT_MS,
+    undefined,
+  );
+  const results = await raceHookTimeout(
+    chrome.scripting.executeScript({
       target,
       world: "MAIN",
       injectImmediately: true,
       func: installMainWorldHooksInPage,
       args: [BSK_HOOK_EVENT_TO_ISOLATED, BSK_HOOK_EVENT_FROM_ISOLATED],
-    } as chrome.scripting.ScriptInjection<[string, string], number>)
-    .catch(() => []);
+    } as chrome.scripting.ScriptInjection<[string, string], number>),
+    HOOK_INJECT_TIMEOUT_MS,
+    [],
+  );
   const startedAt = results?.[0]?.result;
   return typeof startedAt === "number" ? startedAt : Date.now();
 }
 
 export async function restoreControlledTabHooks(tabId: number): Promise<void> {
-  await chrome.scripting
-    .executeScript({
+  await raceHookTimeout(
+    chrome.scripting.executeScript({
       target: { tabId, allFrames: true },
       world: "MAIN",
+      injectImmediately: true,
       func: (eventFromIsolated: string) => {
         window.dispatchEvent(new CustomEvent(eventFromIsolated, { detail: { cmd: "restore" } }));
       },
       args: [BSK_HOOK_EVENT_FROM_ISOLATED],
-    })
-    .catch(() => {});
+    }),
+    HOOK_RESTORE_TIMEOUT_MS,
+    undefined,
+  );
 }

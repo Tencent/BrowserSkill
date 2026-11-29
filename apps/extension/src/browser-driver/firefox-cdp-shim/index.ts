@@ -71,6 +71,29 @@ type DialogChangedHandler = (
 ) => void;
 
 const MAX_CONSOLE_ENTRIES = 500;
+
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => {
+      reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      },
+    );
+  });
+}
 const FRAME_ROUTED_METHODS = new Set([
   "Accessibility.getFullAXTree",
   "DOM.getDocument",
@@ -92,12 +115,13 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   private readonly consoleSeqByTab = new Map<number, number>();
   private readonly consoleStartedAtByTab = new Map<number, number>();
   private readonly controlledTabs = new Set<number>();
+  private readonly hookedTabs = new Set<number>();
   private readonly network: FirefoxNetworkDomain;
   private readonly capture: FirefoxCaptureDomain;
   private readonly navigation: FirefoxNavigationDomain;
   private readonly bidi?: FirefoxBidiBackend;
   private readonly options: FirefoxCdpDriverOptions;
-  private activeContext: FirefoxRequestContext | undefined;
+  private readonly activeContexts: FirefoxRequestContext[] = [];
 
   constructor(options: FirefoxCdpDriverOptions = {}) {
     this.options = options;
@@ -197,14 +221,20 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       },
     });
     shareScreencasts(this, scoped);
-    const prev = this.activeContext;
-    this.activeContext = ctx;
+    this.activeContexts.push(ctx);
     try {
       const result = await fn(scoped);
       return { result, inputFidelity: ctx.usedFidelity };
     } finally {
-      this.activeContext = prev;
+      const idx = this.activeContexts.lastIndexOf(ctx);
+      if (idx >= 0) this.activeContexts.splice(idx, 1);
     }
+  }
+
+  private currentContext(): FirefoxRequestContext | undefined {
+    return this.activeContexts.length > 0
+      ? this.activeContexts[this.activeContexts.length - 1]
+      : undefined;
   }
 
   isEnhanced(): boolean {
@@ -239,7 +269,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     params?: object,
     signal?: AbortSignal,
   ): Promise<T> {
-    return this.sendWithContext<T>(this.activeContext, tabId, method, params, signal);
+    return this.sendWithContext<T>(this.currentContext(), tabId, method, params, signal);
   }
 
   private async sendWithContext<T = unknown>(
@@ -250,6 +280,16 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     signal?: AbortSignal,
   ): Promise<T> {
     signal?.throwIfAborted();
+    return raceAbort(this.dispatchSendWithContext<T>(ctx, tabId, method, params, signal), signal);
+  }
+
+  private async dispatchSendWithContext<T = unknown>(
+    ctx: FirefoxRequestContext | undefined,
+    tabId: number,
+    method: string,
+    params?: object,
+    signal?: AbortSignal,
+  ): Promise<T> {
     const p = (params ?? {}) as Record<string, unknown>;
     this.navigation.trackTab(tabId);
 
@@ -271,7 +311,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       case "Page.getFrameTree": {
         const tree = await this.getShim(tabId).runner.send<{
           frameTree?: { frame?: { loaderId?: string } };
-        }>(tabId, method, p);
+        }>(tabId, method, p, signal);
         if (tree?.frameTree?.frame) {
           tree.frameTree.frame.loaderId = this.navigation.currentLoaderId(tabId);
         }
@@ -345,8 +385,30 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
           ctx.usedFidelity = "trusted";
           return {} as T;
         }
+        // Synthetic DOM WheelEvent does not perform native Gecko scrolling or hit-test
+        // real scroll containers on complex pages (e.g. body-scrollers or sites that
+        // ignore/cancel synthetic wheel events). In enhanced mode, prefer native BiDi
+        // wheel actions and fall back to the synthetic shim if BiDi is unavailable.
+        if (
+          p.type === "mouseWheel" &&
+          this.bidi?.isEnhanced() &&
+          Number(p.x) >= 0 &&
+          Number(p.y) >= 0 &&
+          !Number(p.modifiers)
+        ) {
+          const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
+          if (sessionId) {
+            try {
+              await this.bidi.dispatchTrustedMouse(sessionId, tabId, p);
+              if (ctx) ctx.usedFidelity = "trusted";
+              return {} as T;
+            } catch (err) {
+              if (signal?.aborted) throw err;
+            }
+          }
+        }
         if (ctx) ctx.usedFidelity = "synthetic";
-        const result = await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        const result = await this.getShim(tabId).runner.send<T>(tabId, method, p, signal);
         // Synthetic DOM mousemove cannot activate CSS `:hover` pseudo-classes.
         // In enhanced mode, mirror non-negative pointer moves via BiDi so CSS
         // `:hover` menus open naturally before the following action.
@@ -374,7 +436,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
           return {} as T;
         }
         if (ctx) ctx.usedFidelity = "synthetic";
-        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p, signal);
       }
       case "Input.insertText": {
         if (ctx?.trusted) {
@@ -387,11 +449,11 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
           return {} as T;
         }
         if (ctx) ctx.usedFidelity = "synthetic";
-        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p, signal);
       }
       case "Input.dispatchDragEvent": {
         if (ctx) ctx.usedFidelity = "synthetic";
-        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p, signal);
       }
 
       // --- Dialog & File Chooser ---
@@ -419,7 +481,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       }
 
       default:
-        return await this.getShim(tabId).runner.send<T>(tabId, method, p);
+        return await this.getShim(tabId).runner.send<T>(tabId, method, p, signal);
     }
   }
 
@@ -438,7 +500,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     params?: object,
     guard?: CdpDispatchGuard,
   ): Promise<T> {
-    return this.sendToFrameWithContext<T>(this.activeContext, handle, method, params, guard);
+    return this.sendToFrameWithContext<T>(this.currentContext(), handle, method, params, guard);
   }
 
   private async sendToFrameWithContext<T = unknown>(
@@ -478,7 +540,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     _options?: FrameDocumentGraphOptions,
   ): Promise<FrameDocumentGraph> {
     signal?.throwIfAborted();
-    const graph = await this.getShim(tabId).runner.getFrameGraph();
+    const graph = await raceAbort(this.getShim(tabId).runner.getFrameGraph(signal), signal);
     signal?.throwIfAborted();
     const loaderId = this.navigation.currentLoaderId(tabId);
     const unavailableIds = new Set<string>();
@@ -566,9 +628,18 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     return () => {};
   }
 
-  async ensureAttachedToUrl(tabId: number, _expectedUrl: string | undefined): Promise<void> {
+  async ensureAttachedToUrl(
+    tabId: number,
+    _expectedUrl: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    signal?.throwIfAborted();
     this.navigation.trackTab(tabId);
-    await injectFirefoxAgentScript(tabId).catch(() => {});
+    try {
+      await injectFirefoxAgentScript(tabId, undefined, { signal });
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
   }
 
   async acquireBackgroundExecution(sessionId: string, tabId: number): Promise<void> {
@@ -584,6 +655,9 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   }
 
   trackSessionTab(sessionId: string, tabId: number): void {
+    for (const [otherSessionId, tabs] of this.sessionTabs) {
+      if (otherSessionId !== sessionId) tabs.delete(tabId);
+    }
     let set = this.sessionTabs.get(sessionId);
     if (!set) {
       set = new Set();
@@ -595,6 +669,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     this.navigation.trackTab(tabId);
     if (!wasControlled && !this.bidi?.isEnhanced()) {
       // D10 (Plan B): Inject dialog/console hooks immediately when tab enters session scope.
+      this.hookedTabs.add(tabId);
       void injectControlledTabHooks(tabId)
         .then((startedAt) => {
           this.consoleStartedAtByTab.set(tabId, startedAt);
@@ -612,8 +687,10 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     const stillOwned = [...this.sessionTabs.values()].some((tabs) => tabs.has(tabId));
     if (!stillOwned) {
       this.controlledTabs.delete(tabId);
-      // D10: Restore original page functions when tab leaves session scope.
-      await restoreControlledTabHooks(tabId).catch(() => {});
+      // D10: Restore original page functions only when Plan B hooks were actually injected.
+      if (this.hookedTabs.delete(tabId)) {
+        await restoreControlledTabHooks(tabId).catch(() => {});
+      }
       this.capture.stopPollingScreencast(tabId);
     }
   }
@@ -621,6 +698,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   forgetClosedTab(tabId: number): void {
     this.shims.delete(tabId);
     this.controlledTabs.delete(tabId);
+    this.hookedTabs.delete(tabId);
     this.network.forgetTab(tabId);
     this.capture.forgetTab(tabId);
     this.navigation.forgetTab(tabId);
@@ -631,6 +709,23 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     this.tabEventHandlers.delete(tabId);
     for (const [id, dlg] of this.pendingDialogsById) {
       if (dlg.tab_id === tabId) this.pendingDialogsById.delete(id);
+    }
+  }
+
+  async closeAgentTab(sessionId: string, tabId: number): Promise<boolean> {
+    if (!this.bidi?.isEnhanced()) return false;
+    try {
+      await this.bidi.send(
+        sessionId,
+        tabId,
+        "browsingContext.close",
+        { promptUnload: false },
+        5_000,
+      );
+      this.forgetClosedTab(tabId);
+      return true;
+    } catch {
+      return false;
     }
   }
 
@@ -768,7 +863,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
 
   // --- EmulateCdpRunner (7.9) ---
   async setDeviceMetricsOverride(tabId: number, metrics: DeviceMetricsOverride): Promise<void> {
-    return this.setDeviceMetricsOverrideWithContext(this.activeContext, tabId, metrics);
+    return this.setDeviceMetricsOverrideWithContext(undefined, tabId, metrics);
   }
 
   private async setDeviceMetricsOverrideWithContext(
@@ -787,7 +882,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   }
 
   async clearDeviceMetricsOverride(tabId: number): Promise<void> {
-    return this.clearDeviceMetricsOverrideWithContext(this.activeContext, tabId);
+    return this.clearDeviceMetricsOverrideWithContext(undefined, tabId);
   }
 
   private async clearDeviceMetricsOverrideWithContext(
@@ -803,7 +898,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   }
 
   async setUserAgentOverride(tabId: number, override: UserAgentOverride): Promise<void> {
-    return this.setUserAgentOverrideWithContext(this.activeContext, tabId, override);
+    return this.setUserAgentOverrideWithContext(undefined, tabId, override);
   }
 
   private async setUserAgentOverrideWithContext(

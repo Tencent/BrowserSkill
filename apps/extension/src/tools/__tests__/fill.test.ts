@@ -169,7 +169,6 @@ describe("fill result verification", () => {
   it.each([
     "checkbox",
     "radio",
-    "range",
     "file",
   ])("rejects an unsupported %s input before clearing", async (type) => {
     const h = await setup(`<input type="${type}">`);
@@ -180,6 +179,28 @@ describe("fill result verification", () => {
     });
     expect(h.element.value).toBe(before);
     expect(h.insert).not.toHaveBeenCalled();
+  });
+
+  it("fills a range input via the value setter with min/max/step and rejects invalid values", async () => {
+    const h = await setup(`<input type="range" min="0" max="1" step="0.05" value="0.2">`);
+    expect(await h.fill("0.45")).toMatchObject({ actual_value: "0.45", value_length: 4 });
+    expect(h.element.value).toBe("0.45");
+    expect(h.insert).not.toHaveBeenCalled();
+
+    // Rejects non-numeric, out-of-range, and --no-clear without mutating value.
+    expect(await h.fill("not-a-number")).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "fill_value_invalid", effect_state: "none", phase: "precondition" },
+    });
+    expect(await h.fill("1.5")).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "fill_value_invalid", effect_state: "none", phase: "precondition" },
+    });
+    expect(await h.fill("0.5", false)).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "fill_value_invalid", effect_state: "none", phase: "precondition" },
+    });
+    expect(h.element.value).toBe("0.45");
   });
 
   it.each([
