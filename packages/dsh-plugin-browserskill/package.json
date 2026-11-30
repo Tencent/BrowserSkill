@@ -1,7 +1,7 @@
 {
   "name": "@wxg-prc-cpg/browser-skill-dsh-plugin",
   "description": "DeepSeek Harness plugin that bundles the BrowserSkill skill and on-demand bsk CLI setup",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "MIT",
   "publishConfig": {
     "access": "public",
