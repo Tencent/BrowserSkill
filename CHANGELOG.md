@@ -11,7 +11,7 @@ determines which versions can connect.
 
 ### Fixed
 
-- Fixed `bsk click`, `bsk hover` and the other commands that resolve `--selector` the same way (`fill`, `press`, `select`, `scroll-to`, `wheel`, `wait-for-element`) reporting a selector Chrome cannot parse, such as Playwright's `button:has-text("Go")` or `text=Go`, as `cdp_failed` with the raw `{"code":-32000,"message":"DOM Error while querying"}`: they now return `invalid_params` with `Invalid CSS selector: …`, as `bsk read` and `bsk extract` already did.
+- Fixed `bsk click`, `bsk hover` and the other commands that resolve `--selector` the same way (`fill`, `press`, `select`, `scroll-to`, `wheel`, `wait-for-element`) reporting a selector Chrome cannot parse, such as Playwright's `button:has-text("Go")` or `text=Go`, as `cdp_failed` with the raw `{"code":-32000,"message":"DOM Error while querying"}`: they now return `invalid_params` with `Invalid CSS selector: …`, as `bsk read` and `bsk extract` already did (#848).
 
 ## [0.6.0] - 2026-11-30
 
