@@ -1478,4 +1478,224 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       delete (globalThis as { __bskShim?: unknown }).__bskShim;
     }
   });
+
+  it("preserves committed lifecycle across late tabs.onUpdated(loading) and catches >4s completions via watchdog", async () => {
+    vi.useFakeTimers();
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<(tabId: number, info: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    let currentTab = { id: 31, url: "https://github.com/Tencent/BrowserSkill", status: "loading" };
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onHistoryStateUpdated: { addListener: vi.fn() },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => currentTab),
+          goBack: vi.fn(async () => {}),
+          onUpdated: {
+            addListener: (fn: (tabId: number, info: Record<string, unknown>, tab?: Record<string, unknown>) => void) =>
+              onUpdated.push(fn),
+          },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(31);
+
+      // Case 1: onCommitted fires before a late tabs.onUpdated(loading), then tabs.onUpdated(complete) arrives.
+      onCommitted[0]!({ tabId: 31, frameId: 0, url: currentTab.url, timeStamp: 1000 });
+      const loader1 = nav.currentLoaderId(31);
+      onUpdated[0]!(31, { status: "loading" }, currentTab);
+      currentTab = { id: 31, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+      onUpdated[0]!(31, { status: "complete" }, currentTab);
+      expect(
+        events.some(
+          (e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.loaderId === loader1,
+        ),
+      ).toBe(true);
+
+      // Case 2: Slow (>4s) committed load where neither onCompleted nor tabs.onUpdated(complete) fires.
+      events.length = 0;
+      currentTab = { id: 31, url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json", status: "loading" };
+      onCommitted[0]!({ tabId: 31, frameId: 0, url: currentTab.url, timeStamp: 2000 });
+      const loader2 = nav.currentLoaderId(31);
+      await vi.advanceTimersByTimeAsync(4_500);
+      expect(events.some((e) => e.method === "Page.lifecycleEvent" && e.params.name === "load")).toBe(false);
+      currentTab = { id: 31, url: currentTab.url, status: "complete" };
+      await vi.advanceTimersByTimeAsync(3_000);
+      expect(
+        events.some(
+          (e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.loaderId === loader2,
+        ),
+      ).toBe(true);
+      nav.forgetTab(31);
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("replays load lifecycle on setLifecycleEventsEnabled after same-document SPA back when tab is already complete", async () => {
+    const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
+    const prevChrome = globalThis.chrome;
+    const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
+    const onHistoryStateUpdated: Array<(d: { tabId: number; frameId: number; url: string }) => void> = [];
+    const currentTab = { id: 32, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webNavigation: {
+          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onDOMContentLoaded: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onHistoryStateUpdated: {
+            addListener: (fn: (d: { tabId: number; frameId: number; url: string }) => void) =>
+              onHistoryStateUpdated.push(fn),
+          },
+          onReferenceFragmentUpdated: { addListener: vi.fn() },
+        },
+        tabs: {
+          get: vi.fn(async () => currentTab),
+          goBack: vi.fn(async () => {}),
+          onUpdated: { addListener: vi.fn() },
+        },
+      },
+    });
+    try {
+      const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+      const nav = new FirefoxNavigationDomain((tabId, method, params) => {
+        events.push({ tabId, method, params });
+      });
+      nav.trackTab(32);
+      // Initial commit recorded without onCompleted (recordedLifecycles = ["commit"] only).
+      onCommitted[0]!({ tabId: 32, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1000 });
+      const loaderId = nav.currentLoaderId(32);
+      onHistoryStateUpdated[0]!({
+        tabId: 32,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json",
+      });
+      const history = await nav.getNavigationHistory(32);
+      events.length = 0;
+
+      // SPA back traversal reuses the same document and invokes setLifecycleEventsEnabled(true).
+      await nav.navigateToHistoryEntry(32, history.entries[0]!.id);
+      onHistoryStateUpdated[0]!({
+        tabId: 32,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill",
+      });
+      await nav.setLifecycleEventsEnabled(32, true);
+      await Promise.resolve();
+
+      expect(
+        events.some(
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "load" &&
+            e.params.loaderId === loaderId,
+        ),
+      ).toBe(true);
+      nav.forgetTab(32);
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
+  it("does not center-scroll body or tall containers already spanning the viewport in scrollIntoView", async () => {
+    const { installPageRuntime } = await import("../page-runtime");
+    delete (globalThis as { __bskShim?: unknown }).__bskShim;
+    const runtime = installPageRuntime();
+    const makeRect = (x: number, y: number, w: number, h: number): DOMRect =>
+      ({
+        x,
+        y,
+        width: w,
+        height: h,
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+        toJSON: () => ({ x, y, width: w, height: h }),
+      }) as DOMRect;
+    const prevInnerWidth = window.innerWidth;
+    const prevInnerHeight = window.innerHeight;
+    const prevElementFromPoint = document.elementFromPoint;
+    Object.defineProperty(window, "innerWidth", { configurable: true, value: 1024 });
+    Object.defineProperty(window, "innerHeight", { configurable: true, value: 683 });
+
+    const tallMain = document.createElement("main");
+    tallMain.id = "tall-main";
+    const innerChild = document.createElement("div");
+    tallMain.appendChild(innerChild);
+    const peekingSection = document.createElement("section");
+    peekingSection.id = "peeking-section";
+    document.body.append(tallMain, peekingSection);
+
+    const bodyScrollSpy = vi.fn();
+    const tallMainScrollSpy = vi.fn();
+    const peekingScrollSpy = vi.fn();
+    const prevBodyScroll = document.body.scrollIntoView;
+    document.body.scrollIntoView = bodyScrollSpy;
+    tallMain.scrollIntoView = tallMainScrollSpy;
+    peekingSection.scrollIntoView = peekingScrollSpy;
+
+    Object.defineProperty(document.body, "getBoundingClientRect", {
+      configurable: true,
+      value: () => makeRect(0, -1000, 1024, 4606),
+    });
+    Object.defineProperty(tallMain, "getBoundingClientRect", {
+      configurable: true,
+      value: () => makeRect(0, -1000, 1024, 4606),
+    });
+    Object.defineProperty(peekingSection, "getBoundingClientRect", {
+      configurable: true,
+      value: () => makeRect(0, 620, 1024, 1200),
+    });
+    Object.defineProperty(document, "elementFromPoint", {
+      configurable: true,
+      value: () => innerChild,
+    });
+
+    try {
+      const docId = runtime.documentId();
+      const bodyId = runtime.query(docId, "body", false) as number;
+      const tallId = runtime.query(docId, "#tall-main", false) as number;
+      const peekingId = runtime.query(docId, "#peeking-section", false) as number;
+
+      runtime.scrollIntoView(bodyId);
+      runtime.scrollIntoView(tallId);
+      runtime.scrollIntoView(peekingId);
+
+      expect(bodyScrollSpy).not.toHaveBeenCalled();
+      expect(tallMainScrollSpy).not.toHaveBeenCalled();
+      expect(peekingScrollSpy).toHaveBeenCalledWith({
+        block: "center",
+        inline: "center",
+        behavior: "instant",
+      });
+    } finally {
+      document.body.scrollIntoView = prevBodyScroll;
+      Object.defineProperty(window, "innerWidth", { configurable: true, value: prevInnerWidth });
+      Object.defineProperty(window, "innerHeight", { configurable: true, value: prevInnerHeight });
+      Object.defineProperty(document, "elementFromPoint", {
+        configurable: true,
+        value: prevElementFromPoint,
+      });
+      tallMain.remove();
+      peekingSection.remove();
+      delete (globalThis as { __bskShim?: unknown }).__bskShim;
+    }
+  });
 });

@@ -32,6 +32,10 @@ interface TabHistory {
   pendingNavLoaderPending: boolean;
   /** Target URL of an active `navigate()` call (used to detect dropped initial `about:blank` updates). */
   pendingNavUrl?: string;
+  /** Last root-frame URL observed via `webNavigation.onCommitted` (or same-doc route change). */
+  committedUrl?: string;
+  /** `loaderSeq` associated with `committedUrl`. */
+  committedLoaderSeq?: number;
   /** Monotonic counter invalidated on every new navigation or commit so stale retry timers self-cancel. */
   navAttemptSeq: number;
 }
@@ -55,8 +59,8 @@ function urlsMatchNavigationTarget(observedUrl: string | undefined, requestedUrl
 }
 
 const BLANK_NAV_RETRY_DELAYS_MS = [300, 700] as const;
-const COMMITTED_COMPLETION_POLL_DELAYS_MS = [120, 400, 1000, 2200] as const;
-const HISTORY_FALLBACK_POLL_DELAYS_MS = [250, 700, 1600] as const;
+const COMMITTED_COMPLETION_POLL_DELAYS_MS = [120, 350, 700, 1200, 1800, 2500, 3000, 3500] as const;
+const HISTORY_FALLBACK_POLL_DELAYS_MS = [250, 600, 1200, 2000, 3000, 3500] as const;
 
 function isSameDocumentHashUrl(currentUrl: string | undefined, nextUrl: string): boolean {
   if (!currentUrl || !nextUrl.includes("#")) return false;
@@ -285,6 +289,8 @@ export class FirefoxNavigationDomain {
     history.pendingNavUrl = undefined;
     history.navAttemptSeq += 1;
     if (bumpLoaderSeq) history.loaderSeq += 1;
+    history.committedUrl = targetUrl || undefined;
+    history.committedLoaderSeq = targetUrl ? history.loaderSeq : undefined;
     history.recordedLifecycles = ["commit", "DOMContentLoaded", "load", "networkIdle"];
     if (targetUrl) this.recordHistory(tabId, targetUrl, title);
     const loaderId = this.currentLoaderId(tabId);
@@ -380,7 +386,13 @@ export class FirefoxNavigationDomain {
     if (!enabled) return;
     const h = this.ensureHistory(tabId);
     let phases = [...h.recordedLifecycles];
-    if (phases.length === 0 && typeof chrome !== "undefined" && chrome.tabs?.get) {
+    if (
+      !phases.includes("load") &&
+      !h.pendingNavLoaderPending &&
+      !h.pendingHistoryNav &&
+      typeof chrome !== "undefined" &&
+      chrome.tabs?.get
+    ) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
       if (tab?.status === "complete") {
         phases = ["commit", "DOMContentLoaded", "load", "networkIdle"];
@@ -421,6 +433,8 @@ export class FirefoxNavigationDomain {
     history.loaderSeq += 1;
     history.pendingNavLoaderPending = true;
     history.pendingNavUrl = url;
+    history.committedUrl = undefined;
+    history.committedLoaderSeq = undefined;
     history.recordedLifecycles = [];
     history.pendingHistoryNav = false;
     const loaderId = this.currentLoaderId(tabId);
@@ -444,6 +458,8 @@ export class FirefoxNavigationDomain {
     history.loaderSeq += 1;
     history.pendingNavLoaderPending = true;
     history.pendingNavUrl = history.entries[history.currentIndex]?.url;
+    history.committedUrl = undefined;
+    history.committedLoaderSeq = undefined;
     history.recordedLifecycles = [];
     history.pendingHistoryNav = false;
     await chrome.tabs.reload(tabId, { bypassCache: ignoreCache });
@@ -486,6 +502,8 @@ export class FirefoxNavigationDomain {
       history.pendingHistoryNav = true;
       history.pendingNavLoaderPending = false;
       history.pendingNavUrl = undefined;
+      history.committedUrl = undefined;
+      history.committedLoaderSeq = undefined;
       await chrome.tabs.goBack(tabId);
       if (
         this.trackedTabs.has(tabId) &&
@@ -501,6 +519,8 @@ export class FirefoxNavigationDomain {
       history.pendingHistoryNav = true;
       history.pendingNavLoaderPending = false;
       history.pendingNavUrl = undefined;
+      history.committedUrl = undefined;
+      history.committedLoaderSeq = undefined;
       await chrome.tabs.goForward(tabId);
       if (
         this.trackedTabs.has(tabId) &&
@@ -604,6 +624,8 @@ export class FirefoxNavigationDomain {
           history.loaderSeq += 1;
         }
         history.pendingNavUrl = undefined;
+        history.committedUrl = details.url;
+        history.committedLoaderSeq = history.loaderSeq;
         history.recordedLifecycles = ["commit"];
         this.recordHistory(details.tabId, details.url);
       } else {
@@ -677,8 +699,18 @@ export class FirefoxNavigationDomain {
         const history = this.ensureHistory(details.tabId);
         this.clearCompletionTimer(details.tabId);
         history.pendingHistoryNav = false;
+        history.committedUrl = details.url;
+        history.committedLoaderSeq = history.loaderSeq;
         this.recordHistory(details.tabId, details.url);
         this.hooks.onRouteChanged?.(details.tabId, details.url);
+        if (!history.recordedLifecycles.includes("load")) {
+          this.scheduleCommittedCompletionWatchdog(
+            details.tabId,
+            details.url,
+            history.loaderSeq,
+            history.navAttemptSeq,
+          );
+        }
       }
       this.emitEvent(details.tabId, "Page.navigatedWithinDocument", {
         frameId: String(details.frameId),
@@ -699,7 +731,21 @@ export class FirefoxNavigationDomain {
       if (!this.trackedTabs.has(tabId)) return;
       const history = this.ensureHistory(tabId);
       if (changeInfo.status === "loading") {
-        history.recordedLifecycles = [];
+        // Firefox often delivers `tabs.onUpdated({ status: "loading" })` AFTER
+        // `webNavigation.onCommitted` (or even `onDOMContentLoaded`) for the same
+        // committed document. Keep `recordedLifecycles` intact for that in-flight
+        // commit so a subsequent `tabs.onUpdated({ status: "complete" })` is not
+        // dropped as uncommitted.
+        const loadingUrl = changeInfo.url ?? tab?.url;
+        const sameCommittedLoad =
+          history.committedLoaderSeq === history.loaderSeq &&
+          !history.recordedLifecycles.includes("load") &&
+          history.committedUrl !== undefined &&
+          (loadingUrl === undefined ||
+            urlsMatchNavigationTarget(loadingUrl, history.committedUrl));
+        if (!sameCommittedLoad) {
+          history.recordedLifecycles = [];
+        }
         return;
       }
       if (changeInfo.status !== "complete") return;
@@ -714,7 +760,11 @@ export class FirefoxNavigationDomain {
         this.synthesizeCompletedNavigation(tabId, history, targetUrl, tab?.title ?? "", true);
         return;
       }
-      if (!history.recordedLifecycles.includes("commit")) {
+      const matchesCurrentCommit =
+        history.committedLoaderSeq === history.loaderSeq &&
+        history.committedUrl !== undefined &&
+        urlsMatchNavigationTarget(targetUrl, history.committedUrl);
+      if (!history.recordedLifecycles.includes("commit") && !matchesCurrentCommit) {
         // Never resolve a pending navigation from an initial `about:blank` completion.
         // Only synthesize if the tab actually completed on the requested non-blank URL
         // without delivering `webNavigation.onCommitted`.

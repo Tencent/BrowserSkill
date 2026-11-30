@@ -1541,19 +1541,30 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     scrollIntoView(local) {
       const node = nodeOf(local);
       if (!(node instanceof Element)) throw new Error("Node is not an Element");
+      // Never scroll `<body>` or `<html>` to center: centering the document root
+      // jumps `window.scrollY` to `(scrollHeight - innerHeight) / 2` on every
+      // targeted wheel/action.
+      if (node === document.body || node === document.documentElement) return;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
       const r = node.getBoundingClientRect();
-      const inView =
-        r.width > 0 &&
-        r.height > 0 &&
-        r.top >= 0 &&
-        r.left >= 0 &&
-        r.bottom <= window.innerHeight &&
-        r.right <= window.innerWidth;
-      if (inView) {
-        const cx = r.left + r.width / 2;
-        const cy = r.top + r.height / 2;
-        const hit = deepElementFromPoint(cx, cy);
-        if (hit && (hit === node || node.contains(hit))) return;
+      if (r.width > 0 && r.height > 0) {
+        const ixLeft = Math.max(0, r.left);
+        const ixRight = Math.min(vw, r.right);
+        const ixTop = Math.max(0, r.top);
+        const ixBottom = Math.min(vh, r.bottom);
+        const ixWidth = ixRight - ixLeft;
+        const ixHeight = ixBottom - ixTop;
+        const fitsHorizontally =
+          (r.left >= 0 && r.right <= vw) || (r.width >= vw && ixWidth >= vw * 0.5);
+        const fitsVertically =
+          (r.top >= 0 && r.bottom <= vh) || (r.height >= vh && ixHeight >= vh * 0.5);
+        if (fitsHorizontally && fitsVertically && ixWidth > 0 && ixHeight > 0) {
+          const cx = ixLeft + ixWidth / 2;
+          const cy = ixTop + ixHeight / 2;
+          const hit = deepElementFromPoint(cx, cy);
+          if (hit && (hit === node || node.contains(hit))) return;
+        }
       }
       try {
         node.scrollIntoView({ block: "center", inline: "center", behavior: "instant" });
