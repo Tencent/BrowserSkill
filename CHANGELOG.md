@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Added
+
+- VOM snapshots now show toggle and current-item state: a button with `aria-pressed` is marked `[pressed]`, `[unpressed]` or `[pressed:mixed]`, and an element with `aria-current` is marked `[current]`, or `[current:page]` and likewise for `step`, `location`, `date` and `time`. Before, a mute or subtitles button read the same whether it was on or off, and the current tab of a navigation bar could not be told from the others (#844).
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
