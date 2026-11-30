@@ -3,7 +3,7 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
-## [Unreleased]
+## [0.6.0] - 2026-11-30
 
 ### 新增
 
