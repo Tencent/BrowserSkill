@@ -66,7 +66,8 @@ jobs:
             os: macos-latest
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+            # Ubuntu 26.04 runners default to amd64v3 packages.
+            os: ubuntu-24.04
             archive: tar.gz
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
@@ -88,8 +89,41 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build bsk
+        env:
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-cpu=x86-64
+          CFLAGS_x86_64_unknown_linux_musl: -march=x86-64
         shell: bash
         run: cargo build --release --locked -p bsk --target "${{ matrix.target }}"
+
+      - name: Check Linux x64 TLS startup without AVX2 or BMI2
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        timeout-minutes: 3
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y --no-install-recommends qemu-user
+          ulimit -c 0
+          fixtures=crates/bsk-cli/tests/fixtures/remote-tls
+          endpoint=127.0.0.1:15280/extension
+          test_home=$(mktemp -d "$RUNNER_TEMP/bsk-compat.XXXXXX")
+
+          env HOME="$test_home" BSK_HOME="$test_home" BSK_AUTO_UPDATE=off \
+            qemu-x86_64 -cpu SandyBridge target/x86_64-unknown-linux-musl/release/bsk \
+            daemon start --mode server --listen 127.0.0.1 --port 15280 \
+            --public-url "wss://$endpoint" \
+            --tls-cert "$fixtures/cert.pem" --tls-key "$fixtures/key.pem" &
+          daemon_pid=$!
+          trap 'kill "$daemon_pid" 2>/dev/null || true; wait "$daemon_pid" 2>/dev/null || true' EXIT
+
+          status=$(curl --silent --show-error --noproxy '*' --max-time 3 \
+            --retry 10 --retry-connrefused --retry-delay 1 \
+            --cacert "$fixtures/cert.pem" --output /dev/null --write-out '%{http_code}' \
+            "https://$endpoint")
+          kill -0 "$daemon_pid"
+          if [[ "$status" != 401 ]]; then
+            echo "Expected HTTP 401 from the unauthenticated extension endpoint, got $status."
+            exit 1
+          fi
 
       - name: Package Unix build input (Mac signing happens internally)
         if: matrix.archive == 'tar.gz'
