@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 修复在启用了「关闭最后一个标签页时不关闭浏览器窗口」行为的浏览器（如 360 极速浏览器 X）上，执行 `bsk session stop`、`bsk close`、空闲超时回收或 `bsk tab close` 后 Agent 窗口残余为空白「新标签页」窗口的问题：`handleSessionStop` 与 `handleTabClose` 现对所有浏览器统一通过 `chrome.windows.remove` 关闭 Agent 窗口的最后一个标签页，而不再先调用 `chrome.tabs.remove`（将此前仅针对 Yandex 的策略泛化至全浏览器），同时继续完整保留用户自建或同窗观察的标签页（[#826](https://github.com/Tencent/BrowserSkill/issues/826)）。
+
 ## [0.6.0] - 2026-11-30
 
 ### 新增

@@ -504,10 +504,7 @@ describe("handleSessionStop with auto-return", () => {
   });
 });
 
-describe("handleSessionStop browser compatibility (issue #272)", () => {
-  beforeEach(() => {
-    vi.stubGlobal("navigator", { userAgent: "Chrome/150.0.0.0 YaBrowser/26.8.0.0" });
-  });
+describe("handleSessionStop last-tab window cleanup (issues #272, #826)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   async function setup(tabIds: number[], userTabIds: number[] = []) {
@@ -543,9 +540,32 @@ describe("handleSessionStop browser compatibility (issue #272)", () => {
   }
 
   it.each([
-    { tabIds: [10] },
-    { tabIds: [10, 11, 12] },
-  ])("closes the final owned tab through its window ($tabIds)", async ({ tabIds }) => {
+    {
+      browser: "Chrome",
+      userAgent: "Chrome/150.0.0.0 Safari/537.36",
+      tabIds: [10],
+    },
+    {
+      browser: "Edge",
+      userAgent: "Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0",
+      tabIds: [10, 11],
+    },
+    {
+      browser: "Yandex",
+      userAgent: "Chrome/150.0.0.0 YaBrowser/26.8.0.0",
+      tabIds: [10, 11, 12],
+    },
+    {
+      browser: "360 Extreme Browser X",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+      tabIds: [10],
+    },
+  ])("closes the final owned tab through its window on $browser ($tabIds)", async ({
+    userAgent,
+    tabIds,
+  }) => {
+    vi.stubGlobal("navigator", { userAgent });
     const f = await setup(tabIds);
     const result = await handleSessionStop(f.manager, { session_id: "aa11" }, f.deps);
     expect(result).toEqual({});
@@ -556,17 +576,79 @@ describe("handleSessionStop browser compatibility (issue #272)", () => {
   });
 
   it.each([
-    { browser: "Chrome", userAgent: "Chrome/150.0.0.0 Safari/537.36" },
-    { browser: "Edge", userAgent: "Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0" },
-  ])("preserves the existing tab cleanup on $browser", async ({ userAgent }) => {
-    vi.stubGlobal("navigator", { userAgent });
-    const f = await setup([10, 11]);
-    expect(await handleSessionStop(f.manager, { session_id: "aa11" }, f.deps)).toEqual({});
-    expect(vi.mocked(f.tabs.remove).mock.calls.map(([id]) => id)).toEqual([10, 11]);
-    expect(f.query.query).toHaveBeenCalledTimes(1);
-    expect(f.aw.remove).toHaveBeenCalledWith(100);
+    { operation: "session stop", tabIds: [10] },
+    { operation: "session stop", tabIds: [10, 11] },
+    { operation: "disconnect cleanup", tabIds: [10] },
+  ])("destroys the Agent Window on $operation when removing the last tab would spawn a replacement New Tab (issue #826, tabs=$tabIds)", async ({
+    operation,
+    tabIds,
+  }) => {
+    vi.stubGlobal("navigator", {
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    });
+    const f = await setup(tabIds);
+    let nextReplacementTabId = 900;
+    // Simulate browsers (e.g. 360 Extreme Browser X) that keep the window open
+    // by spawning a fresh "New Tab" page whenever tabs.remove closes the final tab.
+    vi.mocked(f.tabs.remove).mockImplementation(async (id: number) => {
+      const removed = f.state.tabs.get(id);
+      f.state.tabs.delete(id);
+      if (removed) {
+        const remainingInWindow = [...f.state.tabs.values()].filter(
+          (t) => t.windowId === removed.windowId,
+        );
+        if (remainingInWindow.length === 0) {
+          const replacementId = nextReplacementTabId++;
+          f.state.tabs.set(replacementId, {
+            id: replacementId,
+            windowId: removed.windowId,
+            url: "chrome://newtab/",
+            title: "新标签页",
+          } as chrome.tabs.Tab);
+        }
+      }
+    });
+
+    if (operation === "disconnect cleanup") {
+      const cleanup = createDisconnectCleanup({ manager: f.manager, sessionStopDeps: f.deps });
+      expect(await cleanup()).toEqual({ stoppedSessionIds: ["aa11"], failures: [] });
+    } else {
+      const result = await handleSessionStop(f.manager, { session_id: "aa11" }, f.deps);
+      expect(result).toEqual({});
+    }
+    expect(vi.mocked(f.tabs.remove).mock.calls.map(([id]) => id)).toEqual(tabIds.slice(0, -1));
+    expect(f.aw.remove).toHaveBeenCalledExactlyOnceWith(100);
     expect(f.state.tabs.size).toBe(0);
     expect(f.manager.has("aa11")).toBe(false);
+  });
+
+  it("still releases the window when the user opened a New Tab or about:blank tab alongside the agent tab", async () => {
+    const f = await setup([10], [99]);
+    f.state.tabs.set(99, {
+      id: 99,
+      windowId: 100,
+      url: "chrome://newtab/",
+    } as chrome.tabs.Tab);
+    expect(await handleSessionStop(f.manager, { session_id: "aa11" }, f.deps)).toEqual({
+      window_released: true,
+    });
+    expect(f.tabs.remove).toHaveBeenCalledExactlyOnceWith(10);
+    expect([...f.state.tabs.keys()]).toEqual([99]);
+    expect(f.aw.remove).not.toHaveBeenCalled();
+
+    const blank = await setup([10], [98]);
+    blank.state.tabs.set(98, {
+      id: 98,
+      windowId: 100,
+      url: "about:blank",
+    } as chrome.tabs.Tab);
+    expect(await handleSessionStop(blank.manager, { session_id: "aa11" }, blank.deps)).toEqual({
+      window_released: true,
+    });
+    expect(blank.tabs.remove).toHaveBeenCalledExactlyOnceWith(10);
+    expect([...blank.state.tabs.keys()]).toEqual([98]);
+    expect(blank.aw.remove).not.toHaveBeenCalled();
   });
 
   it("removes only agent tabs when a user tab remains", async () => {
@@ -856,8 +938,8 @@ describe("handleSessionStop window release (issue #57)", () => {
     };
     const { tabs, windows } = makeApis(state);
     (tabs.remove as ReturnType<typeof vi.fn>).mockImplementation(async (id: number) => {
-      if (id === 11) throw new Error("tab 11 failed to close");
-      state.tabs.delete(id); // home (10) removed normally; 11 lingers
+      if (id === 10) throw new Error("tab 10 failed to close");
+      state.tabs.delete(id); // tab 11 removed normally; 10 lingers
     });
     const query = makeQuery(state);
 
@@ -868,6 +950,7 @@ describe("handleSessionStop window release (issue #57)", () => {
     );
     if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
     // The leaked agent tab must NOT keep the window open.
+    expect(tabs.remove).toHaveBeenCalledWith(10);
     expect(res.window_released).toBeFalsy();
     expect(aw.remove).toHaveBeenCalledWith(agentWindowId);
     expect(sm.has("aa11")).toBe(false);

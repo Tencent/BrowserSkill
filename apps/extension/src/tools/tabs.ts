@@ -53,7 +53,6 @@ import {
 } from "@/session-manager/manager";
 import { beginTabCreation } from "@/session-manager/tab-creation";
 import { expectedTabMoves } from "@/session-manager/tab-moves";
-import { detectBrowserMeta } from "@/transport/handshake";
 import type { RpcError } from "@/transport/types";
 import { rpcError } from "./errors";
 import { type CdpRunner, cdpBlockedUrlReason, isRpcError, lookupSession } from "./shared";
@@ -357,6 +356,22 @@ function getTabsApi(deps: TabManagementDeps): TabMutationApi {
 
 function getWindowsApi(deps: TabManagementDeps): ChromeWindowsApi {
   return deps.windows ?? chromeWindowsApi;
+}
+
+function getOptionalTabsQueryApi(deps: TabManagementDeps): ChromeTabsApi | undefined {
+  if (deps.tabsQuery) return deps.tabsQuery;
+  if (!deps.tabs && typeof chrome !== "undefined" && typeof chrome.tabs?.query === "function") {
+    return chromeTabsApi;
+  }
+  return undefined;
+}
+
+function getOptionalWindowsApi(deps: TabManagementDeps): ChromeWindowsApi | undefined {
+  if (deps.windows) return deps.windows;
+  if (!deps.tabs && typeof chrome !== "undefined" && typeof chrome.windows?.remove === "function") {
+    return chromeWindowsApi;
+  }
+  return undefined;
 }
 
 function getTabGroupsApi(deps: TabManagementDeps): ChromeTabGroupsApi | undefined {
@@ -700,17 +715,22 @@ export async function handleTabClose(
   }
   try {
     let closeWindow = false;
-    if (detectBrowserMeta().name === "yandex") {
-      const tabs = await (deps.tabsQuery ?? chromeTabsApi).query({ windowId: ctx.agentWindowId });
+    const tabsQuery = getOptionalTabsQueryApi(deps);
+    const windowsApi = getOptionalWindowsApi(deps);
+    if (tabsQuery && windowsApi) {
+      const tabs = await tabsQuery.query({ windowId: ctx.agentWindowId });
       if (aborted(deps.signal, "tab_close")) {
         return { code: "cancelled", message: "tab_close aborted" };
       }
       closeWindow = tabs.length === 1 && tabs[0]?.id === params.tab_id;
     }
-    // Yandex needs windows.remove for the last tab (issue #272).
+    // Close the final remaining tab through windows.remove rather than
+    // tabs.remove so browsers that spawn a replacement New Tab on last-tab
+    // close (issue #826) or cancel debugger attachments on last-tab removal
+    // (issue #272) close the Agent Window cleanly.
     const close = () =>
-      closeWindow
-        ? getWindowsApi(deps).remove(ctx.agentWindowId)
+      closeWindow && windowsApi
+        ? windowsApi.remove(ctx.agentWindowId)
         : getTabsApi(deps).remove(params.tab_id);
     await mutateBrowser(deps, close);
     // Keep the tracking set accurate so session_stop won't try to close a

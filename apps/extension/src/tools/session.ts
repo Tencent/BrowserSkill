@@ -6,7 +6,6 @@ import {
 } from "@/lib/interaction-preferences";
 import { withTaskPreviewStop } from "@/lib/task-preview";
 import { type SessionManager, SessionStartCleanupError } from "@/session-manager/manager";
-import { detectBrowserMeta } from "@/transport/handshake";
 import type {
   SessionStartParams as ProtocolSessionStartParams,
   RpcError,
@@ -184,7 +183,7 @@ export async function handleSessionStart(
  *   3. Detach CDP sessions the extension still holds for this
  *      session (no-op if M6/M7 didn't attach to any tab).
  *   4. Close the agent-created tabs and the home tab (design §3.2),
- *      retaining the final tab on Yandex for window cleanup.
+ *      retaining the final tab in the window for Step 5 window cleanup.
  *   5. Release the window to the user (dropOnly) if user-created tabs
  *      remain. Otherwise close the window and any remaining agent tabs.
  *
@@ -346,11 +345,13 @@ async function stopSession(
     // closing the window (see Step 5).
     const tabsApi = deps.tabManagement?.tabs;
     const queryApi = deps.tabsQuery;
-    // Yandex 26.8 cancels subsequent debugger attachments when tabs.remove
-    // closes the last tab of a window (issue #272). Closing the window
-    // through windows.remove does not trigger that browser bug. Keep
-    // the last owned tab for Step 5, which still checks for user-created tabs.
-    const closeLastTabWithWindow = detectBrowserMeta().name === "yandex";
+    // Never remove the final remaining tab of an Agent Window via tabs.remove:
+    // browsers configured to keep windows open on last-tab close (e.g. 360
+    // Extreme Browser X, issue #826) immediately spawn a replacement New Tab
+    // that Step 5 would mistake for a user tab, and Yandex 26.8 cancels future
+    // debugger attachments when tabs.remove closes a window's last tab (issue
+    // #272). Defer the final owned tab to Step 5 so windows.remove closes the
+    // Agent Window directly once Step 5 confirms no user tabs remain.
     const deferredAgentTabs = new Set<number>();
 
     if (tabsApi) {
@@ -360,7 +361,7 @@ async function stopSession(
         const ended = interrupted();
         if (ended) return ended;
         try {
-          if (closeLastTabWithWindow && queryApi) {
+          if (queryApi) {
             const liveTabs = await queryApi.query({ windowId: ctx.agentWindowId });
             const ended = interrupted();
             if (ended) return ended;

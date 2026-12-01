@@ -468,10 +468,7 @@ describe("handleTabClose", () => {
   });
 });
 
-describe("handleTabClose browser compatibility (issue #272)", () => {
-  beforeEach(() => {
-    vi.stubGlobal("navigator", { userAgent: "Chrome/150.0.0.0 YaBrowser/26.8.0.0" });
-  });
+describe("handleTabClose last-tab window cleanup (issues #272, #826)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   async function setup(tabIds = [5]) {
@@ -492,7 +489,19 @@ describe("handleTabClose browser compatibility (issue #272)", () => {
     return { manager, ctx, state, spies, deps: { tabs, tabsQuery, windows } };
   }
 
-  it("closes the final tab through its window and leaves onRemoved cleanup enabled", async () => {
+  it.each([
+    { browser: "Chrome", userAgent: "Chrome/150.0.0.0 Safari/537.36" },
+    { browser: "Edge", userAgent: "Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0" },
+    { browser: "Yandex", userAgent: "Chrome/150.0.0.0 YaBrowser/26.8.0.0" },
+    {
+      browser: "360 Extreme Browser X",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    },
+  ])("closes the final tab through its window on $browser and leaves onRemoved cleanup enabled", async ({
+    userAgent,
+  }) => {
+    vi.stubGlobal("navigator", { userAgent });
     const f = await setup();
     vi.mocked(f.deps.windows.remove).mockImplementation(async (windowId) => {
       expect(windowId).toBe(100);
@@ -515,20 +524,6 @@ describe("handleTabClose browser compatibility (issue #272)", () => {
     expect(f.spies.remove).toHaveBeenCalledExactlyOnceWith(5);
     expect(f.deps.windows.remove).not.toHaveBeenCalled();
     expect([...f.state.tabs.keys()]).toEqual([99]);
-  });
-
-  it.each([
-    { browser: "Chrome", userAgent: "Chrome/150.0.0.0 Safari/537.36" },
-    { browser: "Edge", userAgent: "Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0" },
-  ])("preserves last-tab removal on $browser", async ({ userAgent }) => {
-    vi.stubGlobal("navigator", { userAgent });
-    const f = await setup();
-    expect(await handleTabClose(f.manager, { session_id: "aa11", tab_id: 5 }, f.deps)).toEqual({
-      tab_id: 5,
-    });
-    expect(f.spies.remove).toHaveBeenCalledExactlyOnceWith(5);
-    expect(f.deps.tabsQuery.query).not.toHaveBeenCalled();
-    expect(f.deps.windows.remove).not.toHaveBeenCalled();
   });
 
   it("does not close anything if querying the window fails", async () => {
