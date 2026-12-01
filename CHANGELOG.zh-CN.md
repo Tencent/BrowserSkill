@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 新增
+
+- `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增
