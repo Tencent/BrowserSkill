@@ -2022,4 +2022,289 @@ describe("file transfer tools", () => {
     });
     expect(dispatchedDrags).toEqual([]);
   });
+
+  it.each([
+    "input",
+    "drop",
+  ] as const)("fails at preflight with zero CDP calls when file URL access is disabled (mode=%s)", async (mode) => {
+    const manager = sessions();
+    const ctx = await manager.start("s1");
+    ctx.refStore.set("e3", 123, { tabId: 4 });
+    const send = vi.fn(async () => ({})) as unknown as CdpRunner["send"];
+    const cdp = silentCdp(send);
+
+    const result = await handleUpload(
+      manager,
+      {
+        session_id: "s1",
+        ref: "@e3",
+        mode,
+        files: [{ transfer_id: "tr_1", name: "one.png", staged_path: "/stage/one.png" }],
+      },
+      {
+        cdp,
+        tabsApi: tabsApi(),
+        isAllowedFileSchemeAccess: vi.fn(async () => false),
+      },
+    );
+
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      message: expect.stringContaining("Allow access to file URLs"),
+      data: {
+        reason: mode === "drop" ? "file_drop_failed" : "set_file_input_failed",
+        effect_state: "none",
+        phase: "preflight",
+        recovery: expect.stringContaining("Allow access to file URLs"),
+        ...(mode === "drop" ? { mechanism: "drop" } : {}),
+      },
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "input",
+    "drop",
+  ] as const)("bounds file URL access preflight by timeout and AbortSignal with zero CDP calls (mode=%s)", async (mode) => {
+    const manager = sessions();
+    const ctx = await manager.start("s1");
+    ctx.refStore.set("e3", 123, { tabId: 4 });
+    const send = vi.fn(async () => ({})) as unknown as CdpRunner["send"];
+    const cdp = silentCdp(send);
+    const pendingAccess = () => new Promise<boolean>(() => {});
+
+    const timedOut = await handleUpload(
+      manager,
+      {
+        session_id: "s1",
+        ref: "@e3",
+        mode,
+        timeout_ms: 25,
+        files: [{ transfer_id: "tr_1", name: "one.png", staged_path: "/stage/one.png" }],
+      },
+      { cdp, tabsApi: tabsApi(), isAllowedFileSchemeAccess: pendingAccess },
+    );
+    expect(timedOut).toMatchObject({
+      code: "timeout",
+      data: {
+        reason: mode === "drop" ? "file_drop_failed" : "set_file_input_failed",
+        effect_state: "none",
+        phase: "preflight",
+        ...(mode === "drop" ? { mechanism: "drop" } : {}),
+      },
+    });
+
+    const controller = new AbortController();
+    const pendingCancel = handleUpload(
+      manager,
+      {
+        session_id: "s1",
+        ref: "@e3",
+        mode,
+        timeout_ms: 10_000,
+        files: [{ transfer_id: "tr_1", name: "one.png", staged_path: "/stage/one.png" }],
+      },
+      {
+        cdp,
+        tabsApi: tabsApi(),
+        signal: controller.signal,
+        isAllowedFileSchemeAccess: pendingAccess,
+      },
+    );
+    controller.abort();
+    expect(await pendingCancel).toMatchObject({
+      code: "cancelled",
+      data: {
+        reason: mode === "drop" ? "file_drop_failed" : "set_file_input_failed",
+        effect_state: "none",
+        phase: "preflight",
+        ...(mode === "drop" ? { mechanism: "drop" } : {}),
+      },
+    });
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: "false", impl: async () => false, allowed: false },
+    { label: "true", impl: async () => true, allowed: true },
+  ])("uses chrome.extension.isAllowedFileSchemeAccess by default ($label)", async ({
+    impl,
+    allowed,
+  }) => {
+    const prevChrome = globalThis.chrome;
+    vi.stubGlobal("chrome", {
+      extension: { isAllowedFileSchemeAccess: vi.fn(impl) },
+    });
+    try {
+      const manager = sessions();
+      const ctx = await manager.start("s1");
+      ctx.refStore.set("e3", 123, { tabId: 4 });
+      const { cdp, calls } = uploadCdp();
+
+      const result = await handleUpload(
+        manager,
+        {
+          session_id: "s1",
+          ref: "@e3",
+          files: [{ transfer_id: "tr_1", name: "one.png", staged_path: "/stage/one.png" }],
+        },
+        { cdp, tabsApi: tabsApi() },
+      );
+
+      if (allowed) {
+        expect(result).toMatchObject({ tab_id: 4, file_names: ["one.png"] });
+        expect(calls.length).toBeGreaterThan(0);
+      } else {
+        expect(result).toMatchObject({
+          code: "cdp_failed",
+          message: expect.stringContaining("Allow access to file URLs"),
+          data: {
+            reason: "set_file_input_failed",
+            effect_state: "none",
+            phase: "preflight",
+            recovery: expect.stringContaining("Allow access to file URLs"),
+          },
+        });
+        expect(calls).toEqual([]);
+      }
+    } finally {
+      vi.stubGlobal("chrome", prevChrome);
+    }
+  });
+
+  it("classifies CDP -32000 Not allowed from DOM.setFileInputFiles as effect_state none without detaching", async () => {
+    const fixture = uploadCdp();
+    const originalSend = fixture.cdp.send;
+    const detach = vi.fn(async () => {});
+    fixture.cdp.detach = detach;
+    fixture.cdp.send = vi.fn((tabId: number, method: string, params?: object) => {
+      if (method === "DOM.setFileInputFiles") {
+        return Promise.reject(new Error('{"code":-32000,"message":"Not allowed"}'));
+      }
+      return originalSend(tabId, method, params);
+    }) as CdpRunner["send"];
+
+    const result = await uploadThroughActivatedFileInput({
+      cdp: fixture.cdp,
+      actionTarget: actionTarget(),
+      files: ["/private/stage/one"],
+      timeoutMs: 1_000,
+      trigger: async () => ({ tab_id: 4, x: 10, y: 10 }),
+    });
+
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      message: expect.stringContaining("Allow access to file URLs"),
+      data: {
+        reason: "set_file_input_failed",
+        effect_state: "none",
+        phase: "set_files",
+        recovery: expect.stringContaining("Allow access to file URLs"),
+      },
+    });
+    expect(detach).not.toHaveBeenCalled();
+  });
+
+  it("keeps generic unknown effect_state and detaches when DOM.setFileInputFiles returns a crossed CDP code (-32602)", async () => {
+    const fixture = uploadCdp();
+    const originalSend = fixture.cdp.send;
+    const detach = vi.fn(async () => {});
+    fixture.cdp.detach = detach;
+    fixture.cdp.send = vi.fn((tabId: number, method: string, params?: object) => {
+      if (method === "DOM.setFileInputFiles") {
+        return Promise.reject(new Error('{"code":-32602,"message":"Not allowed"}'));
+      }
+      return originalSend(tabId, method, params);
+    }) as CdpRunner["send"];
+
+    const result = await uploadThroughActivatedFileInput({
+      cdp: fixture.cdp,
+      actionTarget: actionTarget(),
+      files: ["/private/stage/one"],
+      timeoutMs: 1_000,
+      trigger: async () => ({ tab_id: 4, x: 10, y: 10 }),
+    });
+
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      data: {
+        reason: "set_file_input_failed",
+        effect_state: "unknown",
+        phase: "set_files",
+      },
+    });
+    expect(detach).toHaveBeenCalledTimes(1);
+  });
+
+  it("retains effect_state none, records cleanup_state failed, and detaches once when chooser cleanup rejects after -32000 denial", async () => {
+    const fixture = uploadCdp();
+    const originalSend = fixture.cdp.send;
+    const detach = vi.fn(async () => {});
+    fixture.cdp.detach = detach;
+    fixture.cdp.send = vi.fn((tabId: number, method: string, params?: object) => {
+      if (method === "DOM.setFileInputFiles") {
+        return Promise.reject(new Error('{"code":-32000,"message":"Not allowed"}'));
+      }
+      if (
+        method === "Page.setInterceptFileChooserDialog" &&
+        (params as { enabled?: boolean })?.enabled === false
+      ) {
+        return Promise.reject(new Error("cleanup failed"));
+      }
+      return originalSend(tabId, method, params);
+    }) as CdpRunner["send"];
+
+    const result = await uploadThroughActivatedFileInput({
+      cdp: fixture.cdp,
+      actionTarget: actionTarget(),
+      files: ["/private/stage/one"],
+      timeoutMs: 1_000,
+      trigger: async () => ({ tab_id: 4, x: 10, y: 10 }),
+    });
+
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      message: expect.stringContaining("Allow access to file URLs"),
+      data: {
+        reason: "set_file_input_failed",
+        effect_state: "none",
+        phase: "set_files",
+        cleanup_state: "failed",
+        recovery: expect.stringContaining("Allow access to file URLs"),
+      },
+    });
+    expect(detach).toHaveBeenCalledTimes(1);
+  });
+
+  it("classifies CDP -32602 Not allowed from drag_enter with recovery hint and without detaching", async () => {
+    const { cdp, calls, detach } = dropCdp({
+      dispatchError: (type) =>
+        type === "dragEnter" ? new Error('{"code":-32602,"message":"Not allowed"}') : undefined,
+    });
+
+    const result = await uploadThroughFileDrop({
+      cdp,
+      actionTarget: actionTarget(),
+      files: ["/stage/one.png"],
+      timeoutMs: 1_000,
+      withOverlayHidden: withoutOverlay,
+    });
+
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      message: expect.stringContaining("Allow access to file URLs"),
+      data: {
+        reason: "file_drop_failed",
+        mechanism: "drop",
+        effect_state: "none",
+        phase: "drag_enter",
+        recovery: expect.stringContaining("Allow access to file URLs"),
+      },
+    });
+    expect(calls).not.toContainEqual({
+      method: "Input.dispatchDragEvent",
+      params: expect.objectContaining({ type: "dragCancel" }),
+    });
+    expect(detach).not.toHaveBeenCalled();
+  });
 });
