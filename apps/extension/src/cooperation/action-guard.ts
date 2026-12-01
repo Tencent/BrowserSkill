@@ -25,6 +25,8 @@ interface ActionGuard {
   detach?: CdpRunner["detach"];
   /** User-supplied evaluate is opaque; internal readiness probes remain read-only. */
   scriptedEffect?: boolean;
+  /** True when the observed page remained hidden because focus wake was skipped. */
+  observationPageHidden?: boolean;
 }
 
 const STRIPPED_BACKGROUND_EXECUTION_KEYS = new Set<PropertyKey>([
@@ -229,6 +231,7 @@ export function guardedRunner<T extends CdpRunner>(cdp: T, options: ActionGuard 
       },
       beginDomMutation,
       verifyPointerTarget,
+      ...(options.observationPageHidden ? { observationPageHidden: true } : {}),
       ...(detach ? { detach } : {}),
       send: <R = unknown>(tabId: number, method: string, params?: object, signal?: AbortSignal) =>
         sendToFrame<R>(toRootFrameHandle(tabId), method, params, signal ? { signal } : undefined),

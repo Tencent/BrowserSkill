@@ -62,6 +62,8 @@ export interface TextChange {
 export interface FrameState {
   document: string;
   url?: string;
+  /** Top-frame page visibility at capture time (`document.visibilityState === "hidden"`). */
+  hidden?: boolean;
   /** Layout viewport dimensions in CSS pixels, used to detect responsive media-query shifts. */
   viewport?: { width: number; height: number };
   /** Collector-local identity of the deep active element in this document. */

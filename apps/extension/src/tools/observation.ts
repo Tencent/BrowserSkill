@@ -30,6 +30,7 @@ import {
 } from "@browser-skill/vom";
 import { readTimeoutDetails } from "@/browser-driver/command-deadline";
 import { type FrameNodeHandle, isStaleFrameHandleError } from "@/browser-driver/frame-handles";
+import { PAGE_HIDDEN_WARNING } from "@/cooperation/observation-wake";
 import {
   type CaptureSuppressSendToTab,
   withExtensionOverlayHidden,
@@ -1049,6 +1050,7 @@ export interface SnapshotDeps {
   };
   conditionalSurfaceProbe?: boolean;
   hoverProbeBypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
+  pageHidden?: boolean;
 }
 
 // ---------------------------------------------------------------------------
@@ -1235,6 +1237,7 @@ export interface CaptureVomObservationOptions extends VomOptions {
   conditionalSurfaceProbe?: boolean;
   hoverProbeBypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
   redactUnverifiedAxValues?: boolean;
+  pageHidden?: boolean;
   signal?: AbortSignal;
 }
 
@@ -1346,6 +1349,7 @@ async function buildVomObservation(
     notices.push(
       "@warning document identity unverified: some retained documents could not be checked for changes during capture.",
     );
+  if (options.pageHidden) notices.push(PAGE_HIDDEN_WARNING);
   const identities = new Map(
     facts.documents.flatMap((doc) =>
       doc.identity ? [[doc.frame.frameId, doc.identity] as const] : [],
@@ -1600,6 +1604,7 @@ async function handleVomObservation(
       activeRegionPolicy: true,
       conditionalSurfaceProbe: effectiveConditionalSurfaceProbe,
       hoverProbeBypassOverlay: deps.hoverProbeBypassOverlay,
+      ...(deps.pageHidden || deps.cdp.observationPageHidden ? { pageHidden: true } : {}),
       signal,
     });
     throwIfAborted(signal, toolName);

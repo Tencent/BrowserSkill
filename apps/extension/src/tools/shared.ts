@@ -91,6 +91,8 @@ export interface CdpRunner {
     /** Intentional displacement from the observed action point, in viewport CSS pixels. */
     offset?: { x: number; y: number },
   ): Promise<void>;
+  /** True when observation ran while the target page remained hidden (wake skipped). */
+  readonly observationPageHidden?: boolean;
   send<T = unknown>(
     tabId: number,
     method: string,

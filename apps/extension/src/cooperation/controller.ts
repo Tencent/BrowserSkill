@@ -54,6 +54,11 @@ import {
   preparationEvidence,
   sameObservationEvidence,
 } from "./observation-evidence";
+import {
+  acquireObservationWake,
+  type ObservationWakeHandle,
+  withObservationWake,
+} from "./observation-wake";
 import { pointerTargetValidator } from "./pointer-target";
 import { type HeldText, textDelta } from "./text-delta";
 import type {
@@ -84,6 +89,7 @@ interface Context {
   consumed?: boolean;
   maxTokens?: number;
   truncated?: boolean;
+  capturedHidden?: boolean;
   /** Target control: the page text the agent holds, kept current by text deltas. */
   held?: HeldText;
 }
@@ -1160,6 +1166,12 @@ export class CooperationController implements ControlAuthority {
       if (!cdpBlockedUrlReason(target.url))
         await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
       if (state.stopped) return stopped();
+      if (state.held || state.working || this.humanActive(state))
+        return failure(
+          state.working
+            ? "Another operation is settling on this tab"
+            : "The user is still operating this tab; wait for hand-back",
+        );
       const previousRefs = session.refStore;
       const previousRefRevision = previousRefs.revision;
       const refStore = session.controlPolicy ? previousRefs : previousRefs.createObservationStore();
@@ -1168,7 +1180,34 @@ export class CooperationController implements ControlAuthority {
       const previousContext = state.context;
       if (!targetPolicy) state.context = undefined;
       this.changed(state);
+      let wake: ObservationWakeHandle | undefined;
       try {
+        wake = await acquireObservationWake({
+          cdp,
+          session,
+          tabId: state.tabId,
+          windowId: target.windowId,
+          active: target.active,
+          url: target.url,
+          knownHidden: state.frames.get(0)?.hidden,
+          canWake: () => !state.held && !state.stopped && !this.humanActive(state),
+          signal,
+        });
+        if (wake.woke) {
+          await this.refresh(
+            state,
+            undefined,
+            false,
+            requestedTimeoutMs !== undefined && requestedTimeoutMs > DEFAULT_FRAME_REPLY_MS
+              ? remainingReplyMs()
+              : undefined,
+            signal,
+          );
+          if (state.stopped) return stopped();
+          if (!this.isLiveTab(state)) return failure("Shared-tab control has ended");
+          if (state.held || this.humanActive(state))
+            return failure("The user is still operating this tab; wait for hand-back");
+        }
         const before = state.frames;
         const epoch = state.epoch;
         const frameEpoch = state.frameEpoch;
@@ -1182,6 +1221,7 @@ export class CooperationController implements ControlAuthority {
         const baselineViewport = baseline?.viewportBaseline ?? baseline?.frames;
         const comparable =
           baseline &&
+          Boolean(baseline.capturedHidden) === wake.remainedHidden &&
           sameBudget &&
           baseline.frameEpoch === frameEpoch &&
           sameRootUrl &&
@@ -1218,7 +1258,8 @@ export class CooperationController implements ControlAuthority {
                     ? "media_changed"
                     : !sameBudget
                       ? "token_budget_changed"
-                      : !sameViewport(baselineViewport!, before)
+                      : Boolean(baseline.capturedHidden) !== wake.remainedHidden ||
+                          !sameViewport(baselineViewport!, before)
                         ? "structure_changed"
                         : typeof patched === "string"
                           ? patched
@@ -1250,6 +1291,7 @@ export class CooperationController implements ControlAuthority {
                 refStore,
                 accessibilityLease: state.accessibilityLease,
                 includeVisualFacts: true,
+                ...(wake.remainedHidden ? { pageHidden: true } : {}),
                 onScene: (scene) => {
                   evidence = observationEvidence(scene);
                 },
@@ -1257,6 +1299,12 @@ export class CooperationController implements ControlAuthority {
               signal,
             );
         if (observation && isRpcError(observation)) return observation;
+        if (wake.woke) {
+          const wakeReleased = await wake.releaseWake();
+          if (state.stopped) return stopped();
+          if (!wakeReleased)
+            return failure("Page changed while synchronizing; sync again after it settles");
+        }
         const after = await this.refresh(
           state,
           undefined,
@@ -1267,6 +1315,7 @@ export class CooperationController implements ControlAuthority {
           signal,
         );
         if (state.stopped) return stopped();
+        if (!this.isLiveTab(state)) return failure("Shared-tab control has ended");
         // A full target snapshot can publish main-document control during child
         // navigation. Its strict observation remains bound to the pre-capture frames.
         if (
@@ -1309,6 +1358,7 @@ export class CooperationController implements ControlAuthority {
           observationId: crypto.randomUUID(),
           maxTokens: observation ? params.max_tokens : baseline?.maxTokens,
           truncated: observation ? Boolean(observation.truncated) : baseline?.truncated,
+          capturedHidden: observation ? wake.remainedHidden : baseline?.capturedHidden,
           ...(targetPolicy
             ? {
                 held: observation
@@ -1410,6 +1460,7 @@ export class CooperationController implements ControlAuthority {
           observation: observation!,
         };
       } finally {
+        await wake?.dispose();
         state.working = false;
         state.lastAgentActivity = this.now();
         if (this.tabs.get(state.tabId) === state) this.changed(state);
@@ -1766,6 +1817,7 @@ export class CooperationController implements ControlAuthority {
           image_x?: number;
           image_y?: number;
           timeout_ms?: number;
+          cursor?: string;
           probe_hover?: boolean;
           ref?: string;
           selector?: string;
@@ -1960,8 +2012,49 @@ export class CooperationController implements ControlAuthority {
     );
     if (isRpcError(target)) return target;
     req.params = { ...params, tab_id: target.tabId };
+    const isFreshVomRead =
+      read &&
+      (req.method === "tool.observe" || req.method === "tool.snapshot") &&
+      (req.method !== "tool.observe" || params.cursor === undefined);
+    const runRead = (state?: TabState) => {
+      if (!isFreshVomRead) return invoke(guardedRunner(cdp));
+      let wakeClaimed = false;
+      const eligible = (s: TabState) => !s.held && !s.stopped && !this.humanActive(s);
+      return withObservationWake(
+        {
+          cdp,
+          session,
+          tabId: target.tabId,
+          windowId: target.windowId,
+          active: target.active,
+          url: target.url,
+          canWake: () => Boolean(state && eligible(state) && (!state.working || wakeClaimed)),
+          ...(state
+            ? {
+                claimWake: () => {
+                  if (!eligible(state) || state.working) return false;
+                  state.working = true;
+                  wakeClaimed = true;
+                  return () => {
+                    wakeClaimed = false;
+                    state.working = false;
+                  };
+                },
+              }
+            : {
+                allowNonOwnedProbe:
+                  req.method === "tool.snapshot"
+                    ? !session.remote
+                    : target.windowId === session.agentWindowId,
+              }),
+          signal,
+        },
+        ({ remainedHidden }) =>
+          invoke(guardedRunner(cdp, remainedHidden ? { observationPageHidden: true } : {})),
+      );
+    };
     if (!isAgentControlledTab(session, target.tabId)) {
-      if (read) return invoke(guardedRunner(cdp));
+      if (read) return runRead();
       return failure("Actions require an owned task tab; borrow user tabs explicitly");
     }
     const state = this.track(session, target.tabId);
@@ -2008,7 +2101,7 @@ export class CooperationController implements ControlAuthority {
         )
           return invalidContext();
       }
-      return invoke(guardedRunner(cdp));
+      return runRead(state);
     }
     if (state.working) return failure("Another operation is settling on this tab");
     const expectations = parseExpectations(params.expect);
