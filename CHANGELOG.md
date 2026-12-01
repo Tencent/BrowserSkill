@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed Agent Windows staying open as blank `"New Tab"` windows after `bsk session stop`, `bsk close`, idle timeout, or `bsk tab close` on browsers configured to keep windows open when closing the last tab (such as 360 Extreme Browser X): `handleSessionStop` and `handleTabClose` now always close the final remaining tab of an Agent Window via `chrome.windows.remove` instead of `chrome.tabs.remove` (generalizing the previous Yandex-only workaround across all browsers) while continuing to preserve any genuine user-opened or observed tabs ([#826](https://github.com/Tencent/BrowserSkill/issues/826)).
+
 ## [0.6.0] - 2026-11-30
 
 ### Added

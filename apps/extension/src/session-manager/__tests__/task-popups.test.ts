@@ -176,7 +176,12 @@ it.each([
   const f = await fixture();
   f.task.observedTabs = new Set([20]);
   f.tabs.set(20, { id: 20, windowId: 10 } as chrome.tabs.Tab);
-  if (queryFails) f.api.query.mockRejectedValueOnce(new Error("temporary query failure"));
+  if (queryFails) {
+    const baseQuery = f.api.query.getMockImplementation()!;
+    f.api.query
+      .mockImplementationOnce(baseQuery)
+      .mockRejectedValueOnce(new Error("temporary query failure"));
+  }
   // Exercise production fallback wiring, without the injected reset API.
   const sendMessage = vi.fn().mockRejectedValue(new Error("Receiving end does not exist"));
   Object.assign(f.api, { sendMessage });
@@ -480,7 +485,10 @@ it("preserves observed tabs and their window when the final tab query fails", as
   });
   await vi.advanceTimersByTimeAsync(100);
   await work;
-  f.api.query.mockRejectedValueOnce(new Error("temporary Chrome query failure"));
+  const baseQuery = f.api.query.getMockImplementation()!;
+  f.api.query
+    .mockImplementationOnce(baseQuery)
+    .mockRejectedValueOnce(new Error("temporary Chrome query failure"));
   const result = await handleSessionStop(
     f.manager,
     { session_id: "one" },
