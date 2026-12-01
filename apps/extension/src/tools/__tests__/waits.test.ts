@@ -1233,7 +1233,7 @@ describe("wait-for-element regression coverage", () => {
     );
   });
 
-  it("preserves an invalid selector as a CDP error", async () => {
+  it("reports an invalid selector as an error, never as a detached element", async () => {
     const manager = await sessionWithRef();
     const fake = makeFakeCdp({
       handlers: {
@@ -1249,7 +1249,7 @@ describe("wait-for-element regression coverage", () => {
         { session_id: "aa11", selector: "[", state: "detached" },
         fake,
       ),
-    ).toMatchObject({ code: "cdp_failed" });
+    ).toMatchObject({ code: "invalid_params", message: "Invalid CSS selector: [" });
   });
   it("ignores a late failure when the deadline callback is delayed", async () => {
     const manager = await sessionWithRef();
