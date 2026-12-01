@@ -17,7 +17,7 @@ import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 
-/** Platform key -> Rust target triple */
+/** Platform key -> archive target and CPU suffix */
 const PLATFORMS = {
   "darwin-arm64": "aarch64-apple-darwin",
   "darwin-x64": "x86_64-apple-darwin",
@@ -87,6 +87,10 @@ function assetEntry(platformKey, triple) {
 const assets = Object.fromEntries(
   Object.entries(PLATFORMS).map(([key, triple]) => [key, assetEntry(key, triple)]),
 );
+const v3Target = "x86_64-unknown-linux-musl-v3";
+if (dist && existsSync(join(dist, assetFilename("linux-x64-v3", v3Target)))) {
+  assets["linux-x64-v3"] = assetEntry("linux-x64-v3", v3Target);
+}
 
 const manifest = {
   name: "bsk",

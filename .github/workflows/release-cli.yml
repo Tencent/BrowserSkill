@@ -66,9 +66,16 @@ jobs:
             os: macos-latest
             archive: tar.gz
           - target: x86_64-unknown-linux-musl
-            # Ubuntu 26.04 runners default to amd64v3 packages.
-            os: ubuntu-24.04
+            os: ubuntu-latest
             archive: tar.gz
+            cpu: x86-64
+            test_cpu: qemu64
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            archive: tar.gz
+            cpu: x86-64-v3
+            test_cpu: Haswell-noTSX
+            suffix: -v3
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
@@ -89,15 +96,26 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build bsk
-        env:
-          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-cpu=x86-64
-          CFLAGS_x86_64_unknown_linux_musl: -march=x86-64
+        if: matrix.target != 'x86_64-unknown-linux-musl'
         shell: bash
         run: cargo build --release --locked -p bsk --target "${{ matrix.target }}"
 
-      - name: Check Linux x64 TLS startup without AVX2 or BMI2
+      - name: Build Linux x64 bsk
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        env:
+          # Link Rust's bundled musl runtime instead of the runner's system libraries.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-cpu=${{ matrix.cpu }} -C link-self-contained=yes
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CFLAGS_x86_64_unknown_linux_musl: -march=${{ matrix.cpu }}
+        shell: bash
+        run: cargo build --release --locked -p bsk --target x86_64-unknown-linux-musl
+
+      - name: Check Linux x64 TLS startup on the target CPU
         if: matrix.target == 'x86_64-unknown-linux-musl'
         timeout-minutes: 3
+        env:
+          TEST_CPU: ${{ matrix.test_cpu }}
         shell: bash
         run: |
           set -euo pipefail
@@ -108,7 +126,7 @@ jobs:
           test_home=$(mktemp -d "$RUNNER_TEMP/bsk-compat.XXXXXX")
 
           env HOME="$test_home" BSK_HOME="$test_home" BSK_AUTO_UPDATE=off \
-            qemu-x86_64 -cpu SandyBridge target/x86_64-unknown-linux-musl/release/bsk \
+            qemu-x86_64 -cpu "$TEST_CPU" target/x86_64-unknown-linux-musl/release/bsk \
             daemon start --mode server --listen 127.0.0.1 --port 15280 \
             --public-url "wss://$endpoint" \
             --tls-cert "$fixtures/cert.pem" --tls-key "$fixtures/key.pem" &
@@ -131,7 +149,7 @@ jobs:
         run: |
           set -euo pipefail
           VERSION="${{ needs.resolve.outputs.version }}"
-          ARCHIVE="bsk-v${VERSION}-${{ matrix.target }}.tar.gz"
+          ARCHIVE="bsk-v${VERSION}-${{ matrix.target }}${{ matrix.suffix }}.tar.gz"
           tar -czf "$ARCHIVE" -C "target/${{ matrix.target }}/release" bsk
           echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
 
@@ -156,6 +174,6 @@ jobs:
         if: matrix.archive == 'tar.gz'
         uses: actions/upload-artifact@v7
         with:
-          name: bsk-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          name: bsk-${{ matrix.target }}${{ matrix.suffix }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error

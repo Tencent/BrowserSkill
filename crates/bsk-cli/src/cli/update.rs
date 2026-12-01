@@ -49,6 +49,8 @@ pub(crate) const DAEMON_REFRESH_WINDOW: Duration =
 /// Unset, or any value other than `off` (compared case-insensitively,
 /// surrounding whitespace ignored), keeps auto-upgrade on.
 pub(crate) const AUTO_UPDATE_ENV: &str = "BSK_AUTO_UPDATE";
+const LINUX_X64: &str = "linux-x64";
+const LINUX_X64_V3: &str = "linux-x64-v3";
 
 #[derive(Debug, Clone)]
 pub struct UpdateManifest {
@@ -66,6 +68,14 @@ pub struct ManifestAsset {
     pub fallback_url: Option<String>,
 }
 
+impl ManifestAsset {
+    fn has_valid_sha256(&self) -> bool {
+        self.sha256
+            .as_ref()
+            .is_some_and(|sha| sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit()))
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdateCandidate {
     pub current: Version,
@@ -73,6 +83,7 @@ pub struct UpdateCandidate {
     pub tag: String,
     pub release_url: Option<String>,
     pub asset: ManifestAsset,
+    baseline_asset: Option<ManifestAsset>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -197,6 +208,16 @@ impl UpdateManifest {
             return Ok(None);
         }
 
+        let platform_key = if platform_key == LINUX_X64_V3
+            && !self
+                .assets
+                .get(LINUX_X64_V3)
+                .is_some_and(ManifestAsset::has_valid_sha256)
+        {
+            LINUX_X64
+        } else {
+            platform_key
+        };
         let asset = self
             .assets
             .get(platform_key)
@@ -209,6 +230,11 @@ impl UpdateManifest {
             tag: self.tag.clone(),
             release_url: self.release_url.clone(),
             asset,
+            baseline_asset: if platform_key == LINUX_X64_V3 {
+                self.assets.get(LINUX_X64).cloned()
+            } else {
+                None
+            },
         }))
     }
 }
@@ -300,7 +326,8 @@ fn run(args: UpdateArgs, format: Format) -> Result<()> {
         );
     }
 
-    let restart = install_candidate_with_client(&candidate, args.restart_daemon, &client)?;
+    let (restart, asset_url) =
+        install_candidate_with_client(&candidate, args.restart_daemon, &client)?;
     let updated = format!(
         "updated bsk from {} to {}",
         candidate.current, candidate.latest
@@ -331,7 +358,7 @@ fn run(args: UpdateArgs, format: Format) -> Result<()> {
             current_version: candidate.current.to_string(),
             latest_version: Some(candidate.latest.to_string()),
             release_url: candidate.release_url,
-            asset_url: Some(candidate.asset.url),
+            asset_url: Some(asset_url),
             install_action: Some("replaced"),
             daemon,
             message,
@@ -340,14 +367,45 @@ fn run(args: UpdateArgs, format: Format) -> Result<()> {
 }
 
 pub fn current_platform_key() -> Result<&'static str> {
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if supports_x86_64_v3() {
+        return Ok(LINUX_X64_V3);
+    }
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("macos", "aarch64") => Ok("darwin-arm64"),
         ("macos", "x86_64") => Ok("darwin-x64"),
         ("linux", "aarch64") => Ok("linux-arm64"),
-        ("linux", "x86_64") => Ok("linux-x64"),
+        ("linux", "x86_64") => Ok(LINUX_X64),
         ("windows", "x86_64") => Ok("windows-x64"),
         (os, arch) => bail!("unsupported platform for bsk auto-update: {os}-{arch}"),
     }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn supports_x86_64_v3() -> bool {
+    use std::arch::x86_64::__cpuid;
+
+    // SAFETY: CPUID is supported on Linux x86-64. The MSRV still requires unsafe.
+    #[allow(unused_unsafe)]
+    let lahf_sahf =
+        unsafe { __cpuid(0x8000_0000).eax >= 0x8000_0001 && __cpuid(0x8000_0001).ecx & 1 != 0 };
+    // x86-64-v3 includes the v2 features. Rust's AVX check also checks the OS register state.
+    lahf_sahf
+        && is_x86_feature_detected!("cmpxchg16b")
+        && is_x86_feature_detected!("popcnt")
+        && is_x86_feature_detected!("sse3")
+        && is_x86_feature_detected!("ssse3")
+        && is_x86_feature_detected!("sse4.1")
+        && is_x86_feature_detected!("sse4.2")
+        && is_x86_feature_detected!("avx")
+        && is_x86_feature_detected!("avx2")
+        && is_x86_feature_detected!("bmi1")
+        && is_x86_feature_detected!("bmi2")
+        && is_x86_feature_detected!("f16c")
+        && is_x86_feature_detected!("fma")
+        && is_x86_feature_detected!("lzcnt")
+        && is_x86_feature_detected!("movbe")
+        && is_x86_feature_detected!("xsave")
 }
 
 pub fn fetch_bytes(url: &str, timeout: Duration) -> Result<Vec<u8>> {
@@ -399,7 +457,7 @@ fn install_candidate_with_client(
     candidate: &UpdateCandidate,
     restart_daemon: bool,
     client: &reqwest::blocking::Client,
-) -> Result<DaemonRestart> {
+) -> Result<(DaemonRestart, String)> {
     let target = installed_executable()?.to_path_buf();
     if let Err(err) = ensure_replaceable(&target) {
         UpdateRecord::skipped(
@@ -415,13 +473,14 @@ fn install_candidate_with_client(
     let lock = UpdateLock::try_acquire(&target)?;
     let mut record = UpdateRecord::start(UpdateSource::Command, &candidate.latest, &target);
     record.save();
-    let installed = install_verified(candidate, &target, client, &mut record, lock, &|| None)?;
+    let (installed, asset_url) =
+        install_verified(candidate, &target, client, &mut record, lock, &|| None)?;
 
     let running = restart_daemon.then(running_daemon).flatten();
     if let Some(daemon) = running.as_ref().filter(|daemon| daemon.host_managed) {
         record.succeed(None);
         installed.discard();
-        return Ok(DaemonRestart::LeftToHost { pid: daemon.pid });
+        return Ok((DaemonRestart::LeftToHost { pid: daemon.pid }, asset_url));
     }
     // Stopping a daemon this process could not start again (inside a host
     // Job that forbids breakaway) would leave none: check before stopping.
@@ -431,10 +490,13 @@ fn install_candidate_with_client(
         tracing::warn!(error = %format_args!("{err:#}"), "leaving the running daemon alone");
         record.succeed(None);
         installed.discard();
-        return Ok(DaemonRestart::LeftRunning {
-            pid: daemon.pid,
-            reason: format!("{err:#}"),
-        });
+        return Ok((
+            DaemonRestart::LeftRunning {
+                pid: daemon.pid,
+                reason: format!("{err:#}"),
+            },
+            asset_url,
+        ));
     }
     let daemon_was_running = match restart_daemon
         .then(crate::daemon::start::stop_if_running)
@@ -450,11 +512,12 @@ fn install_candidate_with_client(
     if !daemon_was_running {
         record.succeed(None);
         installed.discard();
-        return Ok(if restart_daemon {
+        let restart = if restart_daemon {
             DaemonRestart::NotRunning
         } else {
             DaemonRestart::NotRequested
-        });
+        };
+        return Ok((restart, asset_url));
     }
 
     record.enter(UpdateStage::Restart);
@@ -471,7 +534,7 @@ fn install_candidate_with_client(
         Ok(daemon) => {
             record.succeed(Some((daemon.pid, daemon.version)));
             installed.discard();
-            Ok(DaemonRestart::Restarted)
+            Ok((DaemonRestart::Restarted, asset_url))
         }
         Err(err) => {
             let err = err.context("restart the daemon from the new version");
@@ -534,16 +597,16 @@ pub(crate) struct DeferredForActiveSessions;
 /// `target` must be captured *before* any replacement happens: on Linux
 /// `std::env::current_exe` starts returning a ` (deleted)`-suffixed path once
 /// the running binary has been replaced on disk.
-pub(crate) fn install_verified(
+fn install_verified(
     candidate: &UpdateCandidate,
     target: &Path,
     client: &reqwest::blocking::Client,
     record: &mut UpdateRecord,
     lock: UpdateLock,
     abort: &dyn Fn() -> Option<InstallAbort>,
-) -> Result<Installed> {
-    let binary = match download_candidate_binary(candidate, client) {
-        Ok(binary) => binary,
+) -> Result<(Installed, String)> {
+    let (binary, asset_url) = match download_candidate_binary(candidate, client) {
+        Ok(download) => download,
         Err(err) => {
             record.fail(&err, Recovery::Unchanged);
             return Err(err);
@@ -582,7 +645,7 @@ pub(crate) fn install_verified(
         record.fail(&err, installed.roll_back(|| Recovery::Unchanged));
         return Err(err);
     }
-    Ok(installed)
+    Ok((installed, asset_url))
 }
 
 /// Daemon-side install with the daemon's own HTTP client.
@@ -595,6 +658,7 @@ pub(crate) fn self_install_candidate(
 ) -> Result<Installed> {
     let client = update_http_client(ARCHIVE_FETCH_TIMEOUT)?;
     install_verified(candidate, target, &client, record, lock, abort)
+        .map(|(installed, _)| installed)
 }
 
 /// Where to turn when bsk cannot write next to its own executable.
@@ -608,29 +672,42 @@ pub(crate) fn installer_hint(target: &Path) -> String {
 /// Download the candidate's release archive, verify its sha256 checksum,
 /// and extract the `bsk` binary. Archives without a checksum are
 /// refused — auto-update never installs unverifiable bytes.
-pub(crate) fn download_candidate_binary(
+fn download_candidate_binary(
     candidate: &UpdateCandidate,
     client: &reqwest::blocking::Client,
+) -> Result<(Vec<u8>, String)> {
+    let result = download_asset_binary(&candidate.asset, &candidate.tag, client);
+    match (result, &candidate.baseline_asset) {
+        (Err(err), Some(baseline)) => {
+            tracing::warn!(error = %format_args!("{err:#}"), "x86-64-v3 download failed; trying baseline x86-64");
+            download_asset_binary(baseline, &candidate.tag, client)
+                .map(|binary| (binary, baseline.url.clone()))
+                .with_context(|| format!("x86-64-v3 download also failed: {err:#}"))
+        }
+        (result, _) => result.map(|binary| (binary, candidate.asset.url.clone())),
+    }
+}
+
+fn download_asset_binary(
+    asset: &ManifestAsset,
+    tag: &str,
+    client: &reqwest::blocking::Client,
 ) -> Result<Vec<u8>> {
-    let expected_sha = candidate.asset.sha256.as_deref().with_context(|| {
-        format!(
-            "release {} does not include a sha256 checksum; cannot safely auto-update",
-            candidate.tag
-        )
+    let expected_sha = asset.sha256.as_deref().with_context(|| {
+        format!("release {tag} does not include a sha256 checksum; cannot safely auto-update")
     })?;
     sources::try_sources(
         "download and verify the bsk update",
         std::iter::once((
-            if candidate.asset.fallback_url.is_some() {
+            if asset.fallback_url.is_some() {
                 "domestic"
             } else {
                 "primary"
             },
-            candidate.asset.url.as_str(),
+            asset.url.as_str(),
         ))
         .chain(
-            candidate
-                .asset
+            asset
                 .fallback_url
                 .as_deref()
                 .map(|url| ("GitHub fallback", url)),
@@ -1471,6 +1548,41 @@ mod tests {
     }
 
     #[test]
+    fn linux_x64_variants_preserve_the_baseline_and_accept_older_manifests() {
+        let base_url = "https://example.test/bsk-linux-x64.tar.gz";
+        let v3_url = "https://example.test/bsk-linux-x64-v3.tar.gz";
+        let mut manifest = UpdateManifest::from_slice(
+            &serde_json::to_vec(&serde_json::json!({
+                "version": "0.2.0",
+                "assets": {
+                    "linux-x64": { "url": base_url, "sha256": "a".repeat(64) },
+                    "linux-x64-v3": { "url": v3_url, "sha256": "b".repeat(64) },
+                },
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let select = |manifest: &UpdateManifest, platform| {
+            manifest
+                .update_candidate("0.1.0", platform)
+                .unwrap()
+                .unwrap()
+        };
+        let baseline = select(&manifest, LINUX_X64);
+        assert_eq!(baseline.asset.url, base_url);
+        assert!(baseline.baseline_asset.is_none());
+        let v3 = select(&manifest, LINUX_X64_V3);
+        assert_eq!(v3.asset.url, v3_url);
+        assert_eq!(v3.baseline_asset.unwrap(), baseline.asset);
+
+        manifest.assets.get_mut(LINUX_X64_V3).unwrap().sha256 = Some("invalid".into());
+        assert_eq!(select(&manifest, LINUX_X64_V3), baseline);
+        manifest.assets.remove(LINUX_X64_V3);
+        assert_eq!(select(&manifest, LINUX_X64_V3), baseline);
+    }
+
+    #[test]
     fn verifies_sha256_before_installing_archive() {
         let bytes = b"archive bytes";
         let expected = hex_sha256(bytes);
@@ -2107,6 +2219,7 @@ mod tests {
                 sha256: Some("abc123".to_string()),
                 fallback_url: None,
             },
+            baseline_asset: None,
         }
     }
 
