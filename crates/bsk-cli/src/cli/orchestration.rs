@@ -426,7 +426,7 @@ mod tests {
             tab_id: Some(7),
             short_ctx: Some("c1".into()),
             short_obs: Some("o1".into()),
-            cached_vom: Some("@vom 1\nbutton Save [ref=@e1]".into()),
+            cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
             cached_vom_truncated: true,
             cached_vom_next_cursor: Some("cur-2".into()),
             cached_url: Some("https://example.test/app".into()),
@@ -436,7 +436,7 @@ mod tests {
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
         assert_eq!(
             reply["observation"]["text"],
-            "@vom 1\nbutton Save [ref=@e1]"
+            "@vom 1\n  @e1 button \"Save\""
         );
         assert_eq!(reply["observation"]["truncated"], true);
         assert_eq!(reply["observation"]["next_cursor"], "cur-2");

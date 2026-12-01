@@ -236,7 +236,7 @@ pub(crate) fn apply_text_delta_patch(reply: &Value, text: &str) -> Option<String
     }
     let patch = reply.pointer("/observation_patch/lines")?.as_array()?;
     let changes = reply.get("changes")?.as_array()?;
-    // Form field values (`value="..."`) are not covered by line patches; any non-text
+    // Form field values (`="..."`) are not covered by line patches; any non-text
     // change invalidates the cached VOM text. Empty `patch`/`changes` arrays remain
     // valid for whitespace-collapsed or neutral-focus text deltas.
     if !changes
@@ -1360,7 +1360,7 @@ mod tests {
                 "observation": {
                     "url": "https://example.test/live",
                     "title": "Live",
-                    "text": "@vom 1\n  status \"Order pending\"\n  @e1 textbox \"Email\" value=\"old@example.test\""
+                    "text": "@vom 1\n  status \"Order pending\"\n  @e1 textbox \"Email\" [filled] =\"old@example.test\""
                 }
             }),
         );
@@ -1400,7 +1400,7 @@ mod tests {
         assert_eq!(
             text_delta.cached_vom.as_deref(),
             Some(
-                "@vom 1\n  status \"Order shipped\"\n  @e1 textbox \"Email\" value=\"old@example.test\""
+                "@vom 1\n  status \"Order shipped\"\n  @e1 textbox \"Email\" [filled] =\"old@example.test\""
             )
         );
 
@@ -1427,7 +1427,7 @@ mod tests {
                 .contains("Order shipped")
         );
 
-        // Form field delta (without line patch covering `value="..."`) MUST clear `last_vom`.
+        // Form field delta (without line patch covering `="..."`) MUST clear `last_vom`.
         let field_delta = scopes.record_cooperate_result(
             &sid,
             &json!({
@@ -1445,7 +1445,7 @@ mod tests {
         assert!(!field_delta.cache_reusable);
         assert!(field_delta.cached_vom.is_none());
 
-        // A follow-up `unchanged` after field `delta` must NOT resurrect stale `value="old@example.test"`.
+        // A follow-up `unchanged` after field `delta` must NOT resurrect stale `="old@example.test"`.
         let post_field_unchanged = scopes.record_cooperate_result(
             &sid,
             &json!({

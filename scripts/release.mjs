@@ -3,7 +3,7 @@
  * Unified release script for BrowserSkill.
  *
  * Bumps CLI, Extension, and DSH Plugin to the same version, updates
- * CHANGELOG.md, commits, tags, and optionally pushes.
+ * CHANGELOG.md and CHANGELOG.zh-CN.md, commits, tags, and optionally pushes.
  *
  * Usage:
  *   node scripts/release.mjs <version>                  # bump + commit + tag
@@ -160,11 +160,12 @@ function bumpPackageJson(filePath, version) {
 }
 
 // ---------------------------------------------------------------------------
-// Update CHANGELOG.md
+// Update CHANGELOG.md & CHANGELOG.zh-CN.md
 // ---------------------------------------------------------------------------
 
-function updateChangelog(version) {
-  const changelogPath = "CHANGELOG.md";
+const CHANGELOG_FILES = ["CHANGELOG.md", "CHANGELOG.zh-CN.md"];
+
+function updateChangelog(changelogPath, version) {
   let content;
   try {
     content = readFileSync(changelogPath, "utf8");
@@ -218,13 +219,15 @@ const writes = [
   },
 ];
 
-const changelogUpdate = updateChangelog(newVersion);
-if (changelogUpdate) {
-  writes.push({
-    path: changelogUpdate.path,
-    content: changelogUpdate.content,
-    label: "CHANGELOG.md",
-  });
+for (const changelogPath of CHANGELOG_FILES) {
+  const changelogUpdate = updateChangelog(changelogPath, newVersion);
+  if (changelogUpdate) {
+    writes.push({
+      path: changelogUpdate.path,
+      content: changelogUpdate.content,
+      label: changelogPath,
+    });
+  }
 }
 
 for (const w of writes) {
@@ -261,7 +264,7 @@ if (noCommit || dryRun) {
 
 console.log("\nCommitting...");
 run(
-  "git add Cargo.toml Cargo.lock apps/extension/package.json packages/dsh-plugin-browserskill/package.json CHANGELOG.md 2>/dev/null || true",
+  "git add Cargo.toml Cargo.lock apps/extension/package.json packages/dsh-plugin-browserskill/package.json CHANGELOG.md CHANGELOG.zh-CN.md 2>/dev/null || true",
 );
 run(`git commit -m "chore(release): ${newVersion}"`);
 

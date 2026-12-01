@@ -859,7 +859,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
             *promote_next_ext.lock().unwrap() = true;
             ResponseBody::Ok(json!({
                 "tab_id": 7,
-                "text": "Status: Ready\n@e1 textbox \"Email\" value=\"new@app.test\"",
+                "text": "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"new@app.test\"",
                 "ref_count": 1,
                 "truncated": false
             }))
@@ -883,7 +883,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
                         "tab_id": 7,
                         "url": "https://app.test/form",
                         "title": "Form",
-                        "text": "Status: Ready\n@e1 textbox \"Email\" value=\"new@app.test\"",
+                        "text": "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"new@app.test\"",
                         "ref_count": 1,
                         "truncated": false
                     },
@@ -902,7 +902,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
                         "tab_id": 7,
                         "url": "https://app.test/form",
                         "title": "Form",
-                        "text": "Status: Ready\n@e1 textbox \"Email\" value=\"old@app.test\"",
+                        "text": "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"old@app.test\"",
                         "ref_count": 1,
                         "truncated": false
                     },
@@ -958,7 +958,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
         "got: {delta_stdout}"
     );
     assert!(
-        !delta_stdout.contains("@e1 textbox \"Email\" value=\"old@app.test\""),
+        !delta_stdout.contains("@e1 textbox \"Email\" [filled] =\"old@app.test\""),
         "must not print stale pre-delta VOM: {delta_stdout}"
     );
     let delta_reqs = env.take_requests();
@@ -998,7 +998,9 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
     assert!(promoted_wait.status.success());
     let promoted_stdout = String::from_utf8(promoted_wait.stdout).unwrap();
     assert!(
-        promoted_stdout.contains("Status: Ready\n@e1 textbox \"Email\" value=\"new@app.test\""),
+        promoted_stdout.contains(
+            "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"new@app.test\""
+        ),
         "got: {promoted_stdout}"
     );
     let promoted_reqs: Vec<Method> = env.take_requests().into_iter().map(|r| r.method).collect();

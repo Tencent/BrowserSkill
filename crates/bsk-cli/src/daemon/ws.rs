@@ -380,10 +380,11 @@ async fn handle_connection(
 }
 
 /// Hard cap on how long the daemon will wait for a freshly-upgraded
-/// WebSocket client to send its first frame (which MUST be
-/// `system.handshake` per §4.2). Without this, a passing-Origin client
-/// that completes the WS upgrade but never speaks pins a tokio task +
-/// socket FD indefinitely (review M4/M5 round 3 I-R3-1).
+/// WebSocket client to complete local authentication and send its initial
+/// framing (authenticated `system.ping` during local pairing, followed by
+/// `system.handshake`; see `crates/bsk-protocol/README.md`). Without this, a
+/// passing-Origin client that completes the WS upgrade but never speaks pins a
+/// tokio task + socket FD indefinitely (review M4/M5 round 3 I-R3-1).
 const HANDSHAKE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Periodic server-side WS Ping interval to detect half-open or dead peers
