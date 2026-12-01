@@ -25,6 +25,7 @@ TAG = re.compile(r'cli-v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z]+
 SHA = re.compile(r'[0-9a-f]{40}\Z')
 TARGETS = ('aarch64-apple-darwin', 'x86_64-apple-darwin',
            'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl')
+LINUX_X64_V3 = 'x86_64-unknown-linux-musl-v3'
 LIMIT = 96 * 1024 * 1024
 
 
@@ -292,11 +293,14 @@ def collect(args, api):
     Path('signed').mkdir(exist_ok=True)
     Path('dist').mkdir(exist_ok=True)
     Path('signed/bsk.exe').write_bytes(signed)
-    for target in TARGETS:
+    for target in (*TARGETS, LINUX_X64_V3):
         if args.linux_only and target.endswith('apple-darwin'):
             continue
         artifact_name = f'bsk-{target}-{state["run_id"]}-{state["run_attempt"]}'
         matches = [a for a in artifacts if a['name'] == artifact_name]
+        # The publisher runs from the default branch, including for older tags.
+        if target == LINUX_X64_V3 and not matches:
+            continue
         require(len(matches) == 1, f'Missing {artifact_name}; rerun all build jobs, not only failed jobs')
         archive_name = f'bsk-v{tag[5:]}-{target}.tar.gz'
         files = unpack_artifact(api, matches[0], [archive_name])
@@ -313,7 +317,11 @@ def publish(args, api):
     release = api.request(f'releases/{state["release_id"]}')
     require(release['draft'] and release['tag_name'] == state['tag'], 'Release is no longer the expected draft')
     version = state['tag'][5:]
-    names = [f'bsk-v{version}-{t}.tar.gz' for t in TARGETS] + [f'bsk-v{version}-x86_64-pc-windows-msvc.zip', 'version.json']
+    names = [f'bsk-v{version}-{t}.tar.gz' for t in TARGETS]
+    v3_name = f'bsk-v{version}-{LINUX_X64_V3}.tar.gz'
+    if Path('dist', v3_name).is_file():
+        names.append(v3_name)
+    names += [f'bsk-v{version}-x86_64-pc-windows-msvc.zip', 'version.json']
     require(sorted(p.name for p in Path('dist').iterdir()) == sorted(names), 'Unexpected final release files')
     with zipfile.ZipFile(Path('dist', names[-2])) as archive:
         require(archive.namelist() == ['bsk.exe'], 'Unexpected Windows package contents')

@@ -20,6 +20,24 @@ log() {
   printf '==> %s\n' "$1" >&2
 }
 
+# Linux exposes AVX flags only when its context support is enabled. Require
+# the v2 and v3 feature sets on every reported CPU before choosing the v3 build.
+supports_x86_64_v3() {
+  [ -r "$1" ] && awk '
+    /^flags[[:space:]]*:/ {
+      seen = 1
+      flags = $0 " "
+      gsub(/[[:space:]]+/, " ", flags)
+      count = split("cx16 lahf_lm popcnt pni ssse3 sse4_1 sse4_2 avx avx2 bmi1 bmi2 f16c fma movbe xsave", required, " ")
+      for (i = 1; i <= count; i++) {
+        if (!index(flags, " " required[i] " ")) { missing = 1; exit }
+      }
+      if (!index(flags, " abm ") && !index(flags, " lzcnt ")) { missing = 1; exit }
+    }
+    END { exit (!seen || missing) }
+  ' "$1"
+}
+
 die() {
   printf 'error: %s\n' "$1" >&2
   exit 1
@@ -75,6 +93,13 @@ compute_sha256() {
   else
     return 1
   fi
+}
+
+download_archive() {
+  archive="bsk-v${version}-$1.tar.gz"
+  download_url="${GITHUB}/releases/download/${tag}/${archive}"
+  log "downloading ${download_url}"
+  curl -fsSL "$download_url" -o "${tmp_dir}/${archive}"
 }
 
 path_contains_dir() {
@@ -147,9 +172,6 @@ main() {
     log "latest version is ${version}"
   fi
 
-  archive="bsk-v${version}-${triple}.tar.gz"
-  download_url="${GITHUB}/releases/download/${tag}/${archive}"
-
   # Best-effort checksum: a missing manifest/checksum only skips
   # verification (does not block the install), but a *mismatch* is fatal.
   expected_sha=""
@@ -165,8 +187,15 @@ main() {
   tmp_dir="$(mktemp -d)"
   trap 'rm -rf "$tmp_dir"' EXIT INT TERM
 
-  log "downloading ${download_url}"
-  curl -fsSL "$download_url" -o "${tmp_dir}/${archive}"
+  v3_sha=""
+  if [ "$platform_key" = linux-x64 ] && command -v awk >/dev/null 2>&1 && supports_x86_64_v3 /proc/cpuinfo; then
+    v3_sha="$(extract_asset_sha256 "$manifest_json" linux-x64-v3)"
+  fi
+  if [ "${#v3_sha}" -eq 64 ] && download_archive "${triple}-v3"; then
+    expected_sha="$v3_sha"
+  else
+    download_archive "$triple"
+  fi
 
   if [ -n "$expected_sha" ]; then
     log "verifying checksum"

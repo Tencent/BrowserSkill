@@ -115,9 +115,7 @@ impl Sources<'_> {
                 }
                 if let Some(candidate) = manifest.update_candidate(current_version, platform)? {
                     anyhow::ensure!(
-                        candidate.asset.sha256.as_ref().is_some_and(|sha| {
-                            sha.len() == 64 && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-                        }),
+                        candidate.asset.has_valid_sha256(),
                         "release {} has no valid SHA256 checksum for platform `{platform}`",
                         manifest.tag
                     );
