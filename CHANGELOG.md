@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed `bsk sync` answering `unchanged` after `bsk hover` opened a menu that a CSS `:hover` rule shows without any DOM change: the observation from before the hover was replayed, so the menu's items never appeared and had no refs. The sync that follows a hover now captures the page. Under target control, an untargeted action needs that new sync before it is accepted, as it already does after `bsk emulate`; targeted actions keep working on the same context (#856).
+
 ## [0.6.0] - 2026-11-30
 
 ### Added
