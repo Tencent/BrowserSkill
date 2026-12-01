@@ -2292,6 +2292,18 @@ describe("legacy capabilities under default cooperation", () => {
     expect(f.native).toHaveBeenCalledTimes(3);
   });
 
+  it("recaptures after a hover, whose CSS-only effects mutate no DOM", async () => {
+    const f = await fixture();
+    const move = (cdp: CdpRunner) =>
+      cdp.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 5 });
+    // Control: nothing was done, so the held observation still stands.
+    const held = await f.command("sync");
+    expect(held).toMatchObject({ kind: "unchanged" });
+    expect(await f.act(held.context_id, move, "tool.hover")).toEqual({});
+    // No frame reported a change, yet a `:hover` rule may have opened a menu.
+    expect(await f.command("sync")).toMatchObject({ kind: "baseline" });
+  });
+
   it("allows explicit hover observation with fresh context, and blocks stale probes", async () => {
     const f = await fixture();
     const run = (context: string) =>
