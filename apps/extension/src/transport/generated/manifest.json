@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "c5884eac380d9cba51a2558532d31c1740c80d769270c6c84ab34d627e304002",
+  "fingerprint": "399e9ee3f5aa3d5ea924fb0525e02f76d94bbac063cedff8aa2e78e2acea9dfa",
   "protocol_version": "2.1",
   "min_compatible_protocol": "2.0",
   "events": [
@@ -199,6 +199,9 @@
     "EnhancePrepareParams",
     "EnhancePrepareResult",
     "EnhancePrivacyWarning",
+    "EnhanceProbeWindowAction",
+    "EnhanceProbeWindowParams",
+    "EnhanceProbeWindowResult",
     "EnhanceRecoverParams",
     "EnhanceRecoverResult",
     "EnhanceRecoveredSession",

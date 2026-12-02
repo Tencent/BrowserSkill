@@ -26,6 +26,8 @@ pub struct ContextMap {
 struct ContextMapInner {
     tab_to_context: HashMap<i64, String>,
     context_to_tab: HashMap<String, i64>,
+    session_to_client_window: HashMap<String, String>,
+    client_window_to_session: HashMap<String, String>,
 }
 
 impl ContextMap {
@@ -42,6 +44,53 @@ impl ContextMap {
             && old_tab != tab_id
         {
             g.tab_to_context.remove(&old_tab);
+        }
+    }
+
+    pub fn bind_session_window(&self, session_id: &str, client_window: String) {
+        if session_id.is_empty() || client_window.is_empty() {
+            return;
+        }
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old_cw) = g
+            .session_to_client_window
+            .insert(session_id.to_string(), client_window.clone())
+        {
+            if old_cw != client_window {
+                g.client_window_to_session.remove(&old_cw);
+            }
+        }
+        if let Some(old_sid) = g
+            .client_window_to_session
+            .insert(client_window, session_id.to_string())
+            && old_sid != session_id
+        {
+            g.session_to_client_window.remove(&old_sid);
+        }
+    }
+
+    pub fn client_window_for_session(&self, session_id: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_to_client_window
+            .get(session_id)
+            .cloned()
+    }
+
+    pub fn session_for_client_window(&self, client_window: &str) -> Option<String> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .client_window_to_session
+            .get(client_window)
+            .cloned()
+    }
+
+    pub fn invalidate_session(&self, session_id: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cw) = g.session_to_client_window.remove(session_id) {
+            g.client_window_to_session.remove(&cw);
         }
     }
 
@@ -81,6 +130,8 @@ impl ContextMap {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.tab_to_context.clear();
         g.context_to_tab.clear();
+        g.session_to_client_window.clear();
+        g.client_window_to_session.clear();
     }
 
     /// Query top-level contexts from Firefox via `browsingContext.getTree({ maxDepth: 0 })`.
@@ -191,5 +242,18 @@ mod tests {
 
         map.invalidate_context("ctx-b");
         assert_eq!(map.context_for_tab(10), None);
+
+        // Session <-> clientWindow bijection.
+        map.bind_session_window("sess-1", "cw-1".into());
+        map.bind_session_window("sess-2", "cw-2".into());
+        assert_eq!(map.client_window_for_session("sess-1").as_deref(), Some("cw-1"));
+        assert_eq!(map.session_for_client_window("cw-2").as_deref(), Some("sess-2"));
+        map.bind_session_window("sess-1", "cw-2".into());
+        assert_eq!(map.client_window_for_session("sess-1").as_deref(), Some("cw-2"));
+        assert_eq!(map.client_window_for_session("sess-2"), None);
+        assert_eq!(map.session_for_client_window("cw-1"), None);
+        map.invalidate_session("sess-1");
+        assert_eq!(map.client_window_for_session("sess-1"), None);
+        assert_eq!(map.session_for_client_window("cw-2"), None);
     }
 }

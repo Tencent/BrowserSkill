@@ -253,6 +253,7 @@ methods! {
     EnhanceConsent => ("enhance.consent", EnhanceConsentRequestParams, EnhanceConsentResult),
     EnhancePrepare => ("enhance.prepare", EnhancePrepareParams, EnhancePrepareResult),
     EnhanceRecover => ("enhance.recover", EnhanceRecoverParams, EnhanceRecoverResult),
+    EnhanceProbeWindow => ("enhance.probe_window", EnhanceProbeWindowParams, EnhanceProbeWindowResult),
     ToolSessionStart => ("tool.session_start", SessionStartParams, SessionStartResult),
     ToolSessionStop => ("tool.session_stop", SessionStopParams, SessionStopOutcome),
     ToolWindowResize => ("tool.window_resize", WindowResizeParams, WindowResizeResult),
@@ -594,6 +595,13 @@ impl Method {
                 debug_evidence: None, audit_key: None, recipe: Ignore
             ),
             Self::EnhanceRecover => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceProbeWindow => method_spec!(
                 owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
                 deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
                 wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,

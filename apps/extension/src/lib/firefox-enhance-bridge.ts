@@ -11,12 +11,15 @@
 
 import { firefoxBrowserApi } from "@/lib/browser-runtime";
 import { isAgentControlledTab, type SessionManager } from "@/session-manager/manager";
+import { beginTabCreation } from "@/session-manager/tab-creation";
 import type { Transport } from "@/transport/transport";
 import type {
   EnhanceConsentRequestParams,
   EnhanceConsentResult,
   EnhancePrepareParams,
   EnhancePrepareResult,
+  EnhanceProbeWindowParams,
+  EnhanceProbeWindowResult,
   EnhanceRecoveredSession,
   EnhanceRecoverParams,
   EnhanceRecoverResult,
@@ -33,6 +36,15 @@ const CONSENT_STORAGE_PREFIX = "bsk_enhance_consent:";
 const MANIFEST_STORAGE_KEY = "bsk_firefox_enhance_manifest";
 const SESSION_WINDOW_KEY = "bsk_session_id";
 const SESSION_TAB_KEY = "bsk_tab_meta";
+const WINDOW_PROBE_URL_PREFIX = "about:blank#bsk-probe-";
+const WINDOW_PROBE_TTL_MS = 3_000;
+
+interface ActiveProbeTab {
+  sessionId: string;
+  timer: ReturnType<typeof setTimeout>;
+}
+
+const activeProbeTabs = new Map<number, ActiveProbeTab>();
 
 interface SavedTabMeta {
   oldTabId: number;
@@ -46,6 +58,13 @@ export interface FirefoxEnhanceBridgeOptions {
   onConsentDecision?: (params: EnhanceConsentRequestParams, result: EnhanceConsentResult) => void;
 }
 
+export const FIREFOX_ENHANCE_BRIDGE_METHODS: ReadonlySet<string> = new Set([
+  "enhance.consent",
+  "enhance.prepare",
+  "enhance.recover",
+  "enhance.probe_window",
+]);
+
 export function attachFirefoxEnhanceBridge(
   transport: Transport,
   sessions: SessionManager,
@@ -53,16 +72,19 @@ export function attachFirefoxEnhanceBridge(
 ): { dispose(): void } {
   const sub = transport.onMessage((frame: ProtocolFrame) => {
     if (!isRequestFrame(frame)) return;
-    if (
-      frame.method !== "enhance.consent" &&
-      frame.method !== "enhance.prepare" &&
-      frame.method !== "enhance.recover"
-    ) {
+    if (!FIREFOX_ENHANCE_BRIDGE_METHODS.has(frame.method)) {
       return;
     }
     void handleEnhanceRpc(frame, transport, sessions, options);
   });
-  return { dispose: () => sub.dispose() };
+  return {
+    dispose: () => {
+      sub.dispose();
+      for (const tabId of [...activeProbeTabs.keys()]) {
+        void closeProbeTab(tabId, sessions);
+      }
+    },
+  };
 }
 
 async function handleEnhanceRpc(
@@ -82,6 +104,8 @@ async function handleEnhanceRpc(
       result = await handlePrepare(req.params as unknown as EnhancePrepareParams, sessions);
     } else if (req.method === "enhance.recover") {
       result = await handleRecover(req.params as unknown as EnhanceRecoverParams, sessions);
+    } else if (req.method === "enhance.probe_window") {
+      result = await handleProbeWindow(req.params as unknown as EnhanceProbeWindowParams, sessions);
     }
     transport.send({ id: req.id, result });
   } catch (err) {
@@ -477,4 +501,68 @@ async function handleRecover(
     tab_mappings: tabMappings,
     reopened_tab_count: reopenedTabCount,
   };
+}
+
+async function closeProbeTab(tabId: number, sessions: SessionManager): Promise<void> {
+  const entry = activeProbeTabs.get(tabId);
+  if (!entry) return;
+  activeProbeTabs.delete(tabId);
+  clearTimeout(entry.timer);
+  const ctx = sessions.get(entry.sessionId);
+  ctx?.agentCreatedTabs.delete(tabId);
+  await chrome.tabs?.remove?.(tabId).catch(() => {});
+}
+
+async function handleProbeWindow(
+  params: EnhanceProbeWindowParams,
+  sessions: SessionManager,
+): Promise<EnhanceProbeWindowResult> {
+  if (params.action === "open") {
+    const ctx = sessions.get(params.session_id);
+    if (!ctx) {
+      throw new Error(`enhance.probe_window: unknown session '${params.session_id}'`);
+    }
+    const url = params.url ?? "";
+    if (!url.startsWith(WINDOW_PROBE_URL_PREFIX)) {
+      throw new Error(
+        "enhance.probe_window: probe url must use the internal about:blank probe prefix",
+      );
+    }
+    const finishCreation = beginTabCreation(ctx);
+    let tabId: number;
+    try {
+      const created = await chrome.tabs.create({
+        windowId: ctx.agentWindowId,
+        url,
+        active: false,
+      });
+      if (typeof created?.id !== "number") {
+        throw new Error("enhance.probe_window: chrome.tabs.create returned no tab id");
+      }
+      tabId = created.id;
+      ctx.agentCreatedTabs.add(tabId);
+    } finally {
+      finishCreation();
+    }
+    const timer = setTimeout(() => {
+      void closeProbeTab(tabId, sessions);
+    }, WINDOW_PROBE_TTL_MS);
+    activeProbeTabs.set(tabId, { sessionId: params.session_id, timer });
+    return { tab_id: tabId };
+  }
+
+  if (params.action === "close") {
+    const tabId = params.tab_id;
+    if (typeof tabId !== "number" || !Number.isSafeInteger(tabId) || tabId <= 0) {
+      return {};
+    }
+    const entry = activeProbeTabs.get(tabId);
+    if (!entry || entry.sessionId !== params.session_id) {
+      return {};
+    }
+    await closeProbeTab(tabId, sessions);
+    return { tab_id: tabId };
+  }
+
+  throw new Error(`enhance.probe_window: unsupported action '${String(params.action)}'`);
 }

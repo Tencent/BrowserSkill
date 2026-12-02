@@ -167,6 +167,12 @@ export interface DispatcherDeps {
   interactionPreferences?: InteractionPreferenceStore;
   /** i18n notification copy for `tool.request_help` (resolved per-call). */
   helpNotificationCopy?: () => { title: string; body: string };
+  /**
+   * Daemon-to-extension RPC methods handled by another transport listener
+   * (e.g., Firefox enhance bridge `enhance.*` control-plane methods).
+   * Ignored here so `ToolDispatcher` does not race them with `unknown_method`.
+   */
+  externalRequestMethods?: ReadonlySet<string>;
 }
 
 /** Suggested wait before retrying a request refused while another settles.
@@ -204,6 +210,7 @@ export class ToolDispatcher {
   private readonly approveBorrow?: BorrowConfirmationApprover;
   private readonly interactionPreferences?: InteractionPreferenceStore;
   private readonly helpNotificationCopy?: () => { title: string; body: string };
+  private readonly externalRequestMethods?: ReadonlySet<string>;
   private readonly tabsOnRemoved?: TabRemovedEvent;
   private readonly windowsApi?: InputWindowsApi;
   private subscription: { dispose(): void } | null = null;
@@ -242,6 +249,7 @@ export class ToolDispatcher {
     this.approveBorrow = deps.approveBorrow;
     this.interactionPreferences = deps.interactionPreferences;
     this.helpNotificationCopy = deps.helpNotificationCopy;
+    this.externalRequestMethods = deps.externalRequestMethods;
     this.tabsOnRemoved =
       deps.tabsOnRemoved ?? (typeof chrome === "undefined" ? undefined : chrome.tabs?.onRemoved);
     this.windowsApi = deps.windowsApi;
@@ -358,6 +366,7 @@ export class ToolDispatcher {
 
   private async dispatch(msg: ProtocolFrame): Promise<void> {
     if (!isRequestFrame(msg)) return;
+    if (this.externalRequestMethods?.has(msg.method)) return;
     const raw = msg;
 
     // Cancel frames take a fast path: trip the matching controller

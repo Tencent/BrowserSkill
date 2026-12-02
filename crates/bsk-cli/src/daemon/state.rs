@@ -128,6 +128,7 @@ impl DaemonState {
         self.run_logs.remove_session(&session_id.0);
         self.scopes.on_session_ended(session_id, reason);
         self.bidi_videos.on_session_ended(session_id);
+        self.enhance.invalidate_session_window(session_id);
         let wal_seq = self.intent_wal.record_session_ended(session_id);
         (removed, transfer_dirs, wal_seq)
     }

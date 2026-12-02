@@ -17,7 +17,8 @@ use bsk_protocol::enhance::{
     BrowserEnhanceResult, BrowserEnhanceStatusParams, BrowserEnhanceStatusResult,
     BrowserRestoreNormalParams, BrowserRestoreNormalResult, EnhanceAffectedSession,
     EnhanceConsentAction, EnhanceConsentRequestParams, EnhanceConsentResult, EnhancePrepareParams,
-    EnhancePrepareResult, EnhanceRecoverParams, EnhanceRecoverResult, EnhanceState,
+    EnhancePrepareResult, EnhanceProbeWindowAction, EnhanceProbeWindowParams,
+    EnhanceProbeWindowResult, EnhanceRecoverParams, EnhanceRecoverResult, EnhanceState,
     EnhanceTabManifest,
 };
 use bsk_protocol::tools::{EvaluateParams, EvaluateResult};
@@ -222,6 +223,14 @@ impl EnhanceCoordinator {
         guard
             .get(browser_id)
             .is_some_and(|rec| !rec.tab_id_remap.is_empty())
+    }
+
+    /// Drop any cached `session_id -> clientWindow` binding when a session ends.
+    pub fn invalidate_session_window(&self, session_id: &SessionId) {
+        let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        for rec in guard.values() {
+            rec.context_map.invalidate_session(&session_id.0);
+        }
     }
 
     /// Cleanly end all active BiDi sessions (`session.end`) before daemon exit (7.13).
@@ -2452,11 +2461,152 @@ fn urls_compatible(a: &str, b: &str) -> bool {
     !sa.is_empty() && sa == sb
 }
 
+const WINDOW_PROBE_URL_PREFIX: &str = "about:blank#bsk-probe-";
+
+fn is_window_probe_url(url: &str) -> bool {
+    url.starts_with(WINDOW_PROBE_URL_PREFIX)
+}
+
+fn bind_resolved_context(
+    context_map: &ContextMap,
+    session_id: &str,
+    tab_id: i64,
+    info: &super::bidi::context_map::BidiContextInfo,
+) {
+    context_map.bind(tab_id, info.context.clone());
+    if let Some(ref cw) = info.client_window {
+        context_map.bind_session_window(session_id, cw.clone());
+    }
+}
+
+fn match_url_candidates(
+    contexts: &[super::bidi::context_map::BidiContextInfo],
+    target_url: &str,
+) -> Vec<super::bidi::context_map::BidiContextInfo> {
+    let exact: Vec<_> = contexts
+        .iter()
+        .filter(|c| c.url == target_url)
+        .cloned()
+        .collect();
+    if !exact.is_empty() {
+        exact
+    } else if !target_url.is_empty() {
+        contexts
+            .iter()
+            .filter(|c| urls_compatible(&c.url, target_url))
+            .cloned()
+            .collect()
+    } else {
+        Vec::new()
+    }
+}
+
+/// Discover the BiDi `clientWindow` UUID for `session_id`'s Agent Window by opening an
+/// ephemeral background `about:blank#bsk-probe-<uuid>` tab exclusively inside the Agent
+/// Window, observing its `clientWindow` in `browsingContext.getTree`, and closing it.
+/// Never touches, activates, or inspects any user window or foreign session tab.
+async fn discover_session_client_window(
+    browser: &BrowserClient,
+    session_id: &str,
+    bidi: &BidiClient,
+) -> Option<(String, Vec<super::bidi::context_map::BidiContextInfo>)> {
+    let probe_url = format!("{WINDOW_PROBE_URL_PREFIX}{}", uuid::Uuid::new_v4());
+    let open_params = serde_json::to_value(EnhanceProbeWindowParams {
+        session_id: session_id.to_string(),
+        action: EnhanceProbeWindowAction::Open,
+        url: Some(probe_url.clone()),
+        tab_id: None,
+    })
+    .ok()?;
+    let open_req = RequestFrame {
+        id: format!("bidi-win-probe-open-{}", uuid::Uuid::new_v4()),
+        method: Method::EnhanceProbeWindow,
+        params: Some(open_params),
+        audit_id: None,
+        operation_id: None,
+    };
+    let rx = browser.dispatch(open_req).ok()?;
+    let resp = tokio::time::timeout(Duration::from_millis(1500), rx)
+        .await
+        .ok()?
+        .ok()?;
+    let ResponseBody::Ok(val) = resp.body else {
+        return None;
+    };
+    let open_res: EnhanceProbeWindowResult = serde_json::from_value(val).ok()?;
+    let probe_tab_id = open_res.tab_id?;
+
+    let mut discovered: Option<(String, String, Vec<super::bidi::context_map::BidiContextInfo>)> =
+        None;
+    let poll_delays_ms: &[u64] = &[0, 15, 25, 40, 50, 50, 50, 50, 50, 50];
+    for &delay_ms in poll_delays_ms {
+        if delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+        }
+        let Ok(tree) = ContextMap::list_top_level_contexts(bidi).await else {
+            break;
+        };
+        if let Some((cw, probe_ctx_id)) = tree
+            .iter()
+            .find(|c| c.url == probe_url)
+            .and_then(|c| c.client_window.as_ref().map(|cw| (cw.clone(), c.context.clone())))
+        {
+            let non_probe: Vec<_> = tree
+                .into_iter()
+                .filter(|c| !is_window_probe_url(&c.url))
+                .collect();
+            discovered = Some((cw, probe_ctx_id, non_probe));
+            break;
+        }
+    }
+
+    // Always close the ephemeral probe tab via the extension (and fall back to BiDi close).
+    let mut closed_by_ext = false;
+    if let Ok(close_params) = serde_json::to_value(EnhanceProbeWindowParams {
+        session_id: session_id.to_string(),
+        action: EnhanceProbeWindowAction::Close,
+        url: None,
+        tab_id: Some(probe_tab_id),
+    }) {
+        let close_req = RequestFrame {
+            id: format!("bidi-win-probe-close-{}", uuid::Uuid::new_v4()),
+            method: Method::EnhanceProbeWindow,
+            params: Some(close_params),
+            audit_id: None,
+            operation_id: None,
+        };
+        if let Ok(close_rx) = browser.dispatch(close_req)
+            && let Ok(Ok(close_resp)) =
+                tokio::time::timeout(Duration::from_millis(1500), close_rx).await
+            && matches!(close_resp.body, ResponseBody::Ok(_))
+        {
+            closed_by_ext = true;
+        }
+    }
+    if !closed_by_ext
+        && let Some((_, ref probe_ctx_id, _)) = discovered
+    {
+        let _ = bidi
+            .send_command(
+                "browsingContext.close",
+                json!({ "context": probe_ctx_id, "promptUnload": false }),
+                Duration::from_secs(2),
+            )
+            .await;
+    }
+
+    discovered.map(|(cw, _, non_probe)| (cw, non_probe))
+}
+
 /// R-07 (7.7 / V9): Resolve a Firefox physical `tab_id` (or `0` for the active session tab)
 /// to its BiDi `BidiContextInfo` via:
 ///   1. Cached `ContextMap` entry (URL-verified against the live session tab)
-///   2. Unique URL match against extension `tool.tab_list` (`scope: "agent"`)
-///   3. Activation probe (`browsingContext.activate` + observing active tab in the Agent Window)
+///   2. Unique URL match against extension `tool.tab_list` (`scope: "agent"`),
+///      narrowed by cached `session_id <-> clientWindow` ownership
+///   3. Agent-window anchor probe (`enhance.probe_window`) when cross-window duplicates
+///      share the same URL (works for both single-tab and multi-tab Agent Windows without
+///      ever touching or activating user windows)
+///   4. Activation probe (`browsingContext.activate` + observing active tab in the Agent Window)
 async fn resolve_browsing_context_with_probe(
     client: Option<&BrowserClient>,
     session_id: &str,
@@ -2464,7 +2614,11 @@ async fn resolve_browsing_context_with_probe(
     context_map: &ContextMap,
     physical_tab_id: i64,
 ) -> Result<Option<super::bidi::context_map::BidiContextInfo>, super::bidi::BidiCommandError> {
-    let contexts = ContextMap::list_top_level_contexts(bidi).await?;
+    let mut contexts: Vec<_> = ContextMap::list_top_level_contexts(bidi)
+        .await?
+        .into_iter()
+        .filter(|c| !is_window_probe_url(&c.url))
+        .collect();
     if contexts.is_empty() {
         return Ok(None);
     }
@@ -2475,7 +2629,7 @@ async fn resolve_browsing_context_with_probe(
     let Some(browser) = client else {
         return Ok(None);
     };
-    let Some(tabs) = query_session_tabs(browser, session_id).await else {
+    let Some(raw_tabs) = query_session_tabs(browser, session_id).await else {
         // When a native JS dialog is blocking the session, the extension's tool
         // dispatcher rejects non-dialog tools (including `tool.tab_list`) with
         // `dialog_pending`. Fall back to an already-established `context_map`
@@ -2490,6 +2644,10 @@ async fn resolve_browsing_context_with_probe(
         }
         return Ok(None);
     };
+    let tabs: Vec<_> = raw_tabs
+        .into_iter()
+        .filter(|t| !is_window_probe_url(&t.url))
+        .collect();
     let target_tab = if physical_tab_id > 0 {
         tabs.iter().find(|t| t.tab_id == physical_tab_id).cloned()
     } else {
@@ -2503,28 +2661,45 @@ async fn resolve_browsing_context_with_probe(
         && let Some(info) = contexts.iter().find(|c| c.context == cached).cloned()
     {
         if target.url.is_empty() || info.url.is_empty() || urls_compatible(&info.url, &target.url) {
+            bind_resolved_context(context_map, session_id, target.tab_id, &info);
             return Ok(Some(info));
         }
         // Cached mapping drifted (e.g. tab navigated or stale cross-window binding): re-resolve.
         context_map.invalidate_tab(target.tab_id);
     }
 
-    let exact_candidates: Vec<_> = contexts
-        .iter()
-        .filter(|c| c.url == target.url)
-        .cloned()
-        .collect();
-    let mut url_candidates = if !exact_candidates.is_empty() {
-        exact_candidates
-    } else if !target.url.is_empty() {
-        contexts
-            .iter()
-            .filter(|c| urls_compatible(&c.url, &target.url))
-            .cloned()
-            .collect()
-    } else {
-        Vec::new()
-    };
+    // Look up known `clientWindow` for this session (either cached or from a sibling tab),
+    // validating that the window is still present in the live BiDi tree.
+    let mut session_client_window = context_map.client_window_for_session(session_id);
+    if let Some(ref cw) = session_client_window
+        && !contexts.iter().any(|c| c.client_window.as_deref() == Some(cw.as_str()))
+    {
+        context_map.invalidate_session(session_id);
+        session_client_window = None;
+    }
+    if session_client_window.is_none() {
+        session_client_window = tabs.iter().find_map(|t| {
+            let cid = context_map.context_for_tab(t.tab_id)?;
+            contexts
+                .iter()
+                .find(|c| c.context == cid)
+                .and_then(|c| c.client_window.clone())
+        });
+        if let Some(ref cw) = session_client_window {
+            context_map.bind_session_window(session_id, cw.clone());
+        }
+    }
+
+    let mut url_candidates = match_url_candidates(&contexts, &target.url);
+
+    // Exclude candidates whose BiDi `clientWindow` is definitively owned by another session.
+    url_candidates.retain(|c| {
+        c.client_window.as_deref().is_none_or(|cw| {
+            context_map
+                .session_for_client_window(cw)
+                .is_none_or(|owner| owner == session_id)
+        })
+    });
 
     // Prefer candidates not already bound to a different live tab in this session.
     let filtered: Vec<_> = url_candidates
@@ -2540,33 +2715,80 @@ async fn resolve_browsing_context_with_probe(
         url_candidates = filtered;
     }
 
+    // If this session's BiDi `clientWindow` is already known, narrow strictly to it.
+    if let Some(ref cw) = session_client_window {
+        let same_win: Vec<_> = url_candidates
+            .iter()
+            .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+            .cloned()
+            .collect();
+        if same_win.len() == 1 {
+            bind_resolved_context(context_map, session_id, target.tab_id, &same_win[0]);
+            return Ok(Some(same_win[0].clone()));
+        }
+        if same_win.is_empty() && tabs.len() == 1 {
+            let in_win: Vec<_> = contexts
+                .iter()
+                .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+                .cloned()
+                .collect();
+            if in_win.len() == 1 {
+                bind_resolved_context(context_map, session_id, target.tab_id, &in_win[0]);
+                return Ok(Some(in_win[0].clone()));
+            }
+        }
+        if !same_win.is_empty() {
+            url_candidates = same_win;
+        }
+    }
+
     if url_candidates.len() == 1 {
-        context_map.bind(target.tab_id, url_candidates[0].context.clone());
+        bind_resolved_context(context_map, session_id, target.tab_id, &url_candidates[0]);
         return Ok(Some(url_candidates[0].clone()));
     }
 
-    // If another tab in this session is already mapped, narrow by its BiDi `client_window`.
-    if url_candidates.len() > 1 {
-        let session_client_window = tabs.iter().find_map(|t| {
-            let cid = context_map.context_for_tab(t.tab_id)?;
-            contexts
-                .iter()
-                .find(|c| c.context == cid)
-                .and_then(|c| c.client_window.clone())
-        });
-        if let Some(ref cw) = session_client_window {
-            let same_win: Vec<_> = url_candidates
-                .iter()
-                .filter(|c| c.client_window.as_ref() == Some(cw))
-                .cloned()
-                .collect();
-            if same_win.len() == 1 {
-                context_map.bind(target.tab_id, same_win[0].context.clone());
-                return Ok(Some(same_win[0].clone()));
-            }
-            if !same_win.is_empty() {
-                url_candidates = same_win;
-            }
+    // 2b. Agent-window anchor probe: when `session_client_window` is still unknown and
+    // cross-window duplicate URLs (e.g. a user tab or another session on the same URL)
+    // or URL drift prevent unique resolution, briefly open an ephemeral background
+    // `about:blank#bsk-probe-<uuid>` tab inside this session's Agent Window to learn its
+    // exact BiDi `clientWindow` without touching any user window.
+    if session_client_window.is_none() && (url_candidates.len() > 1 || contexts.len() > 1)
+        && let Some((cw, fresh_contexts)) =
+            discover_session_client_window(browser, session_id, bidi).await
+    {
+        context_map.bind_session_window(session_id, cw.clone());
+        session_client_window = Some(cw.clone());
+        contexts = fresh_contexts;
+
+        let same_win_all: Vec<_> = contexts
+            .iter()
+            .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+            .cloned()
+            .collect();
+        let mut same_win_url = match_url_candidates(&same_win_all, &target.url);
+        let unbound: Vec<_> = same_win_url
+            .iter()
+            .filter(|c| {
+                context_map
+                    .tab_for_context(&c.context)
+                    .is_none_or(|t| t == target.tab_id)
+            })
+            .cloned()
+            .collect();
+        if !unbound.is_empty() {
+            same_win_url = unbound;
+        }
+
+        if same_win_url.len() == 1 {
+            bind_resolved_context(context_map, session_id, target.tab_id, &same_win_url[0]);
+            return Ok(Some(same_win_url[0].clone()));
+        }
+        if same_win_url.is_empty() && tabs.len() == 1 && same_win_all.len() == 1 {
+            bind_resolved_context(context_map, session_id, target.tab_id, &same_win_all[0]);
+            return Ok(Some(same_win_all[0].clone()));
+        }
+        if !same_win_url.is_empty() {
+            url_candidates = same_win_url;
         }
     }
 
@@ -2577,18 +2799,28 @@ async fn resolve_browsing_context_with_probe(
     let can_observe_tab_switch = tabs.len() > 1;
     let probe_pool = if url_candidates.is_empty() {
         if can_observe_tab_switch {
-            contexts.clone()
+            if let Some(ref cw) = session_client_window {
+                let in_win: Vec<_> = contexts
+                    .iter()
+                    .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+                    .cloned()
+                    .collect();
+                if in_win.is_empty() { contexts.clone() } else { in_win }
+            } else {
+                contexts.clone()
+            }
         } else {
             return Ok(None);
         }
     } else if !can_observe_tab_switch {
-        // Multiple tabs across windows share the exact same URL (e.g. `about:blank`) and
-        // the Agent Window only has 1 tab: do not blindly bind cand[0] (often the user window).
-        // Prefer the newest/last context only if none is distinguishable; actually avoid
-        // unsafe cross-window binding and return the non-first candidate? Better: refuse
-        // ambiguous binding only when unsafe, or wait—when only 1 session tab exists and
-        // contexts are ordered oldest-first in Firefox, we should NOT bind a foreign window.
         return Ok(None);
+    } else if let Some(ref cw) = session_client_window {
+        let same_win: Vec<_> = url_candidates
+            .iter()
+            .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+            .cloned()
+            .collect();
+        if same_win.is_empty() { url_candidates } else { same_win }
     } else {
         url_candidates
     };
@@ -2612,7 +2844,7 @@ async fn resolve_browsing_context_with_probe(
         {
             let observed_switch = before_active != Some(active_now.tab_id);
             if observed_switch {
-                context_map.bind(active_now.tab_id, cand.context.clone());
+                bind_resolved_context(context_map, session_id, active_now.tab_id, cand);
                 if active_now.tab_id == target.tab_id {
                     matched = Some(cand.clone());
                     break;
@@ -3557,6 +3789,202 @@ mod tests {
             .unwrap()
             .is_none()
         );
+
+        ext_task.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_browsing_context_disambiguates_single_tab_cross_window_duplicates_via_window_probe()
+    {
+        use crate::daemon::browsers::{BrowserSink, Liveness, Pending, next_browser_generation};
+        use futures_util::{SinkExt, StreamExt};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::net::TcpListener;
+        use tokio::sync::mpsc;
+        use tokio_tungstenite::tungstenite::Message;
+
+        // Shared BiDi tree state: starts with two identical-URL contexts in different windows
+        // (user/leaked session in `cw-foreign`, active session `sess-mobile` in `cw-agent`).
+        let probe_entry: Arc<Mutex<Option<(String, String)>>> = Arc::new(Mutex::new(None));
+        let probe_entry_srv = Arc::clone(&probe_entry);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(stream).await.unwrap();
+            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                let req: Value = serde_json::from_str(&text).unwrap();
+                let id = req["id"].as_u64().unwrap();
+                let method = req["method"].as_str().unwrap();
+                let result = match method {
+                    "session.new" => json!({ "sessionId": "s-dup-win", "capabilities": {} }),
+                    "browsingContext.getTree" => {
+                        let mut list = vec![
+                            json!({
+                                "context": "ctx-foreign-minimal",
+                                "url": "http://127.0.0.1:52112/minimal",
+                                "clientWindow": "cw-foreign"
+                            }),
+                            json!({
+                                "context": "ctx-agent-minimal",
+                                "url": "http://127.0.0.1:52112/minimal",
+                                "clientWindow": "cw-agent"
+                            }),
+                        ];
+                        if let Some((ref probe_ctx, ref probe_url)) = *probe_entry_srv.lock().unwrap()
+                        {
+                            list.push(json!({
+                                "context": probe_ctx,
+                                "url": probe_url,
+                                "clientWindow": "cw-agent"
+                            }));
+                        }
+                        json!({ "contexts": list })
+                    }
+                    _ => json!({}),
+                };
+                let reply = json!({ "type": "success", "id": id, "result": result });
+                ws.send(Message::Text(reply.to_string())).await.unwrap();
+            }
+        });
+
+        let bidi = BidiClient::connect(format!("ws://127.0.0.1:{port}/session"), port)
+            .await
+            .unwrap();
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Arc::new(BrowserClient {
+            id: BrowserId("ff-dup-win".into()),
+            origin: "moz-extension://11111111-2222-3333-4444-555555555555".into(),
+            engine: bsk_protocol::BrowserEngine::Firefox,
+            browser_name: "firefox".into(),
+            browser_version: "161.0".into(),
+            extension_version: "0.5.0".into(),
+            extension_protocol_version: "2.1".into(),
+            label: "Firefox".into(),
+            sink: BrowserSink { tx },
+            pending: Mutex::new(Pending::default()),
+            generation: next_browser_generation(),
+            connected_at_ms: 0,
+            version_skew: false,
+            liveness: Liveness::default(),
+            enhance: Mutex::new(Default::default()),
+        });
+
+        let open_count = Arc::new(AtomicUsize::new(0));
+        let close_count = Arc::new(AtomicUsize::new(0));
+        let open_count_ext = Arc::clone(&open_count);
+        let close_count_ext = Arc::clone(&close_count);
+        let probe_entry_ext = Arc::clone(&probe_entry);
+        let ext_client = Arc::clone(&client);
+        let ext_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let Frame::Request(req) = frame else {
+                    continue;
+                };
+                match req.method {
+                    Method::ToolTabList => {
+                        let req_sid = req
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("session_id"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let tab_id = if req_sid == "sess-other" { 48 } else { 47 };
+                        let _ = ext_client.pending.lock().unwrap().resolve(
+                            bsk_protocol::ResponseFrame {
+                                id: req.id,
+                                body: ResponseBody::Ok(json!({
+                                    "tabs": [
+                                        {
+                                            "tab_id": tab_id,
+                                            "url": "http://127.0.0.1:52112/minimal",
+                                            "title": "Minimal",
+                                            "active": true
+                                        }
+                                    ]
+                                })),
+                            },
+                        );
+                    }
+                    Method::EnhanceProbeWindow => {
+                        let params: EnhanceProbeWindowParams =
+                            serde_json::from_value(req.params.unwrap()).unwrap();
+                        let body = match params.action {
+                            EnhanceProbeWindowAction::Open => {
+                                open_count_ext.fetch_add(1, Ordering::SeqCst);
+                                let url = params.url.unwrap();
+                                *probe_entry_ext.lock().unwrap() =
+                                    Some(("ctx-probe-1".into(), url));
+                                ResponseBody::Ok(json!({ "tab_id": 901 }))
+                            }
+                            EnhanceProbeWindowAction::Close => {
+                                close_count_ext.fetch_add(1, Ordering::SeqCst);
+                                *probe_entry_ext.lock().unwrap() = None;
+                                ResponseBody::Ok(json!({ "tab_id": params.tab_id }))
+                            }
+                        };
+                        let _ = ext_client.pending.lock().unwrap().resolve(
+                            bsk_protocol::ResponseFrame { id: req.id, body },
+                        );
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let ctx_map = ContextMap::new();
+        // First resolution discovers `cw-agent` via window probe, closes the probe tab,
+        // and binds tab 47 strictly to `ctx-agent-minimal` (never `ctx-foreign-minimal`).
+        let resolved = resolve_browsing_context_with_probe(
+            Some(client.as_ref()),
+            "sess-mobile",
+            &bidi,
+            &ctx_map,
+            47,
+        )
+        .await
+        .unwrap()
+        .expect("single-tab duplicate URL must resolve via Agent Window anchor probe");
+        assert_eq!(resolved.context, "ctx-agent-minimal");
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+        assert_eq!(close_count.load(Ordering::SeqCst), 1);
+        assert!(probe_entry.lock().unwrap().is_none(), "probe tab must be closed");
+        assert_eq!(
+            ctx_map.client_window_for_session("sess-mobile").as_deref(),
+            Some("cw-agent")
+        );
+
+        // Even after tab binding invalidation, cached `session -> clientWindow` resolves
+        // without opening another probe tab.
+        ctx_map.invalidate_tab(47);
+        let resolved_again = resolve_browsing_context_with_probe(
+            Some(client.as_ref()),
+            "sess-mobile",
+            &bidi,
+            &ctx_map,
+            47,
+        )
+        .await
+        .unwrap()
+        .expect("cached session clientWindow must resolve without re-probing");
+        assert_eq!(resolved_again.context, "ctx-agent-minimal");
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
+
+        // A second concurrent session on the same URL excludes `cw-agent` (owned by `sess-mobile`)
+        // and resolves `ctx-foreign-minimal` directly with ZERO probes!
+        let resolved_other = resolve_browsing_context_with_probe(
+            Some(client.as_ref()),
+            "sess-other",
+            &bidi,
+            &ctx_map,
+            48,
+        )
+        .await
+        .unwrap()
+        .expect("second session must exclude already-owned clientWindow without probing");
+        assert_eq!(resolved_other.context, "ctx-foreign-minimal");
+        assert_eq!(open_count.load(Ordering::SeqCst), 1);
 
         ext_task.abort();
         server.abort();

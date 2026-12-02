@@ -358,6 +358,11 @@ export type EnhanceConsentAction =
   "enhance" | "restore_normal" | "degraded_recovery" | "unexpected_enhanced";
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceProbeWindowAction".
+ */
+export type EnhanceProbeWindowAction = "open" | "close";
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "EventFrame".
  */
 export type EventFrame =
@@ -617,6 +622,7 @@ export type Method =
   | "enhance.consent"
   | "enhance.prepare"
   | "enhance.recover"
+  | "enhance.probe_window"
   | "tool.session_start"
   | "tool.session_stop"
   | "tool.window_resize"
@@ -1240,6 +1246,9 @@ export interface ProtocolTypes {
   EnhancePrepareParams: EnhancePrepareParams;
   EnhancePrepareResult: EnhancePrepareResult;
   EnhancePrivacyWarning: EnhancePrivacyWarning;
+  EnhanceProbeWindowAction: EnhanceProbeWindowAction;
+  EnhanceProbeWindowParams: EnhanceProbeWindowParams;
+  EnhanceProbeWindowResult: EnhanceProbeWindowResult;
   EnhanceRecoverParams: EnhanceRecoverParams;
   EnhanceRecoverResult: EnhanceRecoverResult;
   EnhanceRecoveredSession: EnhanceRecoveredSession;
@@ -3376,6 +3385,23 @@ export interface EnhanceWindowRecord {
   session_id?: string;
   width?: number;
   window_id: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceProbeWindowParams".
+ */
+export interface EnhanceProbeWindowParams {
+  action: EnhanceProbeWindowAction;
+  session_id: string;
+  tab_id?: number;
+  url?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceProbeWindowResult".
+ */
+export interface EnhanceProbeWindowResult {
+  tab_id?: number;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema

@@ -1252,6 +1252,34 @@ describe("ToolDispatcher", () => {
     });
   });
 
+  it("skips externalRequestMethods so enhance bridge RPCs do not race with unknown_method", async () => {
+    const { FIREFOX_ENHANCE_BRIDGE_METHODS } = await import("@/lib/firefox-enhance-bridge");
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 1, initialTabIds: [] })),
+        remove: vi.fn(),
+        ensureActiveTab: vi.fn(async () => 1),
+      },
+    });
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      externalRequestMethods: FIREFOX_ENHANCE_BRIDGE_METHODS,
+    });
+    dispatcher.start();
+    deliver(
+      makeRequest("enhance.probe_window", {
+        session_id: "s-1",
+        action: "open",
+        url: "about:blank#bsk-probe-test",
+      }),
+    );
+    deliver(makeRequest("enhance.prepare", { enhance_id: "e-1" }));
+    await flushMicrotasks();
+    expect(sent).toHaveLength(0);
+  });
+
   it("ignores non-request frames", async () => {
     const { transport, sent, deliver } = fakeTransport();
     const sessions = new SessionManager({

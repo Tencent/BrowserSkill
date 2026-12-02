@@ -79,6 +79,7 @@
         "enhance.consent",
         "enhance.prepare",
         "enhance.recover",
+        "enhance.probe_window",
         "tool.session_start",
         "tool.session_stop",
         "tool.window_resize",

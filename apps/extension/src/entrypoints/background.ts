@@ -12,7 +12,10 @@ import { isFirefoxRuntime, supportsNotificationButtons } from "@/lib/browser-run
 import { ConnectionController } from "@/lib/connection-controller";
 import { watchDaemonConnection } from "@/lib/daemon-connection-preference";
 import { attachDaemonUpgradeNotice } from "@/lib/daemon-upgrade-notice";
-import { attachFirefoxEnhanceBridge } from "@/lib/firefox-enhance-bridge";
+import {
+  attachFirefoxEnhanceBridge,
+  FIREFOX_ENHANCE_BRIDGE_METHODS,
+} from "@/lib/firefox-enhance-bridge";
 import { ensureFirefoxSitePermissionsPrompt } from "@/lib/firefox-onboarding";
 import { startHeartbeat } from "@/lib/heartbeat";
 import {
@@ -578,6 +581,7 @@ export default defineBackground(() => {
     recording: recordDeps,
     onSessionsChanged: onOverlaySessionStateChanged,
     onBrowserControlResumed,
+    externalRequestMethods: firefoxBidi ? FIREFOX_ENHANCE_BRIDGE_METHODS : undefined,
     onAgentTabClaimed: (tabId, windowId) => {
       void injectCooperationAllFrames(tabId)
         .catch(() => {})

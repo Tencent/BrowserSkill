@@ -454,6 +454,123 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     }
   });
 
+  it("handles enhance.probe_window open/close safely with prefix guard and TTL cleanup", async () => {
+    vi.useFakeTimers();
+    const { attachFirefoxEnhanceBridge } = await import("@/lib/firefox-enhance-bridge");
+    const { SessionManager } = await import("@/session-manager/manager");
+    const prevChrome = globalThis.chrome;
+    let nextTabId = 700;
+    const createTab = vi.fn(async (props: Record<string, unknown>) => ({
+      id: ++nextTabId,
+      windowId: props.windowId,
+      url: props.url,
+      active: false,
+    }));
+    const removeTab = vi.fn(async () => {});
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        tabs: { create: createTab, remove: removeTab },
+        windows: { getAll: vi.fn(async () => []) },
+      },
+    });
+    try {
+      const sent: Array<Record<string, unknown>> = [];
+      let handler: ((frame: Record<string, unknown>) => void) | undefined;
+      const transport = {
+        onMessage: (fn: (frame: Record<string, unknown>) => void) => {
+          handler = fn;
+          return { dispose: () => {} };
+        },
+        send: (frame: Record<string, unknown>) => sent.push(frame),
+      };
+      const sessions = new SessionManager();
+      sessions.restoreSession({
+        sessionId: "sess-p",
+        agentWindowId: 463,
+        agentCreatedTabIds: [47],
+        borrowedTabs: [],
+      });
+      const bridge = attachFirefoxEnhanceBridge(
+        transport as unknown as import("@/transport/transport").Transport,
+        sessions,
+      );
+
+      // 1. Rejects non-probe URLs.
+      handler?.({
+        id: "p-bad",
+        method: "enhance.probe_window",
+        params: { session_id: "sess-p", action: "open", url: "https://evil.example/" },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent[0]).toMatchObject({ id: "p-bad", error: { code: "protocol_error" } });
+      expect(createTab).not.toHaveBeenCalled();
+
+      // 2. Opens an inactive probe tab inside the session's Agent Window and closes it cleanly.
+      sent.length = 0;
+      handler?.({
+        id: "p-open",
+        method: "enhance.probe_window",
+        params: {
+          session_id: "sess-p",
+          action: "open",
+          url: "about:blank#bsk-probe-111",
+        },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(createTab).toHaveBeenCalledWith({
+        windowId: 463,
+        url: "about:blank#bsk-probe-111",
+        active: false,
+      });
+      expect(sent[0]).toEqual({ id: "p-open", result: { tab_id: 701 } });
+      expect(sessions.get("sess-p")?.agentCreatedTabs.has(701)).toBe(true);
+
+      // Refuses to close a non-probe tab (such as the real agent tab 47).
+      sent.length = 0;
+      handler?.({
+        id: "p-close-wrong",
+        method: "enhance.probe_window",
+        params: { session_id: "sess-p", action: "close", tab_id: 47 },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(removeTab).not.toHaveBeenCalled();
+
+      // Closes the probe tab and drops it from agentCreatedTabs.
+      sent.length = 0;
+      handler?.({
+        id: "p-close",
+        method: "enhance.probe_window",
+        params: { session_id: "sess-p", action: "close", tab_id: 701 },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(removeTab).toHaveBeenCalledWith(701);
+      expect(sessions.get("sess-p")?.agentCreatedTabs.has(701)).toBe(false);
+
+      // 3. Auto-cleans an unclosed probe tab after TTL expires.
+      removeTab.mockClear();
+      handler?.({
+        id: "p-ttl",
+        method: "enhance.probe_window",
+        params: {
+          session_id: "sess-p",
+          action: "open",
+          url: "about:blank#bsk-probe-222",
+        },
+      });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sessions.get("sess-p")?.agentCreatedTabs.has(702)).toBe(true);
+      await vi.advanceTimersByTimeAsync(3_100);
+      expect(removeTab).toHaveBeenCalledWith(702);
+      expect(sessions.get("sess-p")?.agentCreatedTabs.has(702)).toBe(false);
+
+      bridge.dispose();
+    } finally {
+      vi.useRealTimers();
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
   it("uses .webm extension in videoFilename when recording format is webm", async () => {
     const { videoFilename } = await import("@/video/types");
     const base = {
