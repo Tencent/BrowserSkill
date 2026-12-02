@@ -35,6 +35,7 @@ pub mod network;
 pub mod observation_view;
 pub mod observe;
 pub mod orchestration;
+pub mod pdf;
 pub mod plan;
 pub mod read;
 pub mod recipe;
@@ -72,6 +73,7 @@ use crate::cli::interaction::{
 use crate::cli::navigate::{NavigateCommand, NavigateHistoryArgs, ReloadArgs};
 use crate::cli::network::NetworkArgs;
 use crate::cli::observe::ObserveArgs;
+use crate::cli::pdf::PdfArgs;
 use crate::cli::record::RecordCmd;
 use crate::cli::screenshot::ScreenshotArgs;
 use crate::cli::scroll::ScrollToArgs;
@@ -208,7 +210,10 @@ pub enum Command {
     /// Capture a PNG of the viewport, full page, DOM element or Canvas region.
     Screenshot(ScreenshotArgs),
 
-    /// Produce an indented aria-snapshot with @eN refs.
+    /// Export the current tab as a PDF document (`Page.printToPDF`).
+    Pdf(PdfArgs),
+
+    /// Produce an indented aria-snapshot with @eN refs, or export an MHTML archive (`--mhtml`).
     Snapshot(SnapshotArgs),
 
     /// Produce a semantic VOM observation with perception probes.
@@ -373,7 +378,15 @@ fn command_caller_action_metadata_policy(command: &Command) -> bsk_protocol::Act
             Some(serde_json::json!({ "action": args.action })),
         ),
         Command::Read(_) => (Method::ToolRead, None),
-        Command::Snapshot(_) => (Method::ToolSnapshot, None),
+        Command::Pdf(_) => (Method::ToolPdf, None),
+        Command::Snapshot(args) => (
+            if args.mhtml {
+                Method::ToolSnapshotMhtml
+            } else {
+                Method::ToolSnapshot
+            },
+            None,
+        ),
         Command::Console(_) => (Method::ToolConsole, None),
         Command::Network(_) => (Method::ToolNetwork, None),
         Command::GetHtml(_) => (Method::ToolGetHtml, None),

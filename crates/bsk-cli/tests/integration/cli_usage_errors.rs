@@ -366,10 +366,15 @@ fn output_commands_reject_an_unusable_destination_before_reaching_the_daemon() {
     let missing_str = missing_out.to_str().unwrap();
     let dir_str = existing_dir.to_str().unwrap();
 
-    let invocations: [(&str, Vec<&str>); 8] = [
+    let invocations: [(&str, Vec<&str>); 10] = [
         (
             "screenshot",
             vec!["--json", "screenshot", "--session", "s1", "--out"],
+        ),
+        ("pdf", vec!["--json", "pdf", "--session", "s1", "--out"]),
+        (
+            "snapshot --mhtml",
+            vec!["--json", "snapshot", "--mhtml", "--session", "s1", "--out"],
         ),
         (
             "get-html",
