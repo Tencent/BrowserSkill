@@ -1183,3 +1183,85 @@ async fn concurrent_open_in_same_scope_serializes_and_tab_create_isolates_implic
 
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn open_honors_short_timeout_and_fails_on_navigation_timeout_without_syncing() {
+    let seen_nav_timeouts = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_nav_timeouts_ext = Arc::clone(&seen_nav_timeouts);
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolSessionStart => ResponseBody::Ok(json!({
+            "window_id": 100,
+            "initial_tab_ids": [7]
+        })),
+        Method::ToolNavigate => {
+            if let Some(ms) = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("timeout_ms"))
+                .and_then(Value::as_u64)
+            {
+                seen_nav_timeouts_ext.lock().unwrap().push(ms);
+            }
+            ResponseBody::Ok(json!({
+                "tab_id": 7,
+                "url": "https://slow.test/app",
+                "final_url": "https://slow.test/app",
+                "reached": "timeout",
+                "error_text": "Timed out waiting for load after 1500ms"
+            }))
+        }
+        Method::ToolCooperate => {
+            panic!("bsk open must NOT call tool.cooperate after navigation timed out")
+        }
+        Method::ToolSessionStop => ResponseBody::Ok(json!({
+            "returned_tab_ids": [],
+            "return_failures": []
+        })),
+        other => panic!("unexpected extension method: {other:?}"),
+    })
+    .await;
+
+    let open_out = env
+        .run_bsk(
+            &[
+                "open",
+                "https://slow.test/app",
+                "--timeout-ms",
+                "1500",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(
+        open_out.status.code(),
+        Some(4),
+        "bsk open navigation timeout must exit 4, stdout={} stderr={}",
+        String::from_utf8_lossy(&open_out.stdout),
+        String::from_utf8_lossy(&open_out.stderr),
+    );
+    assert_eq!(
+        *seen_nav_timeouts.lock().unwrap(),
+        vec![1500],
+        "bsk open must forward explicit short --timeout-ms instead of clamping to 30000"
+    );
+    let err_json: Value = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert_eq!(err_json["code"], "timeout");
+    assert_eq!(err_json["data"]["tab_id"], 7);
+    assert_eq!(err_json["data"]["reached"], "timeout");
+    assert_eq!(err_json["data"]["timeout_ms"], 1500);
+    assert!(
+        err_json["data"]["session_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "timeout payload must retain opened session_id for follow-up sync: {err_json}"
+    );
+    let methods: Vec<Method> = env.take_requests().into_iter().map(|r| r.method).collect();
+    assert_eq!(
+        methods,
+        vec![Method::ToolSessionStart, Method::ToolNavigate]
+    );
+
+    env.shutdown().await;
+}
