@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { validateSkillDirectory } from "./lib/validate-skill.mjs";
+import { CANONICAL_SKILL_MAX_ENTRY_BYTES, validateSkillDirectory } from "./lib/validate-skill.mjs";
 
 function fixture(t, files) {
   const root = mkdtempSync(join(tmpdir(), "bsk-skill-validation-"));
@@ -51,7 +51,7 @@ test("LF and CRLF multiline metadata agree without changing resource bytes", (t)
 });
 
 test("canonical skill package validates in LF and CRLF checkouts", (t) => {
-  const maxEntryBytes = 2_000;
+  const maxEntryBytes = CANONICAL_SKILL_MAX_ENTRY_BYTES;
   const original = validateSkillDirectory(
     fileURLToPath(new URL("../crates/bsk-cli/skill", import.meta.url)),
     { maxEntryBytes },

@@ -1383,7 +1383,7 @@ mod tests {
                 "observation": {
                     "url": "https://app.test/search",
                     "title": "Search",
-                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"\""
+                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [empty]"
                 }
             }),
         );
@@ -1405,7 +1405,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\"",
+                            "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\"",
                             "ref_count": 1,
                             "tab_id": 7,
                             "truncated": false
@@ -1442,7 +1442,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1467,7 +1467,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 3 }
                             }),
@@ -1513,7 +1513,7 @@ mod tests {
         assert_eq!(state.reply["context_id"], "ctx-4-done");
         assert_eq!(
             state.reply["observation"]["text"],
-            "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+            "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
         );
         assert!(state.reply.get("settle").is_none());
     }
@@ -1615,7 +1615,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\"",
+                            "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\"",
                             "ref_count": 1,
                             "tab_id": 4,
                             "truncated": false
@@ -1647,7 +1647,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/note",
                                     "title": "Note",
-                                    "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\""
+                                    "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1816,7 +1816,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"",
+                        "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"",
                         "ref_count": 1,
                         "tab_id": 5,
                         "truncated": false
@@ -1843,7 +1843,7 @@ mod tests {
                             "context_id": "ctx-3",
                             "control_policy": "strict",
                             "kind": "baseline",
-                            "observation": { "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"" },
+                            "observation": { "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"" },
                         }),
                         IpcResponseMeta::default(),
                     ))
@@ -1880,7 +1880,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Total 10\n@e1 textbox \"Amount\" value=\"1000\"",
+                        "text": "@vom 1\n  status \"Total 10\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"",
                         "ref_count": 1,
                         "tab_id": 7,
                         "truncated": false
@@ -1923,7 +1923,7 @@ mod tests {
                                 "kind": "baseline",
                                 "history_complete": true,
                                 "activity": [],
-                                "observation": { "text": "Total 1000\n@e1 textbox \"Amount\" value=\"1000\"" },
+                                "observation": { "text": "@vom 1\n  status \"Total 1000\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"" },
                             }),
                         },
                         IpcResponseMeta::default(),

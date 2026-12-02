@@ -60,8 +60,9 @@ bsk session start --browser <instance-id> --incognito --json
 ```
 
 Without `--incognito`, sessions continue to use normal windows. Incognito starts
-require daemon and extension protocol 1.4 or later. Missing permission, an older
-peer, or a browser refusal returns an error; BrowserSkill never retries the start
+require matching protocol 2.0 daemon and extension peers with Chrome's "Allow in
+incognito" permission enabled. Missing permission, an incompatible peer, or a browser
+refusal returns an error; BrowserSkill never retries the start
 as a normal window. Direct extension callers can pass `incognito: true` to
 `tool.session_start`.
 

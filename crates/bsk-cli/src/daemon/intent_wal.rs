@@ -1615,7 +1615,7 @@ mod tests {
                                     "context_id": "11111111-2222-3333-4444-555555555555",
                                     "control_policy": "target",
                                     "kind": "full",
-                                    "vom": "@vom 1\n[e1] button \"Pay\"",
+                                    "vom": "@vom 1\n  @e1 button \"Pay\"",
                                 })),
                                 Method::ToolSessionStop => ResponseBody::Ok(json!({
                                     "returned_tab_ids": [],

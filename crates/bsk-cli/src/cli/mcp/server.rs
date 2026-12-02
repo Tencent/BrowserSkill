@@ -694,7 +694,7 @@ mod tests {
                     let value = match method {
                         "tool.fill" | "tool.click" => json!({"tab_id":42}),
                         "tool.cooperate" => {
-                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"button Done [ref=@e2]"}})
+                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"@vom 1\n  @e2 button \"Done\""}})
                         }
                         "cancel" => json!({"cancelled":true}),
                         _ => panic!("unexpected IPC method {method}"),
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(result["post"]["context_id"], "next");
         assert_eq!(
             reply["result"]["content"][1]["text"],
-            "button Done [ref=@e2]"
+            "@vom 1\n  @e2 button \"Done\""
         );
         let fill = seen.recv().await.unwrap();
         assert_eq!(fill["method"], "tool.fill");
@@ -781,7 +781,7 @@ mod tests {
                     let value = match method {
                         "tool.click" => json!({"tab_id":42,"x":1,"y":2}),
                         "tool.cooperate" => {
-                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"button Done [ref=@e2]"}})
+                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"@vom 1\n  @e2 button \"Done\""}})
                         }
                         "tool.emulate" => {
                             json!({"tab_id":42,"cleared":false,"applied":request["params"]["overrides"]})
@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(result["post"]["context_id"], "next");
         assert_eq!(
             reply["result"]["content"][1]["text"],
-            "button Done [ref=@e2]"
+            "@vom 1\n  @e2 button \"Done\""
         );
         let click = seen.recv().await.unwrap();
         assert_eq!(click["params"]["context_id"], "seen");
