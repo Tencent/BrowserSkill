@@ -901,6 +901,28 @@ async fn release_transfer_async(state: &Arc<DaemonState>, transfer_id: String) {
     .await;
 }
 
+fn resolve_wal_tab_id(
+    state: &DaemonState,
+    session_id: &SessionId,
+    method: &Method,
+    params: &Value,
+) -> Option<i64> {
+    if *method == Method::ToolDialogAccept {
+        state.dialog_operations.active_dialog_tab_id(&session_id.0)
+    } else {
+        params
+            .get("tab_id")
+            .and_then(Value::as_i64)
+            .or_else(|| {
+                params
+                    .get("context_id")
+                    .and_then(Value::as_str)
+                    .and_then(|ctx| state.scopes.tab_id_for_context(session_id, ctx))
+            })
+            .or_else(|| state.scopes.active_tab_id(session_id))
+    }
+}
+
 async fn handle_tool_dispatch(
     state: &Arc<DaemonState>,
     cli_rpc_id: RpcId,
@@ -984,23 +1006,8 @@ async fn handle_tool_dispatch(
             None
         };
     let wal_mutating = super::intent_wal::IntentWal::is_wal_tracked(&method, &params);
-    let wal_tab_id = wal_mutating
-        .then(|| {
-            if method == Method::ToolDialogAccept {
-                state.dialog_operations.active_dialog_tab_id(&session_id.0)
-            } else {
-                params
-                    .get("tab_id")
-                    .and_then(Value::as_i64)
-                    .or_else(|| {
-                        params
-                            .get("context_id")
-                            .and_then(Value::as_str)
-                            .and_then(|ctx| state.scopes.tab_id_for_context(&session_id, ctx))
-                    })
-                    .or_else(|| state.scopes.active_tab_id(&session_id))
-            }
-        })
+    let mut wal_tab_id = wal_mutating
+        .then(|| resolve_wal_tab_id(state, &session_id, &method, &params))
         .flatten();
     if wal_mutating && let Err(err) = state.intent_wal.check_gate(&session_id, wal_tab_id) {
         return ResponseBody::Err(err);
@@ -1118,9 +1125,9 @@ async fn handle_tool_dispatch(
     }
 
     let entry = inflight_guard.entry();
-    let wal_ticket = if wal_mutating {
-        Some(
-            state
+    let outcome = if method.queue_unlocked_with_params(&params) {
+        let wal_ticket = if wal_mutating {
+            match state
                 .intent_wal
                 .begin_dispatch_async(
                     &session_id,
@@ -1129,14 +1136,22 @@ async fn handle_tool_dispatch(
                     &method,
                     &params,
                 )
-                .await,
-        )
-    } else {
-        None
-    };
-
-    let outcome = if method.queue_unlocked_with_params(&params) {
-        state
+                .await
+            {
+                Ok(ticket) => Some(ticket),
+                Err(err) => {
+                    drop(inflight_guard);
+                    drop(_dialog_decision_guard);
+                    if let Some(id) = download_transfer_id {
+                        release_transfer_async(state, id).await;
+                    }
+                    return ResponseBody::Err(err);
+                }
+            }
+        } else {
+            None
+        };
+        let outcome = state
             .tool_queues
             .dispatch_unlocked_with_context(
                 &session_id,
@@ -1146,27 +1161,69 @@ async fn handle_tool_dispatch(
                 timeout,
                 Some(entry),
             )
-            .await
+            .await;
+        if let Some(wal_ticket) = wal_ticket {
+            state
+                .intent_wal
+                .finish_dispatch_async(wal_ticket, &method, &outcome)
+                .await;
+        }
+        outcome
     } else {
-        state
+        match state
             .tool_queues
-            .dispatch_with_context(
-                &session_id,
-                method.clone(),
-                params,
-                correlation,
-                timeout,
-                Some(entry),
-            )
-            .await
+            .reserve_busy(&session_id, &method, Some(entry.as_ref()))
+            .map_err(|err| err.with_session_end_reason(Some(entry.as_ref())))
+        {
+            Err(err) => Err(err),
+            Ok(mut slot) => {
+                let preflight = if wal_mutating {
+                    // Re-resolve the target tab and re-check the Intent WAL gate under
+                    // exclusive ownership of the session queue slot. The worker settles
+                    // any prior action's WAL ticket before calling `clear_busy`, so any
+                    // `UNKNOWN` state is guaranteed to be visible here.
+                    wal_tab_id = resolve_wal_tab_id(state, &session_id, &method, &params);
+                    match state.intent_wal.check_gate(&session_id, wal_tab_id) {
+                        Err(err) => Err(DispatchError::Rpc(err)),
+                        Ok(()) => state
+                            .intent_wal
+                            .begin_dispatch_async(
+                                &session_id,
+                                wal_tab_id,
+                                correlation.operation_id.as_deref(),
+                                &method,
+                                &params,
+                            )
+                            .await
+                            .map(|ticket| slot.attach_wal_ticket(ticket))
+                            .map_err(DispatchError::Rpc),
+                    }
+                } else {
+                    Ok(())
+                };
+                match preflight {
+                    Ok(()) => {
+                        state
+                            .tool_queues
+                            .dispatch_reserved(
+                                slot,
+                                method.clone(),
+                                params,
+                                correlation,
+                                timeout,
+                                Some(entry),
+                            )
+                            .await
+                    }
+                    Err(err) => {
+                        drop(slot);
+                        Err(err)
+                    }
+                }
+            }
+        }
     };
     drop(inflight_guard);
-    if let Some(wal_ticket) = wal_ticket {
-        state
-            .intent_wal
-            .finish_dispatch_async(wal_ticket, &method, &outcome)
-            .await;
-    }
     drop(_dialog_decision_guard);
 
     match outcome {
