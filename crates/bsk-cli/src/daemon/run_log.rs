@@ -362,7 +362,7 @@ impl SessionLog {
                         false,
                         incremental,
                     );
-                } else if result["kind"].as_str() == Some("unchanged")
+                } else if matches!(result["kind"].as_str(), Some("delta" | "unchanged"))
                     && let Some(ctx) = result["context_id"].as_str()
                 {
                     self.tabs.entry(tab_key).or_default().context = Some(ctx.to_owned());
@@ -1074,5 +1074,60 @@ mod tests {
             &ResponseBody::Err(undispatched),
         );
         assert!(logs.read("s").steps.is_empty());
+    }
+
+    #[test]
+    fn field_labeled_password_records_named_sensitive_step_and_slim_delta_advances_context() {
+        let logs = RunLogs::default();
+        let vom = "@vom 1\nL1 page\n  heading \"Sign in\"\n  @e1 textbox [field: \"Password\"] [empty]\n  @e2 textbox [filled] =\"•••\"\n  @e3 button \"Continue\"";
+        sync(&logs, vom, "ctx-1");
+        record(
+            &logs,
+            Method::ToolFill,
+            json!({"session_id": "s", "ref": "@e1", "value": "hunter2"}),
+            json!({"tab_id": 1}),
+        );
+        // Slim field delta without observation.text updates tab.context under strict policy.
+        record(
+            &logs,
+            Method::ToolCooperate,
+            json!({"session_id": "s"}),
+            json!({
+                "context_id": "ctx-2",
+                "kind": "delta",
+                "changes": [{"label": "Password", "value": "•••"}]
+            }),
+        );
+        // Subsequent observation shows the masked password value.
+        sync(
+            &logs,
+            "@vom 1\nL1 page\n  heading \"Sign in\"\n  @e1 textbox [field: \"Password\"] [filled] =\"•••\"\n  @e2 textbox [filled] =\"•••\"\n  @e3 button \"Continue\"",
+            "ctx-2",
+        );
+        click(&logs, "@e3");
+        let log = logs.read("s");
+        assert_eq!(log.steps.len(), 2, "{:?}", log.steps);
+        let LoggedStep::Action {
+            action,
+            target,
+            sensitive,
+            ..
+        } = &log.steps[0]
+        else {
+            panic!("expected fill action, got {:?}", log.steps[0]);
+        };
+        assert_eq!(action, "fill");
+        assert_eq!(target.role, "textbox");
+        assert_eq!(target.name, "Password");
+        assert!(
+            *sensitive,
+            "field-labeled password input must be flagged sensitive"
+        );
+        // Verify unnamed masked input (@e2) was also recorded in tab.masked.
+        let inner = logs.0.lock().unwrap();
+        let tab = inner.get("s").unwrap().tabs.get(&None).unwrap();
+        assert!(tab.masked.contains("e1"));
+        assert!(tab.masked.contains("e2"));
+        assert_eq!(tab.context.as_deref(), Some("ctx-2"));
     }
 }
