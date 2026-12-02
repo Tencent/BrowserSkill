@@ -204,9 +204,7 @@ pub fn dispatch_open(
     let info = ensure_daemon().context("ensure daemon is running")?;
     let session_id = resolve_or_start_open_session(&info.sock_path, &aux_ctx, &args, format)?;
 
-    let nav_timeout_ms = args
-        .timeout_ms
-        .map_or(DEFAULT_NAV_TIMEOUT_MS, |ms| ms.max(DEFAULT_NAV_TIMEOUT_MS));
+    let nav_timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_NAV_TIMEOUT_MS);
     let nav_reply: NavigateResult = op_ctx.call(
         info.sock_path.clone(),
         "open-nav",
@@ -218,6 +216,21 @@ pub fn dispatch_open(
         )),
         business_rpc::ipc_timeout(nav_timeout_ms),
     )?;
+    if nav_reply.reached == "timeout" {
+        let target_url = nav_reply
+            .final_url
+            .as_deref()
+            .unwrap_or(nav_reply.url.as_str());
+        return Err(CliError::from_rpc(
+            super::orchestration::open_navigation_timeout_error(
+                &session_id,
+                Some(nav_reply.tab_id),
+                target_url,
+                nav_reply.error_text.as_deref(),
+                nav_timeout_ms,
+            ),
+        ));
+    }
 
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(

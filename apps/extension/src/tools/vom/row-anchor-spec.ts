@@ -200,7 +200,13 @@ export function buildInPageRowAnchorSnippet(): string {
         if (clipped && (st.width === '0px' || st.height === '0px')) return '';
         const rect = n.getBoundingClientRect();
         if (hasLayout && (rect.width <= 0 || rect.height <= 0)) return '';
-        if (rect.right + (window.scrollX || 0) < -500 || rect.bottom + (window.scrollY || 0) < -500) return '';
+        let ancScrollX = window.scrollX || 0;
+        let ancScrollY = window.scrollY || 0;
+        for (let p = n.parentElement; p && p !== document.documentElement && p !== document.body; p = p.parentElement) {
+          ancScrollX += p.scrollLeft || 0;
+          ancScrollY += p.scrollTop || 0;
+        }
+        if (rect.right + ancScrollX < -500 || rect.bottom + ancScrollY < -500) return '';
         if (rect.width > 0 && rect.width < 2 && rect.height > 0 && rect.height < 2) {
           if (clipped || !hasOverflowingVisibleChild(n)) return '';
         }

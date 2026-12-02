@@ -1156,14 +1156,14 @@ async fn session(
                     .to_owned()
             };
 
-            let nav_timeout_ms = timeout_ms.map_or(30_000, |ms| ms.max(30_000));
+            let nav_timeout_ms = timeout_ms.unwrap_or(30_000);
             let nav_reply = link
                 .rpc(
                     &ctx,
                     Method::ToolNavigate,
                     serde_json::to_value(session_open_navigate_params(
                         session_id.clone(),
-                        url,
+                        url.clone(),
                         args.wait_until,
                         nav_timeout_ms,
                     ))
@@ -1172,6 +1172,21 @@ async fn session(
                 )
                 .await?;
             let nav_tab_id = nav_reply["tab_id"].as_i64();
+            if nav_reply["reached"].as_str() == Some("timeout") {
+                let target_url = nav_reply["final_url"]
+                    .as_str()
+                    .or_else(|| nav_reply["url"].as_str())
+                    .unwrap_or(url.as_str());
+                return Err(CliError::from_rpc(
+                    orchestration::open_navigation_timeout_error(
+                        &session_id,
+                        nav_tab_id,
+                        target_url,
+                        nav_reply["error_text"].as_str(),
+                        nav_timeout_ms,
+                    ),
+                ));
+            }
             let wait_budget_ms = timeout_ms.unwrap_or(5_000);
             let sid_for_wait = session_id.clone();
             let max_tokens = args.max_tokens;
