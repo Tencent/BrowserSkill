@@ -72,6 +72,9 @@ struct WalState {
     recent: VecDeque<LedgerEntry>,
     /// Bounded ring of torn-down `session_id`s so late in-flight settlements do not freeze dead sessions.
     ended_sessions: VecDeque<String>,
+    /// Per-session `removed_tab_id -> added_tab_id` redirects observed via `session.tab_replaced`
+    /// so in-flight settlements or late references to the old tab ID resolve to the live tab.
+    replaced_tabs: HashMap<(SessionId, i64), i64>,
 }
 
 #[derive(Debug, Default)]
@@ -306,7 +309,9 @@ impl IntentWal {
         effective_tab_id: Option<i64>,
     ) -> Result<(), RpcError> {
         let guard = self.state.lock().expect("intent_wal state poisoned");
-        let Some(prior) = guard.find_blocking_unknown(session_id, effective_tab_id) else {
+        let resolved_tab_id =
+            effective_tab_id.map(|tid| guard.resolve_replaced_tab(session_id, tid));
+        let Some(prior) = guard.find_blocking_unknown(session_id, resolved_tab_id) else {
             return Ok(());
         };
         Err(RpcError {
@@ -361,6 +366,10 @@ impl IntentWal {
         };
         let seq = {
             let mut guard = self.state.lock().expect("intent_wal state poisoned");
+            let mut entry = entry;
+            if let Some(tid) = entry.tab_id {
+                entry.tab_id = Some(guard.resolve_replaced_tab(session_id, tid));
+            }
             guard.upsert_recent(entry.clone());
             guard.dispatched.insert(op_id.clone(), entry.clone());
             guard.enqueue_entry(&entry)
@@ -470,8 +479,11 @@ impl IntentWal {
         let Some(mut entry) = guard.dispatched.remove(&ticket.operation_id) else {
             return (next_state, 0);
         };
+        let sid = SessionId(entry.session_id.clone());
         if let Some(tab_id) = resolved_tab_id {
-            entry.tab_id = Some(tab_id);
+            entry.tab_id = Some(guard.resolve_replaced_tab(&sid, tab_id));
+        } else if let Some(tab_id) = entry.tab_id {
+            entry.tab_id = Some(guard.resolve_replaced_tab(&sid, tab_id));
         }
         if next_state == IntentState::Unknown && guard.is_session_ended(&entry.session_id) {
             entry.state = IntentState::Reconciled;
@@ -559,6 +571,10 @@ impl IntentWal {
         synced_tab_id: Option<i64>,
         reconciled_by: &str,
     ) -> (usize, u64) {
+        // Deliberately do NOT redirect `synced_tab_id` through `replaced_tabs`:
+        // a late pre-replacement `cooperate_sync` reporting `removed_tab_id`
+        // captured the old document and must NOT clear the replacement tab's
+        // `UNKNOWN` freeze.
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
         let matching_keys: Vec<(SessionId, Option<i64>)> = guard
             .unknown
@@ -626,6 +642,7 @@ impl IntentWal {
         operation_id: Option<&str>,
     ) -> (LedgerResolveReply, u64) {
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
+        let tab_id = tab_id.map(|tid| guard.resolve_replaced_tab(session_id, tid));
         let op_filter = operation_id.map(str::trim).filter(|s| !s.is_empty());
         let now = now_rfc3339();
         let mut resolved = Vec::new();
@@ -757,6 +774,7 @@ impl IntentWal {
     pub(super) fn record_session_ended(&self, session_id: &SessionId) -> u64 {
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
         guard.mark_session_ended(&session_id.0);
+        guard.replaced_tabs.retain(|(sid, _), _| sid != session_id);
         let matching_keys: Vec<(SessionId, Option<i64>)> = guard
             .unknown
             .keys()
@@ -780,6 +798,69 @@ impl IntentWal {
             }
         }
         seq
+    }
+
+    /// Atomically migrate any in-flight `DISPATCHED` or unresolved `UNKNOWN`
+    /// intents from `removed_tab_id` to `added_tab_id` when Chrome replaces a
+    /// session tab (`session.tab_replaced`), persisting updated entries to disk.
+    pub fn replace_tab(&self, session_id: &SessionId, removed_tab_id: i64, added_tab_id: i64) {
+        if removed_tab_id == added_tab_id {
+            return;
+        }
+        let seq = {
+            let mut guard = self.state.lock().expect("intent_wal state poisoned");
+            guard
+                .replaced_tabs
+                .insert((session_id.clone(), removed_tab_id), added_tab_id);
+            let now = now_rfc3339();
+            let mut seq = 0u64;
+
+            let mut migrated_dispatched = Vec::new();
+            for entry in guard.dispatched.values_mut() {
+                if entry.session_id == session_id.0 && entry.tab_id == Some(removed_tab_id) {
+                    entry.tab_id = Some(added_tab_id);
+                    entry.updated_at = now.clone();
+                    migrated_dispatched.push(entry.clone());
+                }
+            }
+            for entry in migrated_dispatched {
+                guard.upsert_recent(entry.clone());
+                seq = guard.enqueue_entry(&entry);
+            }
+
+            if let Some(mut entries) = guard
+                .unknown
+                .remove(&(session_id.clone(), Some(removed_tab_id)))
+            {
+                for entry in &mut entries {
+                    entry.tab_id = Some(added_tab_id);
+                    entry.updated_at = now.clone();
+                }
+                let updated = entries.clone();
+                guard
+                    .unknown
+                    .entry((session_id.clone(), Some(added_tab_id)))
+                    .or_default()
+                    .extend(entries);
+                for entry in updated {
+                    guard.upsert_recent(entry.clone());
+                    seq = guard.enqueue_entry(&entry);
+                }
+            }
+            seq
+        };
+        if seq > 0 {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let wal = self.clone();
+                drop(handle.spawn_blocking(move || {
+                    if let Err(err) = wal.flush_up_to(seq) {
+                        error!(error = %err, "failed to flush intent WAL tab replacement");
+                    }
+                }));
+            } else if let Err(err) = self.flush_up_to(seq) {
+                error!(error = %err, "failed to flush intent WAL tab replacement");
+            }
+        }
     }
 
     /// Clear in-memory `UNKNOWN` freeze entries when a session ends so closed
@@ -816,6 +897,10 @@ impl IntentWal {
             };
             if entry.state != IntentState::Settled {
                 return;
+            }
+            let sid = SessionId(entry.session_id.clone());
+            if let Some(tid) = entry.tab_id {
+                entry.tab_id = Some(guard.resolve_replaced_tab(&sid, tid));
             }
             if guard.is_session_ended(&entry.session_id) {
                 entry.state = IntentState::Reconciled;
@@ -983,6 +1068,19 @@ impl WalState {
 
     fn is_session_ended(&self, session_id: &str) -> bool {
         self.ended_sessions.iter().any(|s| s == session_id)
+    }
+
+    fn resolve_replaced_tab(&self, session_id: &SessionId, mut tab_id: i64) -> i64 {
+        for _ in 0..8 {
+            let Some(&next) = self.replaced_tabs.get(&(session_id.clone(), tab_id)) else {
+                break;
+            };
+            if next == tab_id {
+                break;
+            }
+            tab_id = next;
+        }
+        tab_id
     }
 
     fn find_blocking_unknown(

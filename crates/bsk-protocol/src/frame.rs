@@ -136,6 +136,19 @@ pub struct SessionInteractionChangedEvent {
     pub interaction: crate::tools::InteractionPolicy,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionTabClosedEvent {
+    pub session_id: String,
+    pub tab_id: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct SessionTabReplacedEvent {
+    pub session_id: String,
+    pub removed_tab_id: i64,
+    pub added_tab_id: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, JsonSchema)]
 #[serde(tag = "event", content = "payload")]
 pub enum EventFrame {
@@ -155,6 +168,10 @@ pub enum EventFrame {
     SessionUserInterrupt(SessionUserInterruptEvent),
     #[serde(rename = "session.interaction_changed")]
     SessionInteractionChanged(SessionInteractionChangedEvent),
+    #[serde(rename = "session.tab_closed")]
+    SessionTabClosed(SessionTabClosedEvent),
+    #[serde(rename = "session.tab_replaced")]
+    SessionTabReplaced(SessionTabReplacedEvent),
     #[serde(rename = "browser.disconnected")]
     BrowserDisconnected(EmptyEventPayload),
     #[serde(rename = "browser.connected")]
@@ -172,6 +189,8 @@ impl EventFrame {
             Self::SessionEnded(_) => EventKind::SessionEnded,
             Self::SessionUserInterrupt(_) => EventKind::SessionUserInterrupt,
             Self::SessionInteractionChanged(_) => EventKind::SessionInteractionChanged,
+            Self::SessionTabClosed(_) => EventKind::SessionTabClosed,
+            Self::SessionTabReplaced(_) => EventKind::SessionTabReplaced,
             Self::BrowserDisconnected(_) => EventKind::BrowserDisconnected,
             Self::BrowserConnected(_) => EventKind::BrowserConnected,
         }
@@ -208,6 +227,10 @@ impl EventFrame {
             }
             EventKind::SessionInteractionChanged => {
                 Self::SessionInteractionChanged(serde_json::from_value(payload)?)
+            }
+            EventKind::SessionTabClosed => Self::SessionTabClosed(serde_json::from_value(payload)?),
+            EventKind::SessionTabReplaced => {
+                Self::SessionTabReplaced(serde_json::from_value(payload)?)
             }
             EventKind::BrowserDisconnected => {
                 Self::BrowserDisconnected(serde_json::from_value(payload)?)
@@ -262,6 +285,12 @@ pub enum EventKind {
     SessionUserInterrupt,
     #[serde(rename = "session.interaction_changed")]
     SessionInteractionChanged,
+    /// A single controlled/observed tab in an active session closed (`chrome.tabs.onRemoved`).
+    #[serde(rename = "session.tab_closed")]
+    SessionTabClosed,
+    /// Chrome replaced an active session tab ID (`chrome.tabs.onReplaced`, e.g. prerender/Memory Saver).
+    #[serde(rename = "session.tab_replaced")]
+    SessionTabReplaced,
     #[serde(rename = "browser.disconnected")]
     BrowserDisconnected,
     #[serde(rename = "browser.connected")]
@@ -278,6 +307,8 @@ impl EventKind {
         Self::SessionEnded,
         Self::SessionUserInterrupt,
         Self::SessionInteractionChanged,
+        Self::SessionTabClosed,
+        Self::SessionTabReplaced,
         Self::BrowserDisconnected,
         Self::BrowserConnected,
     ];
@@ -292,6 +323,8 @@ impl EventKind {
             Self::SessionEnded => "session.ended",
             Self::SessionUserInterrupt => "session.user_interrupt",
             Self::SessionInteractionChanged => "session.interaction_changed",
+            Self::SessionTabClosed => "session.tab_closed",
+            Self::SessionTabReplaced => "session.tab_replaced",
             Self::BrowserDisconnected => "browser.disconnected",
             Self::BrowserConnected => "browser.connected",
         }

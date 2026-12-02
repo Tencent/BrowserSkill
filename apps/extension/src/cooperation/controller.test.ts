@@ -4385,4 +4385,91 @@ describe("tool.record_start cooperation guard", () => {
     expect(s3.kind).toBe("baseline");
     expect(s3.baseline_reason).toBe("structure_changed");
   });
+
+  it("preserves the live default tab and its target context on background tab_create(active:false)", async () => {
+    const f = await fixture({ sync: false });
+    const session = f.sessions.get("shared")!;
+    const synced = await f.controller.command(
+      { session_id: "shared", action: "sync", control_policy: "target" },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(synced).toMatchObject({ tab_id: 7, control_policy: "target" });
+    const ctxId = (synced as { context_id: string }).context_id;
+
+    // Tab 7 is the current live default tab; creating background tab 8 must keep both
+    // defaultTabs=7 and Tab 7's live control context intact.
+    const bgCreate = await f.controller.run(
+      {
+        id: "tab-create-bg",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://bg.test/", active: false },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(8);
+        return { tab_id: 8, window_id: session.agentWindowId, url: "https://bg.test/" };
+      },
+    );
+    expect(bgCreate).toMatchObject({ tab_id: 8 });
+    expect(f.controller.enabled(8)).toBe(true);
+
+    // An omitted-tab_id click using Tab 7's pre-create target context must succeed on Tab 7
+    // (never failing with `control_context_invalid` or routing to background tab 8).
+    const obsId = (synced as { observation_id: string }).observation_id;
+    let clickedTabId: number | undefined;
+    const clickReq = {
+      id: "click-omitted-tab",
+      method: "tool.click" as const,
+      params: { session_id: "shared", context_id: ctxId, observation_id: obsId },
+    };
+    const clickRes = await f.controller.run(clickReq, f.cdp, f.abort.signal, async () => {
+      clickedTabId = (clickReq.params as { tab_id?: number }).tab_id;
+      return { tab_id: clickedTabId, ok: true };
+    });
+    expect(clickRes).toMatchObject({ tab_id: 7, ok: true });
+    expect(clickedTabId).toBe(7);
+
+    // Foreground tab_create (default active: true) switches the default tab to 9.
+    const fgCreate = await f.controller.run(
+      {
+        id: "tab-create-fg",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://fg.test/" },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(9);
+        return { tab_id: 9, window_id: session.agentWindowId, url: "https://fg.test/" };
+      },
+    );
+    expect(fgCreate).toMatchObject({ tab_id: 9 });
+    expect(
+      (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
+    ).toBe(9);
+
+    // When the current default tab (9) is closed, a subsequent background tab_create(active:false)
+    // adopts the new tab (10) to match daemon `scopes.active_tab_id.is_none()`.
+    f.sessions.forgetClosedTab(9);
+    f.controller.releaseTab(9);
+    const recoverCreate = await f.controller.run(
+      {
+        id: "tab-create-recover",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://recover.test/", active: false },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(10);
+        return { tab_id: 10, window_id: session.agentWindowId, url: "https://recover.test/" };
+      },
+    );
+    expect(recoverCreate).toMatchObject({ tab_id: 10 });
+    expect(
+      (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
+    ).toBe(10);
+  });
 });

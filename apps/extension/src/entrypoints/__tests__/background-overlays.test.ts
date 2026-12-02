@@ -19,6 +19,7 @@ import {
   subscribeActiveRecordings,
 } from "@/tools/record";
 import { handleTabCreate } from "@/tools/tabs";
+import { WSTransport } from "@/transport/ws-transport";
 import { VideoManager } from "@/video/manager";
 
 vi.hoisted(() => {
@@ -90,6 +91,8 @@ async function fixture() {
   const onDetached = event<[number]>();
   const onAttached = event<[number, chrome.tabs.TabAttachInfo]>();
   const onCreated = event<[chrome.tabs.Tab]>();
+  const onRemoved = event<[number, chrome.tabs.TabRemoveInfo]>();
+  const onReplaced = event<[number, number]>();
   const onCommitted = event<[chrome.webNavigation.WebNavigationTransitionCallbackDetails]>();
   const onCreatedNavigationTarget = event<[{ tabId: number; sourceTabId: number }]>();
   let registeredScripts: chrome.scripting.RegisteredContentScript[] = [];
@@ -132,7 +135,8 @@ async function fixture() {
       onUpdated: event(),
       onCreated,
       onAttached,
-      onRemoved: event(),
+      onRemoved,
+      onReplaced,
     },
     tabGroups: {
       query: vi.fn(async () => []),
@@ -167,6 +171,8 @@ async function fixture() {
     onDetached,
     onAttached,
     onCreated,
+    onRemoved,
+    onReplaced,
     onCommitted,
     onCreatedNavigationTarget,
     executeScript,
@@ -584,4 +590,47 @@ it("arms already-loaded cooperation frames in place and injects cooperation.js o
       files: [OVERLAY_CONTENT_SCRIPT_FILE],
     },
   ]);
+});
+
+it("emits session.tab_closed and session.tab_replaced over WS for tracked tabs only", async () => {
+  const f = await fixture();
+  const sendMock = vi.mocked(WSTransport.prototype.send);
+  sendMock.mockClear();
+
+  f.task.agentCreatedTabs.add(31);
+  f.task.agentCreatedTabs.add(32);
+
+  // Untracked tab removal must not emit session.tab_closed.
+  f.onRemoved.emit(999, { windowId: 10, isWindowClosing: false });
+  expect(sendMock).not.toHaveBeenCalledWith(
+    expect.objectContaining({ event: "session.tab_closed" }),
+  );
+
+  // Single tracked tab removal (isWindowClosing: false) emits session.tab_closed.
+  f.onRemoved.emit(31, { windowId: 10, isWindowClosing: false });
+  expect(sendMock).toHaveBeenCalledWith({
+    event: "session.tab_closed",
+    payload: { session_id: f.task.sessionId, tab_id: 31 },
+  });
+
+  // Whole-window closure suppresses per-tab session.tab_closed (session.window_closed covers teardown).
+  sendMock.mockClear();
+  f.onRemoved.emit(32, { windowId: 10, isWindowClosing: true });
+  expect(sendMock).not.toHaveBeenCalledWith(
+    expect.objectContaining({ event: "session.tab_closed" }),
+  );
+
+  // Chrome tab replacement (prerender / Memory Saver) emits session.tab_replaced and migrates ownership.
+  sendMock.mockClear();
+  f.onReplaced.emit(44, 10);
+  expect(sendMock).toHaveBeenCalledWith({
+    event: "session.tab_replaced",
+    payload: {
+      session_id: f.task.sessionId,
+      removed_tab_id: 10,
+      added_tab_id: 44,
+    },
+  });
+  expect(f.task.agentCreatedTabs.has(44)).toBe(true);
+  expect(f.task.agentCreatedTabs.has(10)).toBe(false);
 });

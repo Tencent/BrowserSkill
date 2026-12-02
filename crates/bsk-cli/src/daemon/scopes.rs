@@ -7,7 +7,7 @@
 //! cached VOM snapshots so `bsk sync` can hydrate `unchanged` and text-`delta`
 //! replies without an extra round-trip.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
 
 use bsk_protocol::{ErrorCode, Method, RpcError};
@@ -173,6 +173,9 @@ struct SessionContextSlot {
     last_url: Option<String>,
     last_title: Option<String>,
     tabs: HashMap<i64, TabContextCache>,
+    /// Closed or replaced tab IDs in this session so late RPC completions cannot
+    /// resurrect a dead tab as `active_tab_id` or repopulate its cache.
+    dead_tabs: HashSet<i64>,
 }
 
 #[derive(Debug, Default)]
@@ -647,13 +650,19 @@ impl ImplicitScopeRegistry {
         let slot = guard.sessions.entry(session_id.clone()).or_default();
         match method {
             Method::ToolTabCreate => {
-                if let Some(tid) = result.get("tab_id").and_then(Value::as_i64) {
-                    slot.has_tab_history = true;
+                if let Some(tid) = result.get("tab_id").and_then(Value::as_i64)
+                    && !slot.dead_tabs.contains(&tid)
+                {
                     let active = req_params
                         .get("active")
                         .and_then(Value::as_bool)
                         .unwrap_or(true);
-                    if active || slot.active_tab_id.is_none() {
+                    // Only adopt a background tab when the session already had tab
+                    // history and lost its active tab (e.g. closed/returned). In a
+                    // fresh session before first sync, the extension still defaults
+                    // to its initial home tab.
+                    if active || (slot.has_tab_history && slot.active_tab_id.is_none()) {
+                        slot.has_tab_history = true;
                         slot.active_tab_id = Some(tid);
                     }
                 }
@@ -663,6 +672,7 @@ impl ImplicitScopeRegistry {
                     .get("tab_id")
                     .and_then(Value::as_i64)
                     .or_else(|| req_params.get("tab_id").and_then(Value::as_i64))
+                    && !slot.dead_tabs.contains(&tid)
                 {
                     slot.has_tab_history = true;
                     slot.active_tab_id = Some(tid);
@@ -676,12 +686,64 @@ impl ImplicitScopeRegistry {
                 {
                     slot.has_tab_history = true;
                     slot.tabs.remove(&tid);
+                    if *method == Method::ToolTabClose {
+                        slot.dead_tabs.insert(tid);
+                    }
                     if slot.active_tab_id == Some(tid) {
                         slot.active_tab_id = None;
+                        slot.implicit_ctx_usable = false;
                     }
                 }
             }
             _ => {}
+        }
+    }
+
+    /// Evict cached per-tab observation/context state when Chrome notifies the
+    /// daemon that a single session tab closed (`session.tab_closed`).
+    pub fn record_tab_closed(&self, session_id: &SessionId, tab_id: i64) {
+        let mut guard = self.inner.lock().expect("implicit scope registry poisoned");
+        let slot = guard.sessions.entry(session_id.clone()).or_default();
+        slot.has_tab_history = true;
+        slot.dead_tabs.insert(tab_id);
+        slot.tabs.remove(&tab_id);
+        if slot.active_tab_id == Some(tab_id) {
+            slot.active_tab_id = None;
+            slot.implicit_ctx_usable = false;
+        }
+    }
+
+    /// Migrate active tab ownership and evict stale pre-replacement VOM/context
+    /// state when Chrome replaces a session tab ID (`session.tab_replaced`, e.g.
+    /// prerender / Memory Saver).
+    pub fn record_tab_replaced(
+        &self,
+        session_id: &SessionId,
+        removed_tab_id: i64,
+        added_tab_id: i64,
+    ) {
+        if removed_tab_id == added_tab_id {
+            return;
+        }
+        let mut guard = self.inner.lock().expect("implicit scope registry poisoned");
+        let slot = guard.sessions.entry(session_id.clone()).or_default();
+        slot.has_tab_history = true;
+        slot.dead_tabs.insert(removed_tab_id);
+        slot.dead_tabs.remove(&added_tab_id);
+        slot.tabs.remove(&removed_tab_id);
+        if slot.active_tab_id == Some(removed_tab_id) {
+            slot.active_tab_id = Some(added_tab_id);
+            slot.implicit_ctx_usable = false;
+        }
+        for (_, _, tid) in &mut slot.short_ctx_ring {
+            if *tid == Some(removed_tab_id) {
+                *tid = Some(added_tab_id);
+            }
+        }
+        for (_, _, tid) in &mut slot.short_obs_ring {
+            if *tid == Some(removed_tab_id) {
+                *tid = Some(added_tab_id);
+            }
         }
     }
 
@@ -716,6 +778,11 @@ impl ImplicitScopeRegistry {
 
         let tab_id = result.get("tab_id").and_then(Value::as_i64);
         if let Some(tid) = tab_id {
+            if slot.dead_tabs.contains(&tid) {
+                // Late cooperate reply for a tab that already closed or was replaced:
+                // never resurrect its ID or cache into live session state.
+                return ScopeResultMeta::default();
+            }
             slot.has_tab_history = true;
             slot.active_tab_id = Some(tid);
         }
