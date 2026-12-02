@@ -271,6 +271,7 @@ methods! {
     ToolUpload => ("tool.upload", UploadParams, UploadResult),
     ToolDownload => ("tool.download", DownloadParams, DownloadResult),
     ToolSnapshot => ("tool.snapshot", SnapshotParams, SnapshotResult),
+    ToolSnapshotMhtml => ("tool.snapshot_mhtml", SnapshotMhtmlParams, SnapshotMhtmlResult),
     ToolObserve => ("tool.observe", ObserveParams, ObserveResult),
     ToolGetHtml => ("tool.get_html", GetHtmlParams, GetHtmlResult),
     ToolRead => ("tool.read", ReadParams, ReadResult),
@@ -279,6 +280,7 @@ methods! {
     ToolScreenshotFullPage => ("tool.screenshot_full_page", ScreenshotFullPageParams, ScreenshotFullPageResult),
     ToolScreenshotRead => ("tool.screenshot_read", ScreenshotReadParams, ScreenshotReadResult),
     ToolScreenshotRelease => ("tool.screenshot_release", ScreenshotReleaseParams, ScreenshotReleaseResult),
+    ToolPdf => ("tool.pdf", PdfParams, PdfResult),
     ToolConsole => ("tool.console", ConsoleParams, ConsoleResult),
     ToolDebug => ("tool.debug", DebugParams, DebugResult),
     ToolNetwork => ("tool.network", NetworkParams, NetworkResult),
@@ -724,6 +726,13 @@ impl Method {
                 background: Accessible, resume: Effect, opens_tabs: false, auto_borrow_write: false, cooperation: PassiveRead, dom_targeted: false, bootstrap: false,
                 debug_evidence: None, audit_key: Some("read"), recipe: Observe
             ),
+            Self::ToolSnapshotMhtml => method_spec!(
+                owner: Extension, effect: PassiveRead, action_metadata: TabBindingContext, remote_allowed: true,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Gated, queue: Serial, implicit_session: Always, auto_inject: Never, tab_transition: false,
+                background: Accessible, resume: Effect, opens_tabs: false, auto_borrow_write: false, cooperation: PassiveRead, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: Some("read"), recipe: Ignore
+            ),
             Self::ToolObserve => method_spec!(
                 owner: Extension, effect: TransientInput, action_metadata: Full, remote_allowed: true,
                 deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
@@ -779,6 +788,13 @@ impl Method {
                 wal: Never, dialog: Gated, queue: Serial, implicit_session: Always, auto_inject: Never, tab_transition: false,
                 background: None, resume: Effect, opens_tabs: false, auto_borrow_write: false, cooperation: Session, dom_targeted: false, bootstrap: false,
                 debug_evidence: None, audit_key: Some("screenshotRelease"), recipe: Ignore
+            ),
+            Self::ToolPdf => method_spec!(
+                owner: Extension, effect: PassiveRead, action_metadata: TabBindingContext, remote_allowed: true,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Gated, queue: Serial, implicit_session: Always, auto_inject: Never, tab_transition: false,
+                background: Accessible, resume: Effect, opens_tabs: false, auto_borrow_write: false, cooperation: PassiveRead, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: Some("read"), recipe: Ignore
             ),
             Self::ToolConsole => method_spec!(
                 owner: Extension, effect: PassiveRead, action_metadata: TabBindingContext, remote_allowed: true,
@@ -1349,6 +1365,7 @@ mod tests {
     fn is_mutating_classifies_read_only_tools_as_non_mutating() {
         assert!(!Method::ToolTabList.is_mutating());
         assert!(!Method::ToolSnapshot.is_mutating());
+        assert!(!Method::ToolSnapshotMhtml.is_mutating());
         assert!(!Method::ToolHover.is_mutating());
         assert!(!Method::ToolObserve.is_mutating());
         assert!(!Method::ToolGetHtml.is_mutating());
@@ -1356,6 +1373,7 @@ mod tests {
         assert_eq!(Method::ToolExtract.effect(), MethodEffect::PassiveRead);
         assert!(!Method::ToolExtract.is_mutating());
         assert!(!Method::ToolScreenshot.is_mutating());
+        assert!(!Method::ToolPdf.is_mutating());
         assert!(!Method::ToolConsole.is_mutating());
         assert!(!Method::ToolNetwork.is_mutating());
         assert!(!Method::ToolDialogStatus.is_mutating());
@@ -1535,9 +1553,11 @@ mod tests {
         );
         for passive in [
             Method::ToolSnapshot,
+            Method::ToolSnapshotMhtml,
             Method::ToolGetHtml,
             Method::ToolExtract,
             Method::ToolScreenshot,
+            Method::ToolPdf,
             Method::ToolConsole,
             Method::ToolNetwork,
             Method::ToolWaitForNavigation,

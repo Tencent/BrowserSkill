@@ -1,4 +1,4 @@
-//! Observation tools (`tool.snapshot`, `tool.observe`, `tool.get_html`, `tool.screenshot`).
+//! Observation tools (`tool.snapshot`, `tool.snapshot_mhtml`, `tool.observe`, `tool.get_html`, `tool.screenshot`, `tool.pdf`).
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -379,6 +379,80 @@ pub struct ScreenshotReleaseResult {
     pub released: bool,
 }
 
+// ---------------------------------------------------------------------------
+// pdf
+// ---------------------------------------------------------------------------
+
+/// Standard paper size presets for `tool.pdf` (`Page.printToPDF`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub enum PdfPaper {
+    #[serde(rename = "A4", alias = "a4")]
+    A4,
+    #[serde(rename = "Letter", alias = "letter")]
+    Letter,
+}
+
+/// Parameters for `tool.pdf` — export a tab to PDF via CDP `Page.printToPDF`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PdfParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<i64>,
+    /// Standard paper size preset (`"A4"` or `"Letter"`). Defaults to Chrome's
+    /// default (US Letter, 8.5 × 11 in) when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paper: Option<PdfPaper>,
+    /// Print in landscape orientation (defaults to portrait / `false`).
+    #[serde(default)]
+    pub landscape: bool,
+    /// Include CSS background colors and images (`printBackground`, defaults to `false`).
+    #[serde(default)]
+    pub background: bool,
+    /// Optional cooperation context validated by the extension without renewing control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PdfResult {
+    /// Base64-encoded PDF payload returned by `Page.printToPDF`.
+    pub pdf_base64: String,
+    /// Decoded byte length of the PDF payload.
+    pub byte_size: u64,
+    pub tab_id: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<JavaScriptDialogInfo>,
+}
+
+// ---------------------------------------------------------------------------
+// snapshot_mhtml
+// ---------------------------------------------------------------------------
+
+/// Parameters for `tool.snapshot_mhtml` — capture a single-file MHTML archive
+/// of one tab via CDP `Page.captureSnapshot({ format: "mhtml" })`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct SnapshotMhtmlParams {
+    pub session_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tab_id: Option<i64>,
+    /// Optional cooperation context validated by the extension without renewing control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SnapshotMhtmlResult {
+    /// Raw MHTML archive text returned by `Page.captureSnapshot`.
+    pub data: String,
+    /// UTF-8 byte length of the MHTML archive.
+    pub byte_size: u64,
+    pub tab_id: i64,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dialogs: Vec<JavaScriptDialogInfo>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -536,5 +610,62 @@ mod tests {
         let v = serde_json::to_value(&r).unwrap();
         let round: ObserveResult = serde_json::from_value(v).unwrap();
         assert_eq!(round, r);
+    }
+
+    #[test]
+    fn pdf_params_and_result_round_trip() {
+        let p = PdfParams {
+            session_id: "s1".into(),
+            tab_id: Some(9),
+            paper: Some(PdfPaper::A4),
+            landscape: true,
+            background: true,
+            context_id: None,
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        assert_eq!(v["paper"], "A4");
+        assert_eq!(v["landscape"], true);
+        assert_eq!(v["background"], true);
+        let round: PdfParams = serde_json::from_value(v).unwrap();
+        assert_eq!(round, p);
+
+        // Case-insensitive paper aliases and defaults.
+        let minimal: PdfParams =
+            serde_json::from_value(json!({ "session_id": "s1", "paper": "letter" })).unwrap();
+        assert_eq!(minimal.paper, Some(PdfPaper::Letter));
+        assert!(!minimal.landscape);
+        assert!(!minimal.background);
+
+        let r = PdfResult {
+            pdf_base64: "JVBERi0xLjQ=".into(),
+            byte_size: 8,
+            tab_id: 9,
+            dialogs: vec![],
+        };
+        let rv = serde_json::to_value(&r).unwrap();
+        let rround: PdfResult = serde_json::from_value(rv).unwrap();
+        assert_eq!(rround, r);
+    }
+
+    #[test]
+    fn snapshot_mhtml_params_and_result_round_trip() {
+        let p = SnapshotMhtmlParams {
+            session_id: "s1".into(),
+            tab_id: Some(3),
+            context_id: None,
+        };
+        let v = serde_json::to_value(&p).unwrap();
+        let round: SnapshotMhtmlParams = serde_json::from_value(v).unwrap();
+        assert_eq!(round, p);
+
+        let r = SnapshotMhtmlResult {
+            data: "From: <Saved by Blink>\r\nMIME-Version: 1.0\r\n".into(),
+            byte_size: 42,
+            tab_id: 3,
+            dialogs: vec![],
+        };
+        let rv = serde_json::to_value(&r).unwrap();
+        let rround: SnapshotMhtmlResult = serde_json::from_value(rv).unwrap();
+        assert_eq!(rround, r);
     }
 }
