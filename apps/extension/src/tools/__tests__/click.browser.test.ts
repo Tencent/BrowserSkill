@@ -906,7 +906,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
           const resolvedTarget = await resolveActionTarget(
             cdp,
             ctx,
-            { tabId: 4, windowId: 100, url },
+            { tabId: 4, windowId: 100, url, active: true },
             { ref: editRef },
             "click",
           );
