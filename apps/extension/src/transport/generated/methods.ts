@@ -2135,6 +2135,37 @@ export const methods = [
     "wal_tracking": "never"
   },
   {
+    "action_metadata": "tab_binding_context",
+    "audit_key": "read",
+    "auto_borrow_write": false,
+    "auto_inject_context": "never",
+    "background": "accessible",
+    "bootstrap_allowed": false,
+    "cancel_at_deadline": false,
+    "cooperation": "passive_read",
+    "deadline": "standard",
+    "debug_evidence": "none",
+    "dialog_gate": "gated",
+    "dom_targeted": false,
+    "effect": "passive_read",
+    "implicit_session": "always",
+    "method": "tool.snapshot_mhtml",
+    "opens_tabs": false,
+    "outcome": "ordinary",
+    "owner": "extension",
+    "params": "SnapshotMhtmlParams",
+    "queue_mode": "serial",
+    "recipe_step": {
+      "kind": "ignore"
+    },
+    "remote_allowed": true,
+    "response_grace": false,
+    "result": "SnapshotMhtmlResult",
+    "resume_control": "effect",
+    "tab_transition": false,
+    "wal_tracking": "never"
+  },
+  {
     "action_metadata": "full",
     "audit_key": "read",
     "auto_borrow_write": false,
@@ -2378,6 +2409,37 @@ export const methods = [
     "remote_allowed": true,
     "response_grace": false,
     "result": "ScreenshotReleaseResult",
+    "resume_control": "effect",
+    "tab_transition": false,
+    "wal_tracking": "never"
+  },
+  {
+    "action_metadata": "tab_binding_context",
+    "audit_key": "read",
+    "auto_borrow_write": false,
+    "auto_inject_context": "never",
+    "background": "accessible",
+    "bootstrap_allowed": false,
+    "cancel_at_deadline": false,
+    "cooperation": "passive_read",
+    "deadline": "standard",
+    "debug_evidence": "none",
+    "dialog_gate": "gated",
+    "dom_targeted": false,
+    "effect": "passive_read",
+    "implicit_session": "always",
+    "method": "tool.pdf",
+    "opens_tabs": false,
+    "outcome": "ordinary",
+    "owner": "extension",
+    "params": "PdfParams",
+    "queue_mode": "serial",
+    "recipe_step": {
+      "kind": "ignore"
+    },
+    "remote_allowed": true,
+    "response_grace": false,
+    "result": "PdfResult",
     "resume_control": "effect",
     "tab_transition": false,
     "wal_tracking": "never"
@@ -3126,6 +3188,7 @@ export interface ToolMap {
   "tool.upload": { params: Types.UploadParams; result: Types.UploadResult };
   "tool.download": { params: Types.DownloadParams; result: Types.DownloadResult };
   "tool.snapshot": { params: Types.SnapshotParams; result: Types.SnapshotResult };
+  "tool.snapshot_mhtml": { params: Types.SnapshotMhtmlParams; result: Types.SnapshotMhtmlResult };
   "tool.observe": { params: Types.ObserveParams; result: Types.ObserveResult };
   "tool.get_html": { params: Types.GetHtmlParams; result: Types.GetHtmlResult };
   "tool.read": { params: Types.ReadParams; result: Types.ReadResult };
@@ -3134,6 +3197,7 @@ export interface ToolMap {
   "tool.screenshot_full_page": { params: Types.ScreenshotFullPageParams; result: Types.ScreenshotFullPageResult };
   "tool.screenshot_read": { params: Types.ScreenshotReadParams; result: Types.ScreenshotReadResult };
   "tool.screenshot_release": { params: Types.ScreenshotReleaseParams; result: Types.ScreenshotReleaseResult };
+  "tool.pdf": { params: Types.PdfParams; result: Types.PdfResult };
   "tool.console": { params: Types.ConsoleParams; result: Types.ConsoleResult };
   "tool.debug": { params: Types.DebugParams; result: Types.DebugResult };
   "tool.network": { params: Types.NetworkParams; result: Types.NetworkResult };

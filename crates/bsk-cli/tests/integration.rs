@@ -82,6 +82,8 @@ mod interaction_preferences;
 mod local_auth_ws;
 #[path = "integration/local_pairing_maintenance.rs"]
 mod local_pairing_maintenance;
+#[path = "integration/pdf_mhtml_export.rs"]
+mod pdf_mhtml_export;
 #[path = "integration/per_session_queue.rs"]
 mod per_session_queue;
 #[path = "integration/record_export_recovery.rs"]
