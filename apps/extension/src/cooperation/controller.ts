@@ -1624,6 +1624,7 @@ export class CooperationController implements ControlAuthority {
     signal: AbortSignal,
     invoke: (cdp: T, signal?: AbortSignal) => Promise<unknown>,
     returningTabId?: number,
+    preserveContexts = false,
   ): Promise<unknown> {
     const states = [...this.tabs.values()].filter((state) => state.sessionId === session.sessionId);
     if (states.some((state) => state.working))
@@ -1701,7 +1702,7 @@ export class CooperationController implements ControlAuthority {
       );
     for (const state of states) {
       state.working = true;
-      state.context = undefined;
+      if (!preserveContexts) state.context = undefined;
       this.changed(state);
     }
     try {
@@ -1814,7 +1815,16 @@ export class CooperationController implements ControlAuthority {
         req.method === "tool.tab_return" && typeof params.tab_id === "number"
           ? params.tab_id
           : undefined;
-      const result = await this.manageTabs(session, cdp, signal, invoke, returningTabId);
+      const backgroundCreate =
+        req.method === "tool.tab_create" && (req.params as { active?: boolean }).active === false;
+      const result = await this.manageTabs(
+        session,
+        cdp,
+        signal,
+        invoke,
+        returningTabId,
+        backgroundCreate,
+      );
       if (req.method === "tool.tab_return") {
         if (!isRpcError(result) && params.tab_id !== undefined) this.releaseTab(params.tab_id);
         return result;
@@ -1827,7 +1837,14 @@ export class CooperationController implements ControlAuthority {
         typeof result.tab_id === "number" &&
         isAgentControlledTab(session, result.tab_id)
       ) {
-        this.defaultTabs.set(session.sessionId, result.tab_id);
+        const currentDefault = this.defaultTabs.get(session.sessionId);
+        const hasLiveDefault =
+          currentDefault !== undefined && isAgentControlledTab(session, currentDefault);
+        const activatesTab =
+          req.method !== "tool.tab_create" || ((req.params as { active?: boolean }).active ?? true);
+        if (activatesTab || !hasLiveDefault) {
+          this.defaultTabs.set(session.sessionId, result.tab_id);
+        }
         await injectCooperationAllFrames(result.tab_id);
         await this.observeTab(result.tab_id);
       }

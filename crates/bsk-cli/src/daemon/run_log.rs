@@ -38,6 +38,8 @@ struct TabLogState {
 struct SessionLog {
     log: RunLog,
     active_tab: Option<i64>,
+    has_tab_history: bool,
+    dead_tabs: HashSet<i64>,
     tabs: HashMap<Option<i64>, TabLogState>,
     step_tabs: Vec<Option<i64>>,
     pending_ops: HashMap<String, usize>,
@@ -59,13 +61,26 @@ fn method_name(method: &Method) -> String {
 }
 
 impl SessionLog {
+    /// Drop live observation refs/context for a closed or replaced tab while
+    /// preserving `tab.masked` so earlier logged steps remain redacted on read.
+    fn clear_tab_state(&mut self, tab_id: i64) {
+        if let Some(tab) = self.tabs.get_mut(&Some(tab_id)) {
+            tab.known.clear();
+            tab.current.clear();
+            tab.context = None;
+        }
+    }
+
     fn resolve_observe_tab(&mut self, params: &Value, result: &Value) -> Option<i64> {
         let tid = result["tab_id"]
             .as_i64()
             .or_else(|| params["tab_id"].as_i64())
             .or(self.active_tab);
-        if tid.is_some() {
-            self.active_tab = tid;
+        if let Some(id) = tid
+            && !self.dead_tabs.contains(&id)
+        {
+            self.has_tab_history = true;
+            self.active_tab = Some(id);
         }
         tid
     }
@@ -305,8 +320,11 @@ impl SessionLog {
         match method {
             Method::ToolTabCreate => {
                 if let Some(tid) = result["tab_id"].as_i64()
-                    && (params["active"].as_bool().unwrap_or(true) || self.active_tab.is_none())
+                    && !self.dead_tabs.contains(&tid)
+                    && (params["active"].as_bool().unwrap_or(true)
+                        || (self.has_tab_history && self.active_tab.is_none()))
                 {
+                    self.has_tab_history = true;
                     self.active_tab = Some(tid);
                 }
             }
@@ -314,7 +332,9 @@ impl SessionLog {
                 if let Some(tid) = result["tab_id"]
                     .as_i64()
                     .or_else(|| params["tab_id"].as_i64())
+                    && !self.dead_tabs.contains(&tid)
                 {
+                    self.has_tab_history = true;
                     self.active_tab = Some(tid);
                 }
             }
@@ -323,10 +343,10 @@ impl SessionLog {
                     .as_i64()
                     .or_else(|| params["tab_id"].as_i64())
                 {
-                    if let Some(tab) = self.tabs.get_mut(&Some(tid)) {
-                        tab.known.clear();
-                        tab.current.clear();
-                    }
+                    self.has_tab_history = true;
+                    self.dead_tabs.insert(tid);
+                    self.log.borrowed_tabs.retain(|&other| other != tid);
+                    self.clear_tab_state(tid);
                     if self.active_tab == Some(tid) {
                         self.active_tab = None;
                     }
@@ -385,9 +405,13 @@ impl SessionLog {
                 if let Some(tab) = result["tab_id"]
                     .as_i64()
                     .or_else(|| params["tab_id"].as_i64())
+                    && !self.dead_tabs.contains(&tab)
                 {
+                    self.has_tab_history = true;
                     self.active_tab = Some(tab);
-                    self.log.borrowed_tabs.push(tab);
+                    if !self.log.borrowed_tabs.contains(&tab) {
+                        self.log.borrowed_tabs.push(tab);
+                    }
                 }
             }
             RecipeStepKind::TabReturn => {
@@ -396,10 +420,8 @@ impl SessionLog {
                     .or_else(|| params["tab_id"].as_i64());
                 self.log.borrowed_tabs.retain(|other| Some(*other) != tab);
                 if let Some(tid) = tab {
-                    if let Some(state) = self.tabs.get_mut(&Some(tid)) {
-                        state.known.clear();
-                        state.current.clear();
-                    }
+                    self.has_tab_history = true;
+                    self.clear_tab_state(tid);
                     if self.active_tab == Some(tid) {
                         self.active_tab = None;
                     }
@@ -556,6 +578,38 @@ impl SessionLog {
 impl RunLogs {
     pub fn remove_session(&self, session: &str) {
         self.0.lock().expect("run log poisoned").remove(session);
+    }
+
+    pub fn record_tab_closed(&self, session: &str, tab_id: i64) {
+        let mut logs = self.0.lock().expect("run log poisoned");
+        let log = logs.entry(session.to_owned()).or_default();
+        log.has_tab_history = true;
+        log.dead_tabs.insert(tab_id);
+        log.log.borrowed_tabs.retain(|&id| id != tab_id);
+        log.clear_tab_state(tab_id);
+        if log.active_tab == Some(tab_id) {
+            log.active_tab = None;
+        }
+    }
+
+    pub fn record_tab_replaced(&self, session: &str, removed_tab_id: i64, added_tab_id: i64) {
+        if removed_tab_id == added_tab_id {
+            return;
+        }
+        let mut logs = self.0.lock().expect("run log poisoned");
+        let log = logs.entry(session.to_owned()).or_default();
+        log.has_tab_history = true;
+        log.dead_tabs.insert(removed_tab_id);
+        log.dead_tabs.remove(&added_tab_id);
+        for id in &mut log.log.borrowed_tabs {
+            if *id == removed_tab_id {
+                *id = added_tab_id;
+            }
+        }
+        log.clear_tab_state(removed_tab_id);
+        if log.active_tab == Some(removed_tab_id) {
+            log.active_tab = Some(added_tab_id);
+        }
     }
 
     /// Record a dialog-suspended action as temporarily `Uncertain` keyed by

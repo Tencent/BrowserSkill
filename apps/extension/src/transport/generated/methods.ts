@@ -20,6 +20,8 @@ export const eventNames = [
   "session.ended",
   "session.user_interrupt",
   "session.interaction_changed",
+  "session.tab_closed",
+  "session.tab_replaced",
   "browser.disconnected",
   "browser.connected"
 ] as const;
