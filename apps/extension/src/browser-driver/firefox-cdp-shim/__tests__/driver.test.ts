@@ -541,11 +541,20 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       close: () => void;
       disconnect: () => void;
     } | null = null;
-    const beforeRequestListeners: Array<(details: Record<string, unknown>) => void> = [];
+    const beforeRequestListeners: Array<{
+      fn: (details: Record<string, unknown>) => void;
+      extra?: string[];
+    }> = [];
     const mockWebRequest = {
       onBeforeRequest: {
-        addListener: vi.fn((fn: (d: Record<string, unknown>) => void) => {
-          beforeRequestListeners.push(fn);
+        addListener: vi.fn(
+          (fn: (d: Record<string, unknown>) => void, _filter?: unknown, extra?: string[]) => {
+            beforeRequestListeners.push({ fn, extra });
+          },
+        ),
+        removeListener: vi.fn((fn: (d: Record<string, unknown>) => void) => {
+          const idx = beforeRequestListeners.findIndex((entry) => entry.fn === fn);
+          if (idx >= 0) beforeRequestListeners.splice(idx, 1);
         }),
       },
       onBeforeSendHeaders: { addListener: vi.fn() },
@@ -575,13 +584,16 @@ describe("FirefoxCdpDriver request context & error handling", () => {
 
     try {
       const domain = new FirefoxNetworkDomain(() => {});
-      await domain.ensureCapture(11);
-      beforeRequestListeners[0]!({
-        tabId: 11,
-        requestId: "req-async-1",
-        url: "https://example.test/api",
-        method: "GET",
-      });
+      await domain.ensureCapture(11, { captureBodies: true });
+      for (const listener of [...beforeRequestListeners]) {
+        listener.fn({
+          tabId: 11,
+          requestId: "req-async-1",
+          url: "https://example.test/api",
+          method: "GET",
+          type: "xmlhttprequest",
+        });
+      }
 
       const bodyPromise = domain.getResponseBody("req-async-1");
       // Simulate filterResponseData finishing AFTER onCompleted/loadingFinished.
@@ -594,6 +606,132 @@ describe("FirefoxCdpDriver request context & error handling", () => {
         body: '{"ok":true}',
         base64Encoded: false,
       });
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+      if (prevBrowserDesc) {
+        Object.defineProperty(globalThis, "browser", prevBrowserDesc);
+      } else {
+        delete (globalThis as unknown as { browser?: unknown }).browser;
+      }
+    }
+  });
+
+  it("keeps lightweight capture non-blocking, skips binary/beacon StreamFilters, and detaches blocking listener when disabled", async () => {
+    const { FirefoxNetworkDomain } = await import("../domains/network-domain");
+    const prevBrowserDesc = Object.getOwnPropertyDescriptor(globalThis, "browser");
+    const prevChrome = globalThis.chrome;
+    const streams: Array<{
+      ondata?: (e: { data: ArrayBuffer }) => void;
+      onstop?: () => void;
+      onerror?: () => void;
+      write: ReturnType<typeof vi.fn>;
+      close: ReturnType<typeof vi.fn>;
+      disconnect: ReturnType<typeof vi.fn>;
+    }> = [];
+    const beforeRequestListeners: Array<{
+      fn: (details: Record<string, unknown>) => void;
+      extra?: string[];
+    }> = [];
+    const mockWebRequest = {
+      onBeforeRequest: {
+        addListener: vi.fn(
+          (fn: (d: Record<string, unknown>) => void, _filter?: unknown, extra?: string[]) => {
+            beforeRequestListeners.push({ fn, extra });
+          },
+        ),
+        removeListener: vi.fn((fn: (d: Record<string, unknown>) => void) => {
+          const idx = beforeRequestListeners.findIndex((entry) => entry.fn === fn);
+          if (idx >= 0) beforeRequestListeners.splice(idx, 1);
+        }),
+      },
+      onSendHeaders: { addListener: vi.fn() },
+      onHeadersReceived: { addListener: vi.fn() },
+      onCompleted: { addListener: vi.fn() },
+      onErrorOccurred: { addListener: vi.fn() },
+      filterResponseData: vi.fn(() => {
+        const s = { write: vi.fn(), close: vi.fn(), disconnect: vi.fn() };
+        streams.push(s);
+        return s;
+      }),
+    };
+
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: { webRequest: mockWebRequest },
+    });
+    Object.defineProperty(globalThis, "browser", {
+      configurable: true,
+      value: { webRequest: mockWebRequest },
+    });
+
+    try {
+      const domain = new FirefoxNetworkDomain(() => {});
+
+      // Lightweight capture (e.g. navigation preflight) registers NO blocking listener.
+      await domain.ensureCapture(21);
+      expect(beforeRequestListeners).toHaveLength(1);
+      expect(beforeRequestListeners[0]!.extra).toEqual(["requestBody"]);
+      beforeRequestListeners[0]!.fn({
+        tabId: 21,
+        requestId: "req-nav-1",
+        url: "https://example.test/data",
+        method: "GET",
+        type: "xmlhttprequest",
+      });
+      expect(mockWebRequest.filterResponseData).not.toHaveBeenCalled();
+
+      // Enabling body capture attaches the blocking listener and skips non-text/beacon/HEAD requests.
+      await domain.ensureCapture(21, { captureBodies: true, maxResourceBufferSize: 8 });
+      expect(beforeRequestListeners).toHaveLength(2);
+      expect(beforeRequestListeners[1]!.extra).toEqual(["blocking"]);
+
+      const fire = (details: Record<string, unknown>) => {
+        for (const listener of [...beforeRequestListeners]) listener.fn(details);
+      };
+      fire({
+        tabId: 21,
+        requestId: "req-img",
+        url: "https://example.test/a.png",
+        method: "GET",
+        type: "image",
+      });
+      fire({
+        tabId: 21,
+        requestId: "req-beacon",
+        url: "https://collector.example/collect",
+        method: "POST",
+        type: "beacon",
+      });
+      fire({
+        tabId: 21,
+        requestId: "req-head",
+        url: "https://example.test/ping",
+        method: "HEAD",
+        type: "xmlhttprequest",
+      });
+      expect(mockWebRequest.filterResponseData).not.toHaveBeenCalled();
+
+      // Eligible XHR exceeding maxResourceBufferSize disconnects StreamFilter immediately.
+      fire({
+        tabId: 21,
+        requestId: "req-big",
+        url: "https://example.test/big.json",
+        method: "GET",
+        type: "xmlhttprequest",
+      });
+      expect(mockWebRequest.filterResponseData).toHaveBeenCalledTimes(1);
+      const bigStream = streams[0]!;
+      const bigChunk = new TextEncoder().encode("0123456789abcdef");
+      bigStream.ondata?.({ data: bigChunk.buffer });
+      expect(bigStream.write).toHaveBeenCalledTimes(1);
+      expect(bigStream.disconnect).toHaveBeenCalledTimes(1);
+      await expect(domain.getResponseBody("req-big")).rejects.toThrow("No response body recorded");
+
+      // Disabling body capture detaches the blocking listener again.
+      domain.disableBodyCapture(21);
+      expect(mockWebRequest.onBeforeRequest.removeListener).toHaveBeenCalledTimes(1);
+      expect(beforeRequestListeners).toHaveLength(1);
+      expect(beforeRequestListeners[0]!.extra).toEqual(["requestBody"]);
     } finally {
       Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
       if (prevBrowserDesc) {

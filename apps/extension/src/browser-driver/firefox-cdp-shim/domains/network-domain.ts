@@ -13,6 +13,34 @@ import type { NetworkEntry, NetworkResult } from "@/transport/types";
 const MAX_BUFFERED_ENTRIES_PER_TAB = 500;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
 
+/**
+ * Resource types whose bodies are never retained by `debug/network-store.ts`
+ * (which omits non-text responses) or are long-lived/fire-and-forget channels
+ * where attaching a Firefox `StreamFilter` adds IPC overhead or stalls.
+ */
+const SKIP_BODY_FILTER_TYPES = new Set([
+  "image",
+  "imageset",
+  "font",
+  "media",
+  "beacon",
+  "ping",
+  "csp_report",
+  "websocket",
+  "speculative",
+]);
+
+export interface EnsureNetworkCaptureOptions {
+  /**
+   * Enable response-body capture via Firefox `webRequest.filterResponseData`
+   * (requires a blocking `onBeforeRequest` listener). Leave false for
+   * lightweight lifecycle/header tracking such as navigation readiness.
+   */
+  captureBodies?: boolean;
+  /** Per-response byte cap when `captureBodies` is true. */
+  maxResourceBufferSize?: number;
+}
+
 /** Security headers that must never be stripped or weakened (AMO Policy 4.4). */
 const PROTECTED_SECURITY_HEADERS = new Set([
   "content-security-policy",
@@ -50,6 +78,8 @@ type FetchDecision =
 
 export class FirefoxNetworkDomain {
   private readonly capturedTabs = new Set<number>();
+  private readonly bodyCaptureTabs = new Set<number>();
+  private readonly bodyByteLimitByTab = new Map<number, number>();
   private readonly fetchTabs = new Set<number>();
   private readonly entriesByTab = new Map<number, NetworkEntry[]>();
   private readonly seqByTab = new Map<number, number>();
@@ -58,18 +88,52 @@ export class FirefoxNetworkDomain {
   private readonly inflightCountByTab = new Map<number, number>();
   private readonly pendingFetch = new Map<string, PendingFetchRule>();
   private attached = false;
+  private blockingAttached = false;
+  private readonly blockingBeforeRequestListener = (
+    details: chrome.webRequest.WebRequestBodyDetails,
+  ): chrome.webRequest.BlockingResponse | undefined => {
+    if (details.tabId < 0) return undefined;
+    if (this.bodyCaptureTabs.has(details.tabId) && isBodyFilterEligible(details)) {
+      this.attachResponseBodyFilter(details.requestId, details.tabId);
+    }
+    if (this.fetchTabs.has(details.tabId)) {
+      return this.handleFetchIntercept(details) as unknown as chrome.webRequest.BlockingResponse;
+    }
+    return undefined;
+  };
 
   constructor(private readonly emitEvent: NetworkEventSink) {}
 
-  async ensureCapture(tabId: number): Promise<void> {
+  async ensureCapture(tabId: number, options?: EnsureNetworkCaptureOptions): Promise<void> {
     this.capturedTabs.add(tabId);
     this.attachListeners();
+    if (options?.captureBodies) {
+      this.bodyCaptureTabs.add(tabId);
+      if (
+        typeof options.maxResourceBufferSize === "number" &&
+        Number.isFinite(options.maxResourceBufferSize) &&
+        options.maxResourceBufferSize > 0
+      ) {
+        this.bodyByteLimitByTab.set(
+          tabId,
+          Math.min(MAX_BODY_BYTES, Math.floor(options.maxResourceBufferSize)),
+        );
+      }
+      this.syncBlockingListener();
+    }
+  }
+
+  disableBodyCapture(tabId: number): void {
+    this.bodyCaptureTabs.delete(tabId);
+    this.bodyByteLimitByTab.delete(tabId);
+    this.syncBlockingListener();
   }
 
   enableFetch(tabId: number): void {
     this.fetchTabs.add(tabId);
     this.capturedTabs.add(tabId);
     this.attachListeners();
+    this.syncBlockingListener();
   }
 
   disableFetch(tabId: number): void {
@@ -80,6 +144,7 @@ export class FirefoxNetworkDomain {
         pending.resolve({ kind: "continue" });
       }
     }
+    this.syncBlockingListener();
   }
 
   async getResponseBody(requestId: string): Promise<StoredResponseBody> {
@@ -167,6 +232,8 @@ export class FirefoxNetworkDomain {
 
   forgetTab(tabId: number): void {
     this.capturedTabs.delete(tabId);
+    this.bodyCaptureTabs.delete(tabId);
+    this.bodyByteLimitByTab.delete(tabId);
     this.disableFetch(tabId);
     this.entriesByTab.delete(tabId);
     this.seqByTab.delete(tabId);
@@ -210,15 +277,9 @@ export class FirefoxNetworkDomain {
           type: mapResourceType(details.type),
           frameId: String(details.frameId),
         });
-
-        this.attachResponseBodyFilter(details.requestId, details.tabId);
-
-        if (this.fetchTabs.has(details.tabId)) {
-          return this.handleFetchIntercept(details) as unknown as chrome.webRequest.BlockingResponse;
-        }
       },
       filter,
-      ["requestBody", "blocking"],
+      ["requestBody"],
     );
 
     chrome.webRequest.onSendHeaders.addListener(
@@ -307,34 +368,62 @@ export class FirefoxNetworkDomain {
     }, filter);
   }
 
+  private syncBlockingListener(): void {
+    if (typeof chrome === "undefined" || !chrome.webRequest?.onBeforeRequest) return;
+    const needed = this.bodyCaptureTabs.size > 0 || this.fetchTabs.size > 0;
+    if (needed && !this.blockingAttached) {
+      this.blockingAttached = true;
+      chrome.webRequest.onBeforeRequest.addListener(
+        this.blockingBeforeRequestListener,
+        { urls: ["<all_urls>"] },
+        ["blocking"],
+      );
+    } else if (!needed && this.blockingAttached) {
+      this.blockingAttached = false;
+      if (typeof chrome.webRequest.onBeforeRequest.removeListener === "function") {
+        chrome.webRequest.onBeforeRequest.removeListener(this.blockingBeforeRequestListener);
+      }
+    }
+  }
+
   private decrementInflight(tabId: number): void {
     const cur = this.inflightCountByTab.get(tabId) ?? 0;
     this.inflightCountByTab.set(tabId, Math.max(0, cur - 1));
   }
 
-  private attachResponseBodyFilter(requestId: string, _tabId: number): void {
+  private attachResponseBodyFilter(requestId: string, tabId: number): void {
     const filterApi = firefoxBrowserApi()?.webRequest?.filterResponseData;
     if (typeof filterApi !== "function") return;
+    const maxBytes = this.bodyByteLimitByTab.get(tabId) ?? MAX_BODY_BYTES;
     try {
       const stream = filterApi(requestId);
       const chunks: Uint8Array[] = [];
       let total = 0;
+      let settled = false;
       let resolvePending!: (body: StoredResponseBody | undefined) => void;
       const pendingPromise = new Promise<StoredResponseBody | undefined>((resolve) => {
         resolvePending = resolve;
       });
       this.pendingBodies.set(requestId, pendingPromise);
       const settle = (body: StoredResponseBody | undefined) => {
+        if (settled) return;
+        settled = true;
         this.pendingBodies.delete(requestId);
         resolvePending(body);
       };
       stream.ondata = (event) => {
         const chunk = new Uint8Array(event.data);
-        if (total < MAX_BODY_BYTES) {
-          const take = Math.min(chunk.byteLength, MAX_BODY_BYTES - total);
-          chunks.push(chunk.slice(0, take));
-          total += take;
+        if (total + chunk.byteLength > maxBytes) {
+          stream.write(event.data);
+          // Disconnect once the configured body cap is exceeded so large or
+          // streaming responses flow natively in Gecko without extra IPC hops.
+          stream.disconnect();
+          chunks.length = 0;
+          settle(undefined);
+          return;
         }
+        chunks.push(chunk.slice());
+        total += chunk.byteLength;
         stream.write(event.data);
       };
       stream.onstop = () => {
@@ -447,6 +536,13 @@ function extractPostData(body: chrome.webRequest.WebRequestBody | null | undefin
     return parts.join("");
   }
   return undefined;
+}
+
+function isBodyFilterEligible(details: { method?: string; type?: string }): boolean {
+  const method = (details.method ?? "GET").toUpperCase();
+  if (method === "HEAD" || method === "OPTIONS") return false;
+  if (details.type && SKIP_BODY_FILTER_TYPES.has(details.type)) return false;
+  return true;
 }
 
 function mapResourceType(type: string): string {

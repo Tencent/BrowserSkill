@@ -320,7 +320,6 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       case "Target.setAutoAttach":
       case "Log.enable":
       case "Log.disable":
-      case "Network.disable":
       case "Page.setDownloadBehavior":
       case "Browser.setDownloadBehavior":
         return {} as T;
@@ -347,8 +346,23 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
         return {} as T;
 
       // --- Network & Fetch domain ---
-      case "Network.enable":
-        await this.network.ensureCapture(tabId);
+      case "Network.enable": {
+        const maxResourceBufferSize =
+          typeof p.maxResourceBufferSize === "number" && p.maxResourceBufferSize > 0
+            ? p.maxResourceBufferSize
+            : undefined;
+        const maxTotalBufferSize =
+          typeof p.maxTotalBufferSize === "number" && p.maxTotalBufferSize > 0
+            ? p.maxTotalBufferSize
+            : undefined;
+        await this.network.ensureCapture(tabId, {
+          captureBodies: maxResourceBufferSize !== undefined || maxTotalBufferSize !== undefined,
+          ...(maxResourceBufferSize !== undefined ? { maxResourceBufferSize } : {}),
+        });
+        return {} as T;
+      }
+      case "Network.disable":
+        this.network.disableBodyCapture(tabId);
         return {} as T;
       case "Network.getResponseBody":
         return (await this.network.getResponseBody(String(p.requestId ?? ""))) as T;
