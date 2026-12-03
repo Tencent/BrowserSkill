@@ -573,7 +573,7 @@ Path=/tmp/custom-ff
         .unwrap();
         std::fs::write(
             prof.join("prefs.js"),
-            r#"user_pref("extensions.webextensions.uuids", "{\"browserskill@tencent.com\":\"123e4567-e89b-42d3-a456-426614174000\"}");"#,
+            r#"user_pref("extensions.webextensions.uuids", "{\"wxg_prc_cpg@tencent.com\":\"123e4567-e89b-42d3-a456-426614174000\"}");"#,
         )
         .unwrap();
 
