@@ -241,6 +241,35 @@ describe("@wxg-prc-cpg/browser-skill-dsh-plugin end-to-end integration", () => {
     await skillFiber.dispose();
   });
 
+  it("restores a pre-existing custom bsk directory to its original PATH position on plugin dispose", async () => {
+    const home = makeTempHome();
+    const customDir = join(home, "custom-bsk");
+    writeExecutableBsk(customDir, "bsk 0.5.0-custom");
+
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    // Keep the default install dir already in PATH so the "heal PATH" append
+    // does not change PATH; only the custom-dir prepend/restore is under test.
+    const installDir = join(home, ".local", "bin");
+    process.env.BSK_INSTALL_DIR = installDir;
+    const originalPath = ["/usr/bin", customDir, installDir, "/usr/local/bin"].join(delimiter);
+    process.env[pathKey] = originalPath;
+
+    const root = new Context();
+    const skillFiber = root.plugin(SkillRegistry);
+    const pluginFiber = root.plugin(BrowserSkillPlugin, {
+      bskPath: `~/custom-bsk/${exeName}`,
+    });
+    await skillFiber;
+    await pluginFiber;
+
+    expect((process.env[pathKey] ?? "").split(delimiter)[0]).toBe(customDir);
+
+    await pluginFiber.dispose();
+    expect(process.env[pathKey]).toBe(originalPath);
+    await skillFiber.dispose();
+  });
+
   it("executes bundled platform installer via bin/install-bsk.mjs when bsk is absent and verifies installed binary", () => {
     const home = makeTempHome();
     const installDir = join(home, ".local", "bin");
