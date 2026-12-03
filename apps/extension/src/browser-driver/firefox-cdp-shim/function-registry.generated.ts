@@ -907,7 +907,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
     }
     return items.slice(0, 20);
   }) as AnyPageFn],
-  // tools/waits.ts:539
+  // tools/waits.ts:552
   ["function:function() {\n  const element = this;\n  if (!element || !element.isConnected) return { attached: false, visible: false };\n  const visible = typeof element.checkVisibility === 'function'\n    ? element.checkVisibility({\n        checkOpacity: true,\n        checkVisibilityCSS: true,\n        contentVisibilityAuto: true,\n      })\n    : true;\n  if (!visible) return { attached: true, visible: false };\n  const rect = element.getBoundingClientRect();\n  return { attached: true, visible: rect.width > 0 && rect.height > 0 };\n}", (function() {
   const element = this;
   if (!element || !element.isConnected) return { attached: false, visible: false };
