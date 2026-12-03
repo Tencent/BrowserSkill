@@ -39,6 +39,7 @@ fn fake_client(id: &str, heartbeat_seen: bool, idle_secs: u64) -> std::sync::Arc
         connected_at_ms: 0,
         version_skew: false,
         liveness,
+        heavy_permits: bsk::daemon::browsers::default_heavy_permits(),
     })
 }
 

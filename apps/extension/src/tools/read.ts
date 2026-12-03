@@ -50,7 +50,9 @@ export async function handleRead(
     );
     if (isRpcError(tab)) return tab;
     deps.cdp.trackSessionTab(ctx.sessionId, tab.tabId);
-    await deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url);
+    await (signal
+      ? deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url, signal)
+      : deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url));
     const documentRevision = ctx.refStore.documentRevision(tab.tabId);
     const attachmentId = deps.cdp.getAttachmentId(tab.tabId);
     if (!attachmentId)

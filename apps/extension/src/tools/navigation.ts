@@ -94,27 +94,55 @@ interface ReadyStateProbeReply {
 const CDP_READY_PROBE_TIMEOUT_MS = 1_500;
 const CDP_PREFLIGHT_TIMEOUT_MS = 2_500;
 
+function sendCdp<T>(
+  cdp: CdpRunner,
+  tabId: number,
+  method: string,
+  params?: object,
+  signal?: AbortSignal,
+): Promise<T> {
+  return signal ? cdp.send<T>(tabId, method, params, signal) : cdp.send<T>(tabId, method, params);
+}
+
 export async function probeMainFrameReadyState(
   cdp: CdpRunner,
   tabId: number,
+  signal?: AbortSignal,
 ): Promise<string | null> {
+  if (signal?.aborted) return null;
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
-    const reply = await Promise.race([
-      cdp.send<ReadyStateProbeReply>(tabId, "Runtime.evaluate", {
-        expression: "document.readyState",
-        returnByValue: true,
-      }),
+    const abortRace = signal
+      ? new Promise<undefined>((resolve) => {
+          onAbort = () => resolve(undefined);
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : undefined;
+    const races: Array<Promise<ReadyStateProbeReply | undefined>> = [
+      sendCdp<ReadyStateProbeReply>(
+        cdp,
+        tabId,
+        "Runtime.evaluate",
+        {
+          expression: "document.readyState",
+          returnByValue: true,
+        },
+        signal,
+      ),
       new Promise<undefined>((resolve) => {
         timer = setTimeout(() => resolve(undefined), CDP_READY_PROBE_TIMEOUT_MS);
       }),
-    ]);
+    ];
+    if (abortRace) races.push(abortRace);
+    const reply = await Promise.race(races);
     const value = reply?.result?.value;
     return typeof value === "string" ? value : null;
   } catch {
     return null;
   } finally {
     clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -355,9 +383,9 @@ function startLifecycleWait(
     };
 
     tryProbe = async (mode: LifecycleProbeMode, beforeReadyState: string | null = null) => {
-      if (settled) return;
+      if (settled || signal?.aborted) return;
       const version = document.version;
-      const readyState = await probeMainFrameReadyState(cdp, expectedTabId);
+      const readyState = await probeMainFrameReadyState(cdp, expectedTabId, signal);
       if (guard?.followNavigations && (!document.isCurrent(version) || document.pending)) return;
       if (readyState === null) return;
       if (
@@ -374,10 +402,10 @@ function startLifecycleWait(
     // Request intent is not a commit. Reconcile buffered current-document
     // events after cancellation, without accepting a probe from an older turn.
     const reconcilePending = async () => {
-      if (settled || !document.pending || pendingRequests.size) return;
+      if (settled || signal?.aborted || !document.pending || pendingRequests.size) return;
       const version = document.version;
       const revision = navigationRevision;
-      const frame = await readMainFrameInfo(cdp, expectedTabId);
+      const frame = await readMainFrameInfo(cdp, expectedTabId, signal);
       if (
         settled ||
         !document.isCurrent(version) ||
@@ -941,17 +969,33 @@ interface MainFrameInfo {
   loaderId: string | null;
 }
 
-async function readMainFrameInfo(cdp: CdpRunner, tabId: number): Promise<MainFrameInfo> {
+async function readMainFrameInfo(
+  cdp: CdpRunner,
+  tabId: number,
+  signal?: AbortSignal,
+): Promise<MainFrameInfo> {
+  if (signal?.aborted) return { frameId: null, loaderId: null };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   try {
-    const tree = await Promise.race([
-      cdp.send<{
+    const abortRace = signal
+      ? new Promise<undefined>((resolve) => {
+          onAbort = () => resolve(undefined);
+          signal.addEventListener("abort", onAbort, { once: true });
+        })
+      : undefined;
+    const races: Array<
+      Promise<{ frameTree?: { frame?: { id?: string; loaderId?: string } } } | undefined>
+    > = [
+      sendCdp<{
         frameTree?: { frame?: { id?: string; loaderId?: string } };
-      }>(tabId, "Page.getFrameTree", {}),
+      }>(cdp, tabId, "Page.getFrameTree", {}, signal),
       new Promise<undefined>((resolve) => {
         timer = setTimeout(() => resolve(undefined), CDP_READY_PROBE_TIMEOUT_MS);
       }),
-    ]);
+    ];
+    if (abortRace) races.push(abortRace);
+    const tree = await Promise.race(races);
     return {
       frameId: tree?.frameTree?.frame?.id ?? null,
       loaderId: tree?.frameTree?.frame?.loaderId ?? null,
@@ -960,6 +1004,7 @@ async function readMainFrameInfo(cdp: CdpRunner, tabId: number): Promise<MainFra
     return { frameId: null, loaderId: null };
   } finally {
     clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -1005,9 +1050,13 @@ function linkedAbortSignal(signal: AbortSignal | undefined): {
  * we don't know the frameId up front (history navigation re-uses the
  * existing frame, so we filter by tabId only).
  */
-export async function ensureCdpReady(cdp: CdpRunner, tabId: number): Promise<void> {
-  await cdp.send(tabId, "Page.enable", {});
-  await cdp.send(tabId, "Page.setLifecycleEventsEnabled", { enabled: true });
+export async function ensureCdpReady(
+  cdp: CdpRunner,
+  tabId: number,
+  signal?: AbortSignal,
+): Promise<void> {
+  await sendCdp(cdp, tabId, "Page.enable", {}, signal);
+  await sendCdp(cdp, tabId, "Page.setLifecycleEventsEnabled", { enabled: true }, signal);
 }
 
 async function readTabUrl(api: ChromeTabsApi, tabId: number): Promise<string | undefined> {
@@ -1054,18 +1103,25 @@ async function prepareNavigation(
   deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
   if (cdpBlockedUrlReason(target.url) || cdpBlockedUrlReason(target.pendingUrl)) return "browser";
   let timer: ReturnType<typeof setTimeout> | undefined;
+  let onAbort: (() => void) | undefined;
   let preflightTimedOut = false;
   const preflightMs = Math.min(CDP_PREFLIGHT_TIMEOUT_MS, Math.max(1, Math.floor(timeoutMs / 2)));
   try {
     const preflight = (async () => {
       await acquireNavigationExecution(manager, ctx, target.tabId, deps);
-      await ensureCdpReady(deps.cdp, target.tabId);
+      await ensureCdpReady(deps.cdp, target.tabId, deps.signal);
       // Successor request termination is part of navigation waiting, even if
       // optional network capture was unavailable during debugger attachment.
-      await deps.cdp.send(target.tabId, "Network.enable", {});
+      await sendCdp(deps.cdp, target.tabId, "Network.enable", {}, deps.signal);
     })();
     void preflight.catch(() => {});
-    await Promise.race([
+    const abortRace = deps.signal
+      ? new Promise<never>((_, reject) => {
+          onAbort = () => reject(new DOMException("Navigation cancelled", "AbortError"));
+          deps.signal?.addEventListener("abort", onAbort, { once: true });
+        })
+      : undefined;
+    const races: Array<Promise<void>> = [
       preflight,
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
@@ -1073,7 +1129,9 @@ async function prepareNavigation(
           reject(new Error("CDP navigation preflight timed out"));
         }, preflightMs);
       }),
-    ]);
+    ];
+    if (abortRace) races.push(abortRace);
+    await Promise.race(races);
     return "cdp";
   } catch (error) {
     // Only preflight access denial or an unresponsive departing renderer permits
@@ -1096,6 +1154,7 @@ async function prepareNavigation(
     return "browser";
   } finally {
     clearTimeout(timer);
+    if (deps.signal && onAbort) deps.signal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -1352,8 +1411,10 @@ export async function handleNavigate(
       return attachDialogs(deps.cdp, target.tabId, dialogCursor, { ...recovered, url: params.url });
     }
     const expected = cdpLifecycleName(waitUntil);
-    const beforeReadyState = await probeMainFrameReadyState(deps.cdp, target.tabId);
-    const beforeFrame = await readMainFrameInfo(deps.cdp, target.tabId);
+    const beforeReadyState = await probeMainFrameReadyState(deps.cdp, target.tabId, deps.signal);
+    if (deps.signal?.aborted) return { code: "cancelled", message: "navigate aborted" };
+    const beforeFrame = await readMainFrameInfo(deps.cdp, target.tabId, deps.signal);
+    if (deps.signal?.aborted) return { code: "cancelled", message: "navigate aborted" };
     const sameDocumentUrl = new URL(params.url).href;
     let frameId = "";
     let loaderId = "";
@@ -1380,10 +1441,12 @@ export async function handleNavigate(
     const waitPromise = wait.promise;
     let nav: { frameId: string; loaderId?: string; errorText?: string };
     try {
-      nav = await deps.cdp.send<{ frameId: string; loaderId?: string; errorText?: string }>(
+      nav = await sendCdp<{ frameId: string; loaderId?: string; errorText?: string }>(
+        deps.cdp,
         target.tabId,
         "Page.navigate",
         { url: params.url },
+        deps.signal,
       );
     } catch (err) {
       const refused = (await wait.dialogDecision()) === false;
@@ -1416,7 +1479,7 @@ export async function handleNavigate(
     }
     const outcome = await finishLifecycleWait(wait, waitPromise, beforeReadyState);
     waitAbort.cleanup();
-    if (outcome.reached === "cancelled") {
+    if (outcome.reached === "cancelled" || deps.signal?.aborted) {
       return outcome.lastLifecycle === "dialog_dismissed"
         ? beforeUnloadDismissedError()
         : { code: "cancelled", message: "navigate aborted" };
@@ -1496,10 +1559,12 @@ async function handleHistory(
         previous_url: target.url,
       });
     }
-    const history = await deps.cdp.send<{ currentIndex: number; entries: HistoryEntry[] }>(
+    const history = await sendCdp<{ currentIndex: number; entries: HistoryEntry[] }>(
+      deps.cdp,
       target.tabId,
       "Page.getNavigationHistory",
       {},
+      deps.signal,
     );
     const idx = history.currentIndex;
     const entries = history.entries ?? [];
@@ -1516,9 +1581,15 @@ async function handleHistory(
     const previousUrl = entries[idx]?.url;
     const targetEntry = entries[targetIdx];
 
-    const beforeFrame = await readMainFrameInfo(deps.cdp, target.tabId);
+    const beforeFrame = await readMainFrameInfo(deps.cdp, target.tabId, deps.signal);
+    if (deps.signal?.aborted) {
+      return { code: "cancelled", message: `navigate_${direction} aborted` };
+    }
     const expected = cdpLifecycleName(waitUntil);
-    const beforeReadyState = await probeMainFrameReadyState(deps.cdp, target.tabId);
+    const beforeReadyState = await probeMainFrameReadyState(deps.cdp, target.tabId, deps.signal);
+    if (deps.signal?.aborted) {
+      return { code: "cancelled", message: `navigate_${direction} aborted` };
+    }
     const waitAbort = linkedAbortSignal(deps.signal);
     const wait = startLifecycleWait(
       deps.cdp,
@@ -1535,7 +1606,13 @@ async function handleHistory(
     );
     const waitPromise = wait.promise;
     try {
-      await deps.cdp.send(target.tabId, "Page.navigateToHistoryEntry", { entryId: targetEntry.id });
+      await sendCdp(
+        deps.cdp,
+        target.tabId,
+        "Page.navigateToHistoryEntry",
+        { entryId: targetEntry.id },
+        deps.signal,
+      );
     } catch (err) {
       const refused = (await wait.dialogDecision()) === false;
       waitAbort.abort();
@@ -1554,7 +1631,7 @@ async function handleHistory(
 
     const outcome = await finishLifecycleWait(wait, waitPromise, beforeReadyState);
     waitAbort.cleanup();
-    if (outcome.reached === "cancelled") {
+    if (outcome.reached === "cancelled" || deps.signal?.aborted) {
       return outcome.lastLifecycle === "dialog_dismissed"
         ? beforeUnloadDismissedError()
         : { code: "cancelled", message: `navigate_${direction} aborted` };
@@ -1645,9 +1722,12 @@ export async function handleReload(
       });
     }
     const previousUrl = await readTabUrl(deps.tabsApi, target.tabId);
-    const beforeFrame = await readMainFrameInfo(deps.cdp, target.tabId);
+    if (deps.signal?.aborted) return { code: "cancelled", message: "reload aborted" };
+    const beforeFrame = await readMainFrameInfo(deps.cdp, target.tabId, deps.signal);
+    if (deps.signal?.aborted) return { code: "cancelled", message: "reload aborted" };
     const expected = cdpLifecycleName(waitUntil);
-    const beforeReadyState = await probeMainFrameReadyState(deps.cdp, target.tabId);
+    const beforeReadyState = await probeMainFrameReadyState(deps.cdp, target.tabId, deps.signal);
+    if (deps.signal?.aborted) return { code: "cancelled", message: "reload aborted" };
     const waitAbort = linkedAbortSignal(deps.signal);
     const wait = startLifecycleWait(
       deps.cdp,
@@ -1660,7 +1740,7 @@ export async function handleReload(
     );
     const waitPromise = wait.promise;
     try {
-      await deps.cdp.send(target.tabId, "Page.reload", { ignoreCache });
+      await sendCdp(deps.cdp, target.tabId, "Page.reload", { ignoreCache }, deps.signal);
     } catch (err) {
       const refused = (await wait.dialogDecision()) === false;
       waitAbort.abort();
@@ -1679,7 +1759,7 @@ export async function handleReload(
 
     const outcome = await finishLifecycleWait(wait, waitPromise, beforeReadyState);
     waitAbort.cleanup();
-    if (outcome.reached === "cancelled") {
+    if (outcome.reached === "cancelled" || deps.signal?.aborted) {
       return outcome.lastLifecycle === "dialog_dismissed"
         ? beforeUnloadDismissedError()
         : { code: "cancelled", message: "reload aborted" };

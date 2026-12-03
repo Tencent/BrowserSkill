@@ -326,7 +326,11 @@ async function stopSession(
   }
 
   // Step 3: detach CDP sessions this session opened (no-op if none).
-  await deps.cdp?.detachSession(params.session_id);
+  try {
+    await deps.cdp?.detachSession(params.session_id);
+  } catch (error) {
+    console.warn("[bsk] session stop detachSession failed", error);
+  }
 
   if (deps.signal?.aborted) {
     return { code: "cancelled", message: "session_stop aborted before window close" };

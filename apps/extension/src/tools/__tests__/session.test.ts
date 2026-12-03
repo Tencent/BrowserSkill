@@ -916,4 +916,24 @@ describe("handleSessionStop window release (issue #57)", () => {
     expect(state.tabs.get(399)?.windowId).toBe(1);
     expect(sm.has("aa11")).toBe(false);
   });
+
+  it("closes the Agent Window even when cdp.detachSession rejects", async () => {
+    const aw = fakeAgentWindow([agentWindowId]);
+    const sm = new SessionManager({ agentWindow: aw });
+    await sm.start("aa11");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const cdp = {
+      detachSession: vi.fn(async () => {
+        throw new Error("Background execution cleanup timed out");
+      }),
+    };
+
+    const res = await handleSessionStop(sm, { session_id: "aa11" }, { cdp });
+    if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
+    expect(cdp.detachSession).toHaveBeenCalledWith("aa11");
+    expect(aw.remove).toHaveBeenCalledWith(agentWindowId);
+    expect(sm.has("aa11")).toBe(false);
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
 });

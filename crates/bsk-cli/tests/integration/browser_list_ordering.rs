@@ -53,6 +53,7 @@ fn fake_client(id: &str, label: &str, connected_at_ms: i64) -> Arc<BrowserClient
         connected_at_ms,
         version_skew: false,
         liveness: bsk::daemon::browsers::Liveness::default(),
+        heavy_permits: bsk::daemon::browsers::default_heavy_permits(),
     })
 }
 

@@ -654,6 +654,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
         connected_at_ms,
         version_skew,
         liveness: super::browsers::Liveness::default(),
+        heavy_permits: super::browsers::default_heavy_permits(),
     });
     let client_closed = client.closed_token();
     state.browsers.insert(Arc::clone(&client));
@@ -1678,6 +1679,7 @@ mod session_user_interrupt_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
         });
         state.browsers.insert(Arc::clone(&browser));
         let sid = state.sessions.reserve_id(owner.clone(), 8, || 0).unwrap();

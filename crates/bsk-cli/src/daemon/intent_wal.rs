@@ -1964,6 +1964,7 @@ mod tests {
                         connected_at_ms: 1,
                         version_skew: false,
                         liveness: Liveness::default(),
+                        heavy_permits: crate::daemon::browsers::default_heavy_permits(),
                     });
                     state.browsers.insert(Arc::clone(&client));
 
