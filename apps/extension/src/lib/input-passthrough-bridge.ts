@@ -1,5 +1,3 @@
-import { sendTabMessageBounded } from "./runtime-content-scripts";
-
 /** Click-only hit-test suppression; independent of screenshot visibility and hover bypass. */
 export const INPUT_PASSTHROUGH = "bsk/input-passthrough";
 export const INPUT_PASSTHROUGH_ATTR = "data-bsk-input-passthrough";
@@ -34,5 +32,22 @@ export type InputPassthroughSendToTab = (
   message: InputPassthroughMessage,
 ) => Promise<unknown>;
 
-export const sendInputPassthrough: InputPassthroughSendToTab = (tabId, message) =>
-  sendTabMessageBounded(tabId, message, 1_000, { frameId: 0 });
+// Self-contained (zero imports) because browser tests load this file as a data: ESM module.
+export const sendInputPassthrough: InputPassthroughSendToTab = async (tabId, message) => {
+  if (typeof chrome === "undefined" || typeof chrome.tabs?.sendMessage !== "function") {
+    return undefined;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+    void pending?.catch?.(() => {});
+    return await Promise.race([
+      pending,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 1_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};

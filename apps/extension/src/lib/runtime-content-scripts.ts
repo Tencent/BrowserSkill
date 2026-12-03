@@ -32,38 +32,18 @@ const RECORD_FRAME_RUNTIME_SCRIPT: chrome.scripting.RegisteredContentScript = {
 
 const inflightOverlayInjections = new Map<string, Promise<void>>();
 const injectedOverlayDocuments = new Set<string>();
-const injectedOverlayTabDocs = new Map<number, string>();
 
-function rememberOverlayDocument(
-  tabId: number,
-  documentId: string,
-  isMainActiveFrame = true,
-): void {
-  const docKey = `doc:${tabId}:${documentId}`;
-  if (isMainActiveFrame) {
-    injectedOverlayTabDocs.set(tabId, documentId);
-  }
+function rememberOverlayDocument(docKey: string): void {
   injectedOverlayDocuments.delete(docKey);
   injectedOverlayDocuments.add(docKey);
   while (injectedOverlayDocuments.size > MAX_REMEMBERED_OVERLAY_DOCUMENTS) {
     const oldest = injectedOverlayDocuments.values().next().value;
     if (oldest === undefined) break;
     injectedOverlayDocuments.delete(oldest);
-    if (oldest.startsWith("doc:")) {
-      const sep = oldest.indexOf(":", 4);
-      if (sep > 4) {
-        const evictedTabId = Number(oldest.slice(4, sep));
-        const evictedDocId = oldest.slice(sep + 1);
-        if (injectedOverlayTabDocs.get(evictedTabId) === evictedDocId) {
-          injectedOverlayTabDocs.delete(evictedTabId);
-        }
-      }
-    }
   }
 }
 
 export function forgetOverlayInjectedTab(tabId: number): void {
-  injectedOverlayTabDocs.delete(tabId);
   const prefix = `doc:${tabId}:`;
   for (const key of injectedOverlayDocuments) {
     if (key.startsWith(prefix)) injectedOverlayDocuments.delete(key);
@@ -73,7 +53,6 @@ export function forgetOverlayInjectedTab(tabId: number): void {
 export function resetOverlayInjectionCacheForTests(): void {
   inflightOverlayInjections.clear();
   injectedOverlayDocuments.clear();
-  injectedOverlayTabDocs.clear();
 }
 
 /**
@@ -83,22 +62,17 @@ export function resetOverlayInjectionCacheForTests(): void {
  */
 export async function ensureOverlayInjected(
   tabId: number,
-  options?: { documentId?: string; isMainActiveFrame?: boolean },
+  options?: { documentId?: string },
 ): Promise<void> {
   if (typeof chrome === "undefined" || typeof chrome.scripting?.executeScript !== "function") {
     return;
   }
-  const canCacheTabDoc = options?.isMainActiveFrame !== false;
-  let documentId =
-    options?.documentId ?? (canCacheTabDoc ? injectedOverlayTabDocs.get(tabId) : undefined);
-  let resolvedActiveMainFrame = canCacheTabDoc && Boolean(options?.documentId);
+  let documentId = options?.documentId;
   if (!documentId && typeof chrome.webNavigation?.getFrame === "function") {
     try {
       const frame = await chrome.webNavigation.getFrame({ tabId, frameId: 0 });
-      const isActiveLifecycle = !frame?.documentLifecycle || frame.documentLifecycle === "active";
-      if (frame?.documentId && !frame.errorOccurred && isActiveLifecycle) {
+      if (frame?.documentId && !frame.errorOccurred) {
         documentId = frame.documentId;
-        resolvedActiveMainFrame = true;
       }
     } catch {
       // Fall back to tab-targeted injection if frame metadata is unavailable.
@@ -119,9 +93,7 @@ export async function ensureOverlayInjected(
         target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
         files: [OVERLAY_CONTENT_SCRIPT_FILE],
       });
-      if (outcome && documentId) {
-        rememberOverlayDocument(tabId, documentId, resolvedActiveMainFrame);
-      }
+      if (outcome && documentId) rememberOverlayDocument(key);
     } catch {
       // Restricted pages (`about:blank`, `chrome://`, Web Store) or closing tabs
       // reject `executeScript`; callers handle unreachable receivers naturally.

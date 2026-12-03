@@ -172,13 +172,7 @@ export default defineBackground(() => {
       }
     },
     (details) => {
-      const isMainActiveFrame =
-        details.frameId === 0 &&
-        (!details.documentLifecycle || details.documentLifecycle === "active");
-      void ensureOverlayInjected(details.tabId, {
-        documentId: details.documentId,
-        isMainActiveFrame,
-      });
+      void ensureOverlayInjected(details.tabId, { documentId: details.documentId });
     },
   );
   // Default collaboration is always present; only explicit help or recording
@@ -272,18 +266,11 @@ export default defineBackground(() => {
   attachVideoBridge(video, videoHost, (sessionId) => handleOverlayInterrupt(transport, sessionId));
   chrome.webNavigation.onBeforeNavigate.addListener((details) => {
     if (details.frameId !== 0) return;
-    forgetOverlayInjectedTab(details.tabId);
     clearCooperationOverlayDebounce(details.tabId);
     lastOverlayCoopSig.delete(details.tabId);
     if (cdpBlockedUrlReason(details.url))
       void video.stopTab(details.tabId, "capture_failed")?.catch(() => {});
     else void video.navigationStarted(details.tabId, details.timeStamp)?.catch(() => {});
-  });
-  chrome.webNavigation.onCommitted?.addListener((details) => {
-    if (details.frameId !== 0) return;
-    if (!details.documentLifecycle || details.documentLifecycle === "active") {
-      forgetOverlayInjectedTab(details.tabId);
-    }
   });
   chrome.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId === 0)

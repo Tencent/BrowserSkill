@@ -772,7 +772,7 @@ it("coalesces overlapping per-tab overlay pushes and throttles unchanged coopera
   });
 });
 
-it("clears injectedOverlayTabDocs on top-frame commit so slow pre-commit pushes cannot poison the new document", async () => {
+it("deduplicates ensureOverlayInjected per documentId without invalidating surviving documents on failed navigations", async () => {
   const f = await fixture();
   let nextDoc = "doc-old";
   Object.assign(chrome.webNavigation, {
@@ -786,14 +786,18 @@ it("clears injectedOverlayTabDocs on top-frame commit so slow pre-commit pushes 
   expect(executeScript).toHaveBeenLastCalledWith(
     expect.objectContaining({ target: { tabId: 10, documentIds: ["doc-old"] } }),
   );
+  // Same active document skips duplicate injection.
   await ensureOverlayInjected(10);
   expect(executeScript).toHaveBeenCalledTimes(1);
 
-  await ensureOverlayInjected(10, { documentId: "doc-prerender", isMainActiveFrame: false });
+  // Prerendered / new documentId gets injected once while doc-old stays deduplicated.
+  await ensureOverlayInjected(10, { documentId: "doc-prerender" });
+  expect(executeScript).toHaveBeenCalledTimes(2);
   executeScript.mockClear();
   await ensureOverlayInjected(10);
   expect(executeScript).not.toHaveBeenCalled();
 
+  // Navigating to a genuine new documentId injects once for doc-new while preserving per-doc dedup.
   nextDoc = "doc-new";
   f.onCommitted.emit({
     tabId: 10,
@@ -807,8 +811,6 @@ it("clears injectedOverlayTabDocs on top-frame commit so slow pre-commit pushes 
     );
   });
   executeScript.mockClear();
-  await ensureOverlayInjected(10, { documentId: "doc-new-2" });
-  expect(executeScript).toHaveBeenCalledTimes(1);
   await ensureOverlayInjected(10);
-  expect(executeScript).toHaveBeenCalledTimes(1);
+  expect(executeScript).not.toHaveBeenCalled();
 });
