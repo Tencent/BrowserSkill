@@ -1,10 +1,17 @@
 import { afterEach, expect, it, vi } from "vitest";
 import { ChromiumCdp } from "@/browser-driver/chromium-cdp";
 import { OverlayController, shouldShowAgentControlOverlay } from "@/content/overlay-controller";
+import {
+  COOPERATION_ARM_FRAME,
+  COOPERATION_MESSAGE,
+  COOPERATION_READ,
+  type FrameState,
+} from "@/cooperation/types";
 import { watchDaemonConnection } from "@/lib/daemon-connection-preference";
 import { OVERLAY_AGENT_STATE, type OverlayAgentStateMessage } from "@/lib/overlay-bridge";
 import {
   COOPERATION_CONTENT_SCRIPT_FILE,
+  ensureOverlayInjected,
   OVERLAY_CONTENT_SCRIPT_FILE,
   resetOverlayInjectionCacheForTests,
 } from "@/lib/runtime-content-scripts";
@@ -95,6 +102,7 @@ async function fixture() {
   const onReplaced = event<[number, number]>();
   const onCommitted = event<[chrome.webNavigation.WebNavigationTransitionCallbackDetails]>();
   const onCreatedNavigationTarget = event<[{ tabId: number; sourceTabId: number }]>();
+  const onMessage = event<[unknown, chrome.runtime.MessageSender, (response?: unknown) => void]>();
   let registeredScripts: chrome.scripting.RegisteredContentScript[] = [];
   const executeScript = vi.fn(async (_injection: unknown) => []);
   const getRegisteredContentScripts = vi.fn(async () => [...registeredScripts]);
@@ -154,7 +162,8 @@ async function fixture() {
       onCreatedNavigationTarget,
     },
     runtime: {
-      onMessage: event(),
+      id: "test-ext",
+      onMessage,
       onConnect: event(),
       getURL: (path: string) => `chrome-extension://test/${path}`,
     },
@@ -163,6 +172,8 @@ async function fixture() {
   vi.mocked(watchDaemonConnection).mockReturnValue({ ready: Promise.resolve(), dispose() {} });
   vi.mocked(ChromiumCdp.prototype.releaseSessionTab).mockResolvedValue();
   vi.mocked(VideoManager.prototype.stopTab).mockResolvedValue();
+  vi.mocked(VideoManager.prototype.navigationStarted).mockResolvedValue();
+  vi.mocked(VideoManager.prototype.navigationSettled).mockResolvedValue();
   (background as unknown as () => void)();
   const deps = vi.mocked(ToolDispatcher).mock.calls.at(-1)![0];
   const task = await deps.sessions.start("one");
@@ -175,6 +186,7 @@ async function fixture() {
     onReplaced,
     onCommitted,
     onCreatedNavigationTarget,
+    onMessage,
     executeScript,
     getRegisteredContentScripts,
     registerContentScripts,
@@ -225,6 +237,7 @@ it("keeps task tabs ungrouped while showing controls after creation and attachme
     expect(f.sendMessage).toHaveBeenCalledWith(
       tab.id,
       expect.objectContaining({ sessionId: f.task.sessionId, mode: "control" }),
+      { frameId: 0 },
     );
   }
   expect(chrome.tabs.group).not.toHaveBeenCalled();
@@ -249,6 +262,7 @@ it("routes identities by tab ownership and restores or clears them on state refr
       expect(f.sendMessage).toHaveBeenLastCalledWith(
         tabId,
         expect.objectContaining({ sessionId, controller: expect.objectContaining({ name }) }),
+        { frameId: 0 },
       );
     });
     expect(f.overlay.snapshot().controller?.name).toBe(name);
@@ -277,6 +291,7 @@ it("refreshes released-page controls after attachment completes", async () => {
   expect(f.sendMessage).toHaveBeenCalledWith(
     10,
     expect.objectContaining({ sessionId: null, mode: "hidden" }),
+    { frameId: 0 },
   );
 });
 
@@ -483,6 +498,7 @@ it("injects Tier A content.js only for controlled tabs and never flashes stale c
     expect(f.sendMessage).toHaveBeenLastCalledWith(
       55,
       expect.objectContaining({ sessionId: null, mode: "hidden" }),
+      { frameId: 0 },
     );
   });
   expect(shouldShowAgentControlOverlay(f.overlay.snapshot())).toBe(false);
@@ -633,4 +649,166 @@ it("emits session.tab_closed and session.tab_replaced over WS for tracked tabs o
   });
   expect(f.task.agentCreatedTabs.has(44)).toBe(true);
   expect(f.task.agentCreatedTabs.has(10)).toBe(false);
+});
+
+it("coalesces overlapping per-tab overlay pushes and throttles unchanged cooperation views by 100ms", async () => {
+  vi.useFakeTimers();
+  const f = await fixture();
+  Object.assign(chrome.tabs, {
+    get: vi.fn(async (id: number) => ({ id, windowId: 10, url: "https://example.test" })),
+  });
+  let resolveFirstSend: () => void = () => {};
+  let blockFirst = true;
+  f.sendMessage.mockImplementation(
+    async (_tabId: number, message: OverlayAgentStateMessage): Promise<unknown> => {
+      if (blockFirst) {
+        blockFirst = false;
+        await new Promise<void>((resolve) => {
+          resolveFirstSend = resolve;
+        });
+      }
+      f.overlay.applyAgentControlMode(message.sessionId, message.mode, message.controller);
+      return undefined;
+    },
+  );
+  f.sendMessage.mockClear();
+
+  // Four overlapping triggers produce only the active push plus one trailing coalesced push.
+  f.onAttached.emit(10, { newWindowId: 10, newPosition: 0 });
+  f.onAttached.emit(10, { newWindowId: 10, newPosition: 1 });
+  f.onAttached.emit(10, { newWindowId: 10, newPosition: 2 });
+  f.onAttached.emit(10, { newWindowId: 10, newPosition: 3 });
+  await vi.waitFor(() => expect(f.sendMessage).toHaveBeenCalledTimes(1));
+  expect(f.sendMessage).toHaveBeenLastCalledWith(
+    10,
+    expect.objectContaining({ type: OVERLAY_AGENT_STATE }),
+    { frameId: 0 },
+  );
+  resolveFirstSend();
+  await vi.waitFor(() => expect(f.sendMessage).toHaveBeenCalledTimes(2));
+
+  const frameBase: Omit<FrameState, "revision"> = {
+    document: "doc-throttle",
+    url: "https://example.test/",
+    structure: 1,
+    human: 0,
+    busy: false,
+    editing: false,
+    lastInput: 0,
+    fields: [],
+    events: [],
+  };
+  f.sendMessage.mockImplementation(async (_tabId: number, message: unknown): Promise<unknown> => {
+    if (message && typeof message === "object" && "kind" in message) {
+      if ((message as { kind?: unknown }).kind === COOPERATION_ARM_FRAME) {
+        return { ok: true };
+      }
+      if ((message as { kind?: unknown }).kind === COOPERATION_READ) {
+        return { ...frameBase, revision: 1 };
+      }
+      return undefined;
+    }
+    const overlayMsg = message as OverlayAgentStateMessage;
+    f.overlay.applyAgentControlMode(overlayMsg.sessionId, overlayMsg.mode, overlayMsg.controller);
+    return undefined;
+  });
+  Object.assign(chrome.webNavigation, {
+    getAllFrames: vi.fn(async () => [
+      { frameId: 0, documentId: "doc-1", errorOccurred: false, documentLifecycle: "active" },
+    ]),
+  });
+  f.task.agentCreatedTabs.add(10);
+  f.deps.cooperation!.startSession("one");
+  await f.deps.cooperation!.observeTab(10);
+  expect(f.deps.cooperation!.view(10)?.mode).toBe("syncing");
+  await vi.advanceTimersByTimeAsync(200);
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  expect(
+    f.sendMessage.mock.calls.filter(([, msg]) =>
+      Boolean(msg && typeof msg === "object" && "mode" in msg),
+    ),
+  ).toEqual(
+    expect.arrayContaining([
+      [
+        10,
+        expect.objectContaining({
+          cooperation: expect.objectContaining({ mode: "syncing" }),
+        }),
+        { frameId: 0 },
+      ],
+    ]),
+  );
+
+  const sender = {
+    id: "test-ext",
+    tab: { id: 10, windowId: 10 } as chrome.tabs.Tab,
+    frameId: 0,
+  } as chrome.runtime.MessageSender;
+
+  f.sendMessage.mockClear();
+  // Fixed-window throttle (100ms): rapid same-signature frames coalesce without restarting the timer,
+  // and revision updates flow at each throttle tick so ControlOverlay never sees a stale revision.
+  f.onMessage.emit(
+    { kind: COOPERATION_MESSAGE, state: { ...frameBase, revision: 2 } },
+    sender,
+    () => {},
+  );
+  f.onMessage.emit(
+    { kind: COOPERATION_MESSAGE, state: { ...frameBase, revision: 3 } },
+    sender,
+    () => {},
+  );
+  await vi.advanceTimersByTimeAsync(70);
+  expect(f.sendMessage).not.toHaveBeenCalled();
+  // Another frame tick at 70ms must NOT push the 100ms timer out indefinitely.
+  f.onMessage.emit(
+    { kind: COOPERATION_MESSAGE, state: { ...frameBase, revision: 4 } },
+    sender,
+    () => {},
+  );
+  await vi.advanceTimersByTimeAsync(35);
+  await vi.waitFor(() => {
+    expect(f.sendMessage).toHaveBeenCalledTimes(1);
+  });
+});
+
+it("clears injectedOverlayTabDocs on top-frame commit so slow pre-commit pushes cannot poison the new document", async () => {
+  const f = await fixture();
+  let nextDoc = "doc-old";
+  Object.assign(chrome.webNavigation, {
+    getFrame: vi.fn(async () => ({ documentId: nextDoc, errorOccurred: false })),
+  });
+  const executeScript = chrome.scripting.executeScript as ReturnType<typeof vi.fn>;
+  executeScript.mockClear();
+
+  await ensureOverlayInjected(10);
+  expect(executeScript).toHaveBeenCalledTimes(1);
+  expect(executeScript).toHaveBeenLastCalledWith(
+    expect.objectContaining({ target: { tabId: 10, documentIds: ["doc-old"] } }),
+  );
+  await ensureOverlayInjected(10);
+  expect(executeScript).toHaveBeenCalledTimes(1);
+
+  await ensureOverlayInjected(10, { documentId: "doc-prerender", isMainActiveFrame: false });
+  executeScript.mockClear();
+  await ensureOverlayInjected(10);
+  expect(executeScript).not.toHaveBeenCalled();
+
+  nextDoc = "doc-new";
+  f.onCommitted.emit({
+    tabId: 10,
+    frameId: 0,
+    documentId: "doc-new",
+    documentLifecycle: "active",
+  } as chrome.webNavigation.WebNavigationTransitionCallbackDetails);
+  await vi.waitFor(() => {
+    expect(executeScript).toHaveBeenCalledWith(
+      expect.objectContaining({ target: { tabId: 10, documentIds: ["doc-new"] } }),
+    );
+  });
+  executeScript.mockClear();
+  await ensureOverlayInjected(10, { documentId: "doc-new-2" });
+  expect(executeScript).toHaveBeenCalledTimes(1);
+  await ensureOverlayInjected(10);
+  expect(executeScript).toHaveBeenCalledTimes(1);
 });

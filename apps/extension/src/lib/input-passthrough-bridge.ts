@@ -1,3 +1,5 @@
+import { sendTabMessageBounded } from "./runtime-content-scripts";
+
 /** Click-only hit-test suppression; independent of screenshot visibility and hover bypass. */
 export const INPUT_PASSTHROUGH = "bsk/input-passthrough";
 export const INPUT_PASSTHROUGH_ATTR = "data-bsk-input-passthrough";
@@ -33,4 +35,4 @@ export type InputPassthroughSendToTab = (
 ) => Promise<unknown>;
 
 export const sendInputPassthrough: InputPassthroughSendToTab = (tabId, message) =>
-  chrome.tabs.sendMessage(tabId, message);
+  sendTabMessageBounded(tabId, message, 1_000, { frameId: 0 });

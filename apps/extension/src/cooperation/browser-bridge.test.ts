@@ -4,10 +4,11 @@ import {
   attachCooperation,
   COOPERATION_SUBFRAME_DEBOUNCE_MS,
   collectCooperationFrames,
+  EARLY_HIDDEN_PROBE_MS,
   FRAME_REPLY_TIMEOUT_MS,
 } from "./browser-bridge";
 import { FrameCollectionError, FrameUnresponsiveError } from "./frame-error";
-import type { FrameOwner } from "./hidden-frames";
+import { describeFrameOwners, type FrameOwner } from "./hidden-frames";
 import {
   COOPERATION_ARM,
   COOPERATION_ARM_FRAME,
@@ -1144,4 +1145,45 @@ it("carries the active lease into injectCooperationAllFrames and never rearms a 
   expect(
     sendMessage.mock.calls.filter(([, msg]) => msg.kind === COOPERATION_ARM_FRAME),
   ).toHaveLength(0);
+});
+
+it("retires silent hidden child iframes at EARLY_HIDDEN_PROBE_MS when replyTimeoutMs exceeds FRAME_REPLY_TIMEOUT_MS", async () => {
+  const silent = child(2, "silent", "https://page.test/hidden-slow");
+  const send = page({ [main.documentId]: [{ hidden: true, url: null }] }, (id) => id === "silent");
+  bridge(send, [main, silent]);
+  const hidden: HiddenFrames = new Set();
+  const pending = collectCooperationFrames(
+    7,
+    COOPERATION_READ,
+    "lease",
+    undefined,
+    new Map(),
+    hidden,
+    false,
+    8_000,
+  );
+  await vi.advanceTimersByTimeAsync(EARLY_HIDDEN_PROBE_MS);
+  const result = await pending;
+  expect([...result.frames.keys()]).toEqual([0]);
+  expect(result.gaps).toEqual([{ frame_id: 2, url: silent.url, reason: "hidden_frame" }]);
+});
+
+it("describeFrameOwners walks nested shadow DOMs without losing hidden/shown iframe metadata", () => {
+  document.body.innerHTML = `<iframe id="shown" style="width:100px;height:50px"></iframe><div id="host"></div>`;
+  const shown = document.querySelector<HTMLIFrameElement>("#shown")!;
+  shown.getClientRects = () => [{ width: 100, height: 50 }] as unknown as DOMRectList;
+  shown.getBoundingClientRect = () =>
+    ({ width: 100, height: 50, left: 0, top: 0, right: 100, bottom: 50 }) as DOMRect;
+  const host = document.querySelector<HTMLDivElement>("#host")!;
+  const sr = host.attachShadow({ mode: "open" });
+  sr.innerHTML = `<iframe id="hidden-nested" style="display:none" src="https://child.test/embed"></iframe>`;
+  const nested = sr.querySelector<HTMLIFrameElement>("#hidden-nested")!;
+  nested.getClientRects = () => [] as unknown as DOMRectList;
+  nested.getBoundingClientRect = () =>
+    ({ width: 0, height: 0, left: 0, top: 0, right: 0, bottom: 0 }) as DOMRect;
+
+  const owners = describeFrameOwners(document, (el) => el.shadowRoot, { includeDeclaredSrc: true });
+  expect(owners).toHaveLength(2);
+  expect(owners[0]?.hidden).toBe(false);
+  expect(owners[1]).toMatchObject({ hidden: true, declaredSrc: "https://child.test/embed" });
 });

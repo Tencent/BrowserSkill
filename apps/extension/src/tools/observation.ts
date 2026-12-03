@@ -1049,6 +1049,8 @@ export interface SnapshotDeps {
   };
   conditionalSurfaceProbe?: boolean;
   hoverProbeBypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
+  childReadTimeoutMs?: number;
+  hiddenGapUrls?: ReadonlySet<string>;
 }
 
 // ---------------------------------------------------------------------------
@@ -1236,6 +1238,8 @@ export interface CaptureVomObservationOptions extends VomOptions {
   hoverProbeBypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
   redactUnverifiedAxValues?: boolean;
   signal?: AbortSignal;
+  childReadTimeoutMs?: number;
+  hiddenGapUrls?: ReadonlySet<string>;
 }
 
 export async function captureVomObservation(
@@ -1256,6 +1260,10 @@ export async function captureVomObservation(
     {
       includeVisualFacts: options.includeVisualFacts,
       accessibilityLease: options.accessibilityLease,
+      ...(options.childReadTimeoutMs !== undefined
+        ? { childReadTimeoutMs: options.childReadTimeoutMs }
+        : {}),
+      ...(options.hiddenGapUrls !== undefined ? { hiddenGapUrls: options.hiddenGapUrls } : {}),
     },
   );
 }
@@ -1600,6 +1608,10 @@ async function handleVomObservation(
       activeRegionPolicy: true,
       conditionalSurfaceProbe: effectiveConditionalSurfaceProbe,
       hoverProbeBypassOverlay: deps.hoverProbeBypassOverlay,
+      ...(deps.childReadTimeoutMs !== undefined
+        ? { childReadTimeoutMs: deps.childReadTimeoutMs }
+        : {}),
+      ...(deps.hiddenGapUrls !== undefined ? { hiddenGapUrls: deps.hiddenGapUrls } : {}),
       signal,
     });
     throwIfAborted(signal, toolName);

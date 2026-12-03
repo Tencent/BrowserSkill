@@ -159,10 +159,7 @@ export default defineBackground(() => {
   const cooperation = attachCooperation(
     sessions,
     (tabId) => {
-      void chrome.tabs
-        .get(tabId)
-        .then((tab) => pushOverlayStateForTab(tabId, tab.windowId))
-        .catch(() => {});
+      scheduleCooperationOverlayPush(tabId);
     },
     (sessionId, idleProtected) => {
       try {
@@ -175,7 +172,13 @@ export default defineBackground(() => {
       }
     },
     (details) => {
-      void ensureOverlayInjected(details.tabId, { documentId: details.documentId });
+      const isMainActiveFrame =
+        details.frameId === 0 &&
+        (!details.documentLifecycle || details.documentLifecycle === "active");
+      void ensureOverlayInjected(details.tabId, {
+        documentId: details.documentId,
+        isMainActiveFrame,
+      });
     },
   );
   // Default collaboration is always present; only explicit help or recording
@@ -269,22 +272,31 @@ export default defineBackground(() => {
   attachVideoBridge(video, videoHost, (sessionId) => handleOverlayInterrupt(transport, sessionId));
   chrome.webNavigation.onBeforeNavigate.addListener((details) => {
     if (details.frameId !== 0) return;
+    forgetOverlayInjectedTab(details.tabId);
+    clearCooperationOverlayDebounce(details.tabId);
+    lastOverlayCoopSig.delete(details.tabId);
     if (cdpBlockedUrlReason(details.url))
-      void video.stopTab(details.tabId, "capture_failed").catch(() => {});
-    else void video.navigationStarted(details.tabId, details.timeStamp).catch(() => {});
+      void video.stopTab(details.tabId, "capture_failed")?.catch(() => {});
+    else void video.navigationStarted(details.tabId, details.timeStamp)?.catch(() => {});
+  });
+  chrome.webNavigation.onCommitted?.addListener((details) => {
+    if (details.frameId !== 0) return;
+    if (!details.documentLifecycle || details.documentLifecycle === "active") {
+      forgetOverlayInjectedTab(details.tabId);
+    }
   });
   chrome.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId === 0)
-      void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
+      void video.navigationSettled(details.tabId, details.timeStamp)?.catch(() => {});
   });
   chrome.webNavigation.onErrorOccurred.addListener((details) => {
     if (details.frameId === 0)
-      void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
+      void video.navigationSettled(details.tabId, details.timeStamp)?.catch(() => {});
   });
   chrome.debugger.onDetach.addListener((source) => {
     if (source.tabId !== undefined) debug.stopTab(source.tabId, "debugger_detached");
     if (source.tabId !== undefined)
-      void video.stopTab(source.tabId, "debugger_detached").catch(() => {});
+      void video.stopTab(source.tabId, "debugger_detached")?.catch(() => {});
   });
   const runtimeScripts = new RuntimeContentScriptCoordinator({
     liveSessions: () => sessions.list().length,
@@ -388,16 +400,94 @@ export default defineBackground(() => {
     return ctx !== null && isAgentControlledTab(ctx, tabId);
   }
 
-  async function pushOverlayStateForTab(tabId: number, windowId?: number): Promise<void> {
+  const COOPERATION_OVERLAY_DEBOUNCE_MS = 100;
+  const OVERLAY_MESSAGE_TIMEOUT_MS = 1_000;
+  const inflightOverlayPushes = new Map<number, Promise<void>>();
+  const queuedOverlayPushes = new Map<number, number | undefined>();
+  const lastOverlayCoopSig = new Map<number, string>();
+  const coopDebounceTimers = new Map<number, ReturnType<typeof setTimeout>>();
+
+  function formatCooperationSignature(
+    view: OverlayAgentStateMessage["cooperation"] | undefined,
+  ): string {
+    if (!view) return "none";
+    const targetKey = view.target
+      ? `${Math.round(view.target.x)},${Math.round(view.target.y)}`
+      : "0";
+    return `${view.mode}:${view.editing ? 1 : 0}:${targetKey}`;
+  }
+
+  function clearCooperationOverlayDebounce(tabId: number): void {
+    const timer = coopDebounceTimers.get(tabId);
+    if (timer !== undefined) {
+      clearTimeout(timer);
+      coopDebounceTimers.delete(tabId);
+    }
+  }
+
+  function scheduleCooperationOverlayPush(tabId: number): void {
+    const nextSig = formatCooperationSignature(cooperation.view(tabId));
+    const prevSig = lastOverlayCoopSig.get(tabId);
+    const dispatchPush = () => {
+      clearCooperationOverlayDebounce(tabId);
+      void chrome.tabs
+        .get(tabId)
+        .then((tab) => pushOverlayStateForTab(tabId, tab.windowId))
+        .catch(() => {});
+    };
+    if (prevSig !== undefined && prevSig === nextSig) {
+      // Throttle rather than trailing-debounce so fast DOM revision ticks never starve UI state.revision.
+      if (coopDebounceTimers.has(tabId)) return;
+      const timer = setTimeout(() => {
+        coopDebounceTimers.delete(tabId);
+        dispatchPush();
+      }, COOPERATION_OVERLAY_DEBOUNCE_MS);
+      coopDebounceTimers.set(tabId, timer);
+      return;
+    }
+    if (nextSig === "none") lastOverlayCoopSig.delete(tabId);
+    else lastOverlayCoopSig.set(tabId, nextSig);
+    dispatchPush();
+  }
+
+  async function runOverlayPushForTab(tabId: number, windowId?: number): Promise<void> {
+    clearCooperationOverlayDebounce(tabId);
     if (isControlledTabInWindow(tabId, windowId)) {
       await ensureOverlayInjected(tabId);
     }
     const state = overlayStateForTab(tabId, windowId);
+    if (state.cooperation) {
+      lastOverlayCoopSig.set(tabId, formatCooperationSignature(state.cooperation));
+    } else {
+      lastOverlayCoopSig.delete(tabId);
+    }
     try {
-      await sendTabMessageBounded(tabId, state);
+      await sendTabMessageBounded(tabId, state, OVERLAY_MESSAGE_TIMEOUT_MS, { frameId: 0 });
     } catch {
       // Restricted pages and uninjected free tabs cannot receive messages.
     }
+  }
+
+  function pushOverlayStateForTab(tabId: number, windowId?: number): Promise<void> {
+    if (inflightOverlayPushes.has(tabId)) {
+      queuedOverlayPushes.set(tabId, windowId);
+      return inflightOverlayPushes.get(tabId)!;
+    }
+    const run = (async () => {
+      try {
+        let nextWindowId = windowId;
+        while (true) {
+          await runOverlayPushForTab(tabId, nextWindowId);
+          if (!queuedOverlayPushes.has(tabId)) break;
+          nextWindowId = queuedOverlayPushes.get(tabId);
+          queuedOverlayPushes.delete(tabId);
+        }
+      } finally {
+        inflightOverlayPushes.delete(tabId);
+      }
+    })();
+    inflightOverlayPushes.set(tabId, run);
+    return run;
   }
 
   async function pushOverlayStateForWindow(windowId: number): Promise<void> {
@@ -480,6 +570,9 @@ export default defineBackground(() => {
   });
   chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
     forgetOverlayInjectedTab(tabId);
+    clearCooperationOverlayDebounce(tabId);
+    queuedOverlayPushes.delete(tabId);
+    lastOverlayCoopSig.delete(tabId);
     void video.stopTab(tabId, "tab_closed").catch(() => {});
     debug.stopTab(tabId, "tab_closed");
     const closedSessions = sessions.forgetClosedTab(tabId, {
@@ -504,6 +597,9 @@ export default defineBackground(() => {
   });
   chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
     forgetOverlayInjectedTab(removedTabId);
+    clearCooperationOverlayDebounce(removedTabId);
+    queuedOverlayPushes.delete(removedTabId);
+    lastOverlayCoopSig.delete(removedTabId);
     const replacedSessions = sessions.replaceTab(addedTabId, removedTabId);
     windowRouting.handleTabReplaced(addedTabId, removedTabId);
     cdp.replaceTab(addedTabId, removedTabId);
@@ -548,10 +644,15 @@ export default defineBackground(() => {
         await ensureOverlayInjected(tabId);
       }
       try {
-        await sendTabMessageBounded(tabId, {
-          type: OVERLAY_AUTOMATION_BYPASS,
-          enabled,
-        });
+        await sendTabMessageBounded(
+          tabId,
+          {
+            type: OVERLAY_AUTOMATION_BYPASS,
+            enabled,
+          },
+          OVERLAY_MESSAGE_TIMEOUT_MS,
+          { frameId: 0 },
+        );
       } catch {
         // Content script may be unavailable on restricted pages.
       }

@@ -2363,4 +2363,19 @@ describe("visual facts integration", () => {
     await captureObservationFacts(baseline.cdp, 4);
     expect(logs.map((call) => call.method)).toEqual(baseline.logs.map((call) => call.method));
   });
+
+  it("forwards childReadTimeoutMs to cdp.getFrameDocuments when supplied and omits the 3rd argument when unset", async () => {
+    const withOption = fixture({ frames: [{ frameId: "main" }] });
+    const spyWithOption = vi.spyOn(withOption.cdp, "getFrameDocuments");
+    await captureObservationFacts(withOption.cdp, 4, undefined, undefined, {
+      childReadTimeoutMs: 2_000,
+    });
+    expect(spyWithOption).toHaveBeenCalledWith(4, undefined, { childReadTimeoutMs: 2_000 });
+
+    const withoutOption = fixture({ frames: [{ frameId: "main" }] });
+    const spyWithoutOption = vi.spyOn(withoutOption.cdp, "getFrameDocuments");
+    await captureObservationFacts(withoutOption.cdp, 4);
+    expect(spyWithoutOption).toHaveBeenCalledWith(4, undefined);
+    expect(spyWithoutOption.mock.calls[0]).toHaveLength(2);
+  });
 });

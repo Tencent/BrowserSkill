@@ -59,6 +59,8 @@ export interface FrameDocumentGraphOptions {
   includeOwners?: boolean;
   /** Override timeout (ms) for child OOPIF tree reads instead of `READ_TIMEOUT_MS`. */
   childReadTimeoutMs?: number;
+  /** When set with `childReadTimeoutMs`, apply the shorter timeout only to matching normalized gap URLs. */
+  hiddenGapUrls?: ReadonlySet<string>;
   /** Skip the trailing auto-attach quiet delay when discovery is already active and idle. */
   skipQuietWaitWhenIdle?: boolean;
 }

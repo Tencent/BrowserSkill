@@ -24,6 +24,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("hidden frames that do not answer"
       const cross = `http://intranet.test:${port}`;
       const keepalive = `http://keepalive.test:${port}`;
       const redirected = `http://redirected.test:${port}`;
+      const heavy = `http://heavy.test:${port}`;
       if (request.url === "/redirect-to-busy") {
         response.writeHead(302, { Location: `${redirected}/busy` });
         response.end();
@@ -51,7 +52,25 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("hidden frames that do not answer"
                   <div id="host"></div>
                   <script>document.getElementById("host").attachShadow({ mode: "closed" }).innerHTML =
                     '<iframe style="display:none" src="/frame"></iframe>';</script>`
-                : `<!doctype html><input aria-label="Page">
+                : request.url === "/heavy-shadow"
+                  ? `<!doctype html>
+                    <input aria-label="Heavy Page">
+                    <div id="cards"></div>
+                    <iframe id="sandbox" style="display:none" src="${heavy}/busy"></iframe>
+                    <iframe src="/frame"></iframe>
+                    <script>
+                      const sheet = new CSSStyleSheet();
+                      sheet.replaceSync(".card{padding:4px} .card:focus-within{outline:1px solid blue}");
+                      const cards = document.getElementById("cards");
+                      for (let i = 0; i < 300; i += 1) {
+                        const host = document.createElement("div");
+                        const sr = host.attachShadow({ mode: "open" });
+                        sr.adoptedStyleSheets = [sheet];
+                        sr.innerHTML = '<div class="card"><button type="button">Item ' + i + '</button></div>';
+                        cards.appendChild(host);
+                      }
+                    </script>`
+                  : `<!doctype html><input aria-label="Page">
                   <iframe id="sandbox" style="display:none" src="${cross}/busy"></iframe>
                   <iframe src="/frame"></iframe>`,
       );
@@ -69,6 +88,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("hidden frames that do not answer"
         "http://intranet.test/*",
         "http://keepalive.test/*",
         "http://redirected.test/*",
+        "http://heavy.test/*",
       ];
       await writeFile(
         path.join(directory, "manifest.json"),
@@ -109,7 +129,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("hidden frames that do not answer"
           deviceScale: 1,
           zoom: 1,
           extraArgs: [
-            "--host-resolver-rules=MAP intranet.test 127.0.0.1,MAP keepalive.test 127.0.0.1,MAP redirected.test 127.0.0.1",
+            "--host-resolver-rules=MAP intranet.test 127.0.0.1,MAP keepalive.test 127.0.0.1,MAP redirected.test 127.0.0.1,MAP heavy.test 127.0.0.1",
             "--no-proxy-server",
             "--disable-features=HttpsUpgrades",
           ],
@@ -287,6 +307,34 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("hidden frames that do not answer"
               `A page frame is not responding: ${redirectedBusy.frameId} (http://redirected.test:${port}/busy)`,
             );
           await evaluate(`chrome.tabs.remove(${redirectedTab.id})`);
+
+          // Early hidden-frame retirement (1s probe) + shared shadow stylesheet dedup keep
+          // 8s sync budgets fast on heavy Shadow DOM pages containing a hidden unresponsive OOPIF.
+          const heavyTab = await open("/heavy-shadow");
+          await expect
+            .poll(
+              async () =>
+                (
+                  await collectCooperationFrames(
+                    heavyTab.id,
+                    COOPERATION_READ,
+                    "lease-heavy",
+                    undefined,
+                    new Map(),
+                    new Set(),
+                    false,
+                    8_000,
+                  )
+                ).gaps,
+              { timeout: 15_000, interval: 100 },
+            )
+            .toEqual([
+              expect.objectContaining({
+                url: `http://heavy.test:${port}/busy`,
+                reason: "hidden_frame",
+              }),
+            ]);
+          await evaluate(`chrome.tabs.remove(${heavyTab.id})`);
         },
       );
     } finally {

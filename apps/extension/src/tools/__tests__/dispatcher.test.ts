@@ -1330,6 +1330,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
     if (action === "wheel") {
       expect(cdp.send).toHaveBeenCalledWith(7, "Input.dispatchMouseEvent", {
@@ -1462,6 +1463,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
 
     await helpers.setHoverBypass("aa11", 7, true);
@@ -1482,6 +1484,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
   });
 
@@ -1541,12 +1544,14 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
 
     await helpers.releaseHoverLatch("aa11", 7);
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
   });
 
@@ -1597,7 +1602,9 @@ describe("ToolDispatcher", () => {
 
     expect(sent[0]).toMatchObject({ error: { code } });
     expect(cdp.releaseSessionTab).not.toHaveBeenCalled();
-    expect(sendMessage).not.toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }));
+    expect(sendMessage).not.toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }), {
+      frameId: 0,
+    });
     await helpers.withHoverReassert({ session_id: "aa11", tab_id: 7 }, async () => ({}));
     expect(cdp.send).toHaveBeenCalledExactlyOnceWith(7, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
@@ -1610,7 +1617,9 @@ describe("ToolDispatcher", () => {
   it("releases the returned tab's hover before moving it and leaves other tabs alone", async () => {
     const sendMessage = vi.fn(async () => undefined);
     const move = vi.fn(async () => {
-      expect(sendMessage).toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }));
+      expect(sendMessage).toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }), {
+        frameId: 0,
+      });
       return { id: 7, windowId: 200, index: 4 };
     });
     vi.stubGlobal("chrome", {
@@ -1668,6 +1677,7 @@ describe("ToolDispatcher", () => {
       expect(sendMessage).not.toHaveBeenCalledWith(
         tabId,
         expect.objectContaining({ enabled: false }),
+        { frameId: 0 },
       );
       await helpers.withHoverReassert({ session_id: sessionId, tab_id: tabId }, async () => ({}));
       expect(cdp.send).toHaveBeenLastCalledWith(tabId, "Input.dispatchMouseEvent", {
@@ -1704,12 +1714,14 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
 
     await helpers.setHoverBypass("bb22", 7, false);
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
     expect(chrome.tabs.sendMessage).toHaveBeenCalledTimes(2);
   });
@@ -1808,6 +1820,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
   });
 
@@ -3216,10 +3229,14 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
       });
       await vi.waitFor(() => expect(sent).toHaveLength(1));
       expect(sent[0]).toMatchObject({ id: "hover-42", result: { tab_id: 42 } });
-      expect(sendMessage).toHaveBeenCalledWith(42, {
-        type: OVERLAY_AUTOMATION_BYPASS,
-        enabled: true,
-      });
+      expect(sendMessage).toHaveBeenCalledWith(
+        42,
+        {
+          type: OVERLAY_AUTOMATION_BYPASS,
+          enabled: true,
+        },
+        { frameId: 0 },
+      );
 
       // Closing tab 42 forgets both the hover latch and the per-tab bypass ownership entry.
       sendMessage.mockClear();
@@ -3254,10 +3271,14 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
         params: { session_id: "hover-cleanup", tab_id: 42, ref: "e3", settle_ms: 0 },
       });
       await vi.waitFor(() => expect(sent).toHaveLength(3));
-      expect(sendMessage).toHaveBeenCalledWith(42, {
-        type: OVERLAY_AUTOMATION_BYPASS,
-        enabled: true,
-      });
+      expect(sendMessage).toHaveBeenCalledWith(
+        42,
+        {
+          type: OVERLAY_AUTOMATION_BYPASS,
+          enabled: true,
+        },
+        { frameId: 0 },
+      );
     } finally {
       dispatcher.stop();
       vi.unstubAllGlobals();

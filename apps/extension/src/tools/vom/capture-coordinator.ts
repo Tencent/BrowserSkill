@@ -330,7 +330,12 @@ export function captureObservationFacts<T extends FrameOwnedAxNode>(
   tabId: number,
   signal?: AbortSignal,
   pageUrl?: string,
-  options: { includeVisualFacts?: boolean; accessibilityLease?: AccessibilityLease } = {},
+  options: {
+    includeVisualFacts?: boolean;
+    accessibilityLease?: AccessibilityLease;
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  } = {},
 ): Promise<ObservationFacts<T>> {
   return withObservationFacts(
     cdp,
@@ -351,7 +356,12 @@ export async function withObservationFacts<T extends FrameOwnedAxNode, R>(
   consume: (facts: ObservationFacts<T>) => R | Promise<R>,
   signal?: AbortSignal,
   pageUrl?: string,
-  options: { includeVisualFacts?: boolean; accessibilityLease?: AccessibilityLease } = {},
+  options: {
+    includeVisualFacts?: boolean;
+    accessibilityLease?: AccessibilityLease;
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  } = {},
 ): Promise<R> {
   const axEnabled = new Map<FrameProcessBoundary, string | undefined>();
   const lease = options.accessibilityLease;
@@ -396,14 +406,32 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
   axEnabled: Map<FrameProcessBoundary, string | undefined>,
   signal: AbortSignal | undefined,
   pageUrl: string | undefined,
-  options: { includeVisualFacts?: boolean; accessibilityLease?: AccessibilityLease },
+  options: {
+    includeVisualFacts?: boolean;
+    accessibilityLease?: AccessibilityLease;
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  },
 ): Promise<ObservationFacts<T>> {
   const profile = options.includeVisualFacts ? VISUAL_SNAPSHOT : BASIC_SNAPSHOT;
   const startedAt = Date.now();
   throwCaptureAborted(signal);
   let graph: FrameDocumentGraph | undefined;
   try {
-    graph = await cdp.getFrameDocuments(tabId, signal);
+    const graphOptions =
+      options.childReadTimeoutMs !== undefined || options.hiddenGapUrls !== undefined
+        ? {
+            ...(options.childReadTimeoutMs !== undefined
+              ? { childReadTimeoutMs: options.childReadTimeoutMs }
+              : {}),
+            ...(options.hiddenGapUrls !== undefined
+              ? { hiddenGapUrls: options.hiddenGapUrls }
+              : {}),
+          }
+        : undefined;
+    graph = graphOptions
+      ? await cdp.getFrameDocuments(tabId, signal, graphOptions)
+      : await cdp.getFrameDocuments(tabId, signal);
   } catch (error) {
     forgetPendingAccessibility(tabId, axEnabled, error);
     if (isCaptureAbort(error)) throw error;
