@@ -3,8 +3,10 @@ import { ChromiumCdp } from "@/browser-driver/chromium-cdp";
 import { OverlayController, shouldShowAgentControlOverlay } from "@/content/overlay-controller";
 import {
   COOPERATION_ARM_FRAME,
+  COOPERATION_CONTROL,
   COOPERATION_MESSAGE,
   COOPERATION_READ,
+  COOPERATION_RESUME,
   type FrameState,
 } from "@/cooperation/types";
 import { watchDaemonConnection } from "@/lib/daemon-connection-preference";
@@ -651,7 +653,7 @@ it("emits session.tab_closed and session.tab_replaced over WS for tracked tabs o
   expect(f.task.agentCreatedTabs.has(10)).toBe(false);
 });
 
-it("coalesces overlapping per-tab overlay pushes and throttles unchanged cooperation views by 100ms", async () => {
+it("coalesces overlapping per-tab overlay pushes and delivers same-signature revision updates immediately when idle", async () => {
   vi.useFakeTimers();
   const f = await fixture();
   Object.assign(chrome.tabs, {
@@ -698,18 +700,25 @@ it("coalesces overlapping per-tab overlay pushes and throttles unchanged coopera
     fields: [],
     events: [],
   };
+  const pushedRevisions: number[] = [];
   f.sendMessage.mockImplementation(async (_tabId: number, message: unknown): Promise<unknown> => {
     if (message && typeof message === "object" && "kind" in message) {
       if ((message as { kind?: unknown }).kind === COOPERATION_ARM_FRAME) {
         return { ok: true };
       }
-      if ((message as { kind?: unknown }).kind === COOPERATION_READ) {
+      if (
+        (message as { kind?: unknown }).kind === COOPERATION_READ ||
+        (message as { kind?: unknown }).kind === COOPERATION_RESUME
+      ) {
         return { ...frameBase, revision: 1 };
       }
       return undefined;
     }
     const overlayMsg = message as OverlayAgentStateMessage;
     f.overlay.applyAgentControlMode(overlayMsg.sessionId, overlayMsg.mode, overlayMsg.controller);
+    if (overlayMsg.cooperation) {
+      pushedRevisions.push(overlayMsg.cooperation.revision);
+    }
     return undefined;
   });
   Object.assign(chrome.webNavigation, {
@@ -723,21 +732,7 @@ it("coalesces overlapping per-tab overlay pushes and throttles unchanged coopera
   expect(f.deps.cooperation!.view(10)?.mode).toBe("syncing");
   await vi.advanceTimersByTimeAsync(200);
   for (let i = 0; i < 10; i++) await Promise.resolve();
-  expect(
-    f.sendMessage.mock.calls.filter(([, msg]) =>
-      Boolean(msg && typeof msg === "object" && "mode" in msg),
-    ),
-  ).toEqual(
-    expect.arrayContaining([
-      [
-        10,
-        expect.objectContaining({
-          cooperation: expect.objectContaining({ mode: "syncing" }),
-        }),
-        { frameId: 0 },
-      ],
-    ]),
-  );
+  expect(pushedRevisions.length).toBeGreaterThan(0);
 
   const sender = {
     id: "test-ext",
@@ -745,31 +740,42 @@ it("coalesces overlapping per-tab overlay pushes and throttles unchanged coopera
     frameId: 0,
   } as chrome.runtime.MessageSender;
 
+  const sendControl = (action: "hold" | "resume", revision: number) =>
+    new Promise<unknown>((resolve) => {
+      f.onMessage.emit({ kind: COOPERATION_CONTROL, action, revision }, sender, resolve);
+    });
+
+  // No timer advance: a frame revision bump while idle must immediately push state.revision to top frame.
+  const revBeforeFrame = pushedRevisions.at(-1)!;
   f.sendMessage.mockClear();
-  // Fixed-window throttle (100ms): rapid same-signature frames coalesce without restarting the timer,
-  // and revision updates flow at each throttle tick so ControlOverlay never sees a stale revision.
   f.onMessage.emit(
     { kind: COOPERATION_MESSAGE, state: { ...frameBase, revision: 2 } },
     sender,
     () => {},
   );
+  await vi.waitFor(() => {
+    expect(pushedRevisions.at(-1)!).toBeGreaterThan(revBeforeFrame);
+  });
+
+  // Transition to `held`, bump state.revision under the exact same `"held"` view signature, and
+  // verify an immediate Resume click using the pushed overlay revision succeeds without a 100ms stall.
+  const holdReply = await sendControl("hold", pushedRevisions.at(-1)!);
+  expect(holdReply).toMatchObject({ ok: true, state: { mode: "held" } });
+  await vi.waitFor(() => {
+    expect(f.deps.cooperation!.view(10)?.mode).toBe("held");
+  });
+  const revWhenHeld = pushedRevisions.at(-1)!;
   f.onMessage.emit(
     { kind: COOPERATION_MESSAGE, state: { ...frameBase, revision: 3 } },
     sender,
     () => {},
   );
-  await vi.advanceTimersByTimeAsync(70);
-  expect(f.sendMessage).not.toHaveBeenCalled();
-  // Another frame tick at 70ms must NOT push the 100ms timer out indefinitely.
-  f.onMessage.emit(
-    { kind: COOPERATION_MESSAGE, state: { ...frameBase, revision: 4 } },
-    sender,
-    () => {},
-  );
-  await vi.advanceTimersByTimeAsync(35);
   await vi.waitFor(() => {
-    expect(f.sendMessage).toHaveBeenCalledTimes(1);
+    expect(pushedRevisions.at(-1)!).toBeGreaterThan(revWhenHeld);
   });
+  const resumeReply = await sendControl("resume", pushedRevisions.at(-1)!);
+  expect(resumeReply).toMatchObject({ ok: true });
+  expect(f.deps.cooperation!.view(10)?.mode).not.toBe("held");
 });
 
 it("deduplicates ensureOverlayInjected per documentId without invalidating surviving documents on failed navigations", async () => {
