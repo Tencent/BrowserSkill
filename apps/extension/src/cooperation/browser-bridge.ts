@@ -23,6 +23,7 @@ import {
 
 export const COOPERATION_SUBFRAME_DEBOUNCE_MS = 50;
 export const FRAME_REPLY_TIMEOUT_MS = 3_000;
+export const EARLY_HIDDEN_PROBE_MS = 1_000;
 
 function validFrame(value: unknown): value is FrameState {
   if (!value || typeof value !== "object") return false;
@@ -278,7 +279,7 @@ export async function collectCooperationFrames(
     earlyProbeTimer = setTimeout(() => {
       windowElapsed = true;
       maybeRetireHiddenPending();
-    }, FRAME_REPLY_TIMEOUT_MS);
+    }, EARLY_HIDDEN_PROBE_MS);
     for (const read of reads) {
       void read.promise.then(maybeRetireHiddenPending, maybeRetireHiddenPending);
     }

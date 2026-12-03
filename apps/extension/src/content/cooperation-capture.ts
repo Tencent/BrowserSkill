@@ -221,104 +221,224 @@ export function attachCooperationCapture() {
         : NodeFilter.FILTER_ACCEPT,
   };
   const roots = new Set<Document | ShadowRoot>();
+  let detachedRootsPruned = 0;
+  const sheetFactsCache = new WeakMap<
+    object,
+    { ruleCount: number; readable: boolean; dataAttrs: string[]; focus: string[] }
+  >();
   let styles:
     | { key: string; readable: boolean; dataAttrs: Set<string>; focus: string[] }
     | undefined;
+  const connectedRoots = () =>
+    [...roots].filter((root) => !(root instanceof ShadowRoot) || root.host.isConnected);
+  const isDisconnectedShadowTarget = (node: Node) => {
+    if (node instanceof Document) return false;
+    if (node instanceof ShadowRoot) return !node.host.isConnected;
+    if (!node.isConnected) return true;
+    const root = node.getRootNode?.();
+    return root instanceof ShadowRoot && !root.host.isConnected;
+  };
+  const countRulesDeep = (ruleList: CSSRuleList): number => {
+    let count = ruleList.length;
+    for (const rule of ruleList) {
+      if (rule.type === 5 || rule.type === 7) continue;
+      try {
+        if ("styleSheet" in rule) {
+          const imported = (rule as CSSImportRule).styleSheet;
+          if (!imported) return -1;
+          const nested = countRulesDeep(imported.cssRules);
+          if (nested < 0) return -1;
+          count += nested;
+          continue;
+        }
+        const nestedRules = (rule as CSSGroupingRule).cssRules;
+        if (nestedRules) {
+          const nested = countRulesDeep(nestedRules);
+          if (nested < 0) return -1;
+          count += nested;
+        }
+      } catch {
+        return -1;
+      }
+    }
+    return count;
+  };
   /** What the page's style sheets say about attributes and focus. Unreadable sheets say nothing. */
   const styleFacts = () => {
-    const sheets = [...roots].flatMap((root) => [
-      ...(root.styleSheets ?? []),
-      ...(root.adoptedStyleSheets ?? []),
-    ]);
-    const top = sheets.map((sheet) => {
-      try {
-        return sheet.cssRules;
-      } catch {
-        return undefined;
-      }
-    });
-    // ponytail: keyed by rule counts. A CSSOM rewrite that keeps every count is
-    // missed until a count changes; hash the rule text if that ever matters.
-    const key = top.map((rules) => rules?.length ?? -1).join();
-    if (styles?.key === key) return styles;
-    const readable = top.every(Boolean);
-    const facts = { key, readable, dataAttrs: new Set<string>(), focus: [] as string[] };
-    if (!readable) {
-      styles = facts;
-      return facts;
-    }
-    const walk = (rules: CSSRuleList) => {
-      for (const rule of rules) {
-        if (!facts.readable) return;
-        // Skip @font-face (5) and @keyframes (7), which cannot select DOM attributes or :focus.
-        if (rule.type === 5 || rule.type === 7) continue;
-        const { selectorText, style } = rule as CSSStyleRule;
-        collectDataAttrs(selectorText, facts.dataAttrs);
-        if ("conditionText" in rule) {
-          collectDataAttrs((rule as CSSConditionRule).conditionText, facts.dataAttrs);
-        }
-        if ("start" in rule) {
-          collectDataAttrs((rule as { start?: string | null }).start, facts.dataAttrs);
-        }
-        if ("end" in rule) {
-          collectDataAttrs((rule as { end?: string | null }).end, facts.dataAttrs);
-        }
-        if (style) {
-          collectDataAttrs(style.getPropertyValue?.("content"), facts.dataAttrs);
-        }
-        if (selectorText?.includes(":focus")) {
-          // Without nesting or functions, each comma-separated selector stands alone.
-          const plain = !/[(&]/.test(selectorText);
-          for (const selector of plain ? selectorText.split(",") : [selectorText]) {
-            if (!selector.includes(":focus")) continue;
-            // The focused element styles only itself when no combinator follows.
-            const self = plain && /:focus(-visible)?(?![-\w])[^\s>+~]*$/.test(selector.trim());
-            const cosmetic = self ? SELF_COSMETIC : COSMETIC;
-            for (let index = 0; index < style.length; index++)
-              if (!cosmetic.test(style.item(index))) {
-                facts.focus.push(selector);
-                break;
-              }
+    const uniqueSheets: CSSStyleSheet[] = [];
+    const seenSheets = new Set<CSSStyleSheet>();
+    for (const root of connectedRoots()) {
+      for (const list of [root.styleSheets, root.adoptedStyleSheets]) {
+        if (!list) continue;
+        for (const sheet of list) {
+          if (!seenSheets.has(sheet)) {
+            seenSheets.add(sheet);
+            uniqueSheets.push(sheet);
           }
         }
-        try {
-          if ("styleSheet" in rule) {
-            const imported = (rule as CSSImportRule).styleSheet;
-            if (imported) walk(imported.cssRules);
-            else {
-              facts.readable = false;
-              return;
+      }
+    }
+    const entries = uniqueSheets.map((sheet) => {
+      let rules: CSSRuleList | undefined;
+      try {
+        rules = sheet.cssRules;
+      } catch {
+        rules = undefined;
+      }
+      const ruleCount = rules ? countRulesDeep(rules) : -1;
+      return { sheet, rules, ruleCount };
+    });
+    const key = entries
+      .map(({ sheet, rules, ruleCount }) => {
+        const constructedTag = sheet.ownerNode === null ? (rules?.[0]?.cssText?.length ?? 0) : 0;
+        return `${id(sheet)}:${ruleCount}:${constructedTag}`;
+      })
+      .join();
+    if (styles?.key === key) return styles;
+    const readable = entries.every((entry) => Boolean(entry.rules) && entry.ruleCount >= 0);
+    const dataAttrs = new Set<string>();
+    const focusSet = new Set<string>();
+    if (!readable) {
+      styles = { key, readable: false, dataAttrs, focus: [] };
+      return styles;
+    }
+    const analyzeSheet = (rules: CSSRuleList) => {
+      const sheetDataAttrs = new Set<string>();
+      const sheetFocus = new Set<string>();
+      let sheetReadable = true;
+      const walk = (ruleList: CSSRuleList) => {
+        for (const rule of ruleList) {
+          if (!sheetReadable) return;
+          // Skip @font-face (5) and @keyframes (7), which cannot select DOM attributes or :focus.
+          if (rule.type === 5 || rule.type === 7) continue;
+          const { selectorText, style } = rule as CSSStyleRule;
+          collectDataAttrs(selectorText, sheetDataAttrs);
+          if ("conditionText" in rule) {
+            collectDataAttrs((rule as CSSConditionRule).conditionText, sheetDataAttrs);
+          }
+          if ("start" in rule) {
+            collectDataAttrs((rule as { start?: string | null }).start, sheetDataAttrs);
+          }
+          if ("end" in rule) {
+            collectDataAttrs((rule as { end?: string | null }).end, sheetDataAttrs);
+          }
+          if (style) {
+            collectDataAttrs(style.getPropertyValue?.("content"), sheetDataAttrs);
+          }
+          if (selectorText?.includes(":focus")) {
+            // Without nesting or functions, each comma-separated selector stands alone.
+            const plain = !/[(&]/.test(selectorText);
+            for (const selector of plain ? selectorText.split(",") : [selectorText]) {
+              if (!selector.includes(":focus")) continue;
+              // The focused element styles only itself when no combinator follows.
+              const self = plain && /:focus(-visible)?(?![-\w])[^\s>+~]*$/.test(selector.trim());
+              const cosmetic = self ? SELF_COSMETIC : COSMETIC;
+              for (let index = 0; index < style.length; index++)
+                if (!cosmetic.test(style.item(index))) {
+                  sheetFocus.add(selector);
+                  break;
+                }
             }
           }
-          const nested = (rule as CSSGroupingRule).cssRules;
-          if (nested && facts.readable) walk(nested);
-        } catch {
-          facts.readable = false;
-          return;
+          try {
+            if ("styleSheet" in rule) {
+              const imported = (rule as CSSImportRule).styleSheet;
+              if (imported) walk(imported.cssRules);
+              else {
+                sheetReadable = false;
+                return;
+              }
+            }
+            const nested = (rule as CSSGroupingRule).cssRules;
+            if (nested && sheetReadable) walk(nested);
+          } catch {
+            sheetReadable = false;
+            return;
+          }
         }
-      }
+      };
+      walk(rules);
+      return {
+        readable: sheetReadable,
+        dataAttrs: [...sheetDataAttrs],
+        focus: [...sheetFocus],
+      };
     };
-    for (const rules of top) {
-      if (!facts.readable) break;
-      if (rules) walk(rules);
+    for (const { sheet, rules, ruleCount } of entries) {
+      if (!rules) continue;
+      // Only cache readable document-owned sheets; never cache pending @import unreadables or mutable constructed sheets.
+      const cacheable = sheet.ownerNode !== null;
+      let cached = cacheable ? sheetFactsCache.get(sheet) : undefined;
+      if (!cached || cached.ruleCount !== ruleCount) {
+        const analyzed = analyzeSheet(rules);
+        if (!analyzed.readable) {
+          styles = { key, readable: false, dataAttrs: new Set(), focus: [] };
+          return styles;
+        }
+        cached = { ruleCount, ...analyzed };
+        if (cacheable) sheetFactsCache.set(sheet, cached);
+      }
+      if (!cached.readable) {
+        styles = { key, readable: false, dataAttrs: new Set(), focus: [] };
+        return styles;
+      }
+      for (const attr of cached.dataAttrs) dataAttrs.add(attr);
+      for (const sel of cached.focus) focusSet.add(sel);
     }
-    styles = facts;
-    return facts;
+    styles = { key, readable: true, dataAttrs, focus: [...focusSet] };
+    return styles;
   };
   /** No style that applies because of the current focus may show or hide content. */
   const focusNeutral = () => {
     const facts = styleFacts();
     if (!facts.readable) return false;
     if (!facts.focus.length) return true;
+    const connected = connectedRoots();
+    const focusCandidates = new Set<Document | ShadowRoot>([document]);
+    const addAncestorShadows = (start: Element | null) => {
+      let el: Element | null = start;
+      while (el) {
+        let ancestor: Node | undefined = el.getRootNode?.();
+        while (ancestor instanceof ShadowRoot) {
+          focusCandidates.add(ancestor);
+          ancestor = ancestor.host?.getRootNode?.();
+        }
+        let slot: HTMLSlotElement | null | undefined;
+        try {
+          slot = el.assignedSlot;
+        } catch {
+          slot = undefined;
+        }
+        if (!slot) break;
+        el = slot;
+      }
+    };
+    let cur: Element | null = document.activeElement;
+    while (cur) {
+      addAncestorShadows(cur);
+      const sr = shadowRoot(cur);
+      if (!sr) break;
+      focusCandidates.add(sr);
+      let next: Element | null = null;
+      try {
+        next = sr.activeElement;
+      } catch {
+        break;
+      }
+      if (!next || next === cur) break;
+      cur = next;
+    }
     if (
       facts.focus.every((selector) => !selector.includes("&")) &&
-      [...roots].every((root) => !root.querySelector(":focus"))
+      [...focusCandidates].every((root) => !root.querySelector(":focus"))
     ) {
       return true;
     }
     return !facts.focus.some((selector) => {
       try {
-        return selector.includes("&") || [...roots].some((root) => root.querySelector(selector));
+        if (selector.includes("&")) return true;
+        const scope = selector.includes(":not(") ? connected : [...focusCandidates];
+        return scope.some((root) => root.querySelector(selector));
       } catch {
         return true;
       }
@@ -510,7 +630,12 @@ export function attachCooperationCapture() {
       const visited = new Set<Node>();
       let addedSubframe = false;
       for (const r of records) {
-        if (r.type !== "childList" || isExtensionOverlayNode(r.target)) continue;
+        if (
+          r.type !== "childList" ||
+          isExtensionOverlayNode(r.target) ||
+          isDisconnectedShadowTarget(r.target)
+        )
+          continue;
         for (const node of r.addedNodes) {
           if (!(node instanceof Element) || isExtensionOverlayNode(node)) continue;
           if (scanAddedSubtree(node, visited)) addedSubframe = true;
@@ -519,7 +644,9 @@ export function attachCooperationCapture() {
       if (addedSubframe) scheduleSubframeNotify();
     }
     if (!enabled || !lease) return;
-    const seen = records.filter((r) => !isInternalBskMutation(r));
+    const seen = records.filter(
+      (r) => !isInternalBskMutation(r) && !isDisconnectedShadowTarget(r.target),
+    );
     if (!seen.length) return;
     state.revision++;
     state.structure++;
@@ -562,7 +689,10 @@ export function attachCooperationCapture() {
     }
   };
   const activeElement = () => resolveDeepActiveElement(document, shadowRoot);
-  const controls = function* (root: Document | ShadowRoot): Generator<Element> {
+  const controls = function* (
+    root: Document | ShadowRoot,
+    mediaElements?: HTMLMediaElement[],
+  ): Generator<Element> {
     observeRoot(root);
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_ELEMENT, nonOverlayElements);
     for (let current = walker.nextNode(); current; current = walker.nextNode()) {
@@ -576,8 +706,11 @@ export function attachCooperationCapture() {
       ) {
         yield element;
       }
+      if (mediaElements && (tag === "video" || tag === "audio")) {
+        mediaElements.push(element as HTMLMediaElement);
+      }
       const nested = uncheckedElementShadowRoot(element);
-      if (nested) yield* controls(nested);
+      if (nested) yield* controls(nested, mediaElements);
     }
   };
   let documentUrl = location.href;
@@ -605,15 +738,24 @@ export function attachCooperationCapture() {
     state.focusIsDocument =
       (active === document.body || active === document.documentElement) &&
       !active?.matches('[tabindex],[role],[contenteditable]:not([contenteditable="false"])');
-    if ([...roots].some((root) => root instanceof ShadowRoot && !root.host.isConnected)) {
+    for (const root of roots) {
+      if (root instanceof ShadowRoot && !root.host.isConnected) {
+        roots.delete(root);
+        detachedRootsPruned += 1;
+      }
+    }
+    if (detachedRootsPruned >= 64) {
+      // Periodically disconnect so native MutationObserver bindings for churned ShadowRoots are released.
       observer.disconnect();
       roots.clear();
+      detachedRootsPruned = 0;
     }
     for (const element of fields.keys()) if (!element.isConnected) fields.delete(element);
     let fieldCount = 0;
     const mediaByRoot = new Map<Document | ShadowRoot, { id: string }[]>();
+    const mediaElements: HTMLMediaElement[] = [];
     state.fieldsComplete = true;
-    for (const target of controls(document)) {
+    for (const target of controls(document, mediaElements)) {
       if (isExtensionOverlayNode(target)) continue;
       const fullValue =
         target instanceof HTMLInputElement && ["checkbox", "radio"].includes(target.type)
@@ -673,34 +815,32 @@ export function attachCooperationCapture() {
         });
     }
     for (const element of fields.keys()) if (!element.isConnected) fields.delete(element);
-    const media = [...roots].flatMap((root) =>
-      [...root.querySelectorAll<HTMLMediaElement>("video,audio")]
-        .filter((element) => !isExtensionOverlayNode(element))
-        .map((element) => {
-          const stream = element.srcObject;
-          return {
-            id: id(element),
-            src: element.getAttribute("src"),
-            currentSrc: element.currentSrc,
-            srcObject: stream ? id(stream) : null,
-            tracks:
-              typeof MediaStream !== "undefined" && stream instanceof MediaStream
-                ? stream
-                    .getTracks()
-                    .map((track) => track.id)
-                    .sort()
-                : [],
-            sources: [...element.children]
-              .filter((child): child is HTMLSourceElement => child instanceof HTMLSourceElement)
-              .map((source) => ({
-                id: id(source),
-                src: source.src,
-                type: source.type,
-                media: source.media,
-              })),
-          };
-        }),
-    );
+    const media = mediaElements
+      .filter((element) => !isExtensionOverlayNode(element))
+      .map((element) => {
+        const stream = element.srcObject;
+        return {
+          id: id(element),
+          src: element.getAttribute("src"),
+          currentSrc: element.currentSrc,
+          srcObject: stream ? id(stream) : null,
+          tracks:
+            typeof MediaStream !== "undefined" && stream instanceof MediaStream
+              ? stream
+                  .getTracks()
+                  .map((track) => track.id)
+                  .sort()
+              : [],
+          sources: [...element.children]
+            .filter((child): child is HTMLSourceElement => child instanceof HTMLSourceElement)
+            .map((source) => ({
+              id: id(source),
+              src: source.src,
+              type: source.type,
+              media: source.media,
+            })),
+        };
+      });
     // currentSrc/srcObject may change without a DOM mutation. Keep the source
     // evidence fresh even when the page's mutation counter did not advance.
     if (state.media && JSON.stringify(state.media) !== JSON.stringify(media)) state.revision++;

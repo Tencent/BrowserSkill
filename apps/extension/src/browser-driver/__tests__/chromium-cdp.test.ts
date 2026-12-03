@@ -3927,6 +3927,69 @@ describe("idle soft-detach and immediate close/return detach", () => {
     }
   });
 
+  it("applies childReadTimeoutMs only to hiddenGapUrls while preserving READ_TIMEOUT_MS for visible OOPIFs", async () => {
+    vi.useFakeTimers();
+    const { api: baseApi, onEvent } = fakeApi();
+    const api: CdpDebuggerApi = {
+      ...baseApi,
+      sendCommand: vi.fn(async (target, method) => {
+        if (method === "Target.setAutoAttach" || method === "Page.enable") return {};
+        if (method === "Page.getFrameTree") {
+          if (!target.sessionId) {
+            return { frameTree: { frame: { id: "main", loaderId: "main-l" } } };
+          }
+          if (target.sessionId === "hidden-s") {
+            return await new Promise(() => {});
+          }
+          if (target.sessionId === "visible-s") {
+            return await new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    frameTree: {
+                      frame: {
+                        id: "visible-f",
+                        parentId: "main",
+                        loaderId: "visible-l",
+                        url: "https://visible.test/widget",
+                      },
+                    },
+                  }),
+                2_500,
+              ),
+            );
+          }
+        }
+        return {};
+      }),
+    };
+    const cdp = new ChromiumCdp(api);
+    try {
+      await cdp.ensureAttached(4);
+      onEvent.fire({ tabId: 4 }, "Target.attachedToTarget", {
+        sessionId: "hidden-s",
+        targetInfo: { type: "iframe", targetId: "hidden-f", url: "https://ad.test/pixel?x=1" },
+      });
+      onEvent.fire({ tabId: 4 }, "Target.attachedToTarget", {
+        sessionId: "visible-s",
+        targetInfo: { type: "iframe", targetId: "visible-f", url: "https://visible.test/widget" },
+      });
+      const promise = cdp.getFrameDocuments(4, undefined, {
+        includeOwners: false,
+        childReadTimeoutMs: 1_500,
+        hiddenGapUrls: new Set(["https://ad.test/pixel"]),
+        skipQuietWaitWhenIdle: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_600);
+      const graph = await promise;
+      expect(graph.frames.map((f) => f.frameId)).toEqual(["main", "visible-f"]);
+      expect(graph.unavailableFrames?.map((f) => f.frameId)).toEqual(["hidden-f"]);
+    } finally {
+      vi.useRealTimers();
+      cdp.dispose();
+    }
+  });
+
   it("migrates session ownership and background execution leases across replaceTab and evicts the removed tab", async () => {
     const { api } = fakeApi();
     const cdp = new ChromiumCdp(api);

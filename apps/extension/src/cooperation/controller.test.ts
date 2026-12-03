@@ -4472,4 +4472,40 @@ describe("tool.record_start cooperation guard", () => {
       (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
     ).toBe(10);
   });
+
+  it("forwards default 8s frame reply budget for sync and non-navigation actions when timeout_ms is omitted", async () => {
+    const f = await fixture();
+    f.readFrames.mockClear();
+    const synced = (await f.controller.command(
+      { session_id: "shared", tab_id: 7, action: "sync" },
+      f.cdp,
+      f.abort.signal,
+    )) as { context_id?: string };
+    const syncCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(syncCall?.[5]).toBeGreaterThanOrEqual(7500);
+    expect(syncCall?.[5]).toBeLessThanOrEqual(8000);
+
+    f.readFrames.mockClear();
+    const res = await f.controller.run(
+      {
+        id: "default-action-budget",
+        method: "tool.click",
+        params: {
+          session_id: "shared",
+          tab_id: 7,
+          context_id: synced.context_id,
+          selector: "#btn",
+        },
+      },
+      f.cdp,
+      f.abort.signal,
+      async (cdp) => {
+        await cdp.send(7, "Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 });
+        return { clicked: true, tab_id: 7 };
+      },
+    );
+    expect(res).toMatchObject({ clicked: true });
+    const actionCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(actionCall?.[5]).toBe(8000);
+  });
 });

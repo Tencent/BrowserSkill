@@ -32,5 +32,22 @@ export type InputPassthroughSendToTab = (
   message: InputPassthroughMessage,
 ) => Promise<unknown>;
 
-export const sendInputPassthrough: InputPassthroughSendToTab = (tabId, message) =>
-  chrome.tabs.sendMessage(tabId, message);
+// Self-contained (zero imports) because browser tests load this file as a data: ESM module.
+export const sendInputPassthrough: InputPassthroughSendToTab = async (tabId, message) => {
+  if (typeof chrome === "undefined" || typeof chrome.tabs?.sendMessage !== "function") {
+    return undefined;
+  }
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const pending = chrome.tabs.sendMessage(tabId, message, { frameId: 0 });
+    void pending?.catch?.(() => {});
+    return await Promise.race([
+      pending,
+      new Promise<undefined>((resolve) => {
+        timer = setTimeout(() => resolve(undefined), 1_000);
+      }),
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+};

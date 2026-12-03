@@ -1378,3 +1378,183 @@ it("reports whether a style tied to focus could show or hide content", () => {
   document.querySelector<HTMLElement>("#menu-button")!.focus();
   expect(read()).toMatchObject({ focusNeutral: false });
 });
+
+it("deduplicates shared shadow stylesheets, limits focus queries to active focus paths, and prunes detached shadow roots without dropping live ones", () => {
+  let cssRulesAccesses = 0;
+  const sharedRules = [
+    {
+      type: 1,
+      selectorText: "button:focus + .panel",
+      style: {
+        length: 1,
+        item: () => "display",
+        getPropertyValue: () => "",
+      },
+    },
+  ];
+  const sharedSheet = {
+    get cssRules() {
+      cssRulesAccesses += 1;
+      return sharedRules;
+    },
+  } as unknown as CSSStyleSheet;
+
+  const hosts: HTMLElement[] = [];
+  const rootsList: ShadowRoot[] = [];
+  for (let i = 0; i < 6; i++) {
+    const host = document.createElement("x-widget");
+    const sr = host.attachShadow({ mode: "open" });
+    sr.innerHTML = `<button>Open ${i}</button><div class="panel">Panel ${i}</div><input value="v${i}">`;
+    Object.defineProperty(sr, "adoptedStyleSheets", {
+      configurable: true,
+      get: () => [sharedSheet],
+    });
+    document.body.append(host);
+    hosts.push(host);
+    rootsList.push(sr);
+  }
+  const read = collector((el) => el.shadowRoot);
+  expect(read()).toMatchObject({ focusNeutral: true });
+  // Shared CSSStyleSheet must only have its rules walked once despite 6 ShadowRoots.
+  const initialRuleReads = cssRulesAccesses;
+  expect(initialRuleReads).toBeLessThanOrEqual(2);
+
+  // Focusing inside shadow root 2 should avoid querying unfocused shadow roots (0, 1, 3, 4, 5).
+  const querySpies = rootsList.map((sr) => vi.spyOn(sr, "querySelector"));
+  const btn2 = rootsList[2]!.querySelector("button")!;
+  btn2.focus();
+  for (const spy of querySpies) spy.mockClear();
+  read();
+  expect(querySpies[2]).toHaveBeenCalled();
+  expect(querySpies[0]).not.toHaveBeenCalled();
+  expect(querySpies[4]).not.toHaveBeenCalled();
+
+  // Removing one shadow host must prune only that detached root without breaking observation of live ones.
+  const detachedInput = rootsList[5]!.querySelector("input")!;
+  const liveInput = rootsList[0]!.querySelector("input")!;
+  hosts[5]!.remove();
+  read();
+  const baselineRev = read()!.revision;
+  // Mutations inside the already-detached ShadowRoot must be ignored.
+  detachedInput.setAttribute("data-after-detach", "1");
+  expect(read()!.revision).toBe(baselineRev);
+  // Mutations in remaining live ShadowRoots must still advance revision without re-disconnecting everything.
+  liveInput.setAttribute("data-live", "1");
+  expect(read()!.revision).toBeGreaterThan(baselineRev);
+});
+
+it("recovers after pending @import stylesheet finishes loading, invalidates constructed stylesheet replaceSync, and checks slotted :focus-within", () => {
+  let importLoaded = false;
+  const pendingSheet = {
+    ownerNode: document.body,
+    get cssRules() {
+      return [
+        {
+          type: 3,
+          get styleSheet() {
+            return importLoaded
+              ? {
+                  cssRules: [
+                    {
+                      type: 1,
+                      selectorText: "[data-late]",
+                      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+                    },
+                  ],
+                }
+              : null;
+          },
+        },
+      ];
+    },
+  } as unknown as CSSStyleSheet;
+
+  let constructedRules = [
+    {
+      type: 1,
+      selectorText: "[data-first]",
+      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+    },
+  ];
+  const constructedSheet = {
+    ownerNode: null,
+    get cssRules() {
+      return constructedRules;
+    },
+  } as unknown as CSSStyleSheet;
+
+  const slotHost = document.createElement("x-slotted");
+  const slotSr = slotHost.attachShadow({ mode: "open" });
+  const slotStyleRules = [
+    {
+      type: 1,
+      selectorText: ".wrap:focus-within .menu",
+      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+    },
+  ];
+  Object.defineProperty(slotSr, "adoptedStyleSheets", {
+    configurable: true,
+    get: () => [
+      {
+        ownerNode: null,
+        get cssRules() {
+          return slotStyleRules;
+        },
+      } as unknown as CSSStyleSheet,
+      constructedSheet,
+    ],
+  });
+  slotSr.innerHTML = `<div class="wrap"><slot></slot><div class="menu">Menu</div></div>`;
+  const slottedInput = document.createElement("input");
+  slotHost.append(slottedInput);
+  document.body.append(slotHost);
+
+  const origStyleSheets = Object.getOwnPropertyDescriptor(Document.prototype, "styleSheets");
+  Object.defineProperty(document, "styleSheets", {
+    configurable: true,
+    get: () => [pendingSheet],
+  });
+  try {
+    const read = collector((el) => el.shadowRoot);
+    // While @import.styleSheet is null, styleFacts is unreadable -> focusNeutral false.
+    expect(read()).toMatchObject({ focusNeutral: false });
+
+    // Once @import loads (top-level cssRules.length stays 1), sheetFactsCache must NOT pin readable:false.
+    importLoaded = true;
+    const afterImport = read()!;
+    expect(afterImport.focusNeutral).toBe(true);
+
+    // Same rule-count constructed replaceSync (different selector length) must invalidate styles.key.
+    constructedRules = [
+      {
+        type: 1,
+        selectorText: "[data-second-longer-attr]",
+        style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+      },
+    ];
+    const revBefore = read()!.revision;
+    slottedInput.setAttribute("data-second-longer-attr", "on");
+    expect(read()!.revision).toBeGreaterThan(revBefore);
+
+    // Focusing slotted light-DOM input must include host ShadowRoot so :focus-within is detected.
+    if (!slottedInput.assignedSlot) {
+      Object.defineProperty(slottedInput, "assignedSlot", {
+        configurable: true,
+        get: () => slotSr.querySelector("slot"),
+      });
+    }
+    const origQuerySelector = slotSr.querySelector.bind(slotSr);
+    const slotQuerySpy = vi.spyOn(slotSr, "querySelector").mockImplementation((sel: string) => {
+      if (sel === ".wrap:focus-within .menu" && document.activeElement === slottedInput) {
+        return origQuerySelector(".menu");
+      }
+      return origQuerySelector(sel);
+    });
+    slottedInput.focus();
+    const focused = read()!;
+    expect(slotQuerySpy).toHaveBeenCalledWith(".wrap:focus-within .menu");
+    expect(focused.focusNeutral).toBe(false);
+  } finally {
+    if (origStyleSheets) Object.defineProperty(document, "styleSheets", origStyleSheets);
+  }
+});

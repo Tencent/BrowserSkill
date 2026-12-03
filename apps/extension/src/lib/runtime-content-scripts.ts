@@ -325,6 +325,7 @@ export class RuntimeContentScriptCoordinator {
   readonly #counts: RuntimeContentScriptCounts;
   readonly #api: () => ScriptingRegistrationApi | null;
   #queue: Promise<void> = Promise.resolve();
+  #lastSynced: { wantCooperation: boolean; wantRecordFrame: boolean } | null = null;
 
   constructor(
     counts: RuntimeContentScriptCounts,
@@ -340,8 +341,16 @@ export class RuntimeContentScriptCoordinator {
       if (!scripting) return;
       const wantCooperation = this.#counts.liveSessions() > 0;
       const wantRecordFrame = this.#counts.activeRecordings() > 0;
+      if (
+        this.#lastSynced &&
+        this.#lastSynced.wantCooperation === wantCooperation &&
+        this.#lastSynced.wantRecordFrame === wantRecordFrame
+      ) {
+        return;
+      }
       if (!wantCooperation && !wantRecordFrame) {
         await scripting.unregisterContentScripts();
+        this.#lastSynced = { wantCooperation, wantRecordFrame };
         return;
       }
       const existing = await scripting.getRegisteredContentScripts();
@@ -366,8 +375,10 @@ export class RuntimeContentScriptCoordinator {
       if (toRegister.length > 0) {
         await scripting.registerContentScripts(toRegister);
       }
+      this.#lastSynced = { wantCooperation, wantRecordFrame };
     };
     const next = this.#queue.then(run, run).catch((error) => {
+      this.#lastSynced = null;
       console.warn("[bsk runtime-scripts] failed to reconcile dynamic content scripts", error);
     });
     this.#queue = next;

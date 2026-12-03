@@ -1720,10 +1720,15 @@ function sessionIdForBrowserControlMethod(req: ToolRequest): string | null {
 
 async function bypassOverlay(tabId: number, enabled: boolean): Promise<void> {
   try {
-    await sendTabMessageBounded(tabId, {
-      type: OVERLAY_AUTOMATION_BYPASS,
-      enabled,
-    });
+    await sendTabMessageBounded(
+      tabId,
+      {
+        type: OVERLAY_AUTOMATION_BYPASS,
+        enabled,
+      },
+      1_000,
+      { frameId: 0 },
+    );
   } catch {
     // Content script may be unavailable on restricted pages.
   }
