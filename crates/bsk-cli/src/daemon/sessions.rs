@@ -1446,6 +1446,7 @@ mod link_tests {
                 connected_at_ms: 0,
                 version_skew: false,
                 liveness,
+                heavy_permits: super::super::browsers::default_heavy_permits(),
             });
             self.browsers.insert(Arc::clone(&client));
             (client, rx)

@@ -481,6 +481,8 @@ jobs:
         run: node scripts/run-browser-tests.mjs src/tools/__tests__/window.browser.test.ts
       - name: Validate MCP cancellation, synchronization and navigating inputs
         run: node scripts/run-browser-tests.mjs src/cooperation/settlement.browser.test.ts
+      - name: Validate multi-session concurrency stress and cancellation cleanup
+        run: node scripts/run-browser-tests.mjs src/cooperation/concurrency-stress.browser.test.ts
       - name: Validate task termination on tab detachment
         env:
           BSK_TAB_DETACH_REPORT: ${{ env.BSK_VIDEO_ARTIFACTS }}/tab-detachment.json

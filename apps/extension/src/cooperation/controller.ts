@@ -1158,7 +1158,7 @@ export class CooperationController implements ControlAuthority {
       if (state.held || state.working || this.humanActive(state))
         return failure("The user is still operating this tab; wait for hand-back");
       if (!cdpBlockedUrlReason(target.url))
-        await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
+        await cdp.ensureAttachedToUrl?.(state.tabId, target.url, signal);
       if (state.stopped) return stopped();
       const previousRefs = session.refStore;
       const previousRefRevision = previousRefs.revision;
@@ -2629,7 +2629,7 @@ export class CooperationController implements ControlAuthority {
         context.epoch === state.epoch &&
         !cdpBlockedUrlReason(target.url)
       ) {
-        await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
+        await cdp.ensureAttachedToUrl?.(state.tabId, target.url, signal);
         assert();
       }
       if (

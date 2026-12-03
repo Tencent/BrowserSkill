@@ -670,8 +670,12 @@ export class ChromiumCdp {
   }
 
   /** `CdpRunner` entry point used by passive read/extract/observation tools. */
-  async ensureAttachedToUrl(tabId: number, _expectedUrl?: string): Promise<void> {
-    await this.ensureAttached(tabId);
+  async ensureAttachedToUrl(
+    tabId: number,
+    _expectedUrl?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    await this.waitForAttach(tabId, signal);
   }
 
   /** Only explicit automation control may retain the focus/visibility override. */
@@ -3562,7 +3566,7 @@ export class ChromiumCdp {
         owned.push(tabId);
       }
     }
-    await Promise.all(owned.map((tabId) => this.releaseSessionTab(sessionId, tabId)));
+    await Promise.allSettled(owned.map((tabId) => this.releaseSessionTab(sessionId, tabId)));
   }
 
   /** Clean up ownership and fence any in-flight attachment when a tab closes. */
