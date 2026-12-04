@@ -879,9 +879,9 @@ struct SessionArgs {
     /// sync: recover transient read-only refusals by waiting and syncing again, at most 3
     /// attempts. Never repeats an action.
     settle: Option<bool>,
-    /// open, sync: wait until the rendered VOM contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_for: Option<String>,
-    /// open, sync: wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_not: Option<String>,
     /// open: lifecycle phase to wait for during navigation (load, domcontentloaded, networkidle,
     /// commit). Defaults to load.

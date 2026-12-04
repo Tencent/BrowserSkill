@@ -29,6 +29,7 @@ import {
   type DecodedNode,
   type DocumentGeometry,
   type DocumentIndex,
+  inferLayoutScale,
   type NodeFacts,
 } from "./facts";
 import {
@@ -164,10 +165,16 @@ function createsFixedContainingBlock(
   return false;
 }
 
-function isClippedByZeroSizeOverflowAncestor(
+function isClippedByCollapsedOverflowAncestor(
   node: DecodedNode,
   byBackendId: ReadonlyMap<number, DecodedNode>,
+  layoutScale: number,
 ): boolean {
+  if (node.tag === "input" && (node.attrs.type ?? "").toLowerCase() === "file") {
+    return false;
+  }
+  const onePx = 1.5 * layoutScale;
+  const wideSpan = 4 * layoutScale;
   let mode: "flow" | "absolute" | "fixed" =
     node.position === "fixed" ? "fixed" : node.position === "absolute" ? "absolute" : "flow";
   let curId = node.parentBackendNodeId;
@@ -189,9 +196,15 @@ function isClippedByZeroSizeOverflowAncestor(
       if (st && b && b.length >= 4) {
         const ox = st["overflow-x"];
         const oy = st["overflow-y"];
+        const clipX = ox === "hidden" || ox === "clip";
+        const clipY = oy === "hidden" || oy === "clip";
+        if ((clipX && !(b[2] > 0)) || (clipY && !(b[3] > 0))) {
+          return true;
+        }
         if (
-          ((ox === "hidden" || ox === "clip") && !(b[2] > 0)) ||
-          ((oy === "hidden" || oy === "clip") && !(b[3] > 0))
+          anc.tag !== "label" &&
+          ((clipX && b[2] <= onePx && b[3] > wideSpan) ||
+            (clipY && b[3] <= onePx && b[2] > wideSpan))
         ) {
           return true;
         }
@@ -218,6 +231,10 @@ export async function normalizeDocument(
   for (let i = 0; i < decoded.nodes.length; i++) {
     decodedById.set(decoded.nodes[i].backendNodeId, decoded.nodes[i]);
   }
+  const effectiveScale = inferLayoutScale(
+    decoded.nodes,
+    context.coordinates?.layoutUnitsPerCssPixel ?? context.layoutScale,
+  );
   const opacityMemo = new Map<number, number>();
   const effectiveOpacity = (node: DecodedNode, depth = 0): number => {
     const hit = opacityMemo.get(node.backendNodeId);
@@ -241,10 +258,10 @@ export async function normalizeDocument(
     const node = decoded.nodes[i];
     const bounds = node.layout?.bounds ?? [];
     const visibility = node.layout?.styles.visibility || "visible";
-    const zeroClipped = isClippedByZeroSizeOverflowAncestor(node, decodedById);
+    const zeroClipped = isClippedByCollapsedOverflowAncestor(node, decodedById, effectiveScale);
     nodes.push({
       ...node,
-      ...(zeroClipped ? { pointerEvents: "none", clickable: undefined } : {}),
+      ...(zeroClipped ? { pointerEvents: "none", clickable: undefined, clippedOut: true } : {}),
       ...(context.frameId ? { frameId: context.frameId } : {}),
       ownerFrameBackendNodeId: context.ownerFrameBackendNodeId,
       localRect: null,
@@ -306,6 +323,11 @@ async function projectDocument(
     if (i++ % 256 === 0) {
       const pending = checkpoint();
       if (pending) await pending;
+    }
+    if (node.clippedOut) {
+      node.localRect = null;
+      node.rect = null;
+      continue;
     }
     const bounds = node.layout?.bounds ?? [];
     const input = snapshotViewportRect(

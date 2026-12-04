@@ -865,4 +865,137 @@ describe("page and region occlusion", () => {
       }
     }
   });
+
+  it("recognizes non-<main> SPA workspace shells only when nothing is painted behind them, while folding custom modals over div-soup or sticky-header pages", () => {
+    const fullRect = { x: 0, y: 0, w: 1000, h: 800 };
+
+    // 1. Non-<main> fixed SPA workspace shell with an elevated fixed <header> and zero lower-paintOrder
+    // base-page nodes behind it stays in L1 page.
+    const nonMainAppShellScene: VomScene = {
+      viewport,
+      rootFrameId: "root",
+      nodes: [
+        node(1, null, { tag: "body", role: "RootWebArea" }),
+        node(2, 1, { position: "fixed", paintOrder: 12, zIndex: -1, rect: fullRect }),
+        node(4, 1, {
+          tag: "div",
+          position: "fixed",
+          paintOrder: 5,
+          rect: fullRect,
+        }),
+        node(5, 4, {
+          tag: "aside",
+          role: "complementary",
+          paintOrder: 5,
+          rect: { x: 0, y: 56, w: 200, h: 744 },
+          domAncestorIds: [4, 1],
+        }),
+        node(6, 5, {
+          ...action,
+          name: "Sidebar files",
+          paintOrder: 5,
+          rect: { x: 16, y: 80, w: 160, h: 36 },
+          domAncestorIds: [5, 4, 1],
+        }),
+        node(7, 4, {
+          tag: "h1",
+          role: "heading",
+          name: "Untitled Workspace",
+          paintOrder: 5,
+          rect: { x: 240, y: 80, w: 360, h: 40 },
+          domAncestorIds: [4, 1],
+        }),
+        node(8, 4, {
+          ...action,
+          name: "Share workspace",
+          paintOrder: 5,
+          rect: { x: 240, y: 140, w: 160, h: 36 },
+          domAncestorIds: [4, 1],
+        }),
+        node(9, 1, {
+          tag: "header",
+          role: "banner",
+          position: "fixed",
+          paintOrder: 10,
+          rect: { x: 0, y: 0, w: 1000, h: 56 },
+        }),
+        node(10, 9, {
+          ...action,
+          name: "Publish",
+          paintOrder: 10,
+          rect: { x: 860, y: 10, w: 100, h: 36 },
+        }),
+      ],
+    };
+    for (const result of [
+      ...rendered(nonMainAppShellScene),
+      {
+        text: renderVom(nonMainAppShellScene).text,
+        ids: renderVom(nonMainAppShellScene).refs.map((r) => r.backendNodeId),
+      },
+    ]) {
+      expect(result.text).toContain("@layers 1 focus=L1");
+      expect(result.text).toContain("L1 page");
+      expect(result.ids).toEqual([6, 8, 10]);
+    }
+
+    // 2. Custom non-ARIA modal containing <header> and <h1> over a landmark-free div-soup base page
+    // OR a sticky-header base page MUST fold into @layers 2 + L2 occluded (even with activeRegionPolicy=false).
+    for (const withStickyBaseHeader of [false, true]) {
+      const customModalOverDivSoupScene: VomScene = {
+        viewport,
+        rootFrameId: "root",
+        nodes: [
+          node(1, null, { tag: "body", role: "RootWebArea" }),
+          ...(withStickyBaseHeader
+            ? [
+                node(2, 1, {
+                  tag: "header",
+                  role: "banner",
+                  position: "sticky",
+                  paintOrder: 2,
+                  rect: { x: 0, y: 0, w: 1000, h: 56 },
+                }),
+              ]
+            : []),
+          node(3, 1, {
+            ...action,
+            name: "Base buy button",
+            paintOrder: 1,
+            rect: { x: 20, y: 80, w: 160, h: 36 },
+          }),
+          node(4, 1, { tag: "div", position: "fixed", paintOrder: 10, rect: fullRect }),
+          node(5, 4, {
+            tag: "header",
+            role: "banner",
+            paintOrder: 11,
+            rect: { x: 300, y: 200, w: 400, h: 48 },
+          }),
+          node(6, 4, {
+            tag: "h1",
+            role: "heading",
+            name: "Confirm Purchase",
+            paintOrder: 11,
+            rect: { x: 320, y: 250, w: 300, h: 36 },
+          }),
+          node(7, 4, {
+            ...action,
+            name: "Modal confirm",
+            paintOrder: 11,
+            rect: { x: 340, y: 310, w: 140, h: 36 },
+          }),
+        ],
+      };
+      const withoutActiveRegion = renderVom(customModalOverDivSoupScene, {
+        activeRegionPolicy: false,
+      });
+      expect(withoutActiveRegion.text).toContain("@layers 2 focus=L1");
+      expect(withoutActiveRegion.text).toContain("L2 page … occluded by L1");
+      expect(withoutActiveRegion.refs.map((r) => r.backendNodeId)).toEqual([7]);
+      for (const result of rendered(customModalOverDivSoupScene)) {
+        expect(result.text).toContain("@layers 2 focus=L1");
+        expect(result.ids).toEqual([7]);
+      }
+    }
+  });
 });

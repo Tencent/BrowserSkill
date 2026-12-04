@@ -75,11 +75,11 @@ pub struct OpenArgs {
     #[arg(long, value_parser = window_size)]
     pub height: Option<u32>,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
 
@@ -114,11 +114,11 @@ pub struct SyncArgs {
     #[arg(long, value_enum, default_value_t = Policy::Auto)]
     pub policy: Policy,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
 
@@ -694,9 +694,10 @@ struct WaitEvaluation {
 
 impl WaitEvaluation {
     fn new(text: &str, truncated: bool, wait_for: Option<&str>, wait_not: Option<&str>) -> Self {
+        use crate::cli::recipe::vom::vom_contains_substring;
         Self {
-            for_ok: wait_for.is_none_or(|needle| text.contains(needle)),
-            not_ok: wait_not.is_none_or(|needle| !text.contains(needle)),
+            for_ok: wait_for.is_none_or(|needle| vom_contains_substring(text, needle)),
+            not_ok: wait_not.is_none_or(|needle| !vom_contains_substring(text, needle)),
             truncated,
         }
     }

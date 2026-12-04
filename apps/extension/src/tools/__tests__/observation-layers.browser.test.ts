@@ -32,6 +32,7 @@ const cases = [
   { name: "ignored ARIA modal", width: 64, role: "dialog", ariaModal: true, ignored: true },
   { name: "ARIA modal on a non-dialog", width: 64, ariaModal: true },
   { name: "CSS backdrop", width: 64, backdrop: true },
+  { name: "transparent click-away backdrop", width: 64, backdrop: true, transparentBackdrop: true },
   { name: "pointer-transparent sidebar", width: 95, transparent: true },
   { name: "iframe beside sidebar", width: 64, frame: true },
   { name: "hidden narrow-nav cover with visible toggle", width: 100, hiddenCoverWithToggle: true },
@@ -54,6 +55,17 @@ const cases = [
     modal: true,
   },
   { name: "fixed app shell wrapping main and iframe", width: 64, fixedAppShell: true, frame: true },
+  {
+    name: "non-main fixed SPA workspace shell with elevated header and 1px collapsed accordion",
+    width: 64,
+    nonMainAppShellAndSliverAccordion: true,
+  },
+  {
+    name: "custom non-ARIA modal with header and h1 over div-soup page",
+    width: 64,
+    customModalOverDivSoup: true,
+    modal: true,
+  },
 ];
 
 function fixture(c: (typeof cases)[number]): string {
@@ -144,6 +156,50 @@ function fixture(c: (typeof cases)[number]): string {
       </main>
     </div>`;
   }
+  if (c.nonMainAppShellAndSliverAccordion) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      #top-header { position:fixed; top:0; left:0; right:0; height:48px; z-index:10; background:#fff; padding:8px; }
+      #workspace { position:fixed; inset:0; padding-top:56px; z-index:2; background:#f8fafc; display:flex; }
+      aside { width:180px; height:100%; padding:8px; background:#fff; }
+      .pane { flex:1; padding:8px; }
+      #sliver-accordion { width:320px; height:1px; overflow:hidden; }
+      #sliver-drawer { position:fixed; left:0; top:0; width:1px; height:100vh; padding:0; overflow:hidden; z-index:20; }
+      button { display:block; width:140px; height:32px; margin:0 0 8px; padding:0; }
+    </style>
+    <header id="top-header"><button id="inside">Panel action</button></header>
+    <div id="workspace">
+      <aside><button id="sidebar-btn">Sidebar nav</button></aside>
+      <div class="pane">
+        <h1>Workspace Studio</h1>
+        <button id="main">Main action</button>
+        <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+        <div id="sliver-accordion"><button id="hidden-acc-btn">Collapsed accordion action</button></div>
+      </div>
+    </div>
+    <aside id="sliver-drawer"><button id="hidden-drawer-btn">Collapsed drawer action</button></aside>`;
+  }
+  if (c.customModalOverDivSoup) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      .soup { padding:8px; }
+      #custom-modal { position:fixed; inset:0; z-index:10; background:#0008; padding:40px; }
+      #custom-card { width:360px; background:#fff; padding:12px; }
+      button { display:block; width:140px; height:32px; margin:0 0 8px; padding:0; }
+    </style>
+    <div class="soup">
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </div>
+    <button id="offscreen" style="position:absolute;top:150vh;left:8px;width:120px">Offscreen action</button>
+    <div id="custom-modal">
+      <div id="custom-card">
+        <header>Confirm Action</header>
+        <h1>Delete Item?</h1>
+        <button id="inside">Panel action</button>
+      </div>
+    </div>`;
+  }
   const tag = c.native ? "dialog" : "aside";
   return `<!doctype html><style>
     * { box-sizing: border-box; } html,body { margin:0; }
@@ -154,7 +210,7 @@ function fixture(c: (typeof cases)[number]): string {
       background:white; border:0; padding:8px; z-index:10; ${c.transparent ? "pointer-events:none;" : ""} }
     #covered { position:absolute; top:200px; left:60vw; width:80px; }
     #offscreen { position:absolute; top:150vh; left:8px; width:120px; }
-    #backdrop { position:fixed; inset:0; z-index:9; background:#0008; }
+    #backdrop { position:fixed; inset:0; z-index:9; background:${c.transparentBackdrop ? "transparent" : "#0008"}; }
     iframe { width:100%; height:120px; border:0; }
   </style><main>
     <button id="main">Main action</button>
@@ -363,11 +419,19 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
               expect(clicked).not.toHaveProperty("code");
               expect(await evaluate("frameClicks")).toBe(1);
             }
+            if (c.nonMainAppShellAndSliverAccordion) {
+              expect(result.text, c.name).toContain('button "Panel action"');
+              expect(result.text, c.name).toContain('button "Sidebar nav"');
+              expect(result.text, c.name).not.toContain("Collapsed accordion action");
+              expect(result.text, c.name).not.toContain("Collapsed drawer action");
+            }
             if (
               c.hiddenCoverWithToggle ||
               c.clippedDrawerBackdrop ||
               c.transformedClippedFixedDrawer ||
               c.fixedAppShell ||
+              c.nonMainAppShellAndSliverAccordion ||
+              c.customModalOverDivSoup ||
               c.zeroHeightBodyModal ||
               c.portalNegZBackdrop
             ) {
@@ -386,6 +450,10 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
                   expect(snap.text, c.name).toContain("@layers 1 focus=L1");
                   expect(snap.text, c.name).toContain("L1 page");
                   expect(snap.text, c.name).toMatch(/(@e\d+) button "Main action"/);
+                  if (c.nonMainAppShellAndSliverAccordion) {
+                    expect(snap.text, c.name).not.toContain("Collapsed accordion action");
+                    expect(snap.text, c.name).not.toContain("Collapsed drawer action");
+                  }
                 }
               }
             }
