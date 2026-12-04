@@ -694,7 +694,7 @@ mod tests {
                     let value = match method {
                         "tool.fill" | "tool.click" => json!({"tab_id":42}),
                         "tool.cooperate" => {
-                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"button Done [ref=@e2]"}})
+                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"@vom 1\n  @e2 button \"Done\""}})
                         }
                         "cancel" => json!({"cancelled":true}),
                         _ => panic!("unexpected IPC method {method}"),
@@ -717,7 +717,7 @@ mod tests {
         assert_eq!(result["post"]["context_id"], "next");
         assert_eq!(
             reply["result"]["content"][1]["text"],
-            "button Done [ref=@e2]"
+            "@vom 1\n  @e2 button \"Done\""
         );
         let fill = seen.recv().await.unwrap();
         assert_eq!(fill["method"], "tool.fill");
@@ -781,7 +781,7 @@ mod tests {
                     let value = match method {
                         "tool.click" => json!({"tab_id":42,"x":1,"y":2}),
                         "tool.cooperate" => {
-                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"button Done [ref=@e2]"}})
+                            json!({"tab_id":42,"context_id":"next","control_policy":"target", "observation":{"text":"@vom 1\n  @e2 button \"Done\""}})
                         }
                         "tool.emulate" => {
                             json!({"tab_id":42,"cleared":false,"applied":request["params"]["overrides"]})
@@ -805,7 +805,7 @@ mod tests {
         assert_eq!(result["post"]["context_id"], "next");
         assert_eq!(
             reply["result"]["content"][1]["text"],
-            "button Done [ref=@e2]"
+            "@vom 1\n  @e2 button \"Done\""
         );
         let click = seen.recv().await.unwrap();
         assert_eq!(click["params"]["context_id"], "seen");
@@ -844,6 +844,73 @@ mod tests {
             .send(r#"{"jsonrpc":"2.0","id":3,"method":"ping"}"#)
             .await;
         assert_eq!(client.recv().await["id"], 3);
+        drop(client);
+        daemon.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn session_open_forwards_short_timeout_and_errors_on_navigation_timeout() {
+        use tokio::net::UnixListener;
+        use tokio::sync::mpsc;
+
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("daemon.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let (sent, mut seen) = mpsc::unbounded_channel::<Value>();
+        let daemon = tokio::spawn(async move {
+            loop {
+                let (stream, _) = listener.accept().await.unwrap();
+                let sent = sent.clone();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let mut line = String::new();
+                    BufReader::new(read).read_line(&mut line).await.unwrap();
+                    let request: Value = serde_json::from_str(&line).unwrap();
+                    sent.send(request.clone()).unwrap();
+                    let method = request["method"].as_str().unwrap();
+                    let value = match method {
+                        "session.start" => json!({"session_id": "s-open-1"}),
+                        "tool.navigate" => json!({
+                            "tab_id": 19,
+                            "url": "https://slow.test/app",
+                            "final_url": "https://slow.test/app",
+                            "reached": "timeout",
+                            "error_text": "Timed out waiting for load after 1500ms"
+                        }),
+                        "session.stop" => json!({"stopped": true}),
+                        other => panic!("unexpected IPC method {other}"),
+                    };
+                    let response = json!({"id": request["id"], "result": value});
+                    write
+                        .write_all(format!("{response}\n").as_bytes())
+                        .await
+                        .unwrap();
+                });
+            }
+        });
+        let mut client = Client::with_socket(sock);
+        client
+            .send(r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"bsk_session","arguments":{"action":"open","url":"https://slow.test/app","timeout_ms":1500}}}"#)
+            .await;
+        let reply = client.recv().await;
+        assert_eq!(reply["result"]["isError"], true, "{reply}");
+        let err: Value =
+            serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["code"], "timeout");
+        assert_eq!(err["data"]["session_id"], "s-open-1");
+        assert_eq!(err["data"]["tab_id"], 19);
+        assert_eq!(err["data"]["reached"], "timeout");
+        assert_eq!(err["data"]["timeout_ms"], 1500);
+
+        let start = seen.recv().await.unwrap();
+        assert_eq!(start["method"], "session.start");
+        let nav = seen.recv().await.unwrap();
+        assert_eq!(nav["method"], "tool.navigate");
+        assert_eq!(nav["params"]["timeout_ms"], 1500);
+        // No follow-up tool.cooperate was dispatched after the timeout.
+        assert!(seen.try_recv().is_err());
+
         drop(client);
         daemon.abort();
     }

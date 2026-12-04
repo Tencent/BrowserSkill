@@ -310,10 +310,10 @@ function isNoisyText(value: string): boolean {
   if (/\$\(function|document\.|window\.|\.onclick\s*=|function\s*\(|var\s+\w+\s*=/.test(clean)) {
     return true;
   }
-  if (/(https?:\/\/|encodeURIComponent|site_code|target="_blank")/.test(clean)) return true;
+  if (/(encodeURIComponent|site_code|target="_blank")/.test(clean)) return true;
   if (/^\[?if\s+[^\]]+\]?>?$/i.test(clean)) return true;
   if (/^<!\[endif\]?>$/i.test(clean)) return true;
-  if (/^(top|header|footer|nav|bigpic|login|登录|开始|结束)[、,\s]*(开始|结束)?$/i.test(clean)) {
+  if (/^(top|header|footer|nav|bigpic|login|登录)[、,\s]*(开始|结束)$/i.test(clean)) {
     return true;
   }
   if (/(^|[、,\s])(top|bigpic|登录)\s*(开始|结束)($|[、,\s])/.test(key)) return true;

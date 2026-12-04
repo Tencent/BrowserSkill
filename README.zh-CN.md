@@ -302,9 +302,9 @@ BrowserSkill 没有必须使用的云服务，也不收集产品遥测。自动�
 
 ## 升级
 
-**升级到 0.4.1 时，先更新 CLI 并重启正在运行的 daemon，再更新扩展。** CLI/daemon 和扩展 0.4.1 使用协议 1.8，新的默认 target 策略要求两端均支持 1.8。仅替换二进制不会更新通过前台或外部进程管理器运行的旧 daemon，仍需在所属宿主中重启。使用新流程时请配套使用 0.4.1 组件。
+**请保持 CLI、运行中的 daemon 与浏览器扩展使用配套的协议 2.0 版本。** 仅替换二进制不会更新通过前台或外部进程管理器运行的旧 daemon，仍需在所属宿主中重启。
 
-已有脚本需要遵循[共享控制流程](crates/bsk-cli/skill/references/cooperation.md)：首次导航后执行 `bsk cooperate sync`，将返回的 `context_id` 作为 `--context` 传入。target 策略下，DOM 操作和补充观察可以复用该控制上下文，决策依赖的业务事实用 `--expect` 显式校验。脚本、无目标按键和视觉操作还需将同步返回的 `observation_id` 作为 `--observation` 传入。人工介入或导航后重新同步；若要保留每个上下文只执行一次操作的流程，在首次同步时指定 `--policy strict`。继续任务前请加载新版 skill。
+脚本与 Agent 需遵循[共享控制流程](crates/bsk-cli/skill/references/cooperation.md)：首次导航后执行 `bsk cooperate sync`，将返回的 `context_id` 作为 `--context` 传入。target 策略下，DOM 操作和补充观察可以复用该控制上下文，决策依赖的业务事实用 `--expect` 显式校验。脚本、无目标按键和视觉操作还需将同步返回的 `observation_id` 作为 `--observation` 传入。人工介入或导航后重新同步；若要保留每个上下文只执行一次操作的流程，在首次同步时指定 `--policy strict`。继续任务前请加载新版 skill。
 
 先结束正在执行的浏览器任务，再更新 CLI：
 
@@ -340,6 +340,7 @@ bsk update --yes
 | 截取长页面 | [长截图](docs/long-screenshot.md) |
 | 录制并保存任务视频 | [任务视频录制](docs/video-recording.md) |
 | 导出表格或列表 | [结构化提取](docs/structured-extraction.md) |
+| 读取动画中的实时 DOM 字段 | [动态页面读取](docs/dynamic-reading.md) |
 | 等待元素条件 | [元素等待](docs/wait-for-element.md) |
 | 一次执行多个已决定的动作 | [Plan 命令](docs/plan.md) |
 | 保存并回放已审阅的流程 | [Recipe 命令](docs/recipes.md) |
@@ -439,11 +440,3 @@ CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作�
 ## 许可证
 
 [MIT](LICENSE)
-
-### 动态页面读取（未发布，协议 1.9）
-
-持续动画中的 DOM 字段使用 `bsk read`，表格/列表使用 `extract`；MCP 对应
-`bsk_inspect(action=read)`。脚本只声明 `--expect` 事实时只校验这些事实，传入 `--observation` 时仍比对整页，
-`evaluate --unverified` 是最后手段；读取结果不会更新操作凭证，
-业务判断须用 expect 保护。查询格式、安全边界、兼容性和可复现浏览器测试见
-[动态页面读取说明](docs/dynamic-reading.md)。

@@ -2000,3 +2000,829 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
     drop(mcp);
     env.shutdown().await;
 }
+
+async fn ipc_call(
+    sock: &Path,
+    id: &str,
+    method: Method,
+    params: Value,
+) -> Result<Value, bsk_protocol::RpcError> {
+    IpcClient::connect(sock)
+        .await
+        .expect("connect to daemon IPC")
+        .call::<_, Value>(id, method, Some(params), Duration::from_secs(10))
+        .await
+        .expect("IPC transport round-trip")
+}
+
+/// Wave 1 PR-4 E2E #1:
+/// When `$BSK_HOME/intent_ledger.jsonl` cannot be written (here blocked by a
+/// directory at that path, portable across macOS/Linux/Windows):
+/// - Mutating tools (`tool.click`, `tool.download`) fail closed with
+///   `ProtocolError` / `reason: "intent_wal_write_failed"`, `dispatched: false`,
+///   `effect_state: "none"` and send **0** mutating WS frames to the extension.
+/// - Failed `begin_dispatch` rolls back cleanly without poisoning `UNKNOWN`.
+/// - Read-only tools (`tool.observe`) keep working unaffected.
+/// - Once the ledger path becomes writable again, subsequent mutations persist
+///   and dispatch normally.
+#[tokio::test]
+async fn wave1_intent_wal_fails_closed_on_unwritable_ledger_and_recovers() {
+    let home = crate::support::short_tempdir();
+    let ledger_path = home.path().join("intent_ledger.jsonl");
+    std::fs::create_dir_all(&ledger_path).unwrap();
+
+    let sock = home.path().join("ipc.sock");
+    let config =
+        DaemonConfig::new(0).with_local_auth(bsk::daemon::local_auth::LocalAuthMode::TrustLocal);
+    let state = Arc::new(bsk::daemon::state::DaemonState::new_isolated(
+        config,
+        home.path(),
+    ));
+    let handle = daemon::run_with_state(state, Some(sock.clone()))
+        .await
+        .unwrap();
+    let ws_addr = handle.ws_addr();
+
+    let mut ws = connect_ext(ws_addr).await;
+    do_handshake(&mut ws, TEST_EXT_ID).await;
+
+    let mutating_forwards = Arc::new(AtomicUsize::new(0));
+    let mutating_counter = Arc::clone(&mutating_forwards);
+    let (writer, mut reader): (SplitSink<Ws, Message>, SplitStream<Ws>) = ws.split();
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let ws_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = reader.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(Frame::Request(req)) = serde_json::from_str::<Frame>(&text) else {
+                continue;
+            };
+            let body = match req.method {
+                Method::ToolSessionStart => ResponseBody::Ok(
+                    serde_json::to_value(SessionStartResult {
+                        interaction: None,
+                        agent_window_id: Some(701),
+                    })
+                    .unwrap(),
+                ),
+                Method::ToolSessionStop => ResponseBody::Ok(json!({})),
+                Method::ToolObserve => ResponseBody::Ok(json!({
+                    "tab_id": 7,
+                    "url": "https://shop.test/checkout",
+                    "title": "Checkout",
+                    "text": "@vom 1\n@e1 button \"Pay\"",
+                })),
+                Method::ToolClick | Method::ToolDownload => {
+                    mutating_counter.fetch_add(1, Ordering::SeqCst);
+                    ResponseBody::Ok(json!({ "tab_id": 7, "ok": true }))
+                }
+                _ => ResponseBody::Ok(json!({ "ok": true })),
+            };
+            let resp = ResponseFrame { id: req.id, body };
+            let mut w = writer.lock().await;
+            if w.send(Message::Text(serde_json::to_string(&resp).unwrap()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let started = ipc_call(&sock, "s1", Method::SessionStart, json!({}))
+        .await
+        .expect("session.start must succeed");
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+
+    // 1. Mutating `tool.click` must fail closed without forwarding any WS request.
+    let rpc = ipc_call(
+        &sock,
+        "c1",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "tab_id": 7, "ref": "@e1" }),
+    )
+    .await
+    .expect_err("tool.click must fail closed when intent_ledger.jsonl is unwritable");
+    assert_eq!(rpc.code, ErrorCode::ProtocolError);
+    let data = rpc.data.expect("structured error data");
+    assert_eq!(data["reason"], "intent_wal_write_failed");
+    assert_eq!(data["dispatched"], false);
+    assert_eq!(data["effect_state"], "none");
+
+    // 2. Mutating `tool.download` must also fail closed and release its staged transfer slot.
+    let dl_rpc = ipc_call(
+        &sock,
+        "d1",
+        Method::ToolDownload,
+        json!({ "session_id": session_id, "tab_id": 7, "ref": "@e1" }),
+    )
+    .await
+    .expect_err("tool.download must fail closed when intent_ledger.jsonl is unwritable");
+    assert_eq!(dl_rpc.code, ErrorCode::ProtocolError);
+    assert_eq!(
+        dl_rpc.data.as_ref().and_then(|d| d.get("reason")),
+        Some(&json!("intent_wal_write_failed"))
+    );
+    assert_eq!(
+        mutating_forwards.load(Ordering::SeqCst),
+        0,
+        "0 mutating WS requests may be forwarded when IntentWal fails to persist"
+    );
+
+    // 3. Rolled-back failures must NOT poison `UNKNOWN` in `ledger.status`.
+    let status = ipc_call(
+        &sock,
+        "l1",
+        Method::LedgerRequest,
+        json!({ "action": "status", "session_id": session_id }),
+    )
+    .await
+    .expect("ledger status");
+    assert_eq!(status["frozen"], false);
+    assert_eq!(status["pending_unknown"].as_array().unwrap().len(), 0);
+
+    // 4. Read-only `tool.observe` remains completely unaffected.
+    let observed = ipc_call(
+        &sock,
+        "o1",
+        Method::ToolObserve,
+        json!({ "session_id": session_id, "tab_id": 7 }),
+    )
+    .await
+    .expect("read-only tool.observe must still succeed");
+    assert_eq!(observed["tab_id"], 7);
+
+    // 5. Removing the blocking directory allows immediate WAL recovery and normal dispatch.
+    std::fs::remove_dir(&ledger_path).unwrap();
+    let recovered = ipc_call(
+        &sock,
+        "c2",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "tab_id": 7, "ref": "@e1" }),
+    )
+    .await
+    .expect("tool.click must succeed once intent_ledger.jsonl becomes writable");
+    assert_eq!(recovered["ok"], true);
+    assert_eq!(mutating_forwards.load(Ordering::SeqCst), 1);
+    let ledger_text = std::fs::read_to_string(&ledger_path).expect("ledger file created");
+    assert!(ledger_text.contains("\"tool.click\""));
+    assert!(ledger_text.contains("\"SETTLED\""));
+
+    ws_task.abort();
+    handle.shutdown().await;
+}
+
+/// Wave 1 PR-4 E2E #2:
+/// When a mutating tool times out into `UNKNOWN`, the queue worker settles and
+/// flushes the `IntentWal` entry *before* clearing `busy`:
+/// - `tool.debug(action="wait")` returning `idle` guarantees an immediately
+///   following `tool.click` sees `uncertain_prior_effect` (never slips through).
+/// - A concurrent tight loop of `tool.click` calls racing the timeout can only
+///   observe `session_busy` or `uncertain_prior_effect` — never a second forward.
+/// - Read-only `tool.observe` and `tool.dialog_dismiss` stay unblocked, and
+///   `tool.cooperate(sync)` reconciles the freeze cleanly.
+#[tokio::test]
+async fn wave1_queue_settles_wal_unknown_before_clearing_busy() {
+    let home = crate::support::short_tempdir();
+    let sock = home.path().join("ipc.sock");
+    let config =
+        DaemonConfig::new(0).with_local_auth(bsk::daemon::local_auth::LocalAuthMode::TrustLocal);
+    let state = Arc::new(bsk::daemon::state::DaemonState::new_isolated(
+        config,
+        home.path(),
+    ));
+    let handle = daemon::run_with_state(state, Some(sock.clone()))
+        .await
+        .unwrap();
+    let ws_addr = handle.ws_addr();
+
+    let mut ws = connect_ext(ws_addr).await;
+    do_handshake(&mut ws, TEST_EXT_ID).await;
+
+    let click_forwards = Arc::new(AtomicUsize::new(0));
+    let click_counter = Arc::clone(&click_forwards);
+    let first_click_seen = Arc::new(tokio::sync::Notify::new());
+    let first_click_seen_ws = Arc::clone(&first_click_seen);
+    let (writer, mut reader): (SplitSink<Ws, Message>, SplitStream<Ws>) = ws.split();
+    let writer = Arc::new(tokio::sync::Mutex::new(writer));
+    let ws_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = reader.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(Frame::Request(req)) = serde_json::from_str::<Frame>(&text) else {
+                continue;
+            };
+            let body = match req.method {
+                Method::ToolSessionStart => ResponseBody::Ok(
+                    serde_json::to_value(SessionStartResult {
+                        interaction: None,
+                        agent_window_id: Some(702),
+                    })
+                    .unwrap(),
+                ),
+                Method::ToolSessionStop => ResponseBody::Ok(json!({})),
+                Method::Cancel => {
+                    // Simulate an unresponsive extension during cancel cleanup so
+                    // Click #1 transitions deterministically into `UNKNOWN`.
+                    continue;
+                }
+                Method::ToolClick => {
+                    let n = click_counter.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n == 1 {
+                        first_click_seen_ws.notify_waiters();
+                        // Never reply to Click #1 -> deadline + cancel cleanup timeout -> UNKNOWN.
+                        continue;
+                    }
+                    ResponseBody::Ok(json!({ "tab_id": 7, "ok": true, "attempt": n }))
+                }
+                Method::ToolObserve => ResponseBody::Ok(json!({
+                    "tab_id": 7,
+                    "url": "https://shop.test/checkout",
+                    "title": "Checkout",
+                    "text": "@vom 1\n@e1 button \"Pay\"",
+                })),
+                Method::ToolDialogDismiss => ResponseBody::Ok(json!({ "handled": false })),
+                Method::ToolCooperate => ResponseBody::Ok(json!({
+                    "tab_id": 7,
+                    "context_id": "ctx-reconciled-7",
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "observation": {
+                        "id": "obs-reconciled-7",
+                        "text": "@vom 1\n@e1 button \"Pay\"",
+                    },
+                })),
+                _ => ResponseBody::Ok(json!({ "ok": true })),
+            };
+            let resp = ResponseFrame { id: req.id, body };
+            let mut w = writer.lock().await;
+            if w.send(Message::Text(serde_json::to_string(&resp).unwrap()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    let started = ipc_call(&sock, "s2", Method::SessionStart, json!({}))
+        .await
+        .expect("session.start");
+    let session_id = started["session_id"].as_str().unwrap().to_owned();
+
+    // Launch Click #1 with a short timeout; it will time out into `UNKNOWN`.
+    let c1_sock = sock.clone();
+    let c1_sid = session_id.clone();
+    let click1_task = tokio::spawn(async move {
+        ipc_call(
+            &c1_sock,
+            "click-1",
+            Method::ToolClick,
+            json!({
+                "session_id": c1_sid,
+                "tab_id": 7,
+                "ref": "@e1",
+                "timeout_ms": 80,
+            }),
+        )
+        .await
+    });
+
+    // Wait until Click #1 has reached the extension so the session queue is active.
+    tokio::time::timeout(Duration::from_secs(5), first_click_seen.notified())
+        .await
+        .expect("Click #1 must reach extension");
+
+    // Task A: `tool.debug(wait)` waits for idle, then IMMEDIATELY issues blind replay Click #2.
+    let wait_sock = sock.clone();
+    let wait_sid = session_id.clone();
+    let wait_then_click = tokio::spawn(async move {
+        let waited = ipc_call(
+            &wait_sock,
+            "wait-1",
+            Method::ToolDebug,
+            json!({ "session_id": wait_sid, "action": "wait", "wait_ms": 10000 }),
+        )
+        .await
+        .expect("debug wait must succeed");
+        assert_eq!(waited["activity"]["state"], "idle");
+        assert_eq!(waited["activity"]["wait_complete"], true);
+        ipc_call(
+            &wait_sock,
+            "click-after-wait",
+            Method::ToolClick,
+            json!({ "session_id": wait_sid, "tab_id": 7, "ref": "@e1" }),
+        )
+        .await
+    });
+
+    // Task B: tight concurrent loop hammering `tool.click` across the timeout/clear_busy boundary.
+    let race_sock = sock.clone();
+    let race_sid = session_id.clone();
+    let race_loop = tokio::spawn(async move {
+        let mut saw_busy = 0usize;
+        let mut saw_uncertain = 0usize;
+        for idx in 0..200 {
+            let res = ipc_call(
+                &race_sock,
+                &format!("race-{idx}"),
+                Method::ToolClick,
+                json!({ "session_id": race_sid, "tab_id": 7, "ref": "@e1" }),
+            )
+            .await;
+            match res {
+                Ok(val) => panic!("racing tool.click slipped past busy/UNKNOWN gate: {val}"),
+                Err(rpc) => {
+                    let reason = rpc
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("reason"))
+                        .and_then(Value::as_str);
+                    match reason {
+                        Some("session_busy") => {
+                            saw_busy += 1;
+                            tokio::time::sleep(Duration::from_millis(20)).await;
+                        }
+                        Some("uncertain_prior_effect") => {
+                            assert_eq!(rpc.code, ErrorCode::PermissionDenied);
+                            saw_uncertain += 1;
+                            break;
+                        }
+                        other => panic!("unexpected racing error: {rpc:?} (reason={other:?})"),
+                    }
+                }
+            }
+        }
+        (saw_busy, saw_uncertain)
+    });
+
+    let click1_res = click1_task.await.unwrap();
+    assert!(click1_res.is_err(), "Click #1 must fail with timeout");
+
+    let click2_rpc = wait_then_click
+        .await
+        .unwrap()
+        .expect_err("Click #2 immediately after debug wait must be blocked by IntentWal");
+    assert_eq!(click2_rpc.code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        click2_rpc.data.as_ref().and_then(|d| d.get("reason")),
+        Some(&json!("uncertain_prior_effect"))
+    );
+
+    let (_saw_busy, saw_uncertain) = race_loop.await.unwrap();
+    assert!(
+        saw_uncertain >= 1,
+        "racing loop must transition directly from session_busy to uncertain_prior_effect"
+    );
+    assert_eq!(
+        click_forwards.load(Ordering::SeqCst),
+        1,
+        "only Click #1 may ever be forwarded to extension while UNKNOWN is unresolved"
+    );
+
+    // Read-only observe and dialog dismiss stay unblocked while frozen.
+    ipc_call(
+        &sock,
+        "obs-1",
+        Method::ToolObserve,
+        json!({ "session_id": session_id, "tab_id": 7 }),
+    )
+    .await
+    .expect("read-only observe must stay unblocked");
+    ipc_call(
+        &sock,
+        "dlg-1",
+        Method::ToolDialogDismiss,
+        json!({ "session_id": session_id }),
+    )
+    .await
+    .expect("dialog dismiss must stay unblocked");
+
+    // `bsk sync` (`tool.cooperate(sync)`) reconciles UNKNOWN and unblocks subsequent clicks.
+    ipc_call(
+        &sock,
+        "sync-1",
+        Method::ToolCooperate,
+        json!({ "session_id": session_id, "action": "sync", "tab_id": 7 }),
+    )
+    .await
+    .expect("cooperate sync must succeed and reconcile UNKNOWN");
+    let after_sync = ipc_call(
+        &sock,
+        "click-after-sync",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "tab_id": 7, "ref": "@e1" }),
+    )
+    .await
+    .expect("click after sync reconciliation must succeed");
+    assert_eq!(after_sync["attempt"], 2);
+    assert_eq!(click_forwards.load(Ordering::SeqCst), 2);
+
+    ws_task.abort();
+    handle.shutdown().await;
+}
+
+/// Wave 1 PR-5 E2E:
+/// Cross-process tab lifecycle sync across `tab_create(active: false)`,
+/// `session.tab_closed`, and `session.tab_replaced`:
+/// 1. `tool.tab_create(active: false)` preserves the daemon's active tab and
+///    implicit `target` context for omitted-`tab_id` calls.
+/// 2. Foreign-browser `session.tab_closed` / `session.tab_replaced` events are
+///    rejected (`session.browser_id != sender`).
+/// 3. Owning-browser `session.tab_closed` evicts dead tab context/cache from
+///    `scopes` and `run_logs` so omitted-`tab_id` calls never inject stale context.
+/// 4. Owning-browser `session.tab_replaced (8 -> 18)` evicts stale pre-replacement
+///    context, shifts `active_tab_id` to 18, and atomically migrates `IntentWal`
+///    `UNKNOWN` freeze from 8 -> 18 (blocking both `tab_id: 18` and omitted `tab_id`
+///    and reconciling cleanly via `tool.cooperate(sync)` on tab 18).
+#[tokio::test]
+async fn wave1_tab_lifecycle_sync_closed_replaced_and_background_create() {
+    let home = crate::support::short_tempdir();
+    let sock = home.path().join("ipc.sock");
+    let config =
+        DaemonConfig::new(0).with_local_auth(bsk::daemon::local_auth::LocalAuthMode::TrustLocal);
+    let state = Arc::new(bsk::daemon::state::DaemonState::new_isolated(
+        config,
+        home.path(),
+    ));
+    let handle = daemon::run_with_state(state, Some(sock.clone()))
+        .await
+        .unwrap();
+    let ws_addr = handle.ws_addr();
+
+    // Connect owning extension (browser A) first so session.start deterministically binds to it.
+    let mut owner_ws = connect_ext(ws_addr).await;
+    let _owner_hs = do_handshake(&mut owner_ws, TEST_EXT_ID).await;
+
+    let seen_clicks: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clicks_ws = Arc::clone(&seen_clicks);
+    let timeout_next_click = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let timeout_next_click_ws = Arc::clone(&timeout_next_click);
+    let (owner_writer, mut owner_reader): (SplitSink<Ws, Message>, SplitStream<Ws>) =
+        owner_ws.split();
+    let owner_writer = Arc::new(tokio::sync::Mutex::new(owner_writer));
+    let owner_writer_task = Arc::clone(&owner_writer);
+    let ws_task = tokio::spawn(async move {
+        while let Some(Ok(msg)) = owner_reader.next().await {
+            let Message::Text(text) = msg else {
+                if matches!(msg, Message::Close(_)) {
+                    break;
+                }
+                continue;
+            };
+            let Ok(Frame::Request(req)) = serde_json::from_str::<Frame>(&text) else {
+                continue;
+            };
+            let params = req.params.clone().unwrap_or_default();
+            let body = match req.method {
+                Method::ToolSessionStart => ResponseBody::Ok(
+                    serde_json::to_value(SessionStartResult {
+                        interaction: None,
+                        agent_window_id: Some(801),
+                    })
+                    .unwrap(),
+                ),
+                Method::ToolSessionStop => ResponseBody::Ok(json!({})),
+                Method::Cancel => continue,
+                Method::ToolCooperate => {
+                    let tid = params.get("tab_id").and_then(Value::as_i64).unwrap_or(7);
+                    ResponseBody::Ok(json!({
+                        "tab_id": tid,
+                        "context_id": format!("ctx-tab-{tid}"),
+                        "control_policy": "target",
+                        "kind": "baseline",
+                        "observation": {
+                            "id": format!("obs-tab-{tid}"),
+                            "text": format!("@vom 1\n@e1 button \"Action {tid}\""),
+                        },
+                    }))
+                }
+                Method::ToolTabCreate => ResponseBody::Ok(json!({
+                    "tab_id": params.get("url").and_then(Value::as_str).map_or(8, |u| if u.contains("fresh") { 6 } else { 8 }),
+                    "window_id": 801,
+                    "url": params.get("url").and_then(Value::as_str).unwrap_or("https://bg.test/"),
+                })),
+                Method::ToolTabBorrow => ResponseBody::Ok(json!({
+                    "tab_id": params.get("tab_id").and_then(Value::as_i64).unwrap_or(8),
+                    "window_id": 801,
+                })),
+                Method::ToolClick => {
+                    seen_clicks_ws.lock().unwrap().push(params.clone());
+                    if timeout_next_click_ws.swap(false, Ordering::SeqCst) {
+                        // Drop reply so the click times out into `UNKNOWN`.
+                        continue;
+                    }
+                    ResponseBody::Ok(json!({
+                        "tab_id": params.get("tab_id").and_then(Value::as_i64).unwrap_or(7),
+                        "ok": true,
+                    }))
+                }
+                _ => ResponseBody::Ok(json!({ "ok": true })),
+            };
+            let resp = ResponseFrame { id: req.id, body };
+            let mut w = owner_writer_task.lock().await;
+            if w.send(Message::Text(serde_json::to_string(&resp).unwrap()))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+
+    // Start session pinned to browser A (owner) via scope-bound IPC envelope.
+    let scope_meta = IpcRequestMeta {
+        caller_scope: Some("scope:pr5-tab-sync".into()),
+        bind_scope: true,
+        ..IpcRequestMeta::default()
+    };
+    let (started, _) = IpcClient::connect(&sock)
+        .await
+        .unwrap()
+        .call_envelope::<_, Value>(
+            "start-pr5",
+            Method::SessionStart,
+            Some(json!({})),
+            scope_meta.clone(),
+            Duration::from_secs(10),
+        )
+        .await
+        .unwrap();
+    let session_id = started.unwrap()["session_id"].as_str().unwrap().to_owned();
+
+    // Connect a second foreign extension (browser B) to verify owner-check rejection.
+    let mut foreign_ws = connect_ext(ws_addr).await;
+    let _foreign_hs = do_handshake(&mut foreign_ws, "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb").await;
+    let (mut foreign_writer, _foreign_reader) = foreign_ws.split();
+
+    let call_scoped = |id: &str, method: Method, params: Value| {
+        let sock = sock.clone();
+        let meta = scope_meta.clone();
+        let id = id.to_owned();
+        async move {
+            IpcClient::connect(&sock)
+                .await
+                .unwrap()
+                .call_envelope::<_, Value>(&id, method, Some(params), meta, Duration::from_secs(10))
+                .await
+                .unwrap()
+                .0
+        }
+    };
+
+    // 0. Fresh-session background tab_create(active: false) BEFORE first sync must NOT
+    //    claim `active_tab_id` (extension still defaults to its initial home tab).
+    call_scoped(
+        "create-fresh-bg-6",
+        Method::ToolTabCreate,
+        json!({ "session_id": session_id, "url": "https://fresh.test/", "active": false }),
+    )
+    .await
+    .expect("fresh background tab create");
+    assert_eq!(
+        handle
+            .state()
+            .scopes
+            .active_tab_id(&bsk::daemon::sessions::SessionId(session_id.clone())),
+        None,
+        "fresh-session background tab_create(active:false) must not hijack daemon active_tab_id"
+    );
+
+    // 1. Sync tab 7 under `target` policy, then create background tab 8 (`active: false`).
+    call_scoped(
+        "sync-7",
+        Method::ToolCooperate,
+        json!({ "session_id": session_id, "action": "sync", "tab_id": 7 }),
+    )
+    .await
+    .expect("sync tab 7");
+    call_scoped(
+        "create-bg-8",
+        Method::ToolTabCreate,
+        json!({ "session_id": session_id, "url": "https://bg.test/", "active": false }),
+    )
+    .await
+    .expect("create background tab 8");
+
+    // Omitted `tab_id` click MUST still inject `ctx-tab-7` (background tab 8 did not steal active tab).
+    call_scoped(
+        "click-on-7",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "ref": "@e1" }),
+    )
+    .await
+    .expect("click on tab 7 after background tab create");
+    {
+        let clicks = seen_clicks.lock().unwrap();
+        assert_eq!(clicks.last().unwrap()["context_id"], "ctx-tab-7");
+    }
+
+    // 2. Foreign browser attempting to spoof `session.tab_closed` for tab 7 must be ignored.
+    let spoof_closed = Frame::Event(bsk_protocol::EventFrame::SessionTabClosed(
+        bsk_protocol::SessionTabClosedEvent {
+            session_id: session_id.clone(),
+            tab_id: 7,
+        },
+    ));
+    foreign_writer
+        .send(Message::Text(serde_json::to_string(&spoof_closed).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    call_scoped(
+        "click-after-spoof",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "ref": "@e1" }),
+    )
+    .await
+    .expect("foreign spoof must not evict tab 7 context");
+    assert_eq!(
+        seen_clicks.lock().unwrap().last().unwrap()["context_id"],
+        "ctx-tab-7"
+    );
+
+    // 3. Owning browser emits `session.tab_closed` for tab 7 -> daemon evicts dead context.
+    let real_closed = Frame::Event(bsk_protocol::EventFrame::SessionTabClosed(
+        bsk_protocol::SessionTabClosedEvent {
+            session_id: session_id.clone(),
+            tab_id: 7,
+        },
+    ));
+    owner_writer
+        .lock()
+        .await
+        .send(Message::Text(serde_json::to_string(&real_closed).unwrap()))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    call_scoped(
+        "click-after-close-7",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "ref": "@e1" }),
+    )
+    .await
+    .expect("click after close reaches mock extension without stale ctx-tab-7");
+    assert!(
+        seen_clicks
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .get("context_id")
+            .is_none(),
+        "daemon must NOT inject closed tab 7's context_id after session.tab_closed"
+    );
+
+    // 4. Borrow + sync tab 8, freeze tab 8 in IntentWal (`UNKNOWN`), then emit `session.tab_replaced (8 -> 18)`.
+    call_scoped(
+        "borrow-8",
+        Method::ToolTabBorrow,
+        json!({ "session_id": session_id, "tab_id": 8 }),
+    )
+    .await
+    .expect("borrow tab 8");
+    call_scoped(
+        "sync-8",
+        Method::ToolCooperate,
+        json!({ "session_id": session_id, "action": "sync", "tab_id": 8 }),
+    )
+    .await
+    .expect("sync tab 8");
+    timeout_next_click.store(true, Ordering::SeqCst);
+    let timeout_err = call_scoped(
+        "click-timeout-8",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "tab_id": 8, "ref": "@e1", "timeout_ms": 80 }),
+    )
+    .await
+    .expect_err("tab 8 click must time out into UNKNOWN");
+    assert_eq!(timeout_err.code, ErrorCode::Timeout);
+
+    // Foreign browser spoof of `session.tab_replaced` must be ignored.
+    let spoof_replaced = Frame::Event(bsk_protocol::EventFrame::SessionTabReplaced(
+        bsk_protocol::SessionTabReplacedEvent {
+            session_id: session_id.clone(),
+            removed_tab_id: 8,
+            added_tab_id: 99,
+        },
+    ));
+    foreign_writer
+        .send(Message::Text(
+            serde_json::to_string(&spoof_replaced).unwrap(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Owning browser emits real `session.tab_replaced (8 -> 18)`.
+    let real_replaced = Frame::Event(bsk_protocol::EventFrame::SessionTabReplaced(
+        bsk_protocol::SessionTabReplacedEvent {
+            session_id: session_id.clone(),
+            removed_tab_id: 8,
+            added_tab_id: 18,
+        },
+    ));
+    owner_writer
+        .lock()
+        .await
+        .send(Message::Text(
+            serde_json::to_string(&real_replaced).unwrap(),
+        ))
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+
+    // Verify `RunLog.borrowed_tabs` migrated 8 -> 18 so recipe runner still rejects the replaced borrowed tab.
+    let run_log = call_scoped(
+        "run-log-after-replace",
+        Method::SessionRunLog,
+        json!({ "session_id": session_id }),
+    )
+    .await
+    .expect("session run log");
+    assert_eq!(run_log["borrowed_tabs"], json!([18]));
+
+    // A late pre-replacement `cooperate_sync` reporting old `tab_id: 8` must NOT resurrect
+    // tab 8 in `scopes` or clear tab 18's migrated `UNKNOWN` freeze!
+    call_scoped(
+        "late-sync-dead-8",
+        Method::ToolCooperate,
+        json!({ "session_id": session_id, "action": "sync", "tab_id": 8 }),
+    )
+    .await
+    .expect("mock late sync for dead tab 8");
+    assert_eq!(
+        handle
+            .state()
+            .scopes
+            .active_tab_id(&bsk::daemon::sessions::SessionId(session_id.clone())),
+        Some(18),
+        "late sync for replaced tab 8 must not resurrect active_tab_id=8"
+    );
+
+    // Both explicit `tab_id: 18` AND omitted `tab_id` must STILL be blocked by the migrated UNKNOWN freeze!
+    let blocked_18 = call_scoped(
+        "click-blocked-18",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "tab_id": 18, "ref": "@e1" }),
+    )
+    .await
+    .expect_err("migrated UNKNOWN freeze must block tab 18");
+    assert_eq!(blocked_18.code, ErrorCode::PermissionDenied);
+    let blocked_data = blocked_18.data.expect("uncertain_prior_effect data");
+    assert_eq!(blocked_data["reason"], "uncertain_prior_effect");
+    assert_eq!(blocked_data["tab_id"], 18);
+
+    let blocked_implicit = call_scoped(
+        "click-blocked-implicit",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "ref": "@e1" }),
+    )
+    .await
+    .expect_err("omitted tab_id must resolve to migrated active_tab_id 18 and be blocked");
+    assert_eq!(blocked_implicit.code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        blocked_implicit.data.unwrap()["reason"],
+        "uncertain_prior_effect"
+    );
+
+    // Syncing tab 18 reconciles the migrated UNKNOWN freeze and caches fresh `ctx-tab-18`.
+    call_scoped(
+        "sync-18",
+        Method::ToolCooperate,
+        json!({ "session_id": session_id, "action": "sync", "tab_id": 18 }),
+    )
+    .await
+    .expect("sync on replacement tab 18 must succeed and auto-reconcile");
+    call_scoped(
+        "click-after-sync-18",
+        Method::ToolClick,
+        json!({ "session_id": session_id, "ref": "@e1" }),
+    )
+    .await
+    .expect("click after sync on tab 18 must succeed");
+    assert_eq!(
+        seen_clicks.lock().unwrap().last().unwrap()["context_id"],
+        "ctx-tab-18"
+    );
+
+    // Verify persisted intent_ledger.jsonl does NOT resurrect a stale freeze on dead tab 8.
+    let restarted =
+        bsk::daemon::intent_wal::IntentWal::new(Some(home.path().join("intent_ledger.jsonl")));
+    let restarted_status = restarted.status(Some(&bsk::daemon::sessions::SessionId(session_id)));
+    assert!(
+        !restarted_status.frozen,
+        "migrated + reconciled tab replacement must not resurrect frozen state: {restarted_status:?}"
+    );
+
+    ws_task.abort();
+    handle.shutdown().await;
+}
