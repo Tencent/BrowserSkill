@@ -147,6 +147,15 @@ pub fn dispatch(
             reply.file_names.join(", ")
         ),
     }
+    // #873: staging belongs to the session and teardown is the single cleanup
+    // boundary after dispatch (see the note above), so closing the session
+    // deletes the bytes the page's <input type=file> still points at. The form
+    // keeps showing the file name while a submit fails with
+    // net::ERR_FILE_NOT_FOUND. Say so before handoff instead of leaving a
+    // returned draft that looks submittable.
+    eprintln!(
+        "note: uploaded files are staged until the session ends; submit the form or re-select the files before closing the session"
+    );
     Ok(())
 }
 
