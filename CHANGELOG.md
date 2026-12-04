@@ -17,6 +17,7 @@ determines which versions can connect.
 - Fixed Rust VOM parsing (`recipe::vom` and `daemon::run_log`) failing on `[field: "..."]` labels and unnamed controls without a leading space after the role token, restoring Recipe matching for caption-bound inputs and ensuring `="•••"` password masking is always recorded; also updated `run_log` context tracking on slim `delta` replies and expanded `vom_contract.json` across v0.5/v0.6 VOM annotations.
 - Fixed `scripts/release.mjs` updating and staging only `CHANGELOG.md` while omitting `CHANGELOG.zh-CN.md`, aligned `scripts/check-crate-skill.mjs` with the canonical 2,000-byte `SKILL.md` budget, added root `AGENTS.md` guardrails, and removed stale protocol/CLI references from repository docs and Rust test fixtures.
 - Fixed `bsk click`, `bsk hover` and the other commands that resolve `--selector` the same way (`fill`, `press`, `select`, `scroll-to`, `wheel`, `wait-for-element`) reporting a selector Chrome cannot parse, such as Playwright's `button:has-text("Go")` or `text=Go`, as `cdp_failed` with the raw `{"code":-32000,"message":"DOM Error while querying"}`: they now return `invalid_params` with `Invalid CSS selector: …`, as `bsk read` and `bsk extract` already did (#848).
+- Fixed VOM field values longer than 200 UTF-16 units being cut in the middle of an emoji or other astral character: the rendered `="…"` value ended in a literal `\ud83d` escape instead of text. The cap now backs off to the previous character boundary.
 
 ## [0.6.0] - 2026-11-30
 
