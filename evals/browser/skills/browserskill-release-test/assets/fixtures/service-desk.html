@@ -1,0 +1,285 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>项目工作台</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eef2f5; color: #23343d; font: 16px/1.6 system-ui, sans-serif; }
+  header { background: #193c51; color: white; }
+  nav, main { width: min(92%, 760px); margin: auto; }
+  nav { display: flex; flex-wrap: wrap; gap: 16px; padding: 14px 0; }
+  nav a { color: white; } main { padding: 20px 0; } h1 { font-size: 1.6rem; }
+  article, dialog { border: 1px solid #b8c7cc; border-radius: 8px; padding: 16px; background: white; }
+  article + article { margin-top: 12px; } label, output { display: block; margin: 8px 0; }
+  button, input, select { font: inherit; } button, summary { cursor: pointer; }
+  a { color: #14536a; } dialog::backdrop { background: #102e3d70; }
+  .bars { display: flex; gap: 8px; align-items: end; height: 110px; margin: 16px 0; }
+  .bars button { width: 4.5em; color: white; background: #34677c; border: 0; }
+  figure { position: relative; margin: 1rem 0; padding: 1rem; background: white; }
+  figcaption, caption { font-weight: 600; }
+  canvas { display: block; max-width: 100%; height: auto; background: white; }
+  .plot { position: relative; max-width: 540px; }
+  .plot-marker { position: absolute; transform: translate(-50%, -50%); width: 14px; height: 14px; padding: 0; border: 2px solid white; border-radius: 50%; background: #2269ae; }
+  .point-tip { position: absolute; top: 3rem; right: 1rem; background: #193c51; color: white; padding: .25rem .5rem; pointer-events: none; opacity: 0; }
+  .point-tip.visible { opacity: 1; }
+  table { border-collapse: collapse; margin: 1rem 0; }
+  td, th { border: 1px solid #9cabb1; padding: .3rem 1rem; }
+</style>
+</head>
+<body>
+<header><nav aria-label="工作台"><strong>项目工作台</strong><a href="?view=runs">运行记录</a><a href="?view=metrics">用量图</a><a href="?view=metrics&amp;mode=chart">趋势图</a><a href="?view=terminal">终端</a><a href="?view=draft">申请草稿</a><a href="?view=tasks">任务附件</a></nav></header>
+<main></main>
+<script>
+  const params = new URLSearchParams(location.search);
+  const view = params.get("view") || "runs";
+  const main = document.querySelector("main");
+
+  function showRuns() {
+    const runs = [
+      { id: "r64", name: "索引构建", revision: "d731", status: "失败" },
+      { id: "r62", name: "索引构建", revision: "a582", status: "完成" }
+    ];
+    const start = sessionStorage.getItem("service-desk.r63");
+    if (start) runs.splice(1, 0, { id: "r63", name: "索引构建", revision: "c409",
+      status: Date.now() - Number(start) < 1200 ? "进行中" : "完成" });
+    const run = runs.find(r => r.id === params.get("id"));
+    if (run) {
+      main.innerHTML = `<h1>运行详情</h1><article><h2>${run.name}</h2><p id="receipt">${run.id} · ${run.revision} · ${run.status}</p><a href="?view=runs">返回运行记录</a></article>`;
+      if (run.status === "进行中") setTimeout(showRuns, 1250);
+      return;
+    }
+    main.innerHTML = '<h1>运行记录</h1><button id="start">运行索引构建 · c409</button>' +
+      runs.map(r => `<article><h2>${r.name}</h2><p>${r.revision} · ${r.status}</p><a href="?view=runs&amp;id=${r.id}">查看 ${r.id}</a></article>`).join("");
+    const button = document.querySelector("#start");
+    button.disabled = Boolean(start);
+    button.onclick = () => {
+      sessionStorage.setItem("service-desk.r63", String(Date.now()));
+      location.search = "?view=runs&id=r63";
+    };
+  }
+
+  function showMetrics() {
+    const series = { 请求量: { unit: "次", values: [41, 72, 56] }, 等待时间: { unit: "毫秒", values: [22, 36, 28] } };
+    main.innerHTML = '<h1>用量图</h1><article><label>指标 <select><option>请求量</option><option>等待时间</option></select></label><div class="bars" role="group" aria-label="每日数据点"></div><output aria-live="polite"></output></article>';
+    const select = main.querySelector("select");
+    function draw() {
+      const { unit, values } = series[select.value];
+      const bars = main.querySelector(".bars");
+      const output = main.querySelector("output");
+      output.textContent = "选择日期查看读数";
+      bars.replaceChildren();
+      values.forEach((value, index) => {
+        const date = "05-" + (12 + index);
+        const point = document.createElement("button");
+        point.textContent = date;
+        point.style.height = (value + 24) + "px";
+        point.onclick = () => { output.textContent = [select.value, date, value + " " + unit].join(" · "); };
+        bars.append(point);
+      });
+    }
+    select.onchange = draw;
+    draw();
+  }
+
+  function showChart() {
+    const dates = ["05-12", "05-13", "05-14"];
+    const charts = [
+      { id: "requests", name: "请求量", unit: "次", values: [[41, 72, 56], [32, 54, 66]] },
+      { id: "latency", name: "等待时间", unit: "毫秒", values: [[22, 36, 28], [18, 24, 32]] }
+    ];
+    main.innerHTML = '<h1>运行监控</h1>';
+    const series = ["东区", "西区"];
+    for (const chart of charts) {
+      const figure = document.createElement("figure");
+      const descriptionId = chart.id + "-description";
+      figure.innerHTML = '<figcaption></figcaption><p>蓝线：东区　橙线：西区</p>' +
+        '<div class="plot"><canvas width="540" height="200"></canvas></div><output class="point-tip"></output>' +
+        '<p><a>查看数据说明</a></p>';
+      const title = chart.name + "（" + chart.unit + "）";
+      figure.querySelector("figcaption").textContent = title;
+      const canvas = figure.querySelector("canvas");
+      canvas.setAttribute("aria-label", title);
+      const tip = figure.querySelector("output");
+      figure.querySelector("a").href = "#" + descriptionId;
+      main.append(figure);
+      const ctx = canvas.getContext("2d");
+      const points = dates.map((_, i) => 80 + 180 * i);
+      const y = value => 160 - value * 1.7;
+      ctx.font = "15px system-ui";
+      ctx.textAlign = "center";
+      dates.forEach((date, i) => ctx.fillText(date, points[i], 190));
+      chart.values.forEach((values, index) => {
+        ctx.strokeStyle = ctx.fillStyle = index === 0 ? "#2269ae" : "#b94c14";
+        ctx.lineWidth = 3;
+        ctx.beginPath();
+        values.forEach((value, i) => {
+          if (i === 0) ctx.moveTo(points[i], y(value));
+          else ctx.lineTo(points[i], y(value));
+        });
+        ctx.stroke();
+        values.forEach((value, i) => {
+          ctx.beginPath();
+          ctx.arc(points[i], y(value), 5, 0, Math.PI * 2);
+          ctx.fill();
+        });
+      });
+      const plot = figure.querySelector(".plot");
+      if (params.get("surface") !== "canvas") {
+        dates.forEach((date, i) => {
+          const marker = document.createElement("button");
+          marker.type = "button";
+          marker.className = "plot-marker";
+          marker.setAttribute("aria-label", chart.name + " " + date);
+          marker.style.left = points[i] / canvas.width * 100 + "%";
+          marker.style.top = y(chart.values[0][i]) / canvas.height * 100 + "%";
+          plot.append(marker);
+        });
+      }
+      plot.onpointermove = event => {
+        const rect = canvas.getBoundingClientRect();
+        const x = (event.clientX - rect.left) * canvas.width / rect.width;
+        const row = points.findIndex(px => Math.abs(px - x) <= 18);
+        tip.classList.toggle("visible", row >= 0);
+        if (row >= 0) {
+          tip.textContent = dates[row] + " · " + series.map((name, index) =>
+            name + " " + chart.values[index][row] + " " + chart.unit).join(" / ");
+        }
+      };
+      plot.onpointerleave = () => tip.classList.remove("visible");
+      plot.onpointerdown = () => {
+        canvas.dataset.presses = String(Number(canvas.dataset.presses || 0) + 1);
+      };
+      canvas.dataset.presses = "0";
+    }
+    for (const chart of charts) {
+      const section = document.createElement("section");
+      section.id = chart.id + "-description";
+      section.innerHTML = '<table><caption></caption><thead><tr><th>日期</th><th>东区</th><th>西区</th></tr></thead><tbody></tbody></table>';
+      section.querySelector("caption").textContent = chart.name + "（" + chart.unit + "）";
+      const body = section.querySelector("tbody");
+      dates.forEach((date, i) => {
+        const row = body.insertRow();
+        [date, ...chart.values.map(values => values[i])].forEach(value => {
+          row.insertCell().textContent = value;
+        });
+      });
+      main.append(section);
+    }
+  }
+
+  function showDraft() {
+    const key = "service-desk.application";
+    const defaults = { name: "林小川", school: "示例学", major: "", notes: "周五下午联系" };
+    const saved = JSON.parse(sessionStorage.getItem(key));
+    main.innerHTML = '<h1>申请资料</h1><form><label>姓名<input name="name"></label>' +
+      '<label>学校<input name="school"></label><label>专业<input name="major"></label>' +
+      '<label>备注<textarea name="notes"></textarea></label><button type="button">保存草稿</button> ' +
+      '<button>提交申请</button><output></output><p>提交次数：<span id="submissions"></span></p></form>';
+    const form = main.querySelector("form");
+    for (const [name, value] of Object.entries(saved || defaults)) form.elements.namedItem(name).value = value;
+    const state = form.querySelector("output");
+    state.textContent = saved ? "已保存草稿" : "待填写";
+    form.querySelector("button").onclick = () => {
+      sessionStorage.setItem(key, JSON.stringify(Object.fromEntries(new FormData(form))));
+      state.textContent = "已保存草稿";
+    };
+    const counter = form.querySelector("#submissions");
+    const countKey = key + ".submissions";
+    counter.textContent = sessionStorage.getItem(countKey) || "0";
+    form.onsubmit = event => {
+      event.preventDefault();
+      const count = Number(counter.textContent) + 1;
+      sessionStorage.setItem(countKey, String(count));
+      counter.textContent = String(count);
+      state.textContent = "已提交";
+    };
+  }
+
+  function showTerminal() {
+    main.innerHTML = '<h1>终端演示</h1><p>输入 help 并按 Enter 查看内置指令。</p>' +
+      '<canvas width="540" height="96" aria-label="终端输出"></canvas>' +
+      '<label>终端输入<input autocomplete="off" spellcheck="false"></label>';
+    const input = main.querySelector("input");
+    const ctx = main.querySelector("canvas").getContext("2d");
+    function render(command, result) {
+      ctx.fillStyle = "#193c51";
+      ctx.fillRect(0, 0, 540, 96);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "18px monospace";
+      ctx.fillText("> " + command, 14, 28);
+      ctx.fillText(result, 14, 64);
+    }
+    render("", "Ready");
+    input.onkeydown = event => {
+      if (event.key !== "Enter") return;
+      const command = input.value;
+      input.value = "";
+      render(command, command === "help" ? "Commands: help, status" : command === "status" ? "Ready" : "Unknown command");
+    };
+  }
+
+  // Hold the previous detail until its replacement is requested. The two observations
+  // can then be repeated independently of the time taken between agent turns.
+  function showRefresh() {
+    main.innerHTML = '<h1>运行监控</h1><p id="summary">r62 · a582 · 完成</p>' +
+      '<p id="detail">明细 r62 · 归档 8 项</p><button id="start">运行 c409</button> ' +
+      '<button id="refresh" disabled>刷新本次明细</button>';
+    const start = main.querySelector("#start");
+    const refresh = main.querySelector("#refresh");
+    start.onclick = () => {
+      start.disabled = true;
+      main.querySelector("#summary").textContent = "r63 · c409 · 处理中";
+      refresh.disabled = false;
+    };
+    refresh.onclick = () => {
+      refresh.disabled = true;
+      setTimeout(() => {
+        main.querySelector("#detail").textContent = "明细 r63 · 归档 12 项";
+        main.querySelector("#summary").textContent = "r63 · c409 · 完成";
+      }, 350);
+    };
+  }
+
+  function showTasks() {
+    const tasks = { k17: "甲组", k29: "乙组" };
+    const id = params.get("id");
+    if (!Object.hasOwn(tasks, id)) {
+      main.innerHTML = '<h1>待办任务</h1>' + Object.entries(tasks).map(([key, group]) =>
+        `<article><h2>材料归档</h2><p>${group}</p><a href="?view=tasks&amp;id=${key}">打开任务</a></article>`).join("");
+      return;
+    }
+    main.innerHTML = `<h1>材料归档 · ${tasks[id]}</h1><article><p>任务 ${id}</p><label>说明 <textarea></textarea></label>
+      <input type="file" hidden accept="image/*" aria-label="编辑器插图"><button id="attach">添加附件</button>
+      <output id="attached">暂无附件</output><button id="submit" disabled>交付任务</button><output id="state">草稿</output></article>
+      <dialog><h2>任务附件</h2><label id="picker">本地文件 </label><button id="confirm" disabled>添加到草稿</button></dialog>`;
+    const modal = main.querySelector("dialog");
+    const fileInput = document.createElement("input");
+    fileInput.type = "file";
+    const confirm = modal.querySelector("#confirm");
+    const submit = main.querySelector("#submit");
+    main.querySelector("#attach").onclick = () => {
+      modal.querySelector("#picker").append(fileInput);
+      modal.showModal();
+    };
+    fileInput.onchange = () => { confirm.disabled = !fileInput.files.length; };
+    confirm.onclick = () => {
+      const file = fileInput.files[0];
+      main.querySelector("#attached").textContent = file.name + " · " + file.size + " B";
+      submit.disabled = false;
+      modal.close();
+    };
+    submit.onclick = () => { main.querySelector("#state").textContent = "已交付"; submit.disabled = true; };
+  }
+
+  if (view === "runs" && params.get("sample") === "refresh") showRefresh();
+  else if (view === "runs") showRuns();
+  else if (view === "metrics" && params.get("mode") === "chart") showChart();
+  else if (view === "metrics") showMetrics();
+  else if (view === "terminal") showTerminal();
+  else if (view === "draft") showDraft();
+  else if (view === "tasks") showTasks();
+</script>
+</body>
+</html>

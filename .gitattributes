@@ -1,2 +1,7 @@
 # Historical test snapshots must retain their original bytes on Windows.
 /crates/bsk-cli/tests/fixtures/legacy-skills/*.md text eol=lf
+/evals/browser/skills/browserskill-release-test/assets/fixtures/offer-check.html text eol=lf
+/evals/browser/skills/browserskill-release-test/assets/fixtures/district-map.html text eol=lf
+/evals/browser/skills/browserskill-release-test/assets/fixtures/service-desk.html text eol=lf
+/evals/browser/skills/browserskill-release-test/assets/fixtures/social-research.html text eol=lf
+/evals/browser/skills/browserskill-release-test/assets/fixtures/media.html text eol=lf
