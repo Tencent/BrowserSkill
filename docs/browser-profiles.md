@@ -90,9 +90,9 @@ bsk_session({ action: "start", browser: "<verified-instance-id>" })
 ```
 
 For an incognito Agent Window, add `incognito: true` to that call. The extension
-must have **Allow in incognito** enabled, and the CLI, daemon and extension
-must support protocol 1.4 or later; a missing permission or an older peer returns an
-error instead of retrying as a normal window.
+must have **Allow in incognito** enabled, and the CLI, daemon, and extension
+must run matching protocol 2.0 peers; a missing permission or an incompatible peer
+returns an error instead of retrying as a normal window.
 
 **Copy instructions** includes this tool call alongside the CLI command.
 When using MCP, call `bsk_session` instead of running a separate CLI session.

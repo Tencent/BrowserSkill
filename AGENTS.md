@@ -33,15 +33,16 @@ Repository guide for coding agents working on **BrowserSkill** (`bsk`).
   3. CLI + MCP error hints: `crates/bsk-cli/src/cli/render_error.rs` & `crates/bsk-cli/src/cli/error.rs`
   4. Daemon pipeline / scopes / WAL / run log: `crates/bsk-cli/src/daemon/`
   5. Extension handlers & cooperation controller: `apps/extension/src/tools/` & `apps/extension/src/cooperation/`
+- **Build scripts:** `pnpm cli:build` builds the `bsk` Rust binary (`cargo build -p bsk --locked`); `pnpm workspace:build` regenerates protocol artifacts and builds all JS/TS packages (`node scripts/protocol.mjs && pnpm -r build`).
 - **Local WS auth order:** local pairing sends an authenticated `system.ping` frame *before* `system.handshake` (see `crates/bsk-protocol/README.md` and `apps/extension/src/transport/local-auth.ts`).
 - **VOM contract:** `packages/vom` renders `@vom 1` text (e.g. `@e1 textbox "Email" [filled] ="a@b.c"`). Never invent fake VOM formats like `value="..."` or `[ref=@e1]` in tests. Keep `crates/bsk-cli/tests/fixtures/vom_contract.json` in sync whenever rendered syntax changes.
 
 ## 4. Mandatory CI & Packaging Gates
 
-- **Bilingual changelogs:** Every PR that touches `CHANGELOG.md` or `CHANGELOG.zh-CN.md` MUST update **both** with identical release headings, categories, and bullet counts (`python3 scripts/check-changelog-sync.py`).
-- **Canonical skill budget:** Maintain skill files **only** in `crates/bsk-cli/skill/`. `SKILL.md` MUST stay `<= 2,000` bytes and link every reference file (`node scripts/check-skill-bundles.mjs` and `node scripts/check-crate-skill.mjs`).
-- **Rust MSRV:** Workspace requires Rust `1.89.0` (`--locked`).
-- **Formatting & lint:** Run `pnpm lint` (`biome check . && stylelint "**/*.css"`).
+- **Bilingual changelogs:** Every PR that touches `CHANGELOG.md` or `CHANGELOG.zh-CN.md` MUST update **both** with identical release headings, categories, and bullet counts (`python3 scripts/check-changelog-sync.py`). `scripts/release.mjs` updates both files and runs this sync check before committing.
+- **Canonical skill budget:** Maintain skill files **only** in `crates/bsk-cli/skill/`. `SKILL.md` MUST stay `<= 2,000` bytes (`CANONICAL_SKILL_MAX_ENTRY_BYTES` in `scripts/lib/validate-skill.mjs`) and link every reference file (`node scripts/check-skill-bundles.mjs`, `node scripts/check-crate-skill.mjs`, and `node scripts/check-dsh-package.mjs`).
+- **Rust MSRV & lint:** Workspace requires Rust `1.89.0` (`--locked`) and must pass `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+- **Frontend lint & typecheck:** Run `pnpm lint` (`biome check . && stylelint "**/*.css"`), `pnpm --filter @browser-skill/extension exec wxt prepare`, and `pnpm --filter @browser-skill/extension compile`.
 
 ## 5. Verification & Real-Browser Testing
 
@@ -49,11 +50,18 @@ Repository guide for coding agents working on **BrowserSkill** (`bsk`).
 
 ### Baseline checks
 ```sh
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --locked -- -D warnings
 cargo test --workspace --locked
+pnpm protocol:check
+pnpm --filter @browser-skill/extension exec wxt prepare
+pnpm --filter @browser-skill/extension compile
+pnpm lint
 pnpm vom:test
 pnpm ext:test
-pnpm protocol:check
-pnpm lint
+pnpm eval:browser:check
+node scripts/check-skill-bundles.mjs
+node scripts/check-crate-skill.mjs
 node --test scripts/*.test.mjs
 python3 scripts/check-changelog-sync.py
 ```
@@ -69,4 +77,7 @@ Run via `pnpm ext:test:browser -- <path...>` (requires `BSK_TEST_CHROME` pointin
 | Shared control, tabs, CDP lifecycle | `cooperation/settlement.browser.test.ts`, `content/__tests__/cooperation-capture.browser.test.ts`, `session-manager/__tests__/tab-detachment.browser.test.ts`, `session-manager/__tests__/window-routing.browser.test.ts`, `tools/__tests__/soft-detach-click.browser.test.ts` |
 | Navigation, waits, evaluate | `tools/__tests__/navigation-wait.browser.test.ts`, `tools/__tests__/navigation-history.browser.test.ts`, `tools/__tests__/navigation-same-document.browser.test.ts`, `tools/__tests__/waits.browser.test.ts`, `tools/__tests__/evaluate-abort.browser.test.ts` |
 
-- Any newly added `*.browser.test.ts` file MUST also be registered in `.github/workflows/ci.yml` (`node --test scripts/run-browser-tests.test.mjs` enforces this).
+- Any newly added `*.browser.test.ts` file MUST also be registered in `.github/workflows/ci.yml` (`node --test scripts/run-browser-tests.test.mjs` enforces this). Choose the matching CI job for its prerequisites:
+  - `browser-input`: runs `wxt prepare` only (no CLI or extension build; direct CDP/DOM suites).
+  - `browser-download`: builds the extension only (no CLI binary).
+  - `browser-extension-and-geometry` / `browser-video`: install Chrome for Testing and build both `bsk` CLI and the extension (`browser-extension-and-geometry` also has an `xvfb` + `openbox` headed section).

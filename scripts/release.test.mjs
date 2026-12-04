@@ -9,7 +9,7 @@ import { fileURLToPath } from "node:url";
 const scriptPath = fileURLToPath(new URL("./release.mjs", import.meta.url));
 const changelogSyncScript = fileURLToPath(new URL("./check-changelog-sync.py", import.meta.url));
 
-function prepareRelease(t, changelog, extraArgs = [], zhChangelog = null) {
+function prepareRelease(t, changelog, extraArgs = [], zhChangelog = null, cargoExitCode = 0) {
   const cwd = mkdtempSync(join(tmpdir(), "bsk-release-test-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
   for (const dir of ["apps/extension", "packages/dsh-plugin-browserskill", "bin"]) {
@@ -27,12 +27,14 @@ function prepareRelease(t, changelog, extraArgs = [], zhChangelog = null) {
   const windows = process.platform === "win32";
   writeFileSync(
     join(cwd, "bin", windows ? "cargo.cmd" : "cargo"),
-    windows ? "@exit /b 0\r\n" : "#!/bin/sh\nexit 0\n",
+    windows ? `@exit /b ${cargoExitCode}\r\n` : `#!/bin/sh\nexit ${cargoExitCode}\n`,
     { mode: 0o755 },
   );
   const pathKey = Object.keys(process.env).find((key) => key.toLowerCase() === "path") ?? "PATH";
   execFileSync(process.execPath, [scriptPath, "0.3.0", "--no-commit", ...extraArgs], {
     cwd,
+    encoding: "utf8",
+    stdio: "pipe",
     env: {
       ...process.env,
       [pathKey]: `${join(cwd, "bin")}${windows ? ";" : ":"}${process.env[pathKey] ?? ""}`,
@@ -100,4 +102,77 @@ test("updates both CHANGELOG.md and CHANGELOG.zh-CN.md in sync", (t) => {
   execFileSync(process.platform === "win32" ? "python" : "python3", [changelogSyncScript], {
     cwd: actual.cwd,
   });
+});
+
+test("fails when CHANGELOG.md and CHANGELOG.zh-CN.md are out of sync", (t) => {
+  const en = `# Changelog\n\n## [Unreleased]\n\n${notes}${history}`;
+  const mismatchedZh =
+    "# 更新日志\n\n## [Unreleased]\n\n### 新增\n\n- 条目一。\n- 条目二。\n\n## [0.2.1] - 2026-09-09\n\n### 修复\n\n- 上个版本的修复。\n";
+  assert.throws(
+    () => prepareRelease(t, en, [], mismatchedZh),
+    (err) => /Changelog versions, categories or entry counts differ/.test(String(err.stderr)),
+  );
+});
+
+test("fails when cargo check fails instead of silently continuing", (t) => {
+  const en = `# Changelog\n\n## [Unreleased]\n\n${notes}${history}`;
+  assert.throws(
+    () => prepareRelease(t, en, [], null, 1),
+    (err) => /cargo check --workspace/.test(String(err.stderr)),
+  );
+});
+
+test("commits and tags both changelogs without swallowing git errors", (t) => {
+  const cwd = mkdtempSync(join(tmpdir(), "bsk-release-git-test-"));
+  t.after(() => rmSync(cwd, { recursive: true, force: true }));
+  for (const dir of ["apps/extension", "packages/dsh-plugin-browserskill", "bin"]) {
+    mkdirSync(join(cwd, dir), { recursive: true });
+  }
+  writeFileSync(join(cwd, "Cargo.toml"), '[workspace.package]\nversion = "0.2.1"\n');
+  for (const dir of ["apps/extension", "packages/dsh-plugin-browserskill"]) {
+    writeFileSync(join(cwd, dir, "package.json"), '{"version":"0.2.1"}\n');
+  }
+  writeFileSync(join(cwd, "CHANGELOG.md"), `# Changelog\n\n## [Unreleased]\n\n${notes}${history}`);
+  writeFileSync(
+    join(cwd, "CHANGELOG.zh-CN.md"),
+    "# 更新日志\n\n## [Unreleased]\n\n### 新增\n\n- 新版本功能。\n\n## [0.2.1] - 2026-09-09\n\n### 修复\n\n- 上个版本的修复。\n",
+  );
+  const windows = process.platform === "win32";
+  writeFileSync(
+    join(cwd, "bin", windows ? "cargo.cmd" : "cargo"),
+    windows ? "@exit /b 0\r\n" : "#!/bin/sh\nexit 0\n",
+    { mode: 0o755 },
+  );
+  const gitEnv = {
+    ...process.env,
+    GIT_AUTHOR_NAME: "Test",
+    GIT_AUTHOR_EMAIL: "test@example.invalid",
+    GIT_COMMITTER_NAME: "Test",
+    GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  const git = (...args) =>
+    execFileSync("git", args, { cwd, env: gitEnv, encoding: "utf8", stdio: "pipe" });
+  git("init");
+  git("add", ".");
+  git("commit", "-m", "base");
+
+  const pathKey = Object.keys(gitEnv).find((key) => key.toLowerCase() === "path") ?? "PATH";
+  execFileSync(process.execPath, [scriptPath, "0.3.0"], {
+    cwd,
+    encoding: "utf8",
+    stdio: "pipe",
+    env: {
+      ...gitEnv,
+      [pathKey]: `${join(cwd, "bin")}${windows ? ";" : ":"}${gitEnv[pathKey] ?? ""}`,
+    },
+  });
+
+  const committed = git("show", "--name-only", "--pretty=format:", "HEAD").trim().split(/\r?\n/);
+  assert.ok(committed.includes("CHANGELOG.md"));
+  assert.ok(committed.includes("CHANGELOG.zh-CN.md"));
+  assert.ok(committed.includes("Cargo.toml"));
+  assert.ok(committed.includes("apps/extension/package.json"));
+  assert.ok(committed.includes("packages/dsh-plugin-browserskill/package.json"));
+  const tags = git("tag", "--list").trim().split(/\r?\n/).sort();
+  assert.deepEqual(tags, ["cli-v0.3.0", "dsh-plugin-v0.3.0", "ext-v0.3.0"]);
 });
