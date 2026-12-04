@@ -15,8 +15,6 @@ const APP_SHELL_LANDMARK_ROLES = new Set([
   "contentinfo",
   "article",
 ]);
-const PRIMARY_CONTENT_TAGS = new Set(["article", "h1"]);
-const PRIMARY_CONTENT_ROLES = new Set(["article"]);
 
 function normalizedRole(node: VomNode): string {
   return node.role?.toLowerCase() ?? "";
@@ -116,40 +114,17 @@ export function collectMainShellAncestorIds(nodes: VomNode[], rootFrameId?: stri
   }
   if (nonDialogLandmarks.length === 0) return shellIds;
 
-  const baseFlowLandmarks = nonDialogLandmarks.filter((node) => {
-    if (node.position === "static" || node.position === "relative") return true;
-    return (
-      PRIMARY_CONTENT_TAGS.has(normalizedTag(node)) ||
-      PRIMARY_CONTENT_ROLES.has(normalizedRole(node))
-    );
-  });
-
-  // Collect unique same-frame ancestors per baseFlowLandmark so descendant checks are O(1).
-  const baseAncestors = baseFlowLandmarks.map((lm) => {
-    const ancSet = new Set<number>([lm.id]);
-    for (const ancestorId of lm.domAncestorIds ?? []) {
-      const anc = byId.get(ancestorId);
-      if (anc && anc.frameId === lm.frameId) ancSet.add(ancestorId);
-    }
-    let cur = lm.parentId;
-    let guard = 0;
-    while (cur !== null && guard <= nodes.length) {
-      if (ancSet.has(cur)) break;
-      const anc = byId.get(cur);
-      if (!anc || anc.frameId !== lm.frameId) break;
-      ancSet.add(cur);
-      cur = anc.parentId;
-      guard += 1;
-    }
-    return { paintOrder: lm.paintOrder, ancSet };
-  });
-
   const candidateShells = new Set<number>();
   const walked = new Set<number>();
   for (const landmark of nonDialogLandmarks) {
     for (const ancestorId of landmark.domAncestorIds ?? []) {
       const anc = byId.get(ancestorId);
-      if (anc && anc.frameId === landmark.frameId && !looksLikeDialog(anc)) {
+      if (
+        anc &&
+        anc.frameId === landmark.frameId &&
+        isBlockingCandidate(anc) &&
+        !looksLikeDialog(anc)
+      ) {
         candidateShells.add(ancestorId);
       }
     }
@@ -160,19 +135,85 @@ export function collectMainShellAncestorIds(nodes: VomNode[], rootFrameId?: stri
       walked.add(cur);
       const anc = byId.get(cur);
       if (!anc || anc.frameId !== landmark.frameId) break;
-      if (!looksLikeDialog(anc)) candidateShells.add(cur);
+      if (isBlockingCandidate(anc) && !looksLikeDialog(anc)) candidateShells.add(cur);
       cur = anc.parentId;
       guard += 1;
+    }
+  }
+  if (candidateShells.size === 0) return shellIds;
+
+  const effectivePaintOrder = (node: VomNode): number => {
+    if (node.rect !== null || node.domParentId !== undefined) return node.paintOrder;
+    let cur = node.parentId;
+    let guard = 0;
+    while (cur !== null && guard <= nodes.length) {
+      const anc = byId.get(cur);
+      if (!anc || anc.frameId !== node.frameId) break;
+      if (anc.rect !== null || anc.domParentId !== undefined) return anc.paintOrder;
+      cur = anc.parentId;
+      guard += 1;
+    }
+    return node.paintOrder;
+  };
+
+  const sameFrameChildren = new Map<number, number[]>();
+  const foregroundNodes: Array<{ node: VomNode; paintOrder: number }> = [];
+  for (const node of nodes) {
+    if (!inRootFrame(node)) continue;
+    if (node.parentId !== null) {
+      const parent = byId.get(node.parentId);
+      if (parent && parent.frameId === node.frameId) {
+        const list = sameFrameChildren.get(node.parentId) ?? [];
+        list.push(node.id);
+        sameFrameChildren.set(node.parentId, list);
+      }
+    }
+    if (!isRootDocumentShell(node) && !isBehindPageNormalFlow(node, byId)) {
+      foregroundNodes.push({ node, paintOrder: effectivePaintOrder(node) });
     }
   }
 
   for (const candId of candidateShells) {
     const cand = byId.get(candId);
-    if (!cand || isRootDocumentShell(cand)) continue;
-    const coversOutsideBaseContent = baseAncestors.some(
-      (lm) => lm.paintOrder < cand.paintOrder && !lm.ancSet.has(candId),
-    );
-    if (!coversOutsideBaseContent) {
+    if (!cand) continue;
+
+    // Collect semantic + DOM subtree of `cand` and pure wrapper ancestors of `cand`.
+    const subtree = new Set<number>([candId]);
+    const queue = [candId];
+    for (let idx = 0; idx < queue.length; idx += 1) {
+      for (const childId of sameFrameChildren.get(queue[idx]) ?? []) {
+        if (subtree.has(childId)) continue;
+        subtree.add(childId);
+        queue.push(childId);
+      }
+    }
+
+    const pureWrapperAncestors = new Set<number>();
+    for (const ancestorId of cand.domAncestorIds ?? []) {
+      const anc = byId.get(ancestorId);
+      if (anc && anc.frameId === cand.frameId && !anc.text && !anc.name && !anc.clickable) {
+        pureWrapperAncestors.add(ancestorId);
+      }
+    }
+    let cur = cand.parentId;
+    let guard = 0;
+    while (cur !== null && guard <= nodes.length) {
+      const anc = byId.get(cur);
+      if (!anc || anc.frameId !== cand.frameId) break;
+      if (!anc.text && !anc.name && !anc.clickable) pureWrapperAncestors.add(cur);
+      cur = anc.parentId;
+      guard += 1;
+    }
+
+    // Any lower-paintOrder foreground node outside `cand` (div-soup controls, sticky headers,
+    // base-page text) means `cand` is covering an underlying page and must remain a blocker.
+    const occludesOutsideNode = foregroundNodes.some(({ node: other, paintOrder }) => {
+      if (paintOrder >= cand.paintOrder) return false;
+      if (subtree.has(other.id) || pureWrapperAncestors.has(other.id)) return false;
+      if (other.domAncestorIds?.some((ancId) => subtree.has(ancId))) return false;
+      return true;
+    });
+    if (!occludesOutsideNode) {
       shellIds.add(candId);
     }
   }
@@ -302,7 +343,6 @@ export function detectBlockingLayer(
     // documents are constrained by their iframe owner in the parent document.
     if (rootFrameId !== undefined && node.frameId !== rootFrameId) continue;
     if (!isBlockingCandidate(node)) continue;
-    if (node.modal !== true && node.transparentBackground === true) continue;
     const cov = coverage(node.rect, vp);
     // A large sidebar can leave usable page content beside it. Only actual
     // modality or a cover spanning the whole viewport can fold the base page.

@@ -63,11 +63,6 @@ export interface VomNode {
   rootZIndex?: number;
   position: string;
   pointerEvents: string;
-  /**
-   * True when live styles prove this non-replaced box paints no background or
-   * backdrop filter of its own (and is not filled by a full-bleed painted child).
-   */
-  transparentBackground?: boolean;
   cursor?: string;
   /** Derived interaction hint; false suppresses an inherited cursor hint. */
   dragHint?: "draggable" | "drag-handle" | "drop-target" | false;

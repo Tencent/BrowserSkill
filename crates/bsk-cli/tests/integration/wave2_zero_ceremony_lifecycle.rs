@@ -1267,7 +1267,8 @@ async fn open_honors_short_timeout_and_fails_on_navigation_timeout_without_synci
 }
 
 #[tokio::test]
-async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_matches() {
+async fn wait_for_and_wait_not_preserve_vom_substrings_and_layer_queries_while_skipping_framing_collisions()
+ {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     let sync_seq = Arc::new(AtomicUsize::new(0));
@@ -1287,27 +1288,34 @@ async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_m
         Method::ToolCooperate => {
             let step = sync_seq_ext.fetch_add(1, Ordering::SeqCst) + 1;
             let text = match step {
-                // Poll 1: header has `L1 page` and badge has `[expanded]`, while visible text has neither `"page"` nor `"expanded"`.
-                // `--wait-for "page"` MUST NOT false-pass on `L1 page`!
+                // Poll 1: header has `L1 page`, while body has a textless `progressbar` and no `"page"` substring.
+                // `--wait-for "page"` MUST NOT false-pass on `L1 page`, and `--wait-not "progressbar"` MUST wait!
                 1 => concat!(
                     "@vom 1\n",
                     "@view 1280x800\n",
                     "@layers 1 focus=L1\n",
                     "L1 page\n",
-                    "  @e1 combobox \"Filter\" [custom-dropdown: expanded]\n",
-                    "  @e2 button \"Actions\" [expanded]\n",
-                    "  status \"Loading...\""
+                    "  progressbar\n",
+                    "  @e1 button \"Submit\" [disabled]"
                 ),
-                // Poll 2+: visible page heading now includes `"Billing page"`, while `[expanded]` syntax badges remain!
-                // `--wait-for "page" --wait-not "expanded"` MUST now succeed!
+                // Poll 2: modal backdrop `L1 mask` is open — `--wait-not "L1 mask"` checked later must also see `L1 mask`.
+                2 => concat!(
+                    "@vom 1\n",
+                    "@view 1280x800\n",
+                    "@layers 2 focus=L1\n",
+                    "L1 mask cover=100%\n",
+                    "  heading \"Billing page\"\n",
+                    "  progressbar\n",
+                    "L2 page … occluded by L1 (~2 nodes, not actionable)"
+                ),
+                // Poll 3+: `progressbar` gone and `"Billing page"` + enabled `button "Submit"` visible!
                 _ => concat!(
                     "@vom 1\n",
                     "@view 1280x800\n",
                     "@layers 1 focus=L1\n",
                     "L1 page\n",
                     "  heading \"Billing page\"\n",
-                    "  @e1 combobox \"Filter\" [custom-dropdown: expanded]\n",
-                    "  @e2 button \"Actions\" [expanded]"
+                    "  @e1 button \"Submit\""
                 ),
             };
             ResponseBody::Ok(json!({
@@ -1321,7 +1329,7 @@ async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_m
                     "url": "https://app.test/billing",
                     "title": "Billing",
                     "text": text,
-                    "ref_count": 2,
+                    "ref_count": 1,
                     "truncated": false
                 },
                 "state": { "mode": "ready", "revision": step }
@@ -1339,7 +1347,7 @@ async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_m
                 "--wait-for",
                 "page",
                 "--wait-not",
-                "expanded",
+                "progressbar",
                 "--timeout-ms",
                 "3000",
                 "--json",
@@ -1349,13 +1357,13 @@ async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_m
         .await;
     assert!(
         out.status.success(),
-        "open with --wait-for page --wait-not expanded failed: stdout={} stderr={}",
+        "open with --wait-for page --wait-not progressbar failed: stdout={} stderr={}",
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
     assert!(
-        sync_seq.load(Ordering::SeqCst) >= 2,
-        "must not false-pass on Poll 1's `L1 page` header before visible `Billing page` appears"
+        sync_seq.load(Ordering::SeqCst) >= 3,
+        "must not false-pass on Poll 1 `L1 page` or Poll 2 `progressbar`"
     );
     let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(
@@ -1364,6 +1372,24 @@ async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_m
             .unwrap()
             .contains("Billing page")
     );
+
+    // Direct framing query `--wait-not "L1 mask"` and badge query `--wait-for 'button "Submit"'` succeed cleanly.
+    let sync_out = env
+        .run_bsk(
+            &[
+                "sync",
+                "--wait-for",
+                "button \"Submit\"",
+                "--wait-not",
+                "L1 mask",
+                "--timeout-ms",
+                "2000",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert!(sync_out.status.success());
 
     env.shutdown().await;
 }

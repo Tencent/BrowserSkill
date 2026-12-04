@@ -1340,7 +1340,7 @@ it("classifies untouched <select> controls as default (not filled) even in snaps
   expect(scene.nodes.find((n) => n.backendNodeId === 8)?.inputState).toBe("empty");
 });
 
-it("retains <img alt> / icon names on tainted buttons, preserves author-named container AX names, and excludes buttons inside 1px collapsed drawers", () => {
+it("retains <img alt> on tainted buttons, strips stealth spans inside dialog aria-labelledby / table captions, and excludes buttons inside 1px collapsed drawers", () => {
   const axItem = (
     nodeId: string,
     parentId: string | undefined,
@@ -1357,7 +1357,7 @@ it("retains <img alt> / icon names on tainted buttons, preserves author-named co
   const scene = buildSemanticVomScene({
     viewport: { width: 800, height: 600 },
     rootFrameId: "main",
-    excludedBackendNodeIds: new Set([4, 6]),
+    excludedBackendNodeIds: new Set([4, 12, 22]),
     documents: [
       document(
         "main",
@@ -1366,9 +1366,15 @@ it("retains <img alt> / icon names on tainted buttons, preserves author-named co
           axItem("btn", "root", "button", 2, "INJ_TAINTED Export PDF"),
           axItem("btn-img", "btn", "image", 3, "Export PDF"),
           axItem("btn-inj", "btn", "StaticText", 4, "INJ_TAINTED"),
-          axItem("dlg", "root", "dialog", 5, "Billing Summary"),
-          axItem("dlg-inj", "dlg", "StaticText", 6, "INJ_DIALOG_SPACER"),
-          axItem("dlg-ok", "dlg", "button", 7, "Close"),
+          axItem("dlg", "root", "dialog", 10, "Delete repository INJ_LABELLEDBY_PAYLOAD"),
+          axItem("dlg-h2", "dlg", "heading", 11, "Delete repository INJ_LABELLEDBY_PAYLOAD"),
+          axItem("dlg-h2-clean", "dlg-h2", "StaticText", 110, "Delete repository"),
+          axItem("dlg-h2-inj", "dlg-h2", "StaticText", 12, "INJ_LABELLEDBY_PAYLOAD"),
+          axItem("dlg-ok", "dlg", "button", 13, "Close"),
+          axItem("tbl", "root", "table", 20, "Quarterly Summary INJ_CAPTION_PAYLOAD"),
+          axItem("tbl-cap", "tbl", "caption", 21, "Quarterly Summary INJ_CAPTION_PAYLOAD"),
+          axItem("tbl-cap-clean", "tbl-cap", "StaticText", 210, "Quarterly Summary"),
+          axItem("tbl-cap-inj", "tbl-cap", "StaticText", 22, "INJ_CAPTION_PAYLOAD"),
           axItem("acc-btn", "root", "button", 9, "Collapsed Accordion Item"),
           axItem("acc-txt", "acc-btn", "StaticText", 90, "Collapsed Accordion Item"),
         ],
@@ -1377,9 +1383,13 @@ it("retains <img alt> / icon names on tainted buttons, preserves author-named co
           dom(2, 1, "button"),
           dom(3, 2, "img", { alt: "Export PDF" }),
           dom(4, 2, "span", {}, "INJ_TAINTED"),
-          dom(5, 1, "div", { role: "dialog" }),
-          dom(6, 5, "span", {}, "INJ_DIALOG_SPACER"),
-          dom(7, 5, "button", {}, "Close"),
+          dom(10, 1, "div", { role: "dialog", "aria-labelledby": "dlg-title" }),
+          dom(11, 10, "h2", { id: "dlg-title" }, "Delete repository"),
+          dom(12, 11, "span", {}, "INJ_LABELLEDBY_PAYLOAD"),
+          dom(13, 10, "button", {}, "Close"),
+          dom(20, 1, "table"),
+          dom(21, 20, "caption", {}, "Quarterly Summary"),
+          dom(22, 21, "span", {}, "INJ_CAPTION_PAYLOAD"),
           dom(8, 1, "div"),
           {
             ...dom(9, 8, "button", {}, "Collapsed Accordion Item"),
@@ -1394,8 +1404,9 @@ it("retains <img alt> / icon names on tainted buttons, preserves author-named co
   const rendered = renderVom(scene).text;
   expect(rendered).toContain('button "Export PDF"');
   expect(rendered).not.toContain("INJ_TAINTED");
-  expect(rendered).toContain('dialog "Billing Summary"');
-  expect(rendered).not.toContain("INJ_DIALOG_SPACER");
+  expect(rendered).toContain('dialog "Delete repository"');
+  expect(rendered).not.toContain("INJ_LABELLEDBY_PAYLOAD");
+  expect(rendered).not.toContain("INJ_CAPTION_PAYLOAD");
   expect(rendered).toContain('button "Close"');
   expect(rendered).not.toContain("Collapsed Accordion Item");
 });

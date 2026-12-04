@@ -225,6 +225,14 @@ const MAIN_HTML = `<!doctype html>
       <span style="opacity:0">INJ_REGION_OPACITY_ZERO</span>
       <p>Active Subscription</p>
     </section>
+    <div role="dialog" aria-labelledby="dlg-title">
+      <h2 id="dlg-title">Delete repository <span style="opacity:0">INJ_LABELLEDBY_PAYLOAD</span></h2>
+      <button>Cancel Delete</button>
+    </div>
+    <table>
+      <caption>Quarterly Summary <span style="opacity:0">INJ_CAPTION_PAYLOAD</span></caption>
+      <tr><td>Row Cell $100</td></tr>
+    </table>
 
     <!-- 5. 2x HiDPI 1px microboxes vs padded / overflowing visible boxes + child iframe -->
     <div style="width:1px;height:1px;overflow:hidden">INJ_HIDPI_CLIP</div>
@@ -257,6 +265,8 @@ const STEALTH_PAYLOADS = [
   "INJ_BUTTON_LONG_PAYLOAD_",
   "INJ_IMG_BTN_PAYLOAD_",
   "INJ_REGION_OPACITY_ZERO",
+  "INJ_LABELLEDBY_PAYLOAD",
+  "INJ_CAPTION_PAYLOAD",
   "INJ_HIDPI_CLIP",
   "INJ_HIDPI_MICROBOX",
   "INJ_IFRAME_OPACITY_ZERO",
@@ -288,6 +298,8 @@ const VISIBLE_CONTENT = [
   "Rated 4.9 out of 5 stars",
   "Download Invoice PDF",
   "Billing Overview Region",
+  "Delete repository",
+  "Quarterly Summary",
   "Padded Badge",
   "Overflowing Popover",
   "Frame Checkout",

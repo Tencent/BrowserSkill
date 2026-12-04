@@ -39,32 +39,6 @@ const GRAPHIC_AX_ROLES = new Set([
   "graphicsobject",
   "graphics-object",
 ]);
-const AUTHOR_NAMED_ONLY_AX_ROLES = new Set([
-  "dialog",
-  "alertdialog",
-  "region",
-  "form",
-  "table",
-  "grid",
-  "treegrid",
-  "list",
-  "listbox",
-  "menu",
-  "menubar",
-  "tablist",
-  "toolbar",
-  "radiogroup",
-  "article",
-  "main",
-  "navigation",
-  "banner",
-  "contentinfo",
-  "complementary",
-  "document",
-  "application",
-  "feed",
-  "tabpanel",
-]);
 const INTERACTIVE_ROLES = INTERACTIVE_ARIA_ROLES;
 const SENSITIVE_INPUT_TYPES = new Set([
   "password",
@@ -464,46 +438,6 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     return result;
   };
 
-  const axTextMemo = new Map<SemanticNodeId, string | undefined>();
-  const resolvingAxText = new Set<SemanticNodeId>();
-  const axText = (nodeId: SemanticNodeId): string | undefined => {
-    if (axTextMemo.has(nodeId)) return axTextMemo.get(nodeId);
-    if (resolvingAxText.has(nodeId)) return undefined;
-    const node = graph.nodes.get(nodeId);
-    if (!node || node.excluded) {
-      axTextMemo.set(nodeId, undefined);
-      return undefined;
-    }
-    resolvingAxText.add(nodeId);
-    const complete = (value: string | undefined): string | undefined => {
-      resolvingAxText.delete(nodeId);
-      axTextMemo.set(nodeId, value);
-      return value;
-    };
-    const role = axRoleLower.get(nodeId) ?? "";
-    if (TEXT_AX_ROLES.has(role) || GRAPHIC_AX_ROLES.has(role)) {
-      const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
-      if (own) return complete(own);
-    }
-    const parts: string[] = [];
-    let joinedLength = 0;
-    for (const childId of axChildren.get(nodeId) ?? []) {
-      const child = graph.nodes.get(childId);
-      if (!child || child.excluded) continue;
-      const childRole = axRoleLower.get(childId) ?? "";
-      if (INTERACTIVE_ROLES.has(childRole)) continue;
-      const childText = axText(childId);
-      if (childText) {
-        joinedLength += (parts.length > 0 ? 1 : 0) + childText.length;
-        parts.push(childText);
-      }
-      if (joinedLength >= VOM_DERIVED_NAME_CAP) break;
-    }
-    return complete(
-      parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP)),
-    );
-  };
-
   const excludedAxSubtreeMemo = new Map<SemanticNodeId, boolean>();
   const visitingExcludedAxSubtree = new Set<SemanticNodeId>();
   const subtreeContainsAxText = (nodeId: SemanticNodeId): boolean => {
@@ -558,6 +492,49 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     visitingExcludedAxDescendant.delete(nodeId);
     excludedAxDescendantMemo.set(nodeId, found);
     return found;
+  };
+
+  const axTextMemo = new Map<SemanticNodeId, string | undefined>();
+  const resolvingAxText = new Set<SemanticNodeId>();
+  const axText = (nodeId: SemanticNodeId): string | undefined => {
+    if (axTextMemo.has(nodeId)) return axTextMemo.get(nodeId);
+    if (resolvingAxText.has(nodeId)) return undefined;
+    const node = graph.nodes.get(nodeId);
+    if (!node || node.excluded) {
+      axTextMemo.set(nodeId, undefined);
+      return undefined;
+    }
+    resolvingAxText.add(nodeId);
+    const complete = (value: string | undefined): string | undefined => {
+      resolvingAxText.delete(nodeId);
+      axTextMemo.set(nodeId, value);
+      return value;
+    };
+    const role = axRoleLower.get(nodeId) ?? "";
+    if (
+      TEXT_AX_ROLES.has(role) ||
+      (GRAPHIC_AX_ROLES.has(role) && !hasExcludedAxTextDescendant(nodeId))
+    ) {
+      const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
+      if (own) return complete(own);
+    }
+    const parts: string[] = [];
+    let joinedLength = 0;
+    for (const childId of axChildren.get(nodeId) ?? []) {
+      const child = graph.nodes.get(childId);
+      if (!child || child.excluded) continue;
+      const childRole = axRoleLower.get(childId) ?? "";
+      if (INTERACTIVE_ROLES.has(childRole)) continue;
+      const childText = axText(childId);
+      if (childText) {
+        joinedLength += (parts.length > 0 ? 1 : 0) + childText.length;
+        parts.push(childText);
+      }
+      if (joinedLength >= VOM_DERIVED_NAME_CAP) break;
+    }
+    return complete(
+      parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP)),
+    );
   };
 
   const nativeMemo = new Map<SemanticNodeId, boolean>();
@@ -777,20 +754,8 @@ function resolvedName(
 ): string | undefined {
   const attrs = node.dom?.attrs ?? EMPTY_ATTRS;
   const axIgnored = node.ax?.ignored === true;
-  const effectiveRoleLower = (role ?? axValue(node.ax?.role))?.toLowerCase() ?? "";
-  const hasExcludedAriaLabelledBy = Boolean(
-    attrs["aria-labelledby"]?.split(/\s+/).some((id) => {
-      if (!id) return false;
-      const targetId = indexes.domIdIndex.get(`${node.frameId}\u0000${id}`);
-      return targetId !== undefined && graph.nodes.get(targetId)?.excluded === true;
-    }),
-  );
   const skipTaintedAxName =
-    !axIgnored &&
-    node.ax !== undefined &&
-    (hasExcludedAriaLabelledBy ||
-      (!AUTHOR_NAMED_ONLY_AX_ROLES.has(effectiveRoleLower) &&
-        indexes.hasExcludedAxTextDescendant(node.id)));
+    !axIgnored && node.ax !== undefined && indexes.hasExcludedAxTextDescendant(node.id);
   let name =
     (axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name)) ??
     (attrs["aria-labelledby"] ? ariaLabelledText(node, indexes) : undefined) ??
@@ -1239,7 +1204,6 @@ export function resolveSemanticGraph(
       ...(rootZIndex !== undefined && rootZIndex !== resolvedZIndex ? { rootZIndex } : {}),
       position: node.dom?.position || "static",
       pointerEvents: node.dom?.pointerEvents || "auto",
-      ...(node.dom?.transparentBackground ? { transparentBackground: true } : {}),
       ...(node.dom?.cursor ? { cursor: node.dom.cursor } : {}),
       ...(node.dom?.clickable ? { clickable: true } : {}),
       ...(role ? { role } : {}),

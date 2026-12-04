@@ -228,165 +228,35 @@ fn is_layer_line(line: &str) -> bool {
     )
 }
 
-fn options_contain(mut text: &str, needle: &str) -> bool {
-    while let Some(quote) = text.find('"') {
-        let candidate = &text[quote..];
-        let Some((label, tail)) = json_string(candidate) else {
-            break;
-        };
-        if label.contains(needle) {
-            return true;
-        }
-        text = tail;
-    }
-    false
+fn is_vom_framing_line(line: &str) -> bool {
+    let trimmed = line.trim_start_matches(' ');
+    trimmed.starts_with("@vom ")
+        || trimmed.starts_with("@view ")
+        || trimmed.starts_with("@layers ")
+        || is_layer_line(trimmed)
 }
 
-fn node_line_contains(line: &str, needle: &str) -> bool {
-    let rest = if let Some(tail) = line.strip_prefix('@') {
-        let Some((element, rest)) = tail.split_once(' ') else {
-            return false;
-        };
-        let Some(digits) = element.strip_prefix('e') else {
-            return false;
-        };
-        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        rest
-    } else {
-        line
-    };
-    let (role, mut rest) = rest.split_once(' ').unwrap_or((rest, ""));
-    if !is_role_token(role) {
-        return line.contains(needle);
-    }
-    rest = rest.trim_start_matches(' ');
-    for hint in DRAG_HINTS {
-        if let Some(tail) = rest.strip_prefix(hint) {
-            rest = tail.trim_start_matches(' ');
-        }
-    }
-    if let Some((parsed, tail)) = json_string(rest) {
-        if parsed.contains(needle) {
-            return true;
-        }
-        rest = tail;
-    }
-    if let Some((field, tail)) = field_label(rest) {
-        if field.contains(needle) {
-            return true;
-        }
-        rest = tail;
-    }
-    let (ctx, mut rest) = context(rest);
-    if ctx.as_deref().is_some_and(|c| c.contains(needle)) {
-        return true;
-    }
-    loop {
-        rest = rest.trim_start_matches(' ');
-        if rest.is_empty() {
-            return false;
-        }
-        if let Some(tail) = rest.strip_prefix('=') {
-            let Some((val, tail)) = json_string(tail) else {
-                return false;
-            };
-            if val != SENSITIVE_MASK && val.contains(needle) {
-                return true;
-            }
-            rest = tail;
-        } else if let Some(tail) = rest.strip_prefix("placeholder=") {
-            let Some((ph, tail)) = json_string(tail) else {
-                return false;
-            };
-            if ph.contains(needle) {
-                return true;
-            }
-            rest = tail;
-        } else if rest.starts_with('[') {
-            let Some(close) = rest
-                .match_indices(']')
-                .map(|(index, _)| index)
-                .find(|index| ends_annotation(&rest[index + 1..]))
-            else {
-                return false;
-            };
-            let inner = &rest[1..close];
-            if let Some(opts) = inner.strip_prefix("options: ") {
-                if options_contain(opts, needle) {
-                    return true;
-                }
-            } else if let Some((prefix, items)) = inner.split_once(" first: ")
-                && prefix.bytes().all(|b| b.is_ascii_alphabetic())
-                && items
-                    .split(" | ")
-                    .any(|item| item != "…" && item.contains(needle))
-            {
-                return true;
-            }
-            rest = &rest[close + 1..];
-        } else {
-            return false;
-        }
-    }
+fn targets_framing_line(needle: &str) -> bool {
+    let trimmed = needle.trim_start_matches(' ');
+    trimmed.starts_with("@vom")
+        || trimmed.starts_with("@view")
+        || trimmed.starts_with("@layers")
+        || is_layer_line(trimmed)
 }
 
-/// Checks whether visible page text, labels, placeholders, or unmasked values in `text`
-/// contain `needle`, ignoring `@vom` headers, layer banners, `@eN` refs, role tokens,
-/// and bracketed state/affordance syntax (such as `L1 page` or `[expanded]`).
-pub(crate) fn contains_visible_text(text: &str, needle: &str) -> bool {
+/// Checks whether the rendered VOM contains `needle` as a substring while skipping
+/// `@vom` / `@view` / `@layers` / `Lx` framing lines unless `needle` queries them
+/// directly (such as `--wait-not "L1 mask"` or `--wait-not "@layers 2"`).
+pub(crate) fn vom_contains_substring(text: &str, needle: &str) -> bool {
     if needle.is_empty() {
         return true;
     }
-    if !text.starts_with("@vom ") {
+    if !text.starts_with("@vom ") || needle.contains('\n') || targets_framing_line(needle) {
         return text.contains(needle);
     }
-    let mut scope_indent = None;
-    for raw in text.lines() {
-        let line = raw.trim_start_matches(' ');
-        let indent = raw.len() - line.len();
-        if let Some(scope) = scope_indent {
-            if indent > scope {
-                if line.contains(needle) {
-                    return true;
-                }
-                continue;
-            }
-            scope_indent = None;
-        }
-        if let Some(tail) = line.strip_prefix("[§ active:") {
-            scope_indent = Some(indent);
-            let label = tail.strip_suffix(']').unwrap_or(tail).trim();
-            if label.contains(needle) {
-                return true;
-            }
-            continue;
-        }
-        if let Some(tail) = line.strip_prefix("@context ") {
-            if let Some((_role, rest)) = tail.split_once(' ')
-                && let Some((label, _)) = json_string(rest.trim_start_matches(' '))
-                && label.contains(needle)
-            {
-                return true;
-            }
-            continue;
-        }
-        if line.starts_with("@vom ")
-            || line.starts_with("@view ")
-            || line.starts_with("@layers ")
-            || line.starts_with("@warning ")
-            || line.starts_with("@more ")
-            || line.starts_with("@continued ")
-            || is_layer_line(line)
-        {
-            continue;
-        }
-        if node_line_contains(line, needle) {
-            return true;
-        }
-    }
-    false
+    text.lines()
+        .filter(|raw| !is_vom_framing_line(raw))
+        .any(|raw| raw.contains(needle))
 }
 
 /// A rendered line without its indentation and ref, which can differ between
@@ -592,80 +462,48 @@ mod tests {
     }
 
     #[test]
-    fn visible_text_matching_ignores_vom_headers_roles_refs_badges_and_masks() {
+    fn vom_substring_matching_preserves_roles_badges_hrefs_and_layer_queries_while_skipping_framing_collisions()
+     {
         let sample = concat!(
             "@vom 1\n",
             "@view 1280x800\n",
-            "@layers 1 focus=L1\n",
-            "L1 page\n",
-            "@context region \"Order Summary\"\n",
-            "  @e1 combobox \"Country\" [custom-dropdown: expanded]\n",
-            "  @e2 button \"More\" [expanded] [hover first: Duplicate | Archive]\n",
-            "  @e3 textbox [field: \"API Token\"] [filled] =\"•••\"\n",
-            "  @e4 textbox [empty] placeholder=\"Filter \\\"active\\\" rows\"\n",
-            "  @e5 select \"Currency\" =\"USD\" [options: \"US Dollar\" (selected) | \"Euro\" (disabled)]\n",
-            "  doc-subtitle \"Q4 Invoice [ctx: EMEA]\"\n",
-            "  @e6 tab \"Details\"\n",
-            "    [§ active: Details]\n",
-            "      Shipment arrived at hub\n",
-            "@more next_cursor=abc123\n",
+            "@layers 2 focus=L1\n",
+            "L1 mask cover=100%\n",
+            "  dialog \"Confirm\"\n",
+            "    progressbar\n",
+            "    @e1 button \"Submit\" [disabled]\n",
+            "    @e2 button \"More\" [expanded]\n",
+            "    @e3 link \"Docs\" [→ docs.example.com]\n",
+            "    doc-subtitle \"Q4 Invoice\"\n",
             "L2 page … occluded by L1 (~8 nodes, not actionable)"
         );
 
-        // VOM format keywords, headers, roles, refs, state badges, and secret masks must NEVER match.
-        for syntax_only in [
-            "@vom",
-            "1280x800",
-            "@layers",
-            "focus=L1",
-            "page",
-            "occluded",
-            "actionable",
-            "@context",
-            "region",
-            "@e1",
-            "combobox",
-            "custom-dropdown",
-            "click to open",
-            "expanded",
-            "button",
-            "hover first",
-            "textbox",
-            "filled",
-            "empty",
-            "placeholder=",
-            "•••",
-            "selected",
-            "disabled",
-            "doc-subtitle",
-            "active:",
-            "next_cursor",
-        ] {
+        // Framing-only tokens do not collide with ordinary substring waits.
+        for framing_noise in ["page", "1280x800", "focus=L1", "cover=100%", "occluded"] {
             assert!(
-                !contains_visible_text(sample, syntax_only),
-                "VOM syntax token {syntax_only:?} must not match visible page text"
+                !vom_contains_substring(sample, framing_noise),
+                "framing token {framing_noise:?} must not false-match"
             );
         }
 
-        // Genuine visible labels, decoded JSON quotes, placeholders, options, hover items, and panel lines DO match.
-        for visible in [
-            "Order Summary",
-            "Country",
-            "More",
-            "Archive",
-            "API Token",
-            "Filter \"active\" rows",
-            "Currency",
-            "USD",
-            "US Dollar",
-            "Euro",
+        // Documented VOM substring patterns — roles, control lines, badges, hrefs, and explicit
+        // `@layers` / `Lx` queries — all continue to match as substrings.
+        for expected_hit in [
+            "dialog",
+            "progressbar",
+            "button \"Submit\"",
+            "[disabled]",
+            "[expanded]",
+            "docs.example.com",
+            "doc-subtitle",
             "Q4 Invoice",
-            "Details",
-            "Shipment arrived at hub",
+            "L1 mask",
+            "@layers 2",
+            "L2 page",
         ] {
             assert!(
-                contains_visible_text(sample, visible),
-                "visible page text {visible:?} must match"
+                vom_contains_substring(sample, expected_hit),
+                "expected VOM substring {expected_hit:?} to match"
             );
         }
     }

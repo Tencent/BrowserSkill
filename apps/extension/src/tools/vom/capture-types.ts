@@ -19,8 +19,6 @@ export interface CapturedNode {
   zIndex?: number;
   position: string;
   pointerEvents: string;
-  /** True when live styles prove this non-replaced box paints no background or backdrop filter. */
-  transparentBackground?: boolean;
   /** True when clipped to <=1px along a collapsed non-root overflow:hidden/clip containing block. */
   clippedOut?: boolean;
   /**

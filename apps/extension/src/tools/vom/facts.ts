@@ -69,8 +69,6 @@ const INLINE_SCROLL_OVERFLOW_Y_RE = /(?:^|;)\s*overflow(?:-y)?\s*:\s*(?:auto|scr
 const INLINE_BG_CLIP_TEXT_RE = /(?:^|;)\s*(?:-webkit-)?background-clip\s*:\s*text\b/i;
 const INLINE_BG_IMAGE_RE =
   /(?:^|;)\s*background(?:-image)?\s*:[^;]*(?:gradient|url|image-set|cross-fade|paint)\(/i;
-const INLINE_BACKDROP_FILTER_RE =
-  /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*(?!none\b|initial\b|inherit\b|unset\b)[^;]+/i;
 const CSS_PX_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i;
 const RGBA_RE =
   /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*([+-]?(?:\d+\.?\d*|\.\d+)%?))?\s*\)$/i;
@@ -112,7 +110,7 @@ function parseSimpleRgba(raw: string | undefined): SimpleRgba | undefined {
   return { r, g, b, a: Math.max(0, Math.min(1, a)) };
 }
 
-export function isTransparentColor(raw: string | undefined): boolean {
+function isTransparentColor(raw: string | undefined): boolean {
   if (!raw) return false;
   const s = raw.trim().toLowerCase();
   if (s === "transparent") return true;
@@ -121,13 +119,9 @@ export function isTransparentColor(raw: string | undefined): boolean {
   return ZERO_ALPHA_SLASH_RE.test(s);
 }
 
-export function hasNonNoneBackgroundImage(raw: string | undefined): boolean {
+function hasNonNoneBackgroundImage(raw: string | undefined): boolean {
   const s = raw?.trim().toLowerCase();
   return Boolean(s && s !== "none" && s !== "initial" && s !== "inherit" && s !== "unset");
-}
-
-export function hasInlineBackdropFilter(inlineStyle: string | undefined): boolean {
-  return Boolean(inlineStyle && INLINE_BACKDROP_FILTER_RE.test(inlineStyle));
 }
 
 function hasBackgroundClipTextOnNode(node: DecodedNode): boolean {
@@ -598,13 +592,34 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
   };
 
   const exemptSubtreeIds = new Set<number>();
-  const markExemptSubtree = (rootId: number): void => {
+  const hasExplicitStealthHide = (n: T): boolean => {
+    const kind = candidateKindById.get(n.backendNodeId)?.kind;
+    if (kind === "textstyle") return true;
+    const rawOp =
+      n.layout?.styles?.opacity ||
+      (n.attrs.style ? INLINE_OPACITY_RE.exec(n.attrs.style)?.[1] : undefined);
+    if (rawOp && rawOp !== "1") {
+      const op = Number.parseFloat(rawOp);
+      if (Number.isFinite(op) && op < 0.05) return true;
+    }
+    return false;
+  };
+  const markExemptSubtree = (rootId: number, requireHiddenLabelRoot = false): void => {
+    const root = nodes.get(rootId);
+    if (!root) return;
+    if (
+      requireHiddenLabelRoot &&
+      (!candidateKindById.has(rootId) || hasExplicitStealthHide(root))
+    ) {
+      return;
+    }
     const queue = [rootId];
     while (queue.length > 0) {
       const curId = queue.pop()!;
       if (exemptSubtreeIds.has(curId)) continue;
       exemptSubtreeIds.add(curId);
       for (const ch of childrenByParent.get(curId) ?? []) {
+        if (!ch.tag.startsWith("#") && hasExplicitStealthHide(ch)) continue;
         queue.push(ch.backendNodeId);
       }
     }
@@ -613,7 +628,7 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
   for (const refId of ariaRefIds) {
     const target = idToNode.get(refId);
     if (target && subtreeTextLen(target.backendNodeId, new Set()) <= MAX_ACCESSIBLE_LABEL_CHARS) {
-      markExemptSubtree(target.backendNodeId);
+      markExemptSubtree(target.backendNodeId, true);
     }
   }
 
@@ -624,7 +639,7 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
       item.attrs.for?.trim() &&
       subtreeTextLen(item.backendNodeId, new Set()) <= MAX_ACCESSIBLE_LABEL_CHARS
     ) {
-      markExemptSubtree(item.backendNodeId);
+      markExemptSubtree(item.backendNodeId, true);
     }
   }
 
