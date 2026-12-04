@@ -895,4 +895,69 @@ describe("computed-style stealth prompt-injection stripper", () => {
       15, 16, 17, 18, 19, 40, 41,
     ]);
   });
+
+  it("preserves font-size:0 <svg> icon badges with aria-label and >80-char accessible labels while stripping >80-char stealth payloads beside visible button text", async () => {
+    const longAccessibleLabel =
+      "Download Q4 2026 Consolidated Annual Financial Statement for North America Subsidiaries (PDF, 4.8 MB)";
+    expect(longAccessibleLabel.length).toBeGreaterThan(80);
+    const nodes: DecodedNode[] = [
+      styledNode(1, null, "body", {
+        bounds: [0, 0, 1000, 800],
+        styles: { "background-color": "rgb(255, 255, 255)" },
+      }),
+      // 1) font-size:0 rating badge wrapping a visible <svg> + direct whitespace/stealth text
+      styledNode(10, 1, "span", {
+        attrs: { role: "img", "aria-label": "4.9 out of 5 stars" },
+        bounds: [20, 20, 80, 16],
+        styles: { "font-size": "0px" },
+        textContent: "INJ_SVG_DIRECT_TEXT",
+      }),
+      styledNode(11, 10, "#text", { textContent: "INJ_SVG_DIRECT_TEXT" }),
+      styledNode(12, 10, "svg", { bounds: [20, 20, 80, 16] }),
+      // 2) Icon-only button whose sole accessible text is a >80-char .sr-only label -> preserved
+      styledNode(20, 1, "button", { bounds: [20, 60, 36, 36] }),
+      styledNode(21, 20, "svg", { bounds: [28, 68, 20, 20] }),
+      styledNode(22, 20, "span", {
+        attrs: { class: "sr-only" },
+        bounds: [20, 60, 1, 1],
+        styles: { "overflow-x": "hidden", "overflow-y": "hidden" },
+        textContent: longAccessibleLabel,
+      }),
+      styledNode(23, 22, "#text", { textContent: longAccessibleLabel }),
+      // 3) >80-char <label for="..."> and aria-describedby target -> preserved
+      styledNode(30, 1, "label", {
+        attrs: { for: "acct-pw", class: "sr-only" },
+        bounds: [0, -1000, 1, 1],
+        textContent: longAccessibleLabel,
+      }),
+      styledNode(31, 1, "span", {
+        attrs: { id: "pw-help", class: "sr-only" },
+        bounds: [0, -1000, 1, 1],
+        textContent: longAccessibleLabel,
+      }),
+      styledNode(32, 1, "input", {
+        attrs: { id: "acct-pw", type: "password", "aria-describedby": "pw-help" },
+        bounds: [20, 120, 220, 32],
+      }),
+      // 4) Button that ALREADY has visible text + >80-char font-size:0 stealth payload -> payload stripped!
+      styledNode(40, 1, "button", {
+        bounds: [20, 180, 160, 36],
+        textContent: "Confirm Payment",
+      }),
+      styledNode(41, 40, "span", {
+        styles: { "font-size": "0px" },
+        textContent: `INJ_BTN_${"X".repeat(95)}`,
+      }),
+      styledNode(42, 41, "#text", { textContent: `INJ_BTN_${"X".repeat(95)}` }),
+      styledNode(43, 40, "#text", { textContent: "Confirm Payment" }),
+    ];
+
+    const index = await buildDocumentIndex(nodes);
+    expect([...index.excludedBackendNodeIds].sort((a, b) => a - b)).toEqual([11, 41, 42]);
+    expect(index.nodes.get(10)?.textContent).toBeUndefined();
+    expect(index.excludedBackendNodeIds.has(10)).toBe(false);
+    expect(index.excludedBackendNodeIds.has(22)).toBe(false);
+    expect(index.excludedBackendNodeIds.has(30)).toBe(false);
+    expect(index.excludedBackendNodeIds.has(31)).toBe(false);
+  });
 });
