@@ -1265,3 +1265,105 @@ async fn open_honors_short_timeout_and_fails_on_navigation_timeout_without_synci
 
     env.shutdown().await;
 }
+
+#[tokio::test]
+async fn wait_for_and_wait_not_ignore_vom_syntax_keywords_until_real_page_text_matches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sync_seq = Arc::new(AtomicUsize::new(0));
+    let sync_seq_ext = Arc::clone(&sync_seq);
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolSessionStart => ResponseBody::Ok(json!({
+            "window_id": 100,
+            "initial_tab_ids": [7]
+        })),
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 7,
+            "url": "https://app.test/billing",
+            "final_url": "https://app.test/billing",
+            "reached": "load"
+        })),
+        Method::ToolCooperate => {
+            let step = sync_seq_ext.fetch_add(1, Ordering::SeqCst) + 1;
+            let text = match step {
+                // Poll 1: header has `L1 page` and badge has `[expanded]`, while visible text has neither `"page"` nor `"expanded"`.
+                // `--wait-for "page"` MUST NOT false-pass on `L1 page`!
+                1 => concat!(
+                    "@vom 1\n",
+                    "@view 1280x800\n",
+                    "@layers 1 focus=L1\n",
+                    "L1 page\n",
+                    "  @e1 combobox \"Filter\" [custom-dropdown: expanded]\n",
+                    "  @e2 button \"Actions\" [expanded]\n",
+                    "  status \"Loading...\""
+                ),
+                // Poll 2+: visible page heading now includes `"Billing page"`, while `[expanded]` syntax badges remain!
+                // `--wait-for "page" --wait-not "expanded"` MUST now succeed!
+                _ => concat!(
+                    "@vom 1\n",
+                    "@view 1280x800\n",
+                    "@layers 1 focus=L1\n",
+                    "L1 page\n",
+                    "  heading \"Billing page\"\n",
+                    "  @e1 combobox \"Filter\" [custom-dropdown: expanded]\n",
+                    "  @e2 button \"Actions\" [expanded]"
+                ),
+            };
+            ResponseBody::Ok(json!({
+                "tab_id": 7,
+                "control_policy": "target",
+                "kind": "baseline",
+                "context_id": format!("00000000-0000-4000-8000-{step:012}"),
+                "observation_id": format!("11111111-1111-4111-8111-{step:012}"),
+                "observation": {
+                    "tab_id": 7,
+                    "url": "https://app.test/billing",
+                    "title": "Billing",
+                    "text": text,
+                    "ref_count": 2,
+                    "truncated": false
+                },
+                "state": { "mode": "ready", "revision": step }
+            }))
+        }
+        other => panic!("unexpected extension method: {other:?}"),
+    })
+    .await;
+
+    let out = env
+        .run_bsk(
+            &[
+                "open",
+                "https://app.test/billing",
+                "--wait-for",
+                "page",
+                "--wait-not",
+                "expanded",
+                "--timeout-ms",
+                "3000",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert!(
+        out.status.success(),
+        "open with --wait-for page --wait-not expanded failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        sync_seq.load(Ordering::SeqCst) >= 2,
+        "must not false-pass on Poll 1's `L1 page` header before visible `Billing page` appears"
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        reply["observation"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Billing page")
+    );
+
+    env.shutdown().await;
+}

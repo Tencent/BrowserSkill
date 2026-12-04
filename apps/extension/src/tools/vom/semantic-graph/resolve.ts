@@ -31,6 +31,40 @@ import { frameBackendKey } from "./types";
 const FORM_TAGS = new Set(["input", "textarea", "select"]);
 const NATIVE_CONTROL_TAGS = new Set(["button", "input", "select", "textarea"]);
 const TEXT_AX_ROLES = new Set(["statictext", "inlinetextbox", "labeltext", "text"]);
+const GRAPHIC_AX_ROLES = new Set([
+  "image",
+  "img",
+  "graphicssymbol",
+  "graphics-symbol",
+  "graphicsobject",
+  "graphics-object",
+]);
+const AUTHOR_NAMED_ONLY_AX_ROLES = new Set([
+  "dialog",
+  "alertdialog",
+  "region",
+  "form",
+  "table",
+  "grid",
+  "treegrid",
+  "list",
+  "listbox",
+  "menu",
+  "menubar",
+  "tablist",
+  "toolbar",
+  "radiogroup",
+  "article",
+  "main",
+  "navigation",
+  "banner",
+  "contentinfo",
+  "complementary",
+  "document",
+  "application",
+  "feed",
+  "tabpanel",
+]);
 const INTERACTIVE_ROLES = INTERACTIVE_ARIA_ROLES;
 const SENSITIVE_INPUT_TYPES = new Set([
   "password",
@@ -397,7 +431,14 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     resolvingText.add(nodeId);
     const parts: string[] = [];
     let joinedLength = 0;
-    const own = clean(node.dom?.textContent);
+    const domTag = node.dom?.tag.toLowerCase() ?? "";
+    const own =
+      clean(node.dom?.textContent) ??
+      (domTag === "img" || domTag === "area"
+        ? clean(node.dom?.attrs.alt ?? node.dom?.attrs["aria-label"])
+        : domTag === "svg" || (node.dom?.attrs.role ?? "").trim().toLowerCase() === "img"
+          ? clean(node.dom?.attrs["aria-label"] ?? node.dom?.attrs.title)
+          : undefined);
     if (own) {
       parts.push(own);
       joinedLength = own.length;
@@ -440,7 +481,7 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
       return value;
     };
     const role = axRoleLower.get(nodeId) ?? "";
-    if (TEXT_AX_ROLES.has(role)) {
+    if (TEXT_AX_ROLES.has(role) || GRAPHIC_AX_ROLES.has(role)) {
       const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
       if (own) return complete(own);
     }
@@ -736,8 +777,20 @@ function resolvedName(
 ): string | undefined {
   const attrs = node.dom?.attrs ?? EMPTY_ATTRS;
   const axIgnored = node.ax?.ignored === true;
+  const effectiveRoleLower = (role ?? axValue(node.ax?.role))?.toLowerCase() ?? "";
+  const hasExcludedAriaLabelledBy = Boolean(
+    attrs["aria-labelledby"]?.split(/\s+/).some((id) => {
+      if (!id) return false;
+      const targetId = indexes.domIdIndex.get(`${node.frameId}\u0000${id}`);
+      return targetId !== undefined && graph.nodes.get(targetId)?.excluded === true;
+    }),
+  );
   const skipTaintedAxName =
-    !axIgnored && node.ax !== undefined && indexes.hasExcludedAxTextDescendant(node.id);
+    !axIgnored &&
+    node.ax !== undefined &&
+    (hasExcludedAriaLabelledBy ||
+      (!AUTHOR_NAMED_ONLY_AX_ROLES.has(effectiveRoleLower) &&
+        indexes.hasExcludedAxTextDescendant(node.id)));
   let name =
     (axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name)) ??
     (attrs["aria-labelledby"] ? ariaLabelledText(node, indexes) : undefined) ??
@@ -1162,6 +1215,7 @@ export function resolveSemanticGraph(
     const mayBeReferenced =
       node.backendNodeId !== undefined &&
       !node.excluded &&
+      !node.dom?.clippedOut &&
       (INTERACTIVE_ROLES.has(role?.toLowerCase() ?? "") ||
         NATIVE_CONTROL_TAGS.has(tag) ||
         tag === "a" ||
@@ -1185,6 +1239,7 @@ export function resolveSemanticGraph(
       ...(rootZIndex !== undefined && rootZIndex !== resolvedZIndex ? { rootZIndex } : {}),
       position: node.dom?.position || "static",
       pointerEvents: node.dom?.pointerEvents || "auto",
+      ...(node.dom?.transparentBackground ? { transparentBackground: true } : {}),
       ...(node.dom?.cursor ? { cursor: node.dom.cursor } : {}),
       ...(node.dom?.clickable ? { clickable: true } : {}),
       ...(role ? { role } : {}),

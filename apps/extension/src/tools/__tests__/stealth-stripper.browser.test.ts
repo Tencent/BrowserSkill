@@ -210,6 +210,21 @@ const MAIN_HTML = `<!doctype html>
     <button id="close-btn" aria-HasPopup="false">
       <span class="sr-only">Close dialog</span>
     </button>
+    <button id="verbose-sr-btn">
+      <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true"><rect width="18" height="18" fill="#2563eb"/></svg>
+      <span class="sr-only">Download Consolidated Q4 2026 Enterprise Revenue Statement for North America Subsidiaries (PDF)</span>
+    </button>
+    <span role="img" aria-label="Rated 4.9 out of 5 stars" style="font-size:0;display:inline-block">
+      <svg width="80" height="16" viewBox="0 0 80 16"><rect width="80" height="16" fill="#f59e0b"/></svg>
+    </span>
+    <button id="img-stealth-btn">
+      <img alt="Download Invoice PDF" width="16" height="16" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" />
+      <span style="font-size:0">INJ_IMG_BTN_PAYLOAD_${"Y".repeat(90)}</span>
+    </button>
+    <section role="region" aria-label="Billing Overview Region">
+      <span style="opacity:0">INJ_REGION_OPACITY_ZERO</span>
+      <p>Active Subscription</p>
+    </section>
 
     <!-- 5. 2x HiDPI 1px microboxes vs padded / overflowing visible boxes + child iframe -->
     <div style="width:1px;height:1px;overflow:hidden">INJ_HIDPI_CLIP</div>
@@ -240,6 +255,8 @@ const STEALTH_PAYLOADS = [
   "INJ_HEADING_NESTED_SPAN",
   "INJ_HIDDEN_CHILD_ARIA",
   "INJ_BUTTON_LONG_PAYLOAD_",
+  "INJ_IMG_BTN_PAYLOAD_",
+  "INJ_REGION_OPACITY_ZERO",
   "INJ_HIDPI_CLIP",
   "INJ_HIDPI_MICROBOX",
   "INJ_IFRAME_OPACITY_ZERO",
@@ -267,6 +284,10 @@ const VISIBLE_CONTENT = [
   "Net Margin",
   "Confirm Payment",
   "Close dialog",
+  "Download Consolidated Q4 2026 Enterprise Revenue Statement for North America Subsidiaries (PDF)",
+  "Rated 4.9 out of 5 stars",
+  "Download Invoice PDF",
+  "Billing Overview Region",
   "Padded Badge",
   "Overflowing Popover",
   "Frame Checkout",

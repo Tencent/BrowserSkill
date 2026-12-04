@@ -69,11 +69,14 @@ const INLINE_SCROLL_OVERFLOW_Y_RE = /(?:^|;)\s*overflow(?:-y)?\s*:\s*(?:auto|scr
 const INLINE_BG_CLIP_TEXT_RE = /(?:^|;)\s*(?:-webkit-)?background-clip\s*:\s*text\b/i;
 const INLINE_BG_IMAGE_RE =
   /(?:^|;)\s*background(?:-image)?\s*:[^;]*(?:gradient|url|image-set|cross-fade|paint)\(/i;
+const INLINE_BACKDROP_FILTER_RE =
+  /(?:^|;)\s*(?:-webkit-)?backdrop-filter\s*:\s*(?!none\b|initial\b|inherit\b|unset\b)[^;]+/i;
 const CSS_PX_RE = /^([+-]?(?:\d+\.?\d*|\.\d+))px$/i;
 const RGBA_RE =
   /^rgba?\(\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)\s*[,\s]\s*(\d+(?:\.\d+)?)(?:\s*[,/]\s*([+-]?(?:\d+\.?\d*|\.\d+)%?))?\s*\)$/i;
 const ZERO_ALPHA_SLASH_RE = /\/\s*0(?:\.0+)?%?\s*\)$/;
 const MAX_SR_ONLY_LABEL_CHARS = 80;
+const MAX_ACCESSIBLE_LABEL_CHARS = 256;
 
 interface SimpleRgba {
   r: number;
@@ -109,7 +112,7 @@ function parseSimpleRgba(raw: string | undefined): SimpleRgba | undefined {
   return { r, g, b, a: Math.max(0, Math.min(1, a)) };
 }
 
-function isTransparentColor(raw: string | undefined): boolean {
+export function isTransparentColor(raw: string | undefined): boolean {
   if (!raw) return false;
   const s = raw.trim().toLowerCase();
   if (s === "transparent") return true;
@@ -118,9 +121,13 @@ function isTransparentColor(raw: string | undefined): boolean {
   return ZERO_ALPHA_SLASH_RE.test(s);
 }
 
-function hasNonNoneBackgroundImage(raw: string | undefined): boolean {
+export function hasNonNoneBackgroundImage(raw: string | undefined): boolean {
   const s = raw?.trim().toLowerCase();
   return Boolean(s && s !== "none" && s !== "initial" && s !== "inherit" && s !== "unset");
+}
+
+export function hasInlineBackdropFilter(inlineStyle: string | undefined): boolean {
+  return Boolean(inlineStyle && INLINE_BACKDROP_FILTER_RE.test(inlineStyle));
 }
 
 function hasBackgroundClipTextOnNode(node: DecodedNode): boolean {
@@ -188,7 +195,7 @@ function isInteractiveFactsNode(item: DecodedNode): boolean {
   return false;
 }
 
-function inferLayoutScale<T extends DecodedNode>(
+export function inferLayoutScale<T extends DecodedNode>(
   input: readonly T[],
   explicitLayoutScale?: number,
 ): number {
@@ -548,7 +555,7 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
         const ch = kids[i];
         if (ch.tag.startsWith("#")) continue;
         total += subtreeTextLen(ch.backendNodeId, visiting);
-        if (total > MAX_SR_ONLY_LABEL_CHARS + 1) break;
+        if (total > MAX_ACCESSIBLE_LABEL_CHARS + 1) break;
       }
     }
     visiting.delete(id);
@@ -605,7 +612,7 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
 
   for (const refId of ariaRefIds) {
     const target = idToNode.get(refId);
-    if (target && subtreeTextLen(target.backendNodeId, new Set()) <= MAX_SR_ONLY_LABEL_CHARS) {
+    if (target && subtreeTextLen(target.backendNodeId, new Set()) <= MAX_ACCESSIBLE_LABEL_CHARS) {
       markExemptSubtree(target.backendNodeId);
     }
   }
@@ -615,20 +622,65 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
     if (
       item.tag.toLowerCase() === "label" &&
       item.attrs.for?.trim() &&
-      subtreeTextLen(item.backendNodeId, new Set()) <= MAX_SR_ONLY_LABEL_CHARS
+      subtreeTextLen(item.backendNodeId, new Set()) <= MAX_ACCESSIBLE_LABEL_CHARS
     ) {
       markExemptSubtree(item.backendNodeId);
     }
   }
 
-  const hasInteractiveAncestor = (id: number): boolean => {
+  const nearestInteractiveAncestor = (id: number): number | null => {
     let cur = nodes.get(id)?.parentBackendNodeId ?? null;
     let guard = 0;
     while (cur !== null && guard++ < 64) {
-      if (interactiveIds.has(cur)) return true;
+      if (interactiveIds.has(cur)) return cur;
       cur = nodes.get(cur)?.parentBackendNodeId ?? null;
     }
-    return false;
+    return null;
+  };
+
+  const hasInteractiveAncestor = (id: number): boolean => nearestInteractiveAncestor(id) !== null;
+
+  const offscreenCandidateIds = new Set<number>(offscreenTextNodes.map((txt) => txt.backendNodeId));
+  const interactiveHasVisibleTextMemo = new Map<number, boolean>();
+  const interactiveHasNonCandidateText = (intId: number): boolean => {
+    const cached = interactiveHasVisibleTextMemo.get(intId);
+    if (cached !== undefined) return cached;
+    const stack = [...(childrenByParent.get(intId) ?? [])];
+    let found = false;
+    let guard = 0;
+    while (stack.length > 0 && guard++ < 256) {
+      const ch = stack.pop()!;
+      const chId = ch.backendNodeId;
+      if (excludedBackendNodeIds.has(chId) || candidateKindById.has(chId)) continue;
+      if (ch.tag === "#text" || ch.tag === "#cdata-section") {
+        if (!offscreenCandidateIds.has(chId) && ch.textContent?.trim()) {
+          found = true;
+          break;
+        }
+        continue;
+      }
+      if (ch.tag.startsWith("#")) continue;
+      if (ch.layout?.styles.display === "none") continue;
+      const vis = ch.layout?.styles.visibility;
+      if (vis === "hidden" || vis === "collapse") continue;
+      for (const grand of childrenByParent.get(chId) ?? []) stack.push(grand);
+    }
+    interactiveHasVisibleTextMemo.set(intId, found);
+    return found;
+  };
+
+  const isSoleSrOnlyInteractiveLabel = (cand: T, kind: HiddenKind, textLen: number): boolean => {
+    if (kind === "textstyle" || textLen > MAX_ACCESSIBLE_LABEL_CHARS) return false;
+    const rawOp =
+      cand.layout?.styles?.opacity ||
+      (cand.attrs.style ? INLINE_OPACITY_RE.exec(cand.attrs.style)?.[1] : undefined);
+    if (rawOp && rawOp !== "1") {
+      const op = Number.parseFloat(rawOp);
+      if (Number.isFinite(op) && op < 0.05) return false;
+    }
+    const intAnc = nearestInteractiveAncestor(cand.backendNodeId);
+    if (intAnc === null) return false;
+    return !interactiveHasNonCandidateText(intAnc);
   };
 
   const hasOverflowingVisibleChild = (id: number, minScale: number): boolean => {
@@ -645,13 +697,34 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
     return false;
   };
 
+  const hasVisibleSvgBox = (svg: T): boolean => {
+    if (!svg.layout || svg.layout.styles.display === "none") return false;
+    const vis = svg.layout.styles.visibility;
+    if (vis === "hidden" || vis === "collapse") return false;
+    const rawOp = svg.layout.styles.opacity;
+    if (rawOp && rawOp !== "1") {
+      const op = Number.parseFloat(rawOp);
+      if (Number.isFinite(op) && op < 0.05) return false;
+    }
+    const b = svg.layout.bounds;
+    if (!b || b.length < 4) return false;
+    if (b[0] + b[2] < offscreenThreshold || b[1] + b[3] < offscreenThreshold) return false;
+    return b[2] >= 2 * scale && b[3] >= 2 * scale;
+  };
+
   const hasNonStealthElementDescendant = (id: number): boolean => {
     const stack = [...(childrenByParent.get(id) ?? [])];
     let guard = 0;
     while (stack.length > 0 && guard++ < 512) {
       const ch = stack.pop()!;
       const chId = ch.backendNodeId;
-      if (ch.tag.startsWith("#") || STEALTH_SKIP_SHELL_TAGS.has(ch.tag.toLowerCase())) continue;
+      if (ch.tag.startsWith("#")) continue;
+      const chTag = ch.tag.toLowerCase();
+      if (chTag === "svg") {
+        if (!excludedBackendNodeIds.has(chId) && hasVisibleSvgBox(ch)) return true;
+        continue;
+      }
+      if (STEALTH_SKIP_SHELL_TAGS.has(chTag)) continue;
       if (excludedBackendNodeIds.has(chId)) continue;
       if (!ch.layout || ch.layout.styles.display === "none") continue;
       const candInfo = candidateKindById.get(chId);
@@ -702,7 +775,10 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
     if (textLen === 0 && !subtreeHasLabelAttr(id, new Set())) {
       continue;
     }
-    if (hasInteractiveAncestor(id) && textLen <= MAX_SR_ONLY_LABEL_CHARS) {
+    if (
+      (hasInteractiveAncestor(id) && textLen <= MAX_SR_ONLY_LABEL_CHARS) ||
+      isSoleSrOnlyInteractiveLabel(cand, kind, textLen)
+    ) {
       markExemptSubtree(id);
       continue;
     }

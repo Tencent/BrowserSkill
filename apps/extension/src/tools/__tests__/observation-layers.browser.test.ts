@@ -54,6 +54,11 @@ const cases = [
     modal: true,
   },
   { name: "fixed app shell wrapping main and iframe", width: 64, fixedAppShell: true, frame: true },
+  {
+    name: "non-main fixed SPA workspace shell with elevated header and 1px collapsed accordion",
+    width: 64,
+    nonMainAppShellAndSliverAccordion: true,
+  },
 ];
 
 function fixture(c: (typeof cases)[number]): string {
@@ -144,6 +149,29 @@ function fixture(c: (typeof cases)[number]): string {
       </main>
     </div>`;
   }
+  if (c.nonMainAppShellAndSliverAccordion) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      #top-header { position:fixed; top:0; left:0; right:0; height:48px; z-index:10; background:#fff; padding:8px; }
+      #workspace { position:fixed; inset:0; padding-top:56px; z-index:2; background:#f8fafc; display:flex; }
+      aside { width:180px; height:100%; padding:8px; background:#fff; }
+      .pane { flex:1; padding:8px; }
+      #sliver-accordion { width:320px; height:1px; overflow:hidden; }
+      #sliver-drawer { position:fixed; left:0; top:0; width:1px; height:100vh; padding:0; overflow:hidden; z-index:20; }
+      button { display:block; width:140px; height:32px; margin:0 0 8px; padding:0; }
+    </style>
+    <header id="top-header"><button id="inside">Panel action</button></header>
+    <div id="workspace">
+      <aside><button id="sidebar-btn">Sidebar nav</button></aside>
+      <div class="pane">
+        <h1>Workspace Studio</h1>
+        <button id="main">Main action</button>
+        <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+        <div id="sliver-accordion"><button id="hidden-acc-btn">Collapsed accordion action</button></div>
+      </div>
+    </div>
+    <aside id="sliver-drawer"><button id="hidden-drawer-btn">Collapsed drawer action</button></aside>`;
+  }
   const tag = c.native ? "dialog" : "aside";
   return `<!doctype html><style>
     * { box-sizing: border-box; } html,body { margin:0; }
@@ -186,14 +214,21 @@ function partialOverlapFixture(): string {
     #neg-z-bg { position:absolute; inset:0; z-index:-1; background:#eef; }
     #neg-z-bg-img { position:absolute; inset:0; width:100%; height:100%; }
     #neg-z-btn { width:150px; height:36px; }
+    #transparent-fixed-header { position:fixed; top:48px; left:500px; right:0; height:72px; z-index:9; background:transparent; }
+    #under-transparent-header { position:absolute; left:520px; top:156px; width:180px; height:36px; }
+    #transparent-portal-mount { position:fixed; inset:0; z-index:8; background:transparent; pointer-events:none; }
+    #transparent-portal-box { position:fixed; top:48px; right:0; width:260px; height:80px; z-index:9; background:transparent; }
   </style>
   <header id="sticky-bar"><span>Top Nav</span></header>
+  <div id="transparent-fixed-header"><button id="hdr-right-btn" style="float:right;width:96px;height:32px">Sign In</button></div>
+  <div id="transparent-portal-mount"><div id="transparent-portal-box"></div></div>
   <main>
     <div id="card-wrap">
       <a id="product-card" href="#product">Product Card</a>
       <span id="card-badge">促销</span>
     </div>
     <button id="sticky-grazed">Sticky Grazed</button>
+    <button id="under-transparent-header">Under Transparent Header</button>
     <a id="fab-card" href="#support-card">Corner Card</a>
     <div id="covered-container" role="button" tabindex="0">
       <span>Covered Container</span>
@@ -363,11 +398,18 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
               expect(clicked).not.toHaveProperty("code");
               expect(await evaluate("frameClicks")).toBe(1);
             }
+            if (c.nonMainAppShellAndSliverAccordion) {
+              expect(result.text, c.name).toContain('button "Panel action"');
+              expect(result.text, c.name).toContain('button "Sidebar nav"');
+              expect(result.text, c.name).not.toContain("Collapsed accordion action");
+              expect(result.text, c.name).not.toContain("Collapsed drawer action");
+            }
             if (
               c.hiddenCoverWithToggle ||
               c.clippedDrawerBackdrop ||
               c.transformedClippedFixedDrawer ||
               c.fixedAppShell ||
+              c.nonMainAppShellAndSliverAccordion ||
               c.zeroHeightBodyModal ||
               c.portalNegZBackdrop
             ) {
@@ -386,6 +428,10 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
                   expect(snap.text, c.name).toContain("@layers 1 focus=L1");
                   expect(snap.text, c.name).toContain("L1 page");
                   expect(snap.text, c.name).toMatch(/(@e\d+) button "Main action"/);
+                  if (c.nonMainAppShellAndSliverAccordion) {
+                    expect(snap.text, c.name).not.toContain("Collapsed accordion action");
+                    expect(snap.text, c.name).not.toContain("Collapsed drawer action");
+                  }
                 }
               }
             }
@@ -415,6 +461,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
           expect(partialObs.text).not.toContain('button "Truly Covered"');
           expect(partialObs.text).toContain('button "Panel Button"');
           expect(partialObs.text).toContain('button "客服"');
+          expect(partialObs.text).toMatch(/(@e\d+) button "Under Transparent Header"/);
 
           const expectedTargets = [
             { id: "sticky-grazed", pattern: /(@e\d+) button "Sticky Grazed"/ },
@@ -451,6 +498,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
           for (const item of expectedTargets) {
             expect(partialSnap.text, item.id).toMatch(item.pattern);
           }
+          expect(partialSnap.text).toMatch(/(@e\d+) button "Under Transparent Header"/);
           expect(partialSnap.text).not.toContain('button "Truly Covered"');
         },
       );

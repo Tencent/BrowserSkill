@@ -865,4 +865,180 @@ describe("page and region occlusion", () => {
       }
     }
   });
+
+  it("ignores unpainted transparent fixed headers/portals unless modal, and recognizes non-<main> SPA app shells without disabling non-ARIA modal masks", () => {
+    const fullRect = { x: 0, y: 0, w: 1000, h: 800 };
+
+    // 1. Transparent full-width fixed header wrapper & transparent inset:0 toast portal must NOT
+    // prune visible page buttons underneath or fold the page, while painted toast still blocks its own box.
+    const transparentHeaderAndPortalScene: VomScene = {
+      viewport,
+      rootFrameId: "root",
+      nodes: [
+        node(1, null, { role: "RootWebArea" }),
+        node(2, 1, { tag: "main", role: "main", paintOrder: 1, rect: fullRect }),
+        node(3, 2, {
+          ...action,
+          name: "Center hero CTA",
+          paintOrder: 1,
+          rect: { x: 420, y: 20, w: 160, h: 40 },
+        }),
+        node(4, 2, {
+          ...action,
+          name: "Covered by painted toast",
+          paintOrder: 1,
+          rect: { x: 740, y: 720, w: 140, h: 36 },
+        }),
+        node(5, 1, {
+          tag: "header",
+          role: "banner",
+          position: "fixed",
+          transparentBackground: true,
+          paintOrder: 10,
+          rect: { x: 0, y: 0, w: 1000, h: 88 },
+        }),
+        node(6, 5, {
+          ...action,
+          name: "Sign in",
+          paintOrder: 10,
+          rect: { x: 860, y: 20, w: 100, h: 36 },
+        }),
+        node(7, 1, {
+          tag: "div",
+          position: "fixed",
+          transparentBackground: true,
+          paintOrder: 20,
+          rect: fullRect,
+        }),
+        node(8, 7, {
+          tag: "div",
+          position: "absolute",
+          paintOrder: 21,
+          rect: { x: 700, y: 700, w: 280, h: 80 },
+        }),
+      ],
+    };
+    for (const result of rendered(transparentHeaderAndPortalScene)) {
+      expect(result.text).toContain("@layers 1 focus=L1");
+      expect(result.text).toContain("L1 page");
+      expect(result.ids).toEqual([3, 6]);
+    }
+
+    // 2. Non-<main> opaque fixed SPA app shell wrapping <aside> + <h1> alongside elevated <header>
+    // keeps L1 page (and still hides behind-shell closed drawers via activeRegionPolicy).
+    const nonMainAppShellScene: VomScene = {
+      viewport,
+      rootFrameId: "root",
+      nodes: [
+        node(1, null, { tag: "body", role: "RootWebArea" }),
+        node(2, 1, {
+          tag: "nav",
+          role: "navigation",
+          name: "Closed off-canvas drawer",
+          position: "fixed",
+          paintOrder: 1,
+          rect: { x: 0, y: 0, w: 220, h: 800 },
+        }),
+        node(3, 2, {
+          ...action,
+          name: "Hidden drawer button",
+          paintOrder: 1,
+          rect: { x: 16, y: 60, w: 160, h: 36 },
+        }),
+        node(4, 1, {
+          tag: "div",
+          position: "fixed",
+          paintOrder: 5,
+          rect: fullRect,
+        }),
+        node(5, 4, {
+          tag: "aside",
+          role: "complementary",
+          paintOrder: 5,
+          rect: { x: 0, y: 56, w: 200, h: 744 },
+          domAncestorIds: [4, 1],
+        }),
+        node(6, 5, {
+          ...action,
+          name: "Sidebar files",
+          paintOrder: 5,
+          rect: { x: 16, y: 80, w: 160, h: 36 },
+          domAncestorIds: [5, 4, 1],
+        }),
+        node(7, 4, {
+          tag: "h1",
+          role: "heading",
+          name: "Untitled Workspace",
+          paintOrder: 5,
+          rect: { x: 240, y: 80, w: 360, h: 40 },
+          domAncestorIds: [4, 1],
+        }),
+        node(8, 4, {
+          ...action,
+          name: "Share workspace",
+          paintOrder: 5,
+          rect: { x: 240, y: 140, w: 160, h: 36 },
+          domAncestorIds: [4, 1],
+        }),
+        node(9, 1, {
+          tag: "header",
+          role: "banner",
+          position: "fixed",
+          paintOrder: 10,
+          rect: { x: 0, y: 0, w: 1000, h: 56 },
+        }),
+        node(10, 9, {
+          ...action,
+          name: "Publish",
+          paintOrder: 10,
+          rect: { x: 860, y: 10, w: 100, h: 36 },
+        }),
+      ],
+    };
+    for (const result of rendered(nonMainAppShellScene)) {
+      expect(result.text).toContain("@layers 1 focus=L1");
+      expect(result.text).toContain("L1 page");
+      expect(result.ids).toEqual([6, 8, 10]);
+    }
+
+    // 3. Custom non-ARIA modal mask with its own <header> over a non-<main> base page with <h1>
+    // STILL folds the base page into L2 occluded.
+    const nonMainCustomModalScene: VomScene = {
+      viewport,
+      rootFrameId: "root",
+      nodes: [
+        node(1, null, { tag: "body", role: "RootWebArea" }),
+        node(2, 1, {
+          tag: "h1",
+          role: "heading",
+          name: "Storefront",
+          paintOrder: 0,
+          rect: { x: 20, y: 20, w: 300, h: 40 },
+        }),
+        node(3, 1, {
+          ...action,
+          name: "Base buy button",
+          paintOrder: 0,
+          rect: { x: 20, y: 80, w: 160, h: 36 },
+        }),
+        node(4, 1, { tag: "div", position: "fixed", paintOrder: 10, rect: fullRect }),
+        node(5, 4, {
+          tag: "header",
+          role: "banner",
+          paintOrder: 11,
+          rect: { x: 300, y: 200, w: 400, h: 48 },
+        }),
+        node(6, 4, {
+          ...action,
+          name: "Modal confirm",
+          paintOrder: 11,
+          rect: { x: 340, y: 300, w: 140, h: 36 },
+        }),
+      ],
+    };
+    for (const result of rendered(nonMainCustomModalScene)) {
+      expect(result.text).toContain("@layers 2 focus=L1");
+      expect(result.ids).toEqual([6]);
+    }
+  });
 });

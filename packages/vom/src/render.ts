@@ -1808,6 +1808,7 @@ function isPositionedRegionCandidate(node: VomNode): boolean {
   if (!(node.rect.w > 0 && node.rect.h > 0)) return false;
   if (!ACTIVE_REGION_POSITIONS.has(node.position)) return false;
   if (isRootDocumentShell(node)) return false;
+  if (node.modal !== true && node.transparentBackground === true) return false;
   if (!looksLikeDialog(node)) {
     // Decorative negative-z-index backgrounds paint behind normal flow even when
     // Chromium's DOMSnapshot assigns their PaintLayer a higher scalar paintOrder.

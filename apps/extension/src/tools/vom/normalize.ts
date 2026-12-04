@@ -29,6 +29,10 @@ import {
   type DecodedNode,
   type DocumentGeometry,
   type DocumentIndex,
+  hasInlineBackdropFilter,
+  hasNonNoneBackgroundImage,
+  inferLayoutScale,
+  isTransparentColor,
   type NodeFacts,
 } from "./facts";
 import {
@@ -164,10 +168,74 @@ function createsFixedContainingBlock(
   return false;
 }
 
-function isClippedByZeroSizeOverflowAncestor(
+const REPLACED_OR_WIDGET_TAGS = new Set([
+  "iframe",
+  "frame",
+  "object",
+  "embed",
+  "img",
+  "svg",
+  "canvas",
+  "video",
+  "picture",
+  "input",
+  "select",
+  "textarea",
+  "button",
+  "meter",
+  "progress",
+]);
+
+function hasOwnPaintedSurface(node: DecodedNode): boolean | undefined {
+  const styles = node.layout?.styles;
+  if (!styles) return undefined;
+  if (REPLACED_OR_WIDGET_TAGS.has(node.tag.toLowerCase())) return true;
+  const rawBg = styles["background-color"];
+  if (!rawBg) return undefined;
+  if (!isTransparentColor(rawBg)) return true;
+  if (hasNonNoneBackgroundImage(styles["background-image"])) return true;
+  if (hasInlineBackdropFilter(node.attrs.style)) return true;
+  return false;
+}
+
+function hasFullBleedPaintedChild(
+  node: DecodedNode,
+  childrenByParent: ReadonlyMap<number, readonly DecodedNode[]>,
+): boolean {
+  const nb = node.layout?.bounds;
+  if (!nb || nb.length < 4 || !(nb[2] > 0 && nb[3] > 0)) return false;
+  for (const ch of childrenByParent.get(node.backendNodeId) ?? []) {
+    if (ch.tag.startsWith("#")) continue;
+    if (ch.position !== "static" && ch.position !== "relative") continue;
+    if (ch.layout?.styles.display === "none") continue;
+    const vis = ch.layout?.styles.visibility;
+    if (vis === "hidden" || vis === "collapse") continue;
+    if (parseNodeOpacity(ch.layout?.styles.opacity) < 0.05) continue;
+    if (hasOwnPaintedSurface(ch) !== true) continue;
+    const cb = ch.layout?.bounds;
+    if (!cb || cb.length < 4) continue;
+    if (
+      cb[2] >= nb[2] * 0.95 &&
+      cb[3] >= nb[3] * 0.95 &&
+      Math.abs(cb[0] - nb[0]) <= nb[2] * 0.05 + 2 &&
+      Math.abs(cb[1] - nb[1]) <= nb[3] * 0.05 + 2
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isClippedByCollapsedOverflowAncestor(
   node: DecodedNode,
   byBackendId: ReadonlyMap<number, DecodedNode>,
+  layoutScale: number,
 ): boolean {
+  if (node.tag === "input" && (node.attrs.type ?? "").toLowerCase() === "file") {
+    return false;
+  }
+  const onePx = 1.5 * layoutScale;
+  const wideSpan = 4 * layoutScale;
   let mode: "flow" | "absolute" | "fixed" =
     node.position === "fixed" ? "fixed" : node.position === "absolute" ? "absolute" : "flow";
   let curId = node.parentBackendNodeId;
@@ -189,9 +257,15 @@ function isClippedByZeroSizeOverflowAncestor(
       if (st && b && b.length >= 4) {
         const ox = st["overflow-x"];
         const oy = st["overflow-y"];
+        const clipX = ox === "hidden" || ox === "clip";
+        const clipY = oy === "hidden" || oy === "clip";
+        if ((clipX && !(b[2] > 0)) || (clipY && !(b[3] > 0))) {
+          return true;
+        }
         if (
-          ((ox === "hidden" || ox === "clip") && !(b[2] > 0)) ||
-          ((oy === "hidden" || oy === "clip") && !(b[3] > 0))
+          anc.tag !== "label" &&
+          ((clipX && b[2] <= onePx && b[3] > wideSpan) ||
+            (clipY && b[3] <= onePx && b[2] > wideSpan))
         ) {
           return true;
         }
@@ -215,9 +289,23 @@ export async function normalizeDocument(
   const decoded = await decodeDocument(doc, strings, signal, profile);
   const checkpoint = createCaptureCheckpoint(signal);
   const decodedById = new Map<number, DecodedNode>();
+  const childrenByParent = new Map<number, DecodedNode[]>();
   for (let i = 0; i < decoded.nodes.length; i++) {
-    decodedById.set(decoded.nodes[i].backendNodeId, decoded.nodes[i]);
+    const item = decoded.nodes[i];
+    decodedById.set(item.backendNodeId, item);
+    if (item.parentBackendNodeId !== null) {
+      let list = childrenByParent.get(item.parentBackendNodeId);
+      if (!list) {
+        list = [];
+        childrenByParent.set(item.parentBackendNodeId, list);
+      }
+      list.push(item);
+    }
   }
+  const effectiveScale = inferLayoutScale(
+    decoded.nodes,
+    context.coordinates?.layoutUnitsPerCssPixel ?? context.layoutScale,
+  );
   const opacityMemo = new Map<number, number>();
   const effectiveOpacity = (node: DecodedNode, depth = 0): number => {
     const hit = opacityMemo.get(node.backendNodeId);
@@ -241,10 +329,14 @@ export async function normalizeDocument(
     const node = decoded.nodes[i];
     const bounds = node.layout?.bounds ?? [];
     const visibility = node.layout?.styles.visibility || "visible";
-    const zeroClipped = isClippedByZeroSizeOverflowAncestor(node, decodedById);
+    const zeroClipped = isClippedByCollapsedOverflowAncestor(node, decodedById, effectiveScale);
+    const ownSurface = hasOwnPaintedSurface(node);
+    const transparentBackground =
+      ownSurface === false && !hasFullBleedPaintedChild(node, childrenByParent);
     nodes.push({
       ...node,
-      ...(zeroClipped ? { pointerEvents: "none", clickable: undefined } : {}),
+      ...(zeroClipped ? { pointerEvents: "none", clickable: undefined, clippedOut: true } : {}),
+      ...(transparentBackground ? { transparentBackground: true } : {}),
       ...(context.frameId ? { frameId: context.frameId } : {}),
       ownerFrameBackendNodeId: context.ownerFrameBackendNodeId,
       localRect: null,
@@ -306,6 +398,11 @@ async function projectDocument(
     if (i++ % 256 === 0) {
       const pending = checkpoint();
       if (pending) await pending;
+    }
+    if (node.clippedOut) {
+      node.localRect = null;
+      node.rect = null;
+      continue;
     }
     const bounds = node.layout?.bounds ?? [];
     const input = snapshotViewportRect(

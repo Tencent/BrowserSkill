@@ -104,10 +104,7 @@ fn parse_line(line: &str) -> Option<Line> {
         None => (None, line),
     };
     let (role, mut rest) = rest.split_once(' ').unwrap_or((rest, ""));
-    if !role.starts_with(|c: char| c.is_ascii_alphabetic())
-        || !role.bytes().all(|byte| byte.is_ascii_alphanumeric())
-        || (element.is_none() && matches!(role, "L1" | "L2"))
-    {
+    if !is_role_token(role) || (element.is_none() && matches!(role, "L1" | "L2")) {
         return None;
     }
     rest = rest.trim_start_matches(' ');
@@ -212,6 +209,184 @@ fn value(mut text: &str) -> Option<String> {
             return None;
         }
     }
+}
+
+fn is_role_token(role: &str) -> bool {
+    role.starts_with(|c: char| c.is_ascii_alphabetic())
+        && role
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn is_layer_line(line: &str) -> bool {
+    let Some(tail) = line.strip_prefix('L') else {
+        return false;
+    };
+    matches!(
+        tail.split_once(' '),
+        Some((digits, _)) if !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit())
+    )
+}
+
+fn options_contain(mut text: &str, needle: &str) -> bool {
+    while let Some(quote) = text.find('"') {
+        let candidate = &text[quote..];
+        let Some((label, tail)) = json_string(candidate) else {
+            break;
+        };
+        if label.contains(needle) {
+            return true;
+        }
+        text = tail;
+    }
+    false
+}
+
+fn node_line_contains(line: &str, needle: &str) -> bool {
+    let rest = if let Some(tail) = line.strip_prefix('@') {
+        let Some((element, rest)) = tail.split_once(' ') else {
+            return false;
+        };
+        let Some(digits) = element.strip_prefix('e') else {
+            return false;
+        };
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return false;
+        }
+        rest
+    } else {
+        line
+    };
+    let (role, mut rest) = rest.split_once(' ').unwrap_or((rest, ""));
+    if !is_role_token(role) {
+        return line.contains(needle);
+    }
+    rest = rest.trim_start_matches(' ');
+    for hint in DRAG_HINTS {
+        if let Some(tail) = rest.strip_prefix(hint) {
+            rest = tail.trim_start_matches(' ');
+        }
+    }
+    if let Some((parsed, tail)) = json_string(rest) {
+        if parsed.contains(needle) {
+            return true;
+        }
+        rest = tail;
+    }
+    if let Some((field, tail)) = field_label(rest) {
+        if field.contains(needle) {
+            return true;
+        }
+        rest = tail;
+    }
+    let (ctx, mut rest) = context(rest);
+    if ctx.as_deref().is_some_and(|c| c.contains(needle)) {
+        return true;
+    }
+    loop {
+        rest = rest.trim_start_matches(' ');
+        if rest.is_empty() {
+            return false;
+        }
+        if let Some(tail) = rest.strip_prefix('=') {
+            let Some((val, tail)) = json_string(tail) else {
+                return false;
+            };
+            if val != SENSITIVE_MASK && val.contains(needle) {
+                return true;
+            }
+            rest = tail;
+        } else if let Some(tail) = rest.strip_prefix("placeholder=") {
+            let Some((ph, tail)) = json_string(tail) else {
+                return false;
+            };
+            if ph.contains(needle) {
+                return true;
+            }
+            rest = tail;
+        } else if rest.starts_with('[') {
+            let Some(close) = rest
+                .match_indices(']')
+                .map(|(index, _)| index)
+                .find(|index| ends_annotation(&rest[index + 1..]))
+            else {
+                return false;
+            };
+            let inner = &rest[1..close];
+            if let Some(opts) = inner.strip_prefix("options: ") {
+                if options_contain(opts, needle) {
+                    return true;
+                }
+            } else if let Some((prefix, items)) = inner.split_once(" first: ")
+                && prefix.bytes().all(|b| b.is_ascii_alphabetic())
+                && items
+                    .split(" | ")
+                    .any(|item| item != "…" && item.contains(needle))
+            {
+                return true;
+            }
+            rest = &rest[close + 1..];
+        } else {
+            return false;
+        }
+    }
+}
+
+/// Checks whether visible page text, labels, placeholders, or unmasked values in `text`
+/// contain `needle`, ignoring `@vom` headers, layer banners, `@eN` refs, role tokens,
+/// and bracketed state/affordance syntax (such as `L1 page` or `[expanded]`).
+pub(crate) fn contains_visible_text(text: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if !text.starts_with("@vom ") {
+        return text.contains(needle);
+    }
+    let mut scope_indent = None;
+    for raw in text.lines() {
+        let line = raw.trim_start_matches(' ');
+        let indent = raw.len() - line.len();
+        if let Some(scope) = scope_indent {
+            if indent > scope {
+                if line.contains(needle) {
+                    return true;
+                }
+                continue;
+            }
+            scope_indent = None;
+        }
+        if let Some(tail) = line.strip_prefix("[§ active:") {
+            scope_indent = Some(indent);
+            let label = tail.strip_suffix(']').unwrap_or(tail).trim();
+            if label.contains(needle) {
+                return true;
+            }
+            continue;
+        }
+        if let Some(tail) = line.strip_prefix("@context ") {
+            if let Some((_role, rest)) = tail.split_once(' ')
+                && let Some((label, _)) = json_string(rest.trim_start_matches(' '))
+                && label.contains(needle)
+            {
+                return true;
+            }
+            continue;
+        }
+        if line.starts_with("@vom ")
+            || line.starts_with("@view ")
+            || line.starts_with("@layers ")
+            || line.starts_with("@warning ")
+            || line.starts_with("@more ")
+            || line.starts_with("@continued ")
+            || is_layer_line(line)
+        {
+            continue;
+        }
+        if node_line_contains(line, needle) {
+            return true;
+        }
+    }
+    false
 }
 
 /// A rendered line without its indentation and ref, which can differ between
@@ -414,5 +589,84 @@ mod tests {
         assert_eq!(content("    @e12 status \"Total 5\""), "status \"Total 5\"");
         assert_eq!(content("  status \"Total 5\""), "status \"Total 5\"");
         assert_eq!(content("@ext status"), "@ext status");
+    }
+
+    #[test]
+    fn visible_text_matching_ignores_vom_headers_roles_refs_badges_and_masks() {
+        let sample = concat!(
+            "@vom 1\n",
+            "@view 1280x800\n",
+            "@layers 1 focus=L1\n",
+            "L1 page\n",
+            "@context region \"Order Summary\"\n",
+            "  @e1 combobox \"Country\" [custom-dropdown: expanded]\n",
+            "  @e2 button \"More\" [expanded] [hover first: Duplicate | Archive]\n",
+            "  @e3 textbox [field: \"API Token\"] [filled] =\"•••\"\n",
+            "  @e4 textbox [empty] placeholder=\"Filter \\\"active\\\" rows\"\n",
+            "  @e5 select \"Currency\" =\"USD\" [options: \"US Dollar\" (selected) | \"Euro\" (disabled)]\n",
+            "  doc-subtitle \"Q4 Invoice [ctx: EMEA]\"\n",
+            "  @e6 tab \"Details\"\n",
+            "    [§ active: Details]\n",
+            "      Shipment arrived at hub\n",
+            "@more next_cursor=abc123\n",
+            "L2 page … occluded by L1 (~8 nodes, not actionable)"
+        );
+
+        // VOM format keywords, headers, roles, refs, state badges, and secret masks must NEVER match.
+        for syntax_only in [
+            "@vom",
+            "1280x800",
+            "@layers",
+            "focus=L1",
+            "page",
+            "occluded",
+            "actionable",
+            "@context",
+            "region",
+            "@e1",
+            "combobox",
+            "custom-dropdown",
+            "click to open",
+            "expanded",
+            "button",
+            "hover first",
+            "textbox",
+            "filled",
+            "empty",
+            "placeholder=",
+            "•••",
+            "selected",
+            "disabled",
+            "doc-subtitle",
+            "active:",
+            "next_cursor",
+        ] {
+            assert!(
+                !contains_visible_text(sample, syntax_only),
+                "VOM syntax token {syntax_only:?} must not match visible page text"
+            );
+        }
+
+        // Genuine visible labels, decoded JSON quotes, placeholders, options, hover items, and panel lines DO match.
+        for visible in [
+            "Order Summary",
+            "Country",
+            "More",
+            "Archive",
+            "API Token",
+            "Filter \"active\" rows",
+            "Currency",
+            "USD",
+            "US Dollar",
+            "Euro",
+            "Q4 Invoice",
+            "Details",
+            "Shipment arrived at hub",
+        ] {
+            assert!(
+                contains_visible_text(sample, visible),
+                "visible page text {visible:?} must match"
+            );
+        }
     }
 }

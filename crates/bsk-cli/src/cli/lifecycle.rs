@@ -694,9 +694,10 @@ struct WaitEvaluation {
 
 impl WaitEvaluation {
     fn new(text: &str, truncated: bool, wait_for: Option<&str>, wait_not: Option<&str>) -> Self {
+        use crate::cli::recipe::vom::contains_visible_text;
         Self {
-            for_ok: wait_for.is_none_or(|needle| text.contains(needle)),
-            not_ok: wait_not.is_none_or(|needle| !text.contains(needle)),
+            for_ok: wait_for.is_none_or(|needle| contains_visible_text(text, needle)),
+            not_ok: wait_not.is_none_or(|needle| !contains_visible_text(text, needle)),
             truncated,
         }
     }
