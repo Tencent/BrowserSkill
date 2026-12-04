@@ -3121,7 +3121,15 @@ export class CooperationController implements ControlAuthority {
       }
       if (sent && req.method === "tool.window_resize")
         this.clearWindowObservations(state.sessionId);
-      if ((sent || nativeInputStarted) && req.method === "tool.emulate") state.baseline = undefined;
+      // A hover can restyle the page without one DOM mutation (a `:hover` menu),
+      // so unchanged frame revisions cannot vouch for the observation held.
+      // ponytail: every hover costs one full sync; compare evidence to keep the
+      // delta when a hover is shown to change nothing.
+      if (
+        (sent || nativeInputStarted) &&
+        (req.method === "tool.emulate" || req.method === "tool.hover")
+      )
+        state.baseline = undefined;
       if (sent) state.lastAgentActivity = this.now();
       if (state.interruption === intervention) state.interruption = undefined;
       if (state.completion === completion) state.completion = undefined;
