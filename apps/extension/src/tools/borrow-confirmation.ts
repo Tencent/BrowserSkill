@@ -48,6 +48,10 @@ export const BORROW_NOTIFICATION_PREFIX = "bh-borrow:";
 export interface ChromeTabsForBorrow {
   get(tabId: number): Promise<chrome.tabs.Tab>;
   sendMessage(tabId: number, msg: unknown): Promise<unknown>;
+  update?(
+    tabId: number,
+    updateProperties: chrome.tabs.UpdateProperties,
+  ): Promise<chrome.tabs.Tab | undefined>;
 }
 
 export interface ChromeWindowsForBorrow {
@@ -206,7 +210,8 @@ export function attachBorrowNotificationButtonHandler(deps: {
 
 export const defaultBorrowChromeTabs: ChromeTabsForBorrow = {
   get: (id) => chrome.tabs.get(id),
-  sendMessage: (id, msg) => chrome.tabs.sendMessage(id, msg),
+  sendMessage: (id, msg) => chrome.tabs.sendMessage(id, msg, { frameId: 0 }),
+  update: (id, props) => chrome.tabs.update(id, props),
 };
 
 export const defaultBorrowChromeWindows: ChromeWindowsForBorrow = {
@@ -215,22 +220,50 @@ export const defaultBorrowChromeWindows: ChromeWindowsForBorrow = {
   update: (id, p) => chrome.windows.update(id, p),
 };
 
+function resolveNotificationIconUrl(iconUrl?: string): string {
+  const path = iconUrl ?? "icon/logo.png";
+  if (/^(?:chrome-extension|https?|data|blob):/i.test(path)) return path;
+  if (typeof chrome !== "undefined" && typeof chrome.runtime?.getURL === "function") {
+    return chrome.runtime.getURL(path);
+  }
+  return path;
+}
+
 export const defaultBorrowChromeNotifications: ChromeNotificationsForBorrow = {
-  create: (id, opts) =>
-    new Promise<string>((resolve, reject) => {
+  create: async (id, opts) => {
+    if (typeof chrome.notifications?.getPermissionLevel === "function") {
+      const level = await new Promise<string>((resolve) => {
+        try {
+          chrome.notifications.getPermissionLevel((result) => {
+            resolve(result ?? "granted");
+          });
+        } catch {
+          resolve("granted");
+        }
+      });
+      if (level === "denied") {
+        throw new Error("Notifications permission denied");
+      }
+    }
+    return new Promise<string>((resolve, reject) => {
       try {
-        chrome.notifications.create(id, opts, (resultId) => {
-          const err = chrome.runtime?.lastError;
-          if (err) {
-            reject(new Error(err.message ?? String(err)));
-            return;
-          }
-          resolve(resultId ?? id);
-        });
+        chrome.notifications.create(
+          id,
+          { ...opts, iconUrl: resolveNotificationIconUrl(opts.iconUrl) },
+          (resultId) => {
+            const err = chrome.runtime?.lastError;
+            if (err) {
+              reject(new Error(err.message ?? String(err)));
+              return;
+            }
+            resolve(resultId ?? id);
+          },
+        );
       } catch (err) {
         reject(err instanceof Error ? err : new Error(String(err)));
       }
-    }),
+    });
+  },
   clear: (id) =>
     new Promise<boolean>((resolve) => {
       try {
@@ -293,14 +326,17 @@ interface ConfirmationCandidate {
   tabId: number;
   windowId: number;
   tabUrl?: string;
+  activateTab?: boolean;
+  unminimizeWindow?: boolean;
 }
 
 async function listConfirmationCandidates(
   windows: ChromeWindowsForBorrow,
   isAgentWindowId: (windowId: number) => boolean,
+  targetTab?: chrome.tabs.Tab,
 ): Promise<ConfirmationCandidate[]> {
-  const seen = new Set<number>();
-  const ordered: chrome.windows.Window[] = [];
+  let lastFocusedWindow: chrome.windows.Window | null = null;
+  const rawWindows = new Map<number, chrome.windows.Window>();
 
   try {
     const last = await windows.getLastFocused({
@@ -308,8 +344,8 @@ async function listConfirmationCandidates(
       windowTypes: ["normal"],
     });
     if (typeof last?.id === "number") {
-      seen.add(last.id);
-      ordered.push(last);
+      lastFocusedWindow = last;
+      rawWindows.set(last.id, last);
     }
   } catch (err) {
     console.debug("[bsk borrow] windows.getLastFocused failed", err);
@@ -321,27 +357,85 @@ async function listConfirmationCandidates(
       windowTypes: ["normal"],
     });
     for (const w of all) {
-      if (typeof w.id !== "number" || seen.has(w.id)) continue;
-      seen.add(w.id);
-      ordered.push(w);
+      if (typeof w.id !== "number" || rawWindows.has(w.id)) continue;
+      rawWindows.set(w.id, w);
     }
   } catch (err) {
     console.debug("[bsk borrow] windows.getAll failed", err);
   }
 
-  const candidates: ConfirmationCandidate[] = [];
-  for (const w of ordered) {
+  const userWindows: chrome.windows.Window[] = [];
+  for (const w of rawWindows.values()) {
     if (typeof w.id !== "number") continue;
+    if (w.incognito) continue;
     // Never bounce the overlay back into a session's Agent Window — those
     // pages can't host a content script when they're on the about:blank
     // bootstrap URL, so they cannot surface an authorization decision.
     if (isAgentWindowId(w.id)) continue;
+    userWindows.push(w);
+  }
+
+  const orderBucket = (bucket: chrome.windows.Window[]): chrome.windows.Window[] => {
+    const out: chrome.windows.Window[] = [];
+    const seen = new Set<number>();
+    const push = (w: chrome.windows.Window | undefined | null) => {
+      if (!w || typeof w.id !== "number" || seen.has(w.id) || !bucket.includes(w)) return;
+      seen.add(w.id);
+      out.push(w);
+    };
+    push(lastFocusedWindow);
+    if (typeof targetTab?.windowId === "number") {
+      push(bucket.find((w) => w.id === targetTab.windowId));
+    }
+    for (const w of bucket) push(w);
+    return out;
+  };
+
+  const ordered = [
+    ...orderBucket(userWindows.filter((w) => w.state !== "minimized")),
+    ...orderBucket(userWindows.filter((w) => w.state === "minimized")),
+  ];
+
+  const candidates: ConfirmationCandidate[] = [];
+  for (const w of ordered) {
+    if (typeof w.id !== "number") continue;
     const activeTab = w.tabs?.find((t) => t.active === true) ?? null;
     if (!activeTab || typeof activeTab.id !== "number") continue;
     const tabUrl = activeTab.url ?? activeTab.pendingUrl ?? undefined;
     if (!isInjectableContentScriptUrl(tabUrl)) continue;
-    candidates.push({ tabId: activeTab.id, windowId: w.id, tabUrl });
+    candidates.push({
+      tabId: activeTab.id,
+      windowId: w.id,
+      tabUrl,
+      unminimizeWindow: w.state === "minimized",
+    });
   }
+
+  // When the user window's active tab is non-injectable (e.g. chrome://newtab/,
+  // chrome://extensions/, Web Store) or later fails injection, fall back to the
+  // target tab itself if it is an injectable non-incognito user tab.
+  const targetUrl = targetTab?.url ?? targetTab?.pendingUrl ?? undefined;
+  if (
+    targetTab &&
+    typeof targetTab.id === "number" &&
+    typeof targetTab.windowId === "number" &&
+    !targetTab.incognito &&
+    !isAgentWindowId(targetTab.windowId) &&
+    isInjectableContentScriptUrl(targetUrl) &&
+    !candidates.some((c) => c.tabId === targetTab.id)
+  ) {
+    const ownerWindow = userWindows.find((w) => w.id === targetTab.windowId);
+    if (ownerWindow || userWindows.length === 0) {
+      candidates.push({
+        tabId: targetTab.id,
+        windowId: targetTab.windowId,
+        tabUrl: targetUrl,
+        activateTab: targetTab.active !== true,
+        unminimizeWindow: ownerWindow?.state === "minimized",
+      });
+    }
+  }
+
   return candidates;
 }
 
@@ -396,10 +490,11 @@ export async function requestBorrowConfirmation(
   // SW/page hiccup, not a missing tab. Fall back to a generic title and still
   // surface the overlay + notification so the user gets a real chance to
   // approve or deny.
+  let targetTab: chrome.tabs.Tab | undefined;
   let tabTitle: string;
   try {
-    const tab = await tabsApi.get(tabId);
-    tabTitle = tab.title ?? tab.url ?? String(tabId);
+    targetTab = await tabsApi.get(tabId);
+    tabTitle = targetTab.title ?? targetTab.url ?? String(tabId);
   } catch (err) {
     console.warn("[bsk borrow] could not get tab info — using fallback title", {
       tabId,
@@ -408,7 +503,7 @@ export async function requestBorrowConfirmation(
     tabTitle = String(tabId);
   }
 
-  const candidates = await listConfirmationCandidates(windowsApi, isAgentWindowId);
+  const candidates = await listConfirmationCandidates(windowsApi, isAgentWindowId, targetTab);
   if (signal?.aborted) return { code: "cancelled", message: "tab_borrow aborted" };
   if (options.autoAllow?.get()) return true;
   if (candidates.length === 0) {
@@ -538,9 +633,16 @@ export async function requestBorrowConfirmation(
     // Bring the user window to the front so the overlay is visible even
     // when the Agent Window has stolen focus. This is fire-and-forget: if
     // it fails the overlay / OS notification still give the user a path.
-    void windowsApi.update(notificationAnchor.windowId, { focused: true }).catch((err) => {
-      console.debug("[bsk borrow] proactive focus of user window failed", err);
-    });
+    const focusCandidateWindow = (candidate: ConfirmationCandidate) =>
+      windowsApi
+        .update(
+          candidate.windowId,
+          candidate.unminimizeWindow ? { state: "normal", focused: true } : { focused: true },
+        )
+        .catch((err) => {
+          console.debug("[bsk borrow] proactive focus of user window failed", err);
+        });
+    void focusCandidateWindow(notificationAnchor);
 
     // Surface the OS notification *before* messaging any candidate so the
     // user has a parallel signal even if every content script is missing.
@@ -555,7 +657,7 @@ export async function requestBorrowConfirmation(
       notificationsApi
         .create(notificationId, {
           type: "basic",
-          iconUrl: copy.iconUrl ?? "icon/logo.png",
+          iconUrl: resolveNotificationIconUrl(copy.iconUrl),
           title: copy.title,
           message: copy.body(tabTitle),
           priority: 2,
@@ -604,6 +706,15 @@ export async function requestBorrowConfirmation(
       if (!candidate) {
         return;
       }
+      if (index > 0 && pendingBorrowNotifications.has(notificationId)) {
+        pendingBorrowNotifications.set(notificationId, {
+          windowId: candidate.windowId,
+          tabId: candidate.tabId,
+        });
+      }
+      if (index > 0) {
+        void focusCandidateWindow(candidate);
+      }
       const isActiveTab = candidate.tabId === tabId;
       const message: BorrowRequestMessage = {
         type: "borrow-request",
@@ -614,16 +725,44 @@ export async function requestBorrowConfirmation(
         timeoutMs,
       };
       activeMessageTabId = candidate.tabId;
-      void ensureOverlayInjected(candidate.tabId)
-        .then(() => {
-          if (settled) return undefined;
-          return tabsApi.sendMessage(candidate.tabId, message);
-        })
+      void (async () => {
+        if (candidate.activateTab && typeof tabsApi.update === "function") {
+          await tabsApi.update(candidate.tabId, { active: true }).catch((err) => {
+            console.debug("[bsk borrow] activating fallback target tab failed", err);
+          });
+        }
+        if (settled) return undefined;
+        const injected = await ensureOverlayInjected(candidate.tabId, { force: true });
+        if (!injected) {
+          throw new Error("Overlay content script injection failed");
+        }
+        if (settled) return undefined;
+        return tabsApi.sendMessage(candidate.tabId, message);
+      })()
         .then((response) => {
           if (settled) return;
           const candidateResponse = response as BorrowResponseMessage | undefined;
-          const allowed =
-            candidateResponse?.type === "borrow-response" && candidateResponse.allowed === true;
+          const isValidResponse =
+            candidateResponse?.type === "borrow-response" &&
+            typeof candidateResponse.allowed === "boolean";
+          if (!isValidResponse && index + 1 < candidates.length) {
+            const reason =
+              response === undefined
+                ? "Overlay receiver did not respond"
+                : "Malformed borrow confirmation response";
+            console.warn("[bsk borrow] invalid response from candidate — trying next", {
+              tabId,
+              messageTabId: candidate.tabId,
+              messageWindowId: candidate.windowId,
+              messageTabUrl: candidate.tabUrl,
+              error: reason,
+            });
+            errorTrail.push({ candidate, error: reason });
+            activeMessageTabId = null;
+            tryCandidate(index + 1, errorTrail);
+            return;
+          }
+          const allowed = isValidResponse && candidateResponse.allowed === true;
           console.info("[bsk borrow] confirmation response", { tabId, allowed });
           settle(
             candidateResponse?.timedOut
@@ -632,8 +771,7 @@ export async function requestBorrowConfirmation(
                   "confirmation_timeout",
                   "Timed out waiting for tab borrow confirmation",
                 )
-              : candidateResponse?.type === "borrow-response" &&
-                  typeof candidateResponse.allowed === "boolean"
+              : isValidResponse
                 ? allowed
                 : rpcError(
                     "unsupported",
