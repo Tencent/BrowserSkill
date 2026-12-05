@@ -1049,6 +1049,19 @@ describe("renderVom single-layer page", () => {
     expect(out.text).not.toContain('StaticText "13311030827"');
   });
 
+  it("caps long field values without splitting a surrogate pair", () => {
+    const value = `${"a".repeat(199)}😀 tail`;
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Doc" }),
+        node({ id: 2, parentId: 1, role: "textbox", name: "Message", value, tag: "textarea" }),
+      ]),
+    );
+
+    expect(out.text).toContain(`@e1 textbox "Message" [filled] ="${"a".repeat(199)}"`);
+    expect(out.text).not.toContain("\\ud83d");
+  });
+
   it("renders placeholder separately from input value and state", () => {
     const out = renderVom(
       scene([
