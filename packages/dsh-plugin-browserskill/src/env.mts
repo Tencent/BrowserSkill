@@ -138,12 +138,28 @@ export function ensureBskInPath(bskPath?: string): () => void {
     return () => {};
   }
 
+  // Remember where the custom directory already appeared in PATH so dispose
+  // can put it back exactly where it was instead of dropping it. Without
+  // this, a pre-existing entry at a non-first position is lost forever when
+  // the plugin is disposed.
+  const preexisting = currentEntries
+    .map((entry, index) => ({ entry, index }))
+    .filter(({ entry }) => normalizeDir(entry) === customNorm);
+
   const filtered = currentEntries.filter((entry) => normalizeDir(entry) !== customNorm);
   env[pathKey] = [customDir, ...filtered].join(sep);
 
   return () => {
     const latest = splitEntries();
-    const restored = latest.filter((entry) => normalizeDir(entry) !== customNorm);
-    env[pathKey] = restored.join(sep);
+    // Remove only the entry this call prepended (the first matching entry),
+    // not every entry that happens to name the same directory.
+    const prependedIndex = latest.findIndex((entry) => normalizeDir(entry) === customNorm);
+    if (prependedIndex !== -1) latest.splice(prependedIndex, 1);
+    // Restore pre-existing entries at their original positions, in ascending
+    // index order so each insert lands where the entry originally was.
+    for (const { entry, index } of preexisting) {
+      latest.splice(Math.min(index, latest.length), 0, entry);
+    }
+    env[pathKey] = latest.join(sep);
   };
 }
