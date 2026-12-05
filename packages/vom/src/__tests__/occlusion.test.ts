@@ -998,4 +998,127 @@ describe("page and region occlusion", () => {
       }
     }
   });
+
+  it("preserves exact occlusion semantics when spatial indexing is active (>16 candidates)", () => {
+    const padding = Array.from({ length: 24 }, (_, idx) =>
+      node(100 + idx, 1, {
+        tag: "span",
+        position: "absolute",
+        paintOrder: 30 + idx,
+        rect: { x: (idx % 8) * 110 + 10, y: 500 + Math.floor(idx / 8) * 40, w: 12, h: 12 },
+      }),
+    );
+    const deepChain: number[] = [1];
+    const wrappers = Array.from({ length: 10 }, (_, idx) => {
+      const id = 200 + idx;
+      const parentId = deepChain[deepChain.length - 1];
+      const item = node(id, parentId, {
+        tag: "div",
+        domAncestorIds: [...deepChain].reverse(),
+        paintOrder: idx + 1,
+        rect: { x: 0, y: 0, w: 1200, h: 800 },
+      });
+      deepChain.push(id);
+      return item;
+    });
+    const deepestId = deepChain[deepChain.length - 1];
+    const deepAnc = [...deepChain].reverse();
+    const scene: VomScene = {
+      viewport: { width: 1200, height: 800 },
+      rootFrameId: "main",
+      nodes: [
+        node(1, null, {
+          tag: "body",
+          role: "rootwebarea",
+          rect: { x: 0, y: 0, w: 1200, h: 800 },
+          paintOrder: 0,
+        }),
+        ...wrappers,
+        // Covered jointly by two adjacent halves (neither covers all 9 sample points alone)
+        node(2, deepestId, {
+          ...action,
+          name: "SplitCovered",
+          domAncestorIds: deepAnc,
+          paintOrder: 15,
+          rect: { x: 100, y: 100, w: 100, h: 40 },
+        }),
+        node(3, 1, {
+          tag: "div",
+          position: "absolute",
+          paintOrder: 20,
+          rect: { x: 100, y: 100, w: 50, h: 40 },
+        }),
+        node(4, 1, {
+          tag: "div",
+          position: "absolute",
+          paintOrder: 21,
+          rect: { x: 150, y: 100, w: 50, h: 40 },
+        }),
+        // Partial cover leaving the right inset sample points exposed
+        node(5, deepestId, {
+          ...action,
+          name: "PartialVisible",
+          domAncestorIds: deepAnc,
+          paintOrder: 15,
+          rect: { x: 260, y: 100, w: 100, h: 40 },
+        }),
+        node(6, 1, {
+          tag: "div",
+          position: "absolute",
+          paintOrder: 20,
+          rect: { x: 260, y: 100, w: 88, h: 40 },
+        }),
+        // Off-viewport target covered by a candidate that straddles x = 0
+        node(7, 1, {
+          ...action,
+          name: "OffVpBlocked",
+          paintOrder: 15,
+          rect: { x: -70, y: 20, w: 40, h: 30 },
+        }),
+        node(8, 1, {
+          tag: "div",
+          position: "fixed",
+          paintOrder: 25,
+          rect: { x: -100, y: 0, w: 130, h: 100 },
+        }),
+        // Wide half-viewport drawer covering target 9, not covering target 10
+        node(9, 1, {
+          ...action,
+          name: "UnderDrawer",
+          paintOrder: 15,
+          rect: { x: 40, y: 260, w: 80, h: 30 },
+        }),
+        node(10, 1, {
+          ...action,
+          name: "OutsideDrawer",
+          paintOrder: 15,
+          rect: { x: 800, y: 260, w: 80, h: 30 },
+        }),
+        node(11, 1, {
+          tag: "div",
+          position: "fixed",
+          paintOrder: 28,
+          rect: { x: 0, y: 200, w: 580, h: 240 },
+        }),
+        // Target whose DOM ancestor (>8 entries) is positioned above it must remain visible
+        node(12, 1, {
+          tag: "div",
+          position: "fixed",
+          paintOrder: 90,
+          rect: { x: 920, y: 200, w: 180, h: 120 },
+        }),
+        node(13, 1, {
+          ...action,
+          name: "InsideDomAnc",
+          domAncestorIds: [12, ...deepAnc],
+          paintOrder: 15,
+          rect: { x: 940, y: 220, w: 80, h: 30 },
+        }),
+        ...padding,
+      ],
+    };
+    for (const result of rendered(scene)) {
+      expect(result.ids).toEqual([5, 10, 13]);
+    }
+  });
 });

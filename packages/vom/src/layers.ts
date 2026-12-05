@@ -142,52 +142,181 @@ export function collectMainShellAncestorIds(nodes: VomNode[], rootFrameId?: stri
   }
   if (candidateShells.size === 0) return shellIds;
 
+  // Memoize the nearest same-frame paint-order anchor (null = none above node).
+  const anchorPaintMemo = new Map<number, number | null>();
+  const hasDuplicateIds = byId.size !== nodes.length;
   const effectivePaintOrder = (node: VomNode): number => {
     if (node.rect !== null || node.domParentId !== undefined) return node.paintOrder;
+    const isCanonical = !hasDuplicateIds || byId.get(node.id) === node;
+    const cached = isCanonical ? anchorPaintMemo.get(node.id) : undefined;
+    if (cached !== undefined) return cached ?? node.paintOrder;
+    const path: number[] = [];
+    const visiting = new Set<number>(isCanonical ? [node.id] : []);
     let cur = node.parentId;
-    let guard = 0;
-    while (cur !== null && guard <= nodes.length) {
+    let anchor: number | null = null;
+    while (cur !== null) {
+      const memo = anchorPaintMemo.get(cur);
+      if (memo !== undefined) {
+        anchor = memo;
+        break;
+      }
+      if (visiting.has(cur)) break;
       const anc = byId.get(cur);
       if (!anc || anc.frameId !== node.frameId) break;
-      if (anc.rect !== null || anc.domParentId !== undefined) return anc.paintOrder;
+      if (anc.rect !== null || anc.domParentId !== undefined) {
+        anchor = anc.paintOrder;
+        break;
+      }
+      visiting.add(cur);
+      path.push(cur);
       cur = anc.parentId;
-      guard += 1;
     }
-    return node.paintOrder;
+    if (isCanonical) anchorPaintMemo.set(node.id, anchor);
+    for (const id of path) anchorPaintMemo.set(id, anchor);
+    return anchor ?? node.paintOrder;
+  };
+
+  // Memoize parentId-chain flow state for nodes that omit domAncestorIds.
+  type ParentFlowSummary = { rootZNeg?: boolean; outermostZ?: number; negPaint: boolean };
+  const parentFlowMemo = new Map<number, ParentFlowSummary>();
+  const resolveParentFlow = (
+    start: VomNode,
+    frameId: string | undefined,
+  ): ParentFlowSummary | null => {
+    const path: VomNode[] = [];
+    const visiting = new Set<number>();
+    let cur: VomNode | undefined = start;
+    let base: ParentFlowSummary = { negPaint: false };
+    while (cur && cur.frameId === frameId) {
+      const cached = parentFlowMemo.get(cur.id);
+      if (cached !== undefined) {
+        base = cached;
+        break;
+      }
+      if (cur.rootZIndex !== undefined) {
+        base = { rootZNeg: cur.rootZIndex < 0, negPaint: false };
+        parentFlowMemo.set(cur.id, base);
+        break;
+      }
+      if (visiting.has(cur.id)) return null;
+      visiting.add(cur.id);
+      path.push(cur);
+      cur = cur.parentId === null ? undefined : byId.get(cur.parentId);
+    }
+    let summary = base;
+    for (let i = path.length - 1; i >= 0; i -= 1) {
+      const item = path[i];
+      if (summary.rootZNeg !== undefined) {
+        parentFlowMemo.set(item.id, summary);
+      } else {
+        const ownZ =
+          item.position !== "static" && item.zIndex !== undefined ? item.zIndex : undefined;
+        summary = {
+          outermostZ: summary.outermostZ ?? ownZ,
+          negPaint: summary.negPaint || item.paintOrder < 0,
+        };
+        parentFlowMemo.set(item.id, summary);
+      }
+    }
+    return summary;
+  };
+
+  const isBehindFlowCached = (node: VomNode): boolean => {
+    if (node.domAncestorIds?.length) return isBehindPageNormalFlow(node, byId);
+    if (node.modal === true) return false;
+    if (node.rootZIndex !== undefined) return node.rootZIndex < 0;
+    const ownZ = node.position !== "static" && node.zIndex !== undefined ? node.zIndex : undefined;
+    const parent = node.parentId === null ? undefined : byId.get(node.parentId);
+    const parentSummary =
+      parent && parent.frameId === node.frameId
+        ? resolveParentFlow(parent, node.frameId)
+        : undefined;
+    if (parentSummary === null) return isBehindPageNormalFlow(node, byId);
+    if (parentSummary?.rootZNeg !== undefined) return parentSummary.rootZNeg;
+    const outermostZ = parentSummary?.outermostZ ?? ownZ;
+    if (outermostZ !== undefined) return outermostZ < 0;
+    return node.paintOrder < 0 || (parentSummary?.negPaint ?? false);
   };
 
   const sameFrameChildren = new Map<number, number[]>();
+  const rootIds: number[] = [];
+  const rootIdSeen = new Set<number>();
   const foregroundNodes: Array<{ node: VomNode; paintOrder: number }> = [];
   for (const node of nodes) {
     if (!inRootFrame(node)) continue;
     if (node.parentId !== null) {
       const parent = byId.get(node.parentId);
       if (parent && parent.frameId === node.frameId) {
-        const list = sameFrameChildren.get(node.parentId) ?? [];
+        let list = sameFrameChildren.get(node.parentId);
+        if (!list) {
+          list = [];
+          sameFrameChildren.set(node.parentId, list);
+        }
         list.push(node.id);
-        sameFrameChildren.set(node.parentId, list);
+      } else if (!rootIdSeen.has(node.id)) {
+        rootIdSeen.add(node.id);
+        rootIds.push(node.id);
       }
+    } else if (!rootIdSeen.has(node.id)) {
+      rootIdSeen.add(node.id);
+      rootIds.push(node.id);
     }
-    if (!isRootDocumentShell(node) && !isBehindPageNormalFlow(node, byId)) {
+    if (!isRootDocumentShell(node) && !isBehindFlowCached(node)) {
       foregroundNodes.push({ node, paintOrder: effectivePaintOrder(node) });
     }
   }
 
-  for (const candId of candidateShells) {
-    const cand = byId.get(candId);
-    if (!cand) continue;
-
-    // Collect semantic + DOM subtree of `cand` and pure wrapper ancestors of `cand`.
-    const subtree = new Set<number>([candId]);
-    const queue = [candId];
-    for (let idx = 0; idx < queue.length; idx += 1) {
-      for (const childId of sameFrameChildren.get(queue[idx]) ?? []) {
-        if (subtree.has(childId)) continue;
-        subtree.add(childId);
-        queue.push(childId);
+  // Euler tour over the acyclic same-frame forest gives O(1) subtree tests and
+  // contiguous [tin, tout] ranges without allocating a subtree Set per candidate.
+  const tin = new Map<number, number>();
+  const tout = new Map<number, number>();
+  let eulerCount = 0;
+  const dfsStack: Array<{ id: number; exit: boolean }> = [];
+  for (let i = rootIds.length - 1; i >= 0; i -= 1) {
+    dfsStack.push({ id: rootIds[i], exit: false });
+  }
+  while (dfsStack.length > 0) {
+    const frame = dfsStack.pop()!;
+    if (frame.exit) {
+      tout.set(frame.id, eulerCount - 1);
+      continue;
+    }
+    if (tin.has(frame.id)) continue;
+    tin.set(frame.id, eulerCount);
+    eulerCount += 1;
+    dfsStack.push({ id: frame.id, exit: true });
+    const kids = sameFrameChildren.get(frame.id);
+    if (kids) {
+      for (let i = kids.length - 1; i >= 0; i -= 1) {
+        if (!tin.has(kids[i])) dfsStack.push({ id: kids[i], exit: false });
       }
     }
+  }
 
+  // Min-paintOrder segment tree indexed by Euler `tin` skips every node inside a
+  // candidate's subtree and prunes outside ranges whose minimum paintOrder >= cand.paintOrder.
+  const fgAtTin: Array<VomNode | undefined> = new Array(eulerCount);
+  const extraForeground: Array<{ node: VomNode; paintOrder: number }> = [];
+  let segSize = 1;
+  while (segSize < eulerCount) segSize <<= 1;
+  const segMin = new Float64Array(segSize * 2);
+  segMin.fill(Number.POSITIVE_INFINITY);
+  for (const entry of foregroundNodes) {
+    const t = tin.get(entry.node.id);
+    if (t !== undefined && fgAtTin[t] === undefined && !Number.isNaN(entry.paintOrder)) {
+      fgAtTin[t] = entry.node;
+      segMin[segSize + t] = entry.paintOrder;
+    } else {
+      extraForeground.push(entry);
+    }
+  }
+  for (let i = segSize - 1; i >= 1; i -= 1) {
+    const left = segMin[i << 1];
+    const right = segMin[(i << 1) | 1];
+    segMin[i] = left < right ? left : right;
+  }
+
+  const collectPureWrapperAncestors = (cand: VomNode): Set<number> => {
     const pureWrapperAncestors = new Set<number>();
     for (const ancestorId of cand.domAncestorIds ?? []) {
       const anc = byId.get(ancestorId);
@@ -204,12 +333,113 @@ export function collectMainShellAncestorIds(nodes: VomNode[], rootFrameId?: stri
       cur = anc.parentId;
       guard += 1;
     }
+    return pureWrapperAncestors;
+  };
 
-    // Any lower-paintOrder foreground node outside `cand` (div-soup controls, sticky headers,
-    // base-page text) means `cand` is covering an underlying page and must remain a blocker.
+  const hasOccludingInRange = (
+    nodeIdx: number,
+    segL: number,
+    segR: number,
+    qL: number,
+    qR: number,
+    threshold: number,
+    checkOutside: (other: VomNode) => boolean,
+  ): boolean => {
+    if (qL > segR || qR < segL || segMin[nodeIdx] >= threshold) return false;
+    if (segL === segR) {
+      const other = fgAtTin[segL];
+      return other !== undefined && checkOutside(other);
+    }
+    const mid = (segL + segR) >> 1;
+    return (
+      hasOccludingInRange(nodeIdx << 1, segL, mid, qL, qR, threshold, checkOutside) ||
+      hasOccludingInRange((nodeIdx << 1) | 1, mid + 1, segR, qL, qR, threshold, checkOutside)
+    );
+  };
+
+  for (const candId of candidateShells) {
+    const cand = byId.get(candId);
+    if (!cand) continue;
+
+    const cTin = hasDuplicateIds ? undefined : tin.get(candId);
+    if (cTin !== undefined) {
+      const cTout = tout.get(candId)!;
+      let pureWrappers: Set<number> | undefined;
+      const inCandSubtree = (id: number): boolean => {
+        const t = tin.get(id);
+        return t !== undefined && t >= cTin && t <= cTout;
+      };
+      const isOccludingOutside = (other: VomNode): boolean => {
+        if (!other.text && !other.name && !other.clickable) {
+          pureWrappers ??= collectPureWrapperAncestors(cand);
+          if (pureWrappers.has(other.id)) return false;
+        }
+        const domAncs = other.domAncestorIds;
+        if (domAncs) {
+          for (let i = 0; i < domAncs.length; i += 1) {
+            if (inCandSubtree(domAncs[i])) return false;
+          }
+        }
+        return true;
+      };
+
+      // Any lower-paintOrder foreground node outside `cand` (div-soup controls, sticky headers,
+      // base-page text) means `cand` is covering an underlying page and must remain a blocker.
+      let occludesOutsideNode =
+        (cTin > 0 &&
+          hasOccludingInRange(
+            1,
+            0,
+            segSize - 1,
+            0,
+            cTin - 1,
+            cand.paintOrder,
+            isOccludingOutside,
+          )) ||
+        (cTout + 1 < eulerCount &&
+          hasOccludingInRange(
+            1,
+            0,
+            segSize - 1,
+            cTout + 1,
+            eulerCount - 1,
+            cand.paintOrder,
+            isOccludingOutside,
+          ));
+      if (!occludesOutsideNode && extraForeground.length > 0) {
+        for (const { node: other, paintOrder } of extraForeground) {
+          if (paintOrder >= cand.paintOrder) continue;
+          if (inCandSubtree(other.id)) continue;
+          if (isOccludingOutside(other)) {
+            occludesOutsideNode = true;
+            break;
+          }
+        }
+      }
+      if (!occludesOutsideNode) {
+        shellIds.add(candId);
+      }
+      continue;
+    }
+
+    // Fallback for candidates inside a cyclic parentId component.
+    const subtree = new Set<number>([candId]);
+    const queue = [candId];
+    for (let idx = 0; idx < queue.length; idx += 1) {
+      for (const childId of sameFrameChildren.get(queue[idx]) ?? []) {
+        if (subtree.has(childId)) continue;
+        subtree.add(childId);
+        queue.push(childId);
+      }
+    }
+    let pureWrappers: Set<number> | undefined;
     const occludesOutsideNode = foregroundNodes.some(({ node: other, paintOrder }) => {
       if (paintOrder >= cand.paintOrder) return false;
-      if (subtree.has(other.id) || pureWrapperAncestors.has(other.id)) return false;
+      if (subtree.has(other.id)) return false;
+      if (!other.text && !other.name && !other.clickable) {
+        pureWrappers ??= collectPureWrapperAncestors(cand);
+        if (pureWrappers.has(other.id)) return false;
+      }
       if (other.domAncestorIds?.some((ancId) => subtree.has(ancId))) return false;
       return true;
     });

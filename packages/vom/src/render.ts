@@ -13,6 +13,7 @@ import type {
   CondSurface,
   Rect,
   RenderedRef,
+  Viewport,
   VomLineMetadata,
   VomNode,
   VomOptions,
@@ -1892,31 +1893,231 @@ function comparablePaintNodes(
   return null;
 }
 
+interface RegionCandidate {
+  node: VomNode;
+  rect: Rect;
+  fullCover: boolean;
+}
+
+interface AncestorIndex {
+  tin: Map<number, number>;
+  tout: Map<number, number>;
+  parentMap: Map<number, number | null>;
+}
+
+const REGION_GRID_COLS = 16;
+const REGION_GRID_ROWS = 16;
+const REGION_GRID_THRESHOLD = 16;
+const REGION_WIDE_CELL_LIMIT = 16;
+const DOM_ANCESTOR_SET_THRESHOLD = 8;
+
+function buildAncestorIndex(parentMap: Map<number, number | null>): AncestorIndex {
+  const children = new Map<number, number[]>();
+  const roots: number[] = [];
+  for (const [id, parentId] of parentMap) {
+    if (parentId === null) {
+      roots.push(id);
+    } else {
+      let list = children.get(parentId);
+      if (!list) {
+        list = [];
+        children.set(parentId, list);
+      }
+      list.push(id);
+    }
+  }
+  const tin = new Map<number, number>();
+  const tout = new Map<number, number>();
+  let timer = 0;
+  const stack: Array<{ id: number; exit: boolean }> = [];
+  for (let i = roots.length - 1; i >= 0; i -= 1) {
+    stack.push({ id: roots[i], exit: false });
+  }
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if (frame.exit) {
+      tout.set(frame.id, timer - 1);
+      continue;
+    }
+    if (tin.has(frame.id)) continue;
+    tin.set(frame.id, timer);
+    timer += 1;
+    stack.push({ id: frame.id, exit: true });
+    const kids = children.get(frame.id);
+    if (kids) {
+      for (let i = kids.length - 1; i >= 0; i -= 1) {
+        if (!tin.has(kids[i])) stack.push({ id: kids[i], exit: false });
+      }
+    }
+  }
+  return { tin, tout, parentMap };
+}
+
+function isIndexedAncestor(index: AncestorIndex, ancestorId: number, nodeId: number): boolean {
+  const aTin = index.tin.get(ancestorId);
+  const nTin = index.tin.get(nodeId);
+  if (aTin !== undefined && nTin !== undefined) {
+    return nTin > aTin && nTin <= index.tout.get(ancestorId)!;
+  }
+  if (aTin !== undefined || nTin !== undefined) return false;
+  return isAncestorOf(index.parentMap, ancestorId, nodeId);
+}
+
+function hasDomAncestorCached(
+  node: VomNode,
+  ancestorId: number,
+  cache: Map<readonly number[], Set<number>>,
+): boolean {
+  const list = node.domAncestorIds;
+  if (!list || list.length === 0) return false;
+  if (list.length <= DOM_ANCESTOR_SET_THRESHOLD) return list.includes(ancestorId);
+  let set = cache.get(list);
+  if (!set) {
+    set = new Set(list);
+    cache.set(list, set);
+  }
+  return set.has(ancestorId);
+}
+
+interface RegionSpatialIndex {
+  useGrid: boolean;
+  all: RegionCandidate[];
+  wide: RegionCandidate[];
+  wideBounds: Rect | null;
+  cells: Array<number[] | undefined>;
+  cellW: number;
+  cellH: number;
+  seenStamp: Int32Array;
+  stamp: number;
+}
+
+function clampGridCoord(value: number, cellSize: number, limit: number): number {
+  const idx = Math.floor(value / cellSize);
+  if (idx < 0) return 0;
+  return idx >= limit ? limit - 1 : idx;
+}
+
+function buildRegionSpatialIndex(candidates: RegionCandidate[], vp: Viewport): RegionSpatialIndex {
+  if (candidates.length <= REGION_GRID_THRESHOLD || !(vp.width > 0 && vp.height > 0)) {
+    return {
+      useGrid: false,
+      all: candidates,
+      wide: [],
+      wideBounds: null,
+      cells: [],
+      cellW: 0,
+      cellH: 0,
+      seenStamp: new Int32Array(0),
+      stamp: 0,
+    };
+  }
+  const cellW = vp.width / REGION_GRID_COLS;
+  const cellH = vp.height / REGION_GRID_ROWS;
+  const cells: Array<number[] | undefined> = new Array(REGION_GRID_COLS * REGION_GRID_ROWS);
+  const wide: RegionCandidate[] = [];
+  let minX = Number.POSITIVE_INFINITY;
+  let minY = Number.POSITIVE_INFINITY;
+  let maxX = Number.NEGATIVE_INFINITY;
+  let maxY = Number.NEGATIVE_INFINITY;
+  let hasNonFiniteWide = false;
+
+  for (let idx = 0; idx < candidates.length; idx += 1) {
+    const candidate = candidates[idx];
+    const r = candidate.rect;
+    if (
+      !Number.isFinite(r.x) ||
+      !Number.isFinite(r.y) ||
+      !Number.isFinite(r.w) ||
+      !Number.isFinite(r.h)
+    ) {
+      hasNonFiniteWide = true;
+      wide.push(candidate);
+      continue;
+    }
+    const c0 = clampGridCoord(r.x, cellW, REGION_GRID_COLS);
+    const c1 = clampGridCoord(r.x + r.w, cellW, REGION_GRID_COLS);
+    const r0 = clampGridCoord(r.y, cellH, REGION_GRID_ROWS);
+    const r1 = clampGridCoord(r.y + r.h, cellH, REGION_GRID_ROWS);
+    if ((c1 - c0 + 1) * (r1 - r0 + 1) > REGION_WIDE_CELL_LIMIT) {
+      wide.push(candidate);
+      if (r.x < minX) minX = r.x;
+      if (r.y < minY) minY = r.y;
+      if (r.x + r.w > maxX) maxX = r.x + r.w;
+      if (r.y + r.h > maxY) maxY = r.y + r.h;
+      continue;
+    }
+    for (let row = r0; row <= r1; row += 1) {
+      const rowOffset = row * REGION_GRID_COLS;
+      for (let col = c0; col <= c1; col += 1) {
+        const cellIndex = rowOffset + col;
+        let bucket = cells[cellIndex];
+        if (!bucket) {
+          bucket = [];
+          cells[cellIndex] = bucket;
+        }
+        bucket.push(idx);
+      }
+    }
+  }
+
+  // Test highest-paintOrder wide overlays first so covered targets short-circuit immediately.
+  if (wide.length > 1) {
+    wide.sort((a, b) => b.node.paintOrder - a.node.paintOrder || b.node.id - a.node.id);
+  }
+  const wideBounds =
+    wide.length > 0 &&
+    !hasNonFiniteWide &&
+    Number.isFinite(maxX - minX) &&
+    Number.isFinite(maxY - minY)
+      ? { x: minX, y: minY, w: maxX - minX, h: maxY - minY }
+      : null;
+
+  return {
+    useGrid: true,
+    all: candidates,
+    wide,
+    wideBounds,
+    cells,
+    cellW,
+    cellH,
+    seenStamp: new Int32Array(candidates.length),
+    stamp: 0,
+  };
+}
+
 function canRegionBlockTarget(
   target: VomNode,
-  blocker: VomNode,
-  parentMap: Map<number, number | null>,
+  targetRect: Rect,
+  candidate: RegionCandidate,
+  ancestors: AncestorIndex,
   nodesById: Map<number, VomNode>,
-  fullCover: boolean,
   lineageCache: Map<number, Map<string | undefined, VomNode>>,
+  domAncestorSets: Map<readonly number[], Set<number>>,
 ): boolean {
+  const blocker = candidate.node;
   if (target.id === blocker.id) return false;
+  if (!rectsOverlap(targetRect, candidate.rect)) return false;
   if (
     target.visualKey === undefined &&
-    (target.domAncestorIds?.includes(blocker.id) || blocker.domAncestorIds?.includes(target.id))
+    (hasDomAncestorCached(target, blocker.id, domAncestorSets) ||
+      hasDomAncestorCached(blocker, target.id, domAncestorSets))
   ) {
     return false;
   }
-  if (isAncestorOf(parentMap, blocker.id, target.id)) return false;
-  if (isAncestorOf(parentMap, target.id, blocker.id)) return false;
-  if (!target.rect || !blocker.rect) return false;
-  if (!rectsOverlap(target.rect, blocker.rect)) return false;
-  const paintNodes = comparablePaintNodes(target, blocker, parentMap, nodesById, lineageCache);
+  if (isIndexedAncestor(ancestors, blocker.id, target.id)) return false;
+  if (isIndexedAncestor(ancestors, target.id, blocker.id)) return false;
+  const paintNodes = comparablePaintNodes(
+    target,
+    blocker,
+    ancestors.parentMap,
+    nodesById,
+    lineageCache,
+  );
   if (!paintNodes) return false;
 
   if (paintNodes.blocker.paintOrder < paintNodes.target.paintOrder) return false;
   if (paintNodes.blocker.paintOrder === paintNodes.target.paintOrder) {
-    if (!fullCover || paintNodes.blocker.id <= paintNodes.target.id) return false;
+    if (!candidate.fullCover || paintNodes.blocker.id <= paintNodes.target.id) return false;
   }
   return true;
 }
@@ -1929,31 +2130,96 @@ function canRegionBlockTarget(
  */
 function isBlockedByRegions(
   target: VomNode,
-  candidates: ReadonlyArray<{ node: VomNode; fullCover: boolean }>,
-  parentMap: Map<number, number | null>,
+  spatial: RegionSpatialIndex,
+  ancestors: AncestorIndex,
   nodesById: Map<number, VomNode>,
   lineageCache: Map<number, Map<string | undefined, VomNode>>,
+  domAncestorSets: Map<readonly number[], Set<number>>,
 ): boolean {
-  if (!target.rect) return false;
-  let blockers: Rect[] | undefined;
-  for (const candidate of candidates) {
+  const targetRect = target.rect;
+  if (!targetRect) return false;
+  let points: Array<[number, number]> | undefined;
+  let uncoveredMask = 0;
+
+  const applyCandidate = (candidate: RegionCandidate): boolean => {
     if (
-      canRegionBlockTarget(
+      !canRegionBlockTarget(
         target,
-        candidate.node,
-        parentMap,
+        targetRect,
+        candidate,
+        ancestors,
         nodesById,
-        candidate.fullCover,
         lineageCache,
+        domAncestorSets,
       )
     ) {
-      blockers ??= [];
-      blockers.push(candidate.node.rect as Rect);
+      return false;
+    }
+    const r = candidate.rect;
+    if (!points) {
+      points = interactionPoints(targetRect);
+      uncoveredMask = (1 << points.length) - 1;
+    }
+    for (let i = 0; i < points.length; i += 1) {
+      const bit = 1 << i;
+      if ((uncoveredMask & bit) !== 0 && rectContains(r, points[i][0], points[i][1])) {
+        uncoveredMask &= ~bit;
+        if (uncoveredMask === 0) return true;
+      }
+    }
+    return false;
+  };
+
+  if (
+    !spatial.useGrid ||
+    targetRect.w < 0 ||
+    targetRect.h < 0 ||
+    !Number.isFinite(targetRect.x) ||
+    !Number.isFinite(targetRect.y) ||
+    !Number.isFinite(targetRect.w) ||
+    !Number.isFinite(targetRect.h)
+  ) {
+    for (let i = 0; i < spatial.all.length; i += 1) {
+      if (applyCandidate(spatial.all[i])) return true;
+    }
+    return false;
+  }
+
+  if (
+    spatial.wide.length > 0 &&
+    (spatial.wideBounds === null || rectsOverlap(targetRect, spatial.wideBounds))
+  ) {
+    for (let i = 0; i < spatial.wide.length; i += 1) {
+      if (applyCandidate(spatial.wide[i])) return true;
     }
   }
-  if (!blockers) return false;
-  const points = interactionPoints(target.rect);
-  return points.every(([x, y]) => blockers!.some((rect) => rectContains(rect, x, y)));
+
+  const c0 = clampGridCoord(targetRect.x, spatial.cellW, REGION_GRID_COLS);
+  const c1 = clampGridCoord(targetRect.x + targetRect.w, spatial.cellW, REGION_GRID_COLS);
+  const r0 = clampGridCoord(targetRect.y, spatial.cellH, REGION_GRID_ROWS);
+  const r1 = clampGridCoord(targetRect.y + targetRect.h, spatial.cellH, REGION_GRID_ROWS);
+
+  spatial.stamp += 1;
+  if (spatial.stamp === 0x7fffffff) {
+    spatial.seenStamp.fill(0);
+    spatial.stamp = 1;
+  }
+  const stamp = spatial.stamp;
+  const seen = spatial.seenStamp;
+  for (let row = r0; row <= r1; row += 1) {
+    const rowOffset = row * REGION_GRID_COLS;
+    for (let col = c0; col <= c1; col += 1) {
+      const bucket = spatial.cells[rowOffset + col];
+      if (!bucket) continue;
+      for (let k = 0; k < bucket.length; k += 1) {
+        const candIdx = bucket[k];
+        if (seen[candIdx] === stamp) continue;
+        seen[candIdx] = stamp;
+        if (applyCandidate(spatial.all[candIdx])) return true;
+      }
+    }
+  }
+  return false;
 }
 
 function collectDescendants(nodes: VomNode[], roots: Set<number>): Set<number> {
@@ -2070,27 +2336,77 @@ function applyActiveRegionPolicy(
 
   const parentMap = buildParentMap(nodes);
   const nodesById = new Map(nodes.map((node) => [node.id, node]));
-  const candidates = rawCandidates
-    .filter((node) => !isBehindNormalFlow(node, nodesById))
-    .map((node) => ({
-      node,
-      viewportCoverage: coverage(node.rect, scene.viewport),
-      fullCover: spansViewport(node.rect, scene.viewport),
-    }))
-    .filter((candidate) => candidate.viewportCoverage > 0 || candidate.node.modal === true);
+  const parentBehindMemo = new Map<number, boolean>();
+  const isNodeSelfBehind = (n: VomNode): boolean =>
+    n.paintOrder < 0 || (n.position !== "static" && n.zIndex !== undefined && n.zIndex < 0);
+  const isParentChainBehind = (node: VomNode): boolean => {
+    const cached = parentBehindMemo.get(node.id);
+    if (cached !== undefined) return cached;
+    const path: number[] = [];
+    const visiting = new Set<number>();
+    let cur: VomNode | undefined = node;
+    let behind = false;
+    while (cur && cur.frameId === node.frameId) {
+      const memo = parentBehindMemo.get(cur.id);
+      if (memo !== undefined) {
+        behind = memo;
+        break;
+      }
+      if (isNodeSelfBehind(cur)) {
+        behind = true;
+        break;
+      }
+      if (visiting.has(cur.id)) break;
+      visiting.add(cur.id);
+      path.push(cur.id);
+      cur = cur.parentId === null ? undefined : nodesById.get(cur.parentId);
+    }
+    for (const id of path) parentBehindMemo.set(id, behind);
+    return behind;
+  };
+  const isCandidateBehind = (node: VomNode): boolean => {
+    if (nodesById.get(node.id) !== node) return isBehindNormalFlow(node, nodesById);
+    if (node.modal === true) return false;
+    if (isParentChainBehind(node)) return true;
+    const domAncs = node.domAncestorIds;
+    if (domAncs) {
+      for (let i = 0; i < domAncs.length; i += 1) {
+        const anc = nodesById.get(domAncs[i]);
+        if (anc && anc.frameId === node.frameId && isNodeSelfBehind(anc)) return true;
+      }
+    }
+    return false;
+  };
+
+  const candidates: RegionCandidate[] = [];
+  for (const node of rawCandidates) {
+    if (isCandidateBehind(node)) continue;
+    const viewportCoverage = coverage(node.rect, scene.viewport);
+    if (viewportCoverage > 0 || node.modal === true) {
+      candidates.push({
+        node,
+        rect: node.rect as Rect,
+        fullCover: spansViewport(node.rect, scene.viewport),
+      });
+    }
+  }
   if (candidates.length === 0) return nodes;
 
+  const ancestors = buildAncestorIndex(parentMap);
+  const spatial = buildRegionSpatialIndex(candidates, scene.viewport);
   const lineageCache = new Map<number, Map<string | undefined, VomNode>>();
+  const domAncestorSets = new Map<readonly number[], Set<number>>();
 
   const blockedTargets = new Set<number>();
   for (const target of nodes) {
     if (target.visualKey === undefined && !isVomReferenceNode(target)) continue;
     const blocked = isBlockedByRegions(
       visualSources?.get(target.id) ?? target,
-      candidates,
-      parentMap,
+      spatial,
+      ancestors,
       nodesById,
       lineageCache,
+      domAncestorSets,
     );
     if (blocked) blockedTargets.add(target.id);
   }
