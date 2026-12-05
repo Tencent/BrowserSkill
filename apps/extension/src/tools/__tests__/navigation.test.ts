@@ -290,7 +290,12 @@ describe("handleNavigate", () => {
       return result;
     });
     await vi.waitFor(() =>
-      expect(fake.cdp.send).toHaveBeenCalledWith(4, "Page.navigate", expect.anything()),
+      expect(fake.cdp.send).toHaveBeenCalledWith(
+        4,
+        "Page.navigate",
+        expect.anything(),
+        expect.any(AbortSignal),
+      ),
     );
     expect(finished).toBe(false);
     for (const listener of [...fake.listeners])
