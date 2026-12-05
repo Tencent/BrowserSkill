@@ -9,6 +9,10 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
+
 ### Fixed
 
 - Fixed `bsk sync` answering `unchanged` after `bsk hover` opened a menu that a CSS `:hover` rule shows without any DOM change: the observation from before the hover was replayed, so the menu's items never appeared and had no refs. The sync that follows a hover now captures the page. Under target control, an untargeted action needs that new sync before it is accepted, as it already does after `bsk emulate`; targeted actions keep working on the same context (#856).
