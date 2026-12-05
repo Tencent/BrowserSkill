@@ -72,7 +72,7 @@ export function attachCooperationCapture() {
   const isTopFrame = window === window.top;
   const state: FrameState = {
     document: createRandomUuid(),
-    ...(isTopFrame ? { url: location.href } : {}),
+    ...(isTopFrame ? { url: location.href, hidden: document.visibilityState === "hidden" } : {}),
     revision: 0,
     structure: 0,
     textual: 0,
@@ -193,7 +193,10 @@ export function attachCooperationCapture() {
     clearTimeout(timer);
     timer = undefined;
     if (!enabled || !lease) return;
-    if (isTopFrame) state.url = location.href;
+    if (isTopFrame) {
+      state.url = location.href;
+      state.hidden = document.visibilityState === "hidden";
+    }
     updateInteraction();
     state.fields = [...fields.values()];
     void chrome.runtime
@@ -593,6 +596,7 @@ export function attachCooperationCapture() {
     } else if (isTopFrame) {
       state.url = documentUrl;
     }
+    if (isTopFrame) state.hidden = document.visibilityState === "hidden";
     mutations(observer.takeRecords());
     const active = activeElement();
     if (editingTarget && (active !== editingTarget || !editable(editingTarget))) {

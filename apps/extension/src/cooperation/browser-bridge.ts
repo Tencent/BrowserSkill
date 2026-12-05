@@ -30,6 +30,7 @@ function validFrame(value: unknown): value is FrameState {
   return (
     typeof f.document === "string" &&
     (f.url === undefined || typeof f.url === "string") &&
+    (f.hidden === undefined || typeof f.hidden === "boolean") &&
     Number.isSafeInteger(f.revision) &&
     Number.isSafeInteger(f.structure) &&
     Number.isSafeInteger(f.human) &&

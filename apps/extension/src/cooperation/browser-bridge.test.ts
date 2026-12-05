@@ -1145,3 +1145,15 @@ it("carries the active lease into injectCooperationAllFrames and never rearms a 
     sendMessage.mock.calls.filter(([, msg]) => msg.kind === COOPERATION_ARM_FRAME),
   ).toHaveLength(0);
 });
+
+it("forwards boolean FrameState.hidden and rejects non-boolean values", async () => {
+  const send = vi.fn().mockResolvedValueOnce({ ...frame(), hidden: true });
+  bridge(send);
+  const result = await collectCooperationFrames(7, COOPERATION_READ, "lease");
+  expect(result.frames.get(0)?.hidden).toBe(true);
+
+  send.mockResolvedValueOnce({ ...frame(), hidden: "hidden" });
+  await expect(collectCooperationFrames(7, COOPERATION_READ, "lease")).rejects.toThrow(
+    "invalid state",
+  );
+});

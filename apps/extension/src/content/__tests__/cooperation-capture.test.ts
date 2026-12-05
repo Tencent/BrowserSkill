@@ -1378,3 +1378,22 @@ it("reports whether a style tied to focus could show or hide content", () => {
   document.querySelector<HTMLElement>("#menu-button")!.focus();
   expect(read()).toMatchObject({ focusNeutral: false });
 });
+
+it("reports top-frame hidden visibility without bumping revision", () => {
+  const read = collector();
+  const initial = read();
+  expect(initial?.hidden).toBe(false);
+  const original = Object.getOwnPropertyDescriptor(document, "visibilityState");
+  Object.defineProperty(document, "visibilityState", {
+    configurable: true,
+    get: () => "hidden",
+  });
+  try {
+    const whileHidden = read();
+    expect(whileHidden?.hidden).toBe(true);
+    expect(whileHidden?.revision).toBe(initial?.revision);
+  } finally {
+    if (original) Object.defineProperty(document, "visibilityState", original);
+    else delete (document as unknown as { visibilityState?: unknown }).visibilityState;
+  }
+});
