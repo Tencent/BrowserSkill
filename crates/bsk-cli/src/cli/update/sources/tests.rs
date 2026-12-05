@@ -294,6 +294,7 @@ fn candidate(server: &Server, sha256: Option<String>) -> UpdateCandidate {
             sha256,
             fallback_url: Some(server.url("/github.tar.gz")),
         },
+        baseline_asset: None,
     }
 }
 
@@ -303,7 +304,7 @@ fn healthy_domestic_archive_never_contacts_github() {
     let server = Server::new(vec![("/domestic.tar.gz", 200, archive.clone())]);
     let candidate = candidate(&server, Some(hex_sha256(&archive)));
     assert_eq!(
-        download_candidate_binary(&candidate, &client()).unwrap(),
+        download_candidate_binary(&candidate, &client()).unwrap().0,
         b"new binary"
     );
     assert_eq!(server.requests(), ["/domestic.tar.gz"]);
@@ -331,7 +332,7 @@ fn archive_http_checksum_and_extraction_failures_fall_back_to_github() {
                 "{error}"
             );
         } else {
-            assert_eq!(result.unwrap(), b"new binary");
+            assert_eq!(result.unwrap().0, b"new binary");
         }
         assert_eq!(server.requests(), ["/domestic.tar.gz", "/github.tar.gz"]);
     }
@@ -367,4 +368,29 @@ fn archives_without_checksums_are_never_downloaded() {
             .contains("does not include a sha256 checksum")
     );
     assert!(server.requests().is_empty());
+}
+
+#[test]
+fn unavailable_v3_archive_falls_back_to_verified_baseline() {
+    let baseline = archive();
+    let server = Server::new(vec![("/baseline.tar.gz", 200, baseline.clone())]);
+    let manifest = UpdateManifest::from_slice(
+        &serde_json::to_vec(&serde_json::json!({
+            "version": "99.0.0",
+            "assets": {
+                "linux-x64": { "url": server.url("/baseline.tar.gz"), "sha256": hex_sha256(&baseline) },
+                "linux-x64-v3": { "url": server.url("/v3.tar.gz"), "sha256": "a".repeat(64) },
+            },
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let candidate = manifest
+        .update_candidate("0.1.0", "linux-x64-v3")
+        .unwrap()
+        .unwrap();
+    let (binary, url) = download_candidate_binary(&candidate, &client()).unwrap();
+    assert_eq!(binary, b"new binary");
+    assert_eq!(url, server.url("/baseline.tar.gz"));
+    assert_eq!(server.requests(), ["/v3.tar.gz", "/baseline.tar.gz"]);
 }
