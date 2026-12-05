@@ -50,6 +50,7 @@ use tracing::{debug, warn};
 use super::abort::AbortToken;
 use super::browsers::BrowserRegistry;
 use super::inflight::{PromoteOutcome, ToolInflightEntry};
+use super::intent_wal::IntentTicket;
 use super::sessions::{SessionId, SessionRegistry};
 use super::tool_policy::{Outcome, execution_policy};
 
@@ -104,6 +105,10 @@ pub struct ToolJob {
     /// task argument; carrying it on the job lets the registry
     /// short-circuit queued jobs without needing a back-channel.
     pub session_id: SessionId,
+    /// Optional Intent WAL ticket for mutating tools. Settled inside the worker
+    /// (recording `SETTLED` or `UNKNOWN` and flushing to disk) *before*
+    /// `clear_busy` releases the per-session slot.
+    pub wal_ticket: Option<IntentTicket>,
 }
 
 /// Errors surfaced by [`ToolQueueRegistry::dispatch`].
@@ -144,7 +149,7 @@ pub enum DispatchError {
 }
 
 impl DispatchError {
-    fn with_session_end_reason(self, entry: Option<&ToolInflightEntry>) -> Self {
+    pub(super) fn with_session_end_reason(self, entry: Option<&ToolInflightEntry>) -> Self {
         let terminal_reason = match entry.and_then(ToolInflightEntry::cancel_reason) {
             Some(super::inflight::CancelReason::UserMovedTab) => {
                 bsk_protocol::RpcErrorReason::UserMovedTab.as_str()
@@ -233,6 +238,36 @@ fn clear_busy(state: &Mutex<QueueState>) {
     let mut guard = state.lock().expect("queue state poisoned");
     guard.busy = false;
     guard.active = None;
+}
+
+/// RAII reservation of a session queue's single-flight `busy` slot.
+/// Dropping an unconsumed slot clears `busy` (after dropping any attached
+/// WAL ticket so an abandoned ticket records `UNKNOWN` before `busy` clears).
+pub struct QueueSlot {
+    session_id: SessionId,
+    sender: mpsc::Sender<ToolJob>,
+    state: Arc<Mutex<QueueState>>,
+    wal_ticket: Option<IntentTicket>,
+    armed: bool,
+}
+
+impl QueueSlot {
+    pub fn attach_wal_ticket(&mut self, ticket: IntentTicket) {
+        self.wal_ticket = Some(ticket);
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        drop(self.wal_ticket.take());
+        if self.armed {
+            clear_busy(&self.state);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -332,6 +367,47 @@ impl ToolQueueRegistry {
         });
     }
 
+    /// Spawn the worker task for `sid` only if `sid` is still live in
+    /// [`SessionRegistry`], holding the queue map lock across the liveness check.
+    ///
+    /// Because `teardown_session` removes `sid` from `SessionRegistry` *before*
+    /// calling `tool_queues.remove(sid)` (and never holds `SessionRegistry`'s
+    /// lock while locking `queues`), any concurrent teardown either:
+    /// 1. removes `sid` from `SessionRegistry` first -> this method sees
+    ///    `!contains(sid)` and spawns nothing (preserving the `ended` tombstone),
+    /// 2. or runs `tool_queues.remove(sid)` after this method releases `queues`
+    ///    -> removes the just-inserted queue so the worker exits immediately.
+    pub fn spawn_if_live(&self, sid: SessionId) -> bool {
+        let (tx, rx) = mpsc::channel::<ToolJob>(QUEUE_CAPACITY);
+        let state = Arc::new(Mutex::new(QueueState::default()));
+        let previous = {
+            let mut guard = self.queues.lock().expect("tool queue registry poisoned");
+            if !self.sessions.contains(&sid) {
+                return false;
+            }
+            guard.insert(
+                sid.clone(),
+                QueueEntry {
+                    sender: tx,
+                    accepting: true,
+                    state: Arc::clone(&state),
+                },
+            )
+        };
+        if previous.is_some() {
+            warn!(
+                session = %sid,
+                "tool queue respawned; previous worker will drain remaining jobs and exit"
+            );
+        }
+        let browsers = Arc::clone(&self.browsers);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            run_worker(sid, rx, state, browsers, sessions).await;
+        });
+        true
+    }
+
     /// Drop the sender for `sid`. The worker observes the closed
     /// channel and exits after finishing any job already taken from
     /// the queue. Returns `true` if a queue was actually removed.
@@ -376,6 +452,46 @@ impl ToolQueueRegistry {
         .await
     }
 
+    /// Reserve the session queue's single-flight `busy` slot before performing
+    /// per-session preconditions such as Intent WAL gating and `DISPATCHED`
+    /// persistence. Dropping the returned [`QueueSlot`] without handing it to
+    /// [`Self::dispatch_reserved`] automatically clears `busy`.
+    pub fn reserve_busy(
+        &self,
+        sid: &SessionId,
+        method: &Method,
+        inflight: Option<&ToolInflightEntry>,
+    ) -> Result<QueueSlot, DispatchError> {
+        let guard = self.queues.lock().expect("tool queue registry poisoned");
+        let Some(entry) = guard.get(sid) else {
+            return Err(self.session_missing(sid));
+        };
+        if !entry.accepting {
+            return Err(DispatchError::SessionStopping);
+        }
+        let mut queue_state = entry.state.lock().expect("queue state poisoned");
+        if queue_state.busy {
+            return Err(DispatchError::SessionBusy);
+        }
+        queue_state.busy = true;
+        queue_state.active = Some(DebugActivity {
+            state: "running".into(),
+            command_id: inflight.map(|entry| entry.cli_rpc_id.clone()),
+            method: Some(method.wire_name().to_owned()),
+            started_at: Some(epoch_ms()),
+            elapsed_ms: Some(0),
+            wait_complete: None,
+            wait_timed_out: None,
+        });
+        Ok(QueueSlot {
+            session_id: sid.clone(),
+            sender: entry.sender.clone(),
+            state: Arc::clone(&entry.state),
+            wal_ticket: None,
+            armed: true,
+        })
+    }
+
     pub async fn dispatch_with_context(
         &self,
         sid: &SessionId,
@@ -385,35 +501,24 @@ impl ToolQueueRegistry {
         timeout: Duration,
         inflight: Option<Arc<ToolInflightEntry>>,
     ) -> Result<Value, DispatchError> {
-        let (sender, state) = {
-            let guard = self.queues.lock().expect("tool queue registry poisoned");
-            let Some(entry) = guard.get(sid) else {
-                return Err(self.session_missing(sid));
-            };
-            if !entry.accepting {
-                return Err(DispatchError::SessionStopping);
-            }
-            let mut queue_state = entry.state.lock().expect("queue state poisoned");
-            if queue_state.busy {
-                return Err(DispatchError::SessionBusy);
-            }
-            queue_state.busy = true;
-            queue_state.active = Some(DebugActivity {
-                state: "running".into(),
-                command_id: inflight.as_ref().map(|entry| entry.cli_rpc_id.clone()),
-                method: Some(method.wire_name().to_owned()),
-                started_at: Some(epoch_ms()),
-                elapsed_ms: Some(0),
-                wait_complete: None,
-                wait_timed_out: None,
-            });
-            (entry.sender.clone(), Arc::clone(&entry.state))
-        };
-        self.sessions.touch(sid);
+        let slot = self.reserve_busy(sid, &method, inflight.as_deref())?;
+        self.dispatch_reserved(slot, method, params, correlation, timeout, inflight)
+            .await
+    }
+
+    pub async fn dispatch_reserved(
+        &self,
+        slot: QueueSlot,
+        method: Method,
+        params: Value,
+        correlation: WsCorrelation,
+        timeout: Duration,
+        inflight: Option<Arc<ToolInflightEntry>>,
+    ) -> Result<Value, DispatchError> {
+        let sid = slot.session_id.clone();
+        self.sessions.touch(&sid);
         let outcome = dispatch_with_sender(
-            sender,
-            state,
-            sid.clone(),
+            slot,
             method,
             params,
             correlation,
@@ -428,7 +533,7 @@ impl ToolQueueRegistry {
         // after completion prevents the reaper from immediately closing it;
         // while it is running, session.stop observes SessionBusy and retries
         // on a later sweep rather than interrupting the tool.
-        self.sessions.touch(sid);
+        self.sessions.touch(&sid);
         outcome.map_err(|error| error.with_session_end_reason(inflight.as_deref()))
     }
 
@@ -533,6 +638,7 @@ impl ToolQueueRegistry {
             lifecycle_cancel: None,
             cancel_cleanup_timeout: CANCEL_CLEANUP_TIMEOUT,
             session_id: sid.clone(),
+            wal_ticket: None,
         };
         forward_one(sid, &self.browsers, &self.sessions, &job)
             .await
@@ -553,7 +659,7 @@ impl ToolQueueRegistry {
         timeout: Duration,
         cancel: Option<AbortToken>,
     ) -> Result<Value, DispatchError> {
-        let (sender, state) = {
+        let slot = {
             let mut guard = self.queues.lock().expect("tool queue registry poisoned");
             let Some(entry) = guard.get_mut(sid) else {
                 return Err(self.session_missing(sid));
@@ -567,12 +673,16 @@ impl ToolQueueRegistry {
             }
             queue_state.busy = true;
             entry.accepting = false;
-            (entry.sender.clone(), Arc::clone(&entry.state))
+            QueueSlot {
+                session_id: sid.clone(),
+                sender: entry.sender.clone(),
+                state: Arc::clone(&entry.state),
+                wal_ticket: None,
+                armed: true,
+            }
         };
         dispatch_with_sender(
-            sender,
-            state,
-            sid.clone(),
+            slot,
             method,
             params,
             WsCorrelation::default(),
@@ -588,9 +698,7 @@ impl ToolQueueRegistry {
 
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_with_sender(
-    sender: mpsc::Sender<ToolJob>,
-    state: Arc<Mutex<QueueState>>,
-    session_id: SessionId,
+    mut slot: QueueSlot,
     method: Method,
     params: Value,
     correlation: WsCorrelation,
@@ -600,8 +708,9 @@ async fn dispatch_with_sender(
     lifecycle_cancel: Option<AbortToken>,
     cancel_cleanup_timeout: Duration,
 ) -> Result<Value, DispatchError> {
-    let deadline_cleanup = waits_for_deadline_cleanup(&method);
+    let deadline_cleanup = waits_for_deadline_cleanup(&method, &params);
     let (respond_tx, respond_rx) = oneshot::channel();
+    let wal_ticket = slot.wal_ticket.take();
     let job = ToolJob {
         method,
         params,
@@ -611,9 +720,11 @@ async fn dispatch_with_sender(
         inflight,
         lifecycle_cancel,
         cancel_cleanup_timeout,
-        session_id,
+        session_id: slot.session_id.clone(),
+        wal_ticket,
     };
     let lifecycle_cancellable = job.lifecycle_cancel.is_some();
+    let inflight_cancellable = job.inflight.is_some();
     let dialog_changes = job
         .inflight
         .as_ref()
@@ -621,31 +732,45 @@ async fn dispatch_with_sender(
     if wait_for_capacity {
         let waited = tokio::time::timeout(
             timeout.saturating_add(Duration::from_secs(1)),
-            sender.send(job),
+            slot.sender.send(job),
         )
         .await;
         match waited {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                clear_busy(&state);
+            Ok(Ok(())) => slot.disarm(),
+            Ok(Err(send_err)) => {
+                let mut unsent = send_err.0;
+                if let Some(ticket) = unsent.wal_ticket.take() {
+                    ticket
+                        .finish_dispatch_error_async(&unsent.method, &DispatchError::QueueClosed)
+                        .await;
+                }
                 return Err(DispatchError::QueueClosed);
             }
             Err(_) => {
-                clear_busy(&state);
                 return Err(DispatchError::Timeout);
             }
         }
-    } else if let Err(send_err) = sender.try_send(job) {
-        clear_busy(&state);
-        return Err(match send_err {
-            mpsc::error::TrySendError::Full(_) => DispatchError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => DispatchError::QueueClosed,
-        });
+    } else if let Err(send_err) = slot.sender.try_send(job) {
+        let (err, mut unsent) = match send_err {
+            mpsc::error::TrySendError::Full(job) => (DispatchError::QueueFull, job),
+            mpsc::error::TrySendError::Closed(job) => (DispatchError::QueueClosed, job),
+        };
+        if let Some(ticket) = unsent.wal_ticket.take() {
+            ticket
+                .finish_dispatch_error_async(&unsent.method, &err)
+                .await;
+        }
+        return Err(err);
+    } else {
+        slot.disarm();
     }
-    // Lifecycle teardown, page actions and effect-aware transfers keep the worker busy
-    // for bounded compensation after their original deadline. Keep the outer
-    // waiter alive for the same grace period so it cannot abandon reconciliation.
-    let response_grace = if lifecycle_cancellable || deadline_cleanup {
+    // Lifecycle teardown, page actions, effect-aware transfers, AND any
+    // cancellable inflight tool keep the worker busy for bounded compensation
+    // (`cancel_cleanup_timeout`) after cancellation or deadline. Keep the outer
+    // waiter alive for the same grace period so cancelling a non-`cancel_at_deadline`
+    // tool near its deadline cannot return a premature `Timeout` while the worker
+    // is still cleaning up (leaving `busy == true`).
+    let response_grace = if lifecycle_cancellable || deadline_cleanup || inflight_cancellable {
         cancel_cleanup_timeout
     } else {
         Duration::ZERO
@@ -677,10 +802,61 @@ async fn run_worker(
     sessions: Arc<SessionRegistry>,
 ) {
     debug!(session = %sid, "tool queue worker started");
-    while let Some(job) = rx.recv().await {
+    while let Some(mut job) = rx.recv().await {
         let result = forward_one(&sid, &browsers, &sessions, &job).await;
-        clear_busy(&state);
-        let _ = job.respond.send(result);
+        // Settle the Intent WAL ticket (including disk flush) BEFORE clearing
+        // `busy` so neither `bsk debug wait` nor a concurrent mutating RPC can
+        // observe an idle queue before `UNKNOWN` is committed.
+        let wal_undelivered_ok = job
+            .wal_ticket
+            .as_ref()
+            .filter(|_| result.is_ok())
+            .map(|ticket| (ticket.wal(), ticket.operation_id().to_owned()));
+        if let Some(ticket) = job.wal_ticket.take() {
+            if job.respond.is_closed() {
+                // Caller already timed out or disconnected without seeing the reply.
+                // Preserve deterministic non-dispatched errors, but treat an
+                // unobserved `Ok` conservatively as `UNKNOWN`.
+                match &result {
+                    Err(_) => {
+                        ticket.finish_rpc_result_async(&job.method, &result).await;
+                    }
+                    Ok(_) => {
+                        ticket
+                            .finish_dispatch_error_async(&job.method, &DispatchError::Timeout)
+                            .await;
+                    }
+                }
+            } else {
+                ticket.finish_rpc_result_async(&job.method, &result).await;
+            }
+        }
+        // Deliver the reply and clear `busy` under `state`'s lock so:
+        // 1. A caller waking from `respond` cannot observe a spurious `SessionBusy`
+        //    on its very next command.
+        // 2. If the caller's deadline expired *during* the WAL flush (`send` fails
+        //    for an `Ok` result), `busy` remains held until we promote the
+        //    undelivered `Ok` entry to `UNKNOWN` and flush it.
+        let promote_undelivered_ok = {
+            let mut guard = state.lock().expect("queue state poisoned");
+            match job.respond.send(result) {
+                Ok(()) => {
+                    guard.busy = false;
+                    guard.active = None;
+                    None
+                }
+                Err(unsent) if unsent.is_ok() && wal_undelivered_ok.is_some() => wal_undelivered_ok,
+                Err(_) => {
+                    guard.busy = false;
+                    guard.active = None;
+                    None
+                }
+            }
+        };
+        if let Some((wal, op_id)) = promote_undelivered_ok {
+            wal.mark_undelivered_ok_unknown_async(&op_id).await;
+            clear_busy(&state);
+        }
     }
     debug!(session = %sid, "tool queue worker exiting");
 }
@@ -832,7 +1008,7 @@ async fn forward_one(
             .is_ok()
     };
     let deadline_cancel: Option<&(dyn Fn() -> bool + Sync)> =
-        waits_for_deadline_cleanup(&job.method).then_some(&send_deadline_cancel);
+        waits_for_deadline_cleanup(&job.method, &job.params).then_some(&send_deadline_cancel);
     let waited = await_with_dialog_cancel(
         job.timeout,
         job.cancel_cleanup_timeout,
@@ -852,8 +1028,8 @@ async fn forward_one(
         waited,
         WaitOutcome::Timeout | WaitOutcome::CleanupTimeout | WaitOutcome::TimeoutCleanupFailed
     ) && client.note_unresponsive_if_silent();
-    let policy = execution_policy(&job.method);
-    let response = match with_link_contract(&job.method, waited) {
+    let policy = execution_policy(&job.method, &job.params);
+    let response = match with_link_contract(&job.method, &job.params, waited) {
         WaitOutcome::Response(resp) => resp,
         WaitOutcome::CancelledAfterResponse(resp) => match policy.outcome {
             Outcome::SessionStop | Outcome::TabBorrow
@@ -1208,9 +1384,9 @@ async fn forward_one(
 /// stage — plain wait, cancel cleanup or deadline cleanup — so it is
 /// converted once, here, and every arm below then handles an error that
 /// already carries this method's effect contract.
-fn with_link_contract(method: &Method, waited: WaitOutcome) -> WaitOutcome {
-    fn settle(method: &Method, frame: ResponseFrame) -> ResponseFrame {
-        let outcome = execution_policy(method).outcome;
+fn with_link_contract(method: &Method, params: &Value, waited: WaitOutcome) -> WaitOutcome {
+    fn settle(method: &Method, params: &Value, frame: ResponseFrame) -> ResponseFrame {
+        let outcome = execution_policy(method, params).outcome;
         match frame.body {
             ResponseBody::Err(err) if super::browsers::is_link_failure(&err) => ResponseFrame {
                 id: frame.id,
@@ -1234,12 +1410,12 @@ fn with_link_contract(method: &Method, waited: WaitOutcome) -> WaitOutcome {
         }
     }
     match waited {
-        WaitOutcome::Response(frame) => WaitOutcome::Response(settle(method, frame)),
+        WaitOutcome::Response(frame) => WaitOutcome::Response(settle(method, params, frame)),
         WaitOutcome::CancelledAfterResponse(frame) => {
-            WaitOutcome::CancelledAfterResponse(settle(method, frame))
+            WaitOutcome::CancelledAfterResponse(settle(method, params, frame))
         }
         WaitOutcome::TimedOutAfterResponse(frame) => {
-            WaitOutcome::TimedOutAfterResponse(settle(method, frame))
+            WaitOutcome::TimedOutAfterResponse(settle(method, params, frame))
         }
         other => other,
     }
@@ -1357,8 +1533,8 @@ fn input_effect_data(
 // Page actions and full-page screenshots must cancel at the daemon deadline: local
 // deadlines cannot account for transit delays. Keep the queue held for cleanup.
 // Human interaction deadlines also dismiss their pending UI before releasing the queue.
-fn waits_for_deadline_cleanup(method: &Method) -> bool {
-    execution_policy(method).cancel_at_deadline
+fn waits_for_deadline_cleanup(method: &Method, params: &Value) -> bool {
+    execution_policy(method, params).cancel_at_deadline
 }
 
 fn unknown_borrow_error(code: ErrorCode) -> RpcError {
@@ -1867,6 +2043,7 @@ mod tool_job_session_id_tests {
             lifecycle_cancel: None,
             cancel_cleanup_timeout: CANCEL_CLEANUP_TIMEOUT,
             session_id: SessionId("sess-A".into()),
+            wal_ticket: None,
         };
         assert_eq!(job.session_id.0, "sess-A");
     }
@@ -1928,11 +2105,19 @@ mod link_error_tests {
     }
 
     fn settled(method: Method, stage: fn(ResponseFrame) -> WaitOutcome) -> RpcError {
+        settled_with_params(method, &serde_json::Value::Null, stage)
+    }
+
+    fn settled_with_params(
+        method: Method,
+        params: &serde_json::Value,
+        stage: fn(ResponseFrame) -> WaitOutcome,
+    ) -> RpcError {
         let frame = ResponseFrame {
             id: "rpc".into(),
             body: ResponseBody::Err(reconnected()),
         };
-        match with_link_contract(&method, stage(frame)) {
+        match with_link_contract(&method, params, stage(frame)) {
             WaitOutcome::Response(frame)
             | WaitOutcome::CancelledAfterResponse(frame)
             | WaitOutcome::TimedOutAfterResponse(frame) => match frame.body {
@@ -1961,6 +2146,21 @@ mod link_error_tests {
             assert_eq!(upload["reason"], "transfer_outcome_unknown");
             assert_eq!(upload["effect_state"], "unknown");
 
+            let debug_replay = settled_with_params(
+                Method::ToolDebug,
+                &serde_json::json!({ "action": "replay" }),
+                stage,
+            );
+            let debug_replay = debug_replay.data.unwrap();
+            assert_eq!(debug_replay["effect_state"], "unknown");
+
+            let debug_list = settled_with_params(
+                Method::ToolDebug,
+                &serde_json::json!({ "action": "requests" }),
+                stage,
+            );
+            assert_eq!(debug_list.data.unwrap()["reason"], "extension_reconnected");
+
             let borrow = settled(Method::ToolTabBorrow, stage);
             assert_eq!(borrow.data.unwrap()["reason"], "borrow_outcome_unknown");
 
@@ -1979,7 +2179,11 @@ mod link_error_tests {
                 data: Some(serde_json::json!({ "reason": "navigation_timeout" })),
             }),
         };
-        match with_link_contract(&Method::ToolClick, WaitOutcome::Response(frame)) {
+        match with_link_contract(
+            &Method::ToolClick,
+            &serde_json::Value::Null,
+            WaitOutcome::Response(frame),
+        ) {
             WaitOutcome::Response(ResponseFrame {
                 body: ResponseBody::Err(err),
                 ..
@@ -2077,6 +2281,7 @@ mod action_timeout_tests {
                     lifecycle_cancel: None,
                     cancel_cleanup_timeout: Duration::from_millis(20),
                     session_id: sid.clone(),
+                    wal_ticket: None,
                 },
             )
             .await

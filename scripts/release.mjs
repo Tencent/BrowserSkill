@@ -2,35 +2,38 @@
 /**
  * Unified release script for BrowserSkill.
  *
- * Bumps CLI and Extension to the same version, updates
- * CHANGELOG.md, commits, tags, and optionally pushes.
+ * Bumps CLI, Extension, and DSH Plugin to the same version, updates
+ * CHANGELOG.md and CHANGELOG.zh-CN.md, commits, tags, and optionally pushes.
  *
  * Usage:
  *   node scripts/release.mjs <version>                  # bump + commit + tag
  *   node scripts/release.mjs <version> --dry-run        # preview changes only
  *   node scripts/release.mjs <version> --push           # also push to origin
  *   node scripts/release.mjs <version> --push --only ext          # push only ext tag
- *   node scripts/release.mjs <version> --push --only cli          # push only cli tag
+ *   node scripts/release.mjs <version> --push --only cli,dsh      # push only cli + dsh tags
  *   node scripts/release.mjs --push-tags --only ext     # push tag(s) for an already-committed release
  *
  * Options:
  *   --dry-run      Show what would change without writing anything
  *   --push         After commit+tag, push the branch and all release tags
  *   --push-tags    Push release tags only (skip version bump; useful for staged rollout)
- *   --only <list>  Comma-separated subset of: cli, ext  (default: both)
+ *   --only <list>  Comma-separated subset of: cli, ext, dsh  (default: all three)
  *   --no-commit    Write files but skip git commit and tagging
  */
 
-import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, execSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
-const TAG_PREFIX = { cli: "cli-v", ext: "ext-v" };
-const ALL_COMPONENTS = ["cli", "ext"];
+const TAG_PREFIX = { cli: "cli-v", ext: "ext-v", dsh: "dsh-plugin-v" };
+const ALL_COMPONENTS = ["cli", "ext", "dsh"];
+const CHANGELOG_SYNC_SCRIPT = fileURLToPath(new URL("./check-changelog-sync.py", import.meta.url));
 
 const VERSION_FILES = {
   cargo: "Cargo.toml",
   extension: "apps/extension/package.json",
+  dshPlugin: "packages/dsh-plugin-browserskill/package.json",
 };
 
 // ---------------------------------------------------------------------------
@@ -81,7 +84,7 @@ if (pushTagsOnly) {
     const tag = `${TAG_PREFIX[c]}${ver}`;
     console.log(`  pushing tag ${tag}`);
     if (!dryRun) {
-      run(`git push origin ${tag}`);
+      runFile("git", ["push", "origin", tag]);
     }
   }
   console.log("\nDone.");
@@ -94,7 +97,9 @@ if (pushTagsOnly) {
 
 const newVersion = positionals[0];
 if (!newVersion) {
-  console.error("Usage: node scripts/release.mjs <version> [--dry-run] [--push] [--only cli,ext]");
+  console.error(
+    "Usage: node scripts/release.mjs <version> [--dry-run] [--push] [--only cli,ext,dsh]",
+  );
   process.exit(1);
 }
 
@@ -114,8 +119,9 @@ function readCurrentVersions() {
     cargo.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
 
   const extPkg = JSON.parse(readFileSync(VERSION_FILES.extension, "utf8"));
+  const dshPkg = JSON.parse(readFileSync(VERSION_FILES.dshPlugin, "utf8"));
 
-  return { cargo: cargoVer, extension: extPkg.version };
+  return { cargo: cargoVer, extension: extPkg.version, dshPlugin: dshPkg.version };
 }
 
 const current = readCurrentVersions();
@@ -123,6 +129,7 @@ const current = readCurrentVersions();
 console.log("Current versions:");
 console.log(`  CLI/Daemon (Cargo.toml):         ${current.cargo}`);
 console.log(`  Extension (package.json):         ${current.extension}`);
+console.log(`  DSH Plugin (package.json):        ${current.dshPlugin}`);
 console.log(`\nBumping all → ${newVersion}`);
 if (dryRun) console.log("  (dry-run mode — no files will be written)\n");
 
@@ -155,11 +162,12 @@ function bumpPackageJson(filePath, version) {
 }
 
 // ---------------------------------------------------------------------------
-// Update CHANGELOG.md
+// Update CHANGELOG.md & CHANGELOG.zh-CN.md
 // ---------------------------------------------------------------------------
 
-function updateChangelog(version) {
-  const changelogPath = "CHANGELOG.md";
+const CHANGELOG_FILES = ["CHANGELOG.md", "CHANGELOG.zh-CN.md"];
+
+function updateChangelog(changelogPath, version) {
   let content;
   try {
     content = readFileSync(changelogPath, "utf8");
@@ -206,15 +214,22 @@ const writes = [
     content: bumpPackageJson(VERSION_FILES.extension, newVersion),
     label: "Extension package.json",
   },
+  {
+    path: VERSION_FILES.dshPlugin,
+    content: bumpPackageJson(VERSION_FILES.dshPlugin, newVersion),
+    label: "DSH Plugin package.json",
+  },
 ];
 
-const changelogUpdate = updateChangelog(newVersion);
-if (changelogUpdate) {
-  writes.push({
-    path: changelogUpdate.path,
-    content: changelogUpdate.content,
-    label: "CHANGELOG.md",
-  });
+for (const changelogPath of CHANGELOG_FILES) {
+  const changelogUpdate = updateChangelog(changelogPath, newVersion);
+  if (changelogUpdate) {
+    writes.push({
+      path: changelogUpdate.path,
+      content: changelogUpdate.content,
+      label: changelogPath,
+    });
+  }
 }
 
 for (const w of writes) {
@@ -225,12 +240,18 @@ for (const w of writes) {
 }
 
 // ---------------------------------------------------------------------------
-// Update Cargo.lock (cargo check triggers it)
+// Verify bilingual changelog sync & update Cargo.lock
 // ---------------------------------------------------------------------------
 
 if (!dryRun) {
+  if (CHANGELOG_FILES.every((file) => existsSync(file))) {
+    console.log("\n  Verifying bilingual changelog synchronization...");
+    const pythonBin = process.platform === "win32" ? "python" : "python3";
+    runFile(pythonBin, [CHANGELOG_SYNC_SCRIPT]);
+  }
+
   console.log("\n  Updating Cargo.lock...");
-  run("cargo check --workspace 2>&1 || true");
+  run("cargo check --workspace");
 }
 
 // ---------------------------------------------------------------------------
@@ -250,13 +271,20 @@ if (noCommit || dryRun) {
 }
 
 console.log("\nCommitting...");
-run("git add Cargo.toml Cargo.lock apps/extension/package.json CHANGELOG.md 2>/dev/null || true");
-run(`git commit -m "chore(release): ${newVersion}"`);
+const filesToStage = [
+  VERSION_FILES.cargo,
+  "Cargo.lock",
+  VERSION_FILES.extension,
+  VERSION_FILES.dshPlugin,
+  ...CHANGELOG_FILES,
+].filter((file) => existsSync(file));
+runFile("git", ["add", "--", ...filesToStage]);
+runFile("git", ["commit", "-m", `chore(release): ${newVersion}`]);
 
 console.log("Tagging...");
 for (const c of components) {
   const tag = `${TAG_PREFIX[c]}${newVersion}`;
-  run(`git tag ${tag}`);
+  runFile("git", ["tag", tag]);
   console.log(`  ✓ ${tag}`);
 }
 
@@ -266,11 +294,11 @@ for (const c of components) {
 
 if (pushAfter) {
   console.log("\nPushing...");
-  run("git push origin HEAD");
+  runFile("git", ["push", "origin", "HEAD"]);
   for (const c of components) {
     const tag = `${TAG_PREFIX[c]}${newVersion}`;
     console.log(`  pushing tag ${tag}`);
-    run(`git push origin ${tag}`);
+    runFile("git", ["push", "origin", tag]);
   }
 }
 
@@ -283,8 +311,9 @@ if (!pushAfter) {
   console.log("  # Push extension tag first (store review takes time)");
   console.log(`  git push origin ext-v${newVersion}`);
   console.log("");
-  console.log("  # Then push CLI tag");
+  console.log("  # Then push CLI and DSH plugin tags");
   console.log(`  git push origin cli-v${newVersion}`);
+  console.log(`  git push origin dsh-plugin-v${newVersion}`);
 }
 
 // ---------------------------------------------------------------------------
@@ -293,4 +322,8 @@ if (!pushAfter) {
 
 function run(cmd) {
   execSync(cmd, { stdio: "inherit" });
+}
+
+function runFile(cmd, args) {
+  execFileSync(cmd, args, { stdio: "inherit" });
 }

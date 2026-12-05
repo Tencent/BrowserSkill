@@ -46,8 +46,11 @@ recycled row IDs, button meaning, price, recipient and input values with `expect
 Check all facts needed for a comparison, not just one chosen candidate. Restored
 values can match again; this is a value check, not a promise of unbroken history.
 
-Main document navigation and SPA route changes invalidate old refs and context,
-including away-and-back and hash routes. Child-frame reads use that ref's exact
+Main document navigation and route-path SPA transitions invalidate
+old refs and context (including away-and-back and hash-router paths) without
+marking live document collectors unavailable, whereas same-pathname query or
+fragment updates preserve reusable target-policy DOM contexts (while still
+requiring a fresh strict observation for opaque untargeted actions). Child-frame reads use that ref's exact
 frame/session and current document identity. A changed or unavailable target
 document fails; unrelated unavailable frames need not make a main-document read
 stale. Selectors search the main document; use refs for nested frames and shadow
@@ -111,10 +114,9 @@ CLI and MCP share `ClientContext` and protocol `"2.0"` guarantees; peers below `
 fail handshake/request checks before forwarding this method.
 There is no downgrade to evaluate, no whitelist and no implicit resync/replay.
 
-`bsk plan` is not part of the 0.4.2 release. The plan client on main is
-tested against this daemon: each action reaches the same extension guards;
+`bsk plan` (`bsk_plan` in MCP) shares the same daemon and extension guards: each
+step checks its target, control context, and `expect` conditions independently, and
 a supplementary read never supplies a replacement context or weakens `expect`.
-No plan implementation is copied into this fix.
 
 For measured results and untested boundaries, see the
 [validation record](dynamic-reading-validation.md).

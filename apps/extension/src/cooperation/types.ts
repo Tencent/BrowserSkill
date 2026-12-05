@@ -61,6 +61,9 @@ export interface TextChange {
 
 export interface FrameState {
   document: string;
+  url?: string;
+  /** Layout viewport dimensions in CSS pixels, used to detect responsive media-query shifts. */
+  viewport?: { width: number; height: number };
   /** Collector-local identity of the deep active element in this document. */
   focus?: string;
   /** True only for the ordinary document focus, without a specific recipient. */
@@ -139,7 +142,8 @@ export interface CooperationParams {
   control_policy?: "auto" | "strict" | "target";
 }
 
-export const COOPERATION_READY = "cooperation.ready";
+export const COOPERATION_ARM_FRAME = "cooperation.arm_frame";
+export const COOPERATION_SUBFRAME_READY = "cooperation.subframe_ready";
 export const COOPERATION_MESSAGE = "cooperation.frame";
 export const COOPERATION_CONTROL = "cooperation.control";
 export const COOPERATION_READ = "cooperation.read";

@@ -11,7 +11,7 @@ use anyhow::Context;
 use bsk_protocol::system::{BrowserListResult, SessionListResult};
 use bsk_protocol::tools::{
     ControlPolicy, CooperateAction, CooperateParams, NavigateParams, NavigateResult,
-    SnapshotParams, SnapshotResult, WaitUntil,
+    SnapshotParams, SnapshotResult,
 };
 use bsk_protocol::{ErrorCode, Method, RpcError};
 use clap::Args;
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::cooperate::{self, Policy};
 use super::ensure_daemon::ensure_daemon_optimistic as ensure_daemon;
 use super::error::{CliError, Format};
+use super::navigate::CliWaitUntil;
 use super::session::{StartReply, StopReply, handle_start_error, window_size};
 use super::{TOOL_IPC_TIMEOUT, business_rpc};
 use crate::ipc_client::{IpcRequestMeta, IpcResponseMeta, ScopeResultMeta};
@@ -74,13 +75,17 @@ pub struct OpenArgs {
     #[arg(long, value_parser = window_size)]
     pub height: Option<u32>,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
+
+    /// Lifecycle phase to wait for during navigation. Defaults to `load`.
+    #[arg(long = "wait-until", value_enum, default_value_t = CliWaitUntil::Load)]
+    pub wait_until: CliWaitUntil,
 
     /// Bounded readiness / navigation timeout in milliseconds (default 5000ms for wait checks).
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
@@ -109,11 +114,11 @@ pub struct SyncArgs {
     #[arg(long, value_enum, default_value_t = Policy::Auto)]
     pub policy: Policy,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
 
@@ -160,6 +165,24 @@ fn nonempty_single_line(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+fn open_navigate_params(
+    session_id: String,
+    args: &OpenArgs,
+    nav_timeout_ms: u32,
+) -> NavigateParams {
+    NavigateParams {
+        session_id,
+        url: args.url.clone(),
+        tab_id: None,
+        wait_until: Some(args.wait_until.into()),
+        timeout_ms: Some(nav_timeout_ms),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+    }
+}
+
 pub fn dispatch_open(
     args: OpenArgs,
     ctx: &business_rpc::ClientContext,
@@ -181,26 +204,33 @@ pub fn dispatch_open(
     let info = ensure_daemon().context("ensure daemon is running")?;
     let session_id = resolve_or_start_open_session(&info.sock_path, &aux_ctx, &args, format)?;
 
-    let nav_timeout_ms = args
-        .timeout_ms
-        .map_or(DEFAULT_NAV_TIMEOUT_MS, |ms| ms.max(DEFAULT_NAV_TIMEOUT_MS));
+    let nav_timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_NAV_TIMEOUT_MS);
     let nav_reply: NavigateResult = op_ctx.call(
         info.sock_path.clone(),
         "open-nav",
         Method::ToolNavigate,
-        Some(NavigateParams {
-            session_id: session_id.clone(),
-            url: args.url.clone(),
-            tab_id: None,
-            wait_until: Some(WaitUntil::Load),
-            timeout_ms: Some(nav_timeout_ms),
-            context_id: None,
-            observation_id: None,
-            depends_on: None,
-            expect: None,
-        }),
+        Some(open_navigate_params(
+            session_id.clone(),
+            &args,
+            nav_timeout_ms,
+        )),
         business_rpc::ipc_timeout(nav_timeout_ms),
     )?;
+    if nav_reply.reached == "timeout" {
+        let target_url = nav_reply
+            .final_url
+            .as_deref()
+            .unwrap_or(nav_reply.url.as_str());
+        return Err(CliError::from_rpc(
+            super::orchestration::open_navigation_timeout_error(
+                &session_id,
+                Some(nav_reply.tab_id),
+                target_url,
+                nav_reply.error_text.as_deref(),
+                nav_timeout_ms,
+            ),
+        ));
+    }
 
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(
@@ -483,13 +513,14 @@ fn settled_sync_with_conditions(
         wait_budget_ms,
         prior_effect_state,
         |prefix, method, req_val, meta| {
+            let ipc_timeout = super::cooperate::cooperate_rpc_ipc_timeout(&method, &req_val);
             ctx.call_envelope(
                 sock_buf.clone(),
                 prefix,
                 method,
                 Some(req_val),
                 meta,
-                TOOL_IPC_TIMEOUT,
+                ipc_timeout,
             )
         },
         std::thread::sleep,
@@ -522,6 +553,7 @@ pub(crate) fn settled_sync_with_conditions_using(
     let mut last_snapshot_error: Option<String> = None;
 
     loop {
+        let sync_budget = deadline.saturating_sub(start.elapsed());
         let mut state = run_settled_cooperate_sync(
             explicit_session.unwrap_or_default(),
             tab_id,
@@ -529,6 +561,7 @@ pub(crate) fn settled_sync_with_conditions_using(
             tab_id,
             control_policy,
             max_tokens,
+            sync_budget,
             prior_effect_state,
             &mut call_rpc,
         )?;
@@ -588,6 +621,7 @@ pub(crate) fn settled_sync_with_conditions_using(
                 // The snapshot replaced the refs this frame's context names;
                 // synchronize the session and tab it read.
                 let (session_id, target_tab) = frame_target(&state, explicit_session, tab_id);
+                let resync_budget = deadline.saturating_sub(start.elapsed());
                 let resynced = run_settled_cooperate_sync(
                     &session_id,
                     target_tab,
@@ -595,6 +629,7 @@ pub(crate) fn settled_sync_with_conditions_using(
                     tab_id,
                     control_policy,
                     max_tokens,
+                    resync_budget,
                     prior_effect_state,
                     &mut call_rpc,
                 )?;
@@ -659,9 +694,10 @@ struct WaitEvaluation {
 
 impl WaitEvaluation {
     fn new(text: &str, truncated: bool, wait_for: Option<&str>, wait_not: Option<&str>) -> Self {
+        use crate::cli::recipe::vom::vom_contains_substring;
         Self {
-            for_ok: wait_for.is_none_or(|needle| text.contains(needle)),
-            not_ok: wait_not.is_none_or(|needle| !text.contains(needle)),
+            for_ok: wait_for.is_none_or(|needle| vom_contains_substring(text, needle)),
+            not_ok: wait_not.is_none_or(|needle| !vom_contains_substring(text, needle)),
             truncated,
         }
     }
@@ -820,6 +856,7 @@ fn run_settled_cooperate_sync(
     explicit_tab_id: Option<i64>,
     control_policy: ControlPolicy,
     max_tokens: Option<u32>,
+    sync_budget: Duration,
     prior_effect_state: &'static str,
     call_rpc: &mut impl FnMut(
         &'static str,
@@ -829,7 +866,8 @@ fn run_settled_cooperate_sync(
     ) -> Result<(Value, IpcResponseMeta), CliError>,
 ) -> Result<SyncedState, CliError> {
     let mut latest_meta: Option<ScopeResultMeta> = None;
-    let reply = cooperate::settle::run(|action| {
+    let reply = cooperate::settle::run_bounded(Some(sync_budget), |action, rem| {
+        let rem_ms = rem.map(|d| d.as_nanos().div_ceil(1_000_000) as u64);
         let is_sync = matches!(action, CooperateAction::Sync);
         let is_wait = matches!(action, CooperateAction::Wait);
         let req_val = serde_json::to_value(CooperateParams {
@@ -837,7 +875,13 @@ fn run_settled_cooperate_sync(
             session_id: session_id_param.to_string(),
             tab_id: tab_id_param,
             action,
-            timeout_ms: is_wait.then_some(1000),
+            timeout_ms: if is_sync {
+                rem_ms.filter(|&ms| ms > 0).map(|ms| ms.min(25_000))
+            } else if is_wait {
+                Some(rem_ms.unwrap_or(1_000).min(5_000))
+            } else {
+                None
+            },
             max_tokens,
         })
         .map_err(|e| CliError::Local(e.into()))?;
@@ -1353,7 +1397,7 @@ mod tests {
                 "observation": {
                     "url": "https://app.test/search",
                     "title": "Search",
-                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"\""
+                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [empty]"
                 }
             }),
         );
@@ -1375,7 +1419,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\"",
+                            "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\"",
                             "ref_count": 1,
                             "tab_id": 7,
                             "truncated": false
@@ -1412,7 +1456,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1437,7 +1481,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 3 }
                             }),
@@ -1483,7 +1527,7 @@ mod tests {
         assert_eq!(state.reply["context_id"], "ctx-4-done");
         assert_eq!(
             state.reply["observation"]["text"],
-            "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+            "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
         );
         assert!(state.reply.get("settle").is_none());
     }
@@ -1585,7 +1629,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\"",
+                            "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\"",
                             "ref_count": 1,
                             "tab_id": 4,
                             "truncated": false
@@ -1617,7 +1661,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/note",
                                     "title": "Note",
-                                    "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\""
+                                    "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1786,7 +1830,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"",
+                        "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"",
                         "ref_count": 1,
                         "tab_id": 5,
                         "truncated": false
@@ -1813,7 +1857,7 @@ mod tests {
                             "context_id": "ctx-3",
                             "control_policy": "strict",
                             "kind": "baseline",
-                            "observation": { "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"" },
+                            "observation": { "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"" },
                         }),
                         IpcResponseMeta::default(),
                     ))
@@ -1850,7 +1894,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Total 10\n@e1 textbox \"Amount\" value=\"1000\"",
+                        "text": "@vom 1\n  status \"Total 10\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"",
                         "ref_count": 1,
                         "tab_id": 7,
                         "truncated": false
@@ -1893,7 +1937,7 @@ mod tests {
                                 "kind": "baseline",
                                 "history_complete": true,
                                 "activity": [],
-                                "observation": { "text": "Total 1000\n@e1 textbox \"Amount\" value=\"1000\"" },
+                                "observation": { "text": "@vom 1\n  status \"Total 1000\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"" },
                             }),
                         },
                         IpcResponseMeta::default(),
@@ -2429,5 +2473,110 @@ mod tests {
         assert_eq!(data["effect_state"], "committed");
         assert_eq!(data["session_id"], "s-open");
         assert_eq!(data["tab_id"], 7);
+    }
+
+    #[test]
+    fn settled_sync_forwards_caller_wait_budget_to_cooperate_sync() {
+        let mut seen_timeout_ms = Vec::new();
+        let state = settled_sync_with_conditions_using(
+            Some("s-heavy"),
+            Some(9),
+            ControlPolicy::Target,
+            None,
+            None,
+            None,
+            20_000,
+            "none",
+            |_prefix, method, req, _meta| match method {
+                Method::ToolCooperate => {
+                    seen_timeout_ms.push(req["timeout_ms"].as_u64());
+                    Ok((
+                        json!({
+                            "tab_id": 9,
+                            "context_id": "ctx-heavy",
+                            "observation_id": "obs-heavy",
+                            "control_policy": "target",
+                            "kind": "baseline",
+                            "observation": {
+                                "url": "https://lark.test/base",
+                                "title": "Base",
+                                "text": "@e1 button \"Add\""
+                            }
+                        }),
+                        IpcResponseMeta::default(),
+                    ))
+                }
+                other => panic!("unexpected method: {other:?}"),
+            },
+            |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(seen_timeout_ms.len(), 1);
+        let forwarded = seen_timeout_ms[0].expect("timeout_ms should be forwarded");
+        assert!(
+            (19_000..=20_000).contains(&forwarded),
+            "expected forwarded timeout_ms in 19000..=20000, got {forwarded}"
+        );
+        assert_eq!(state.reply["context_id"], "ctx-heavy");
+    }
+
+    #[test]
+    fn open_defaults_and_forwards_wait_until_into_navigate_params() {
+        use bsk_protocol::tools::WaitUntil;
+        use clap::Parser;
+
+        let default_cli = crate::cli::Cli::try_parse_from(["bsk", "open", "https://example.com"])
+            .expect("open without --wait-until should parse");
+        let crate::cli::Command::Open(default_args) = default_cli.command else {
+            panic!("expected Command::Open");
+        };
+        assert_eq!(default_args.wait_until, CliWaitUntil::Load);
+        let default_params =
+            open_navigate_params("s-open".into(), &default_args, DEFAULT_NAV_TIMEOUT_MS);
+        assert_eq!(default_params.wait_until, Some(WaitUntil::Load));
+        assert_eq!(default_params.timeout_ms, Some(DEFAULT_NAV_TIMEOUT_MS));
+
+        for (flag, expected_cli, expected_proto) in [
+            ("load", CliWaitUntil::Load, WaitUntil::Load),
+            (
+                "domcontentloaded",
+                CliWaitUntil::DomContentLoaded,
+                WaitUntil::DomContentLoaded,
+            ),
+            (
+                "networkidle",
+                CliWaitUntil::NetworkIdle,
+                WaitUntil::NetworkIdle,
+            ),
+            ("commit", CliWaitUntil::Commit, WaitUntil::Commit),
+        ] {
+            let parsed = crate::cli::Cli::try_parse_from([
+                "bsk",
+                "open",
+                "https://example.com",
+                "--wait-until",
+                flag,
+            ])
+            .expect("open with valid --wait-until should parse");
+            let crate::cli::Command::Open(args) = parsed.command else {
+                panic!("expected Command::Open");
+            };
+            assert_eq!(args.wait_until, expected_cli);
+            let params = open_navigate_params("s-open".into(), &args, 15_000);
+            assert_eq!(params.wait_until, Some(expected_proto));
+            assert_eq!(params.timeout_ms, Some(15_000));
+        }
+
+        assert!(
+            crate::cli::Cli::try_parse_from([
+                "bsk",
+                "open",
+                "https://example.com",
+                "--wait-until",
+                "invalid-phase",
+            ])
+            .is_err()
+        );
     }
 }

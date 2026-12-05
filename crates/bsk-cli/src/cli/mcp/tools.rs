@@ -694,7 +694,7 @@ async fn connect(daemon: &Daemon, control: &Arc<CallControl>) -> Result<Link, Cl
         return Err(CliError::from_rpc(RpcError {
             code: ErrorCode::Unsupported,
             message: format!(
-                "daemon protocol {protocol} is incompatible with MCP server (requires >= {}, current {}); update bsk and restart its daemon",
+                "daemon protocol {protocol} is incompatible with MCP server (requires >= {}, current {}); restart the daemon (`bsk daemon restart`) or update bsk so both match",
                 bsk_protocol::MIN_COMPATIBLE_PROTOCOL,
                 bsk_protocol::PROTOCOL_VERSION,
             ),
@@ -879,10 +879,13 @@ struct SessionArgs {
     /// sync: recover transient read-only refusals by waiting and syncing again, at most 3
     /// attempts. Never repeats an action.
     settle: Option<bool>,
-    /// open, sync: wait until the rendered VOM contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_for: Option<String>,
-    /// open, sync: wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_not: Option<String>,
+    /// open: lifecycle phase to wait for during navigation (load, domcontentloaded, networkidle,
+    /// commit). Defaults to load.
+    wait_until: Option<WaitUntil>,
     /// sync: filter VOM lines to snippets containing any of these literal substrings.
     match_text: Option<Vec<String>>,
     /// sync: context lines around each match_text hit (default 12).
@@ -890,6 +893,33 @@ struct SessionArgs {
     /// wait: how long to wait for the user to hand back control, 0-25000 ms.
     /// open, sync with wait_for/wait_not: bounded wait budget in ms (1-120000 ms).
     timeout_ms: Option<u64>,
+    /// open: context_id from the latest sync when navigating an already-synchronized session.
+    context: Option<String>,
+    /// open: observation_id from the latest sync when navigating an already-synchronized session.
+    observation: Option<String>,
+    /// open: literal facts checked immediately before navigation, at most 16.
+    expect: Option<Vec<ActionExpectation>>,
+    /// open: strict-policy dependency targets (requires context).
+    depends_on: Option<Vec<String>>,
+}
+
+fn session_open_navigate_params(
+    session_id: String,
+    url: String,
+    wait_until: Option<WaitUntil>,
+    nav_timeout_ms: u32,
+) -> NavigateParams {
+    NavigateParams {
+        session_id,
+        url,
+        tab_id: None,
+        wait_until: Some(wait_until.unwrap_or(WaitUntil::Load)),
+        timeout_ms: Some(nav_timeout_ms),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+    }
 }
 
 async fn session(
@@ -1020,8 +1050,13 @@ async fn session(
                     "height",
                     "wait_for",
                     "wait_not",
+                    "wait_until",
                     "timeout_ms",
                     "max_tokens",
+                    "context",
+                    "observation",
+                    "expect",
+                    "depends_on",
                 ],
             )?;
             let url = args
@@ -1044,7 +1079,15 @@ async fn session(
                 .timeout_ms
                 .map(|ms| orchestration::validate_open_timeout_ms(ms).map_err(invalid))
                 .transpose()?;
-            let ctx = build_ctx(conn_scope, args.scope.as_deref(), None, None, None, None)?;
+            let ctx = build_ctx(
+                conn_scope,
+                args.scope.as_deref(),
+                args.context,
+                args.observation,
+                args.expect,
+                args.depends_on,
+            )?;
+            ctx.validate_action_metadata(&Method::ToolNavigate, None)?;
             let aux_ctx = ctx.without_action_metadata();
             let link = connect(daemon, control).await?;
 
@@ -1113,27 +1156,37 @@ async fn session(
                     .to_owned()
             };
 
-            let nav_timeout_ms = timeout_ms.map_or(30_000, |ms| ms.max(30_000));
+            let nav_timeout_ms = timeout_ms.unwrap_or(30_000);
             let nav_reply = link
                 .rpc(
                     &ctx,
                     Method::ToolNavigate,
-                    serde_json::to_value(NavigateParams {
-                        session_id: session_id.clone(),
-                        url,
-                        tab_id: None,
-                        wait_until: Some(WaitUntil::Load),
-                        timeout_ms: Some(nav_timeout_ms),
-                        context_id: None,
-                        observation_id: None,
-                        depends_on: None,
-                        expect: None,
-                    })
+                    serde_json::to_value(session_open_navigate_params(
+                        session_id.clone(),
+                        url.clone(),
+                        args.wait_until,
+                        nav_timeout_ms,
+                    ))
                     .unwrap(),
                     ipc_timeout(nav_timeout_ms),
                 )
                 .await?;
             let nav_tab_id = nav_reply["tab_id"].as_i64();
+            if nav_reply["reached"].as_str() == Some("timeout") {
+                let target_url = nav_reply["final_url"]
+                    .as_str()
+                    .or_else(|| nav_reply["url"].as_str())
+                    .unwrap_or(url.as_str());
+                return Err(CliError::from_rpc(
+                    orchestration::open_navigation_timeout_error(
+                        &session_id,
+                        nav_tab_id,
+                        target_url,
+                        nav_reply["error_text"].as_str(),
+                        nav_timeout_ms,
+                    ),
+                ));
+            }
             let wait_budget_ms = timeout_ms.unwrap_or(5_000);
             let sid_for_wait = session_id.clone();
             let max_tokens = args.max_tokens;
@@ -1151,7 +1204,9 @@ async fn session(
                         wait_budget_ms,
                         "committed",
                         |_, method, params, meta| {
-                            rpc(&aux_ctx, method, params, meta, TOOL_IPC_TIMEOUT)
+                            let ipc_timeout =
+                                cooperate::cooperate_rpc_ipc_timeout(&method, &params);
+                            rpc(&aux_ctx, method, params, meta, ipc_timeout)
                         },
                         std::thread::sleep,
                     )
@@ -1301,7 +1356,9 @@ async fn session(
                             wait_budget_ms,
                             "none",
                             |_, method, params, meta| {
-                                rpc(&aux_ctx, method, params, meta, TOOL_IPC_TIMEOUT)
+                                let ipc_timeout =
+                                    cooperate::cooperate_rpc_ipc_timeout(&method, &params);
+                                rpc(&aux_ctx, method, params, meta, ipc_timeout)
                             },
                             std::thread::sleep,
                         )
@@ -1318,27 +1375,31 @@ async fn session(
                     max_tokens: args.max_tokens,
                 };
                 if args.settle.unwrap_or(false) {
-                    let wait_ms = args.timeout_ms;
+                    let budget = args.timeout_ms.map(Duration::from_millis);
                     link.blocking_envelope(move |rpc| {
                         let mut latest_meta = None;
-                        let val = cooperate::settle::run(|mode| {
+                        let val = cooperate::settle::run_bounded(budget, |mode, rem| {
+                            let rem_ms = rem.map(|d| d.as_nanos().div_ceil(1_000_000) as u64);
                             let mut current = params.clone();
+                            current.action = mode;
                             if matches!(mode, CooperateAction::Wait) {
                                 current.control_policy = None;
-                                current.timeout_ms = Some(wait_ms.unwrap_or(1000));
+                                current.timeout_ms = Some(rem_ms.unwrap_or(1000).min(25_000));
+                            } else if let Some(ms) = rem_ms {
+                                current.timeout_ms = Some(ms.min(25_000));
                             }
                             let is_sync = matches!(mode, CooperateAction::Sync);
-                            current.action = mode;
                             let meta = crate::ipc_client::IpcRequestMeta {
                                 return_scope_meta: is_sync,
                                 ..Default::default()
                             };
+                            let ipc_timeout = cooperate::cooperate_ipc_timeout(current.timeout_ms);
                             let (val, resp_meta) = rpc(
                                 &aux_ctx,
                                 Method::ToolCooperate,
                                 serde_json::to_value(current).unwrap_or_default(),
                                 meta,
-                                TOOL_IPC_TIMEOUT,
+                                ipc_timeout,
                             )?;
                             if is_sync {
                                 latest_meta = resp_meta.scope_meta;
@@ -1353,13 +1414,14 @@ async fn session(
                         return_scope_meta: syncing,
                         ..Default::default()
                     };
+                    let ipc_timeout = cooperate::cooperate_ipc_timeout(params.timeout_ms);
                     let (val, resp_meta) = link
                         .rpc_envelope(
                             &ctx,
                             Method::ToolCooperate,
                             serde_json::to_value(params).unwrap_or_default(),
                             meta,
-                            TOOL_IPC_TIMEOUT,
+                            ipc_timeout,
                         )
                         .await?;
                     (val, resp_meta.scope_meta)
@@ -1438,7 +1500,7 @@ struct PageArgs {
     /// wait_for_element: observed ref such as @e3.
     #[serde(rename = "ref")]
     ref_: Option<String>,
-    /// wait_for_element: main-document CSS selector.
+    /// wait_for_element: CSS selector (main document and accessible iframes).
     selector: Option<String>,
     /// wait_for_element: state to wait for. Default visible.
     state: Option<ElementState>,
@@ -1450,6 +1512,10 @@ struct PageArgs {
     context: Option<String>,
     /// observation_id from the latest sync, when the action requires it.
     observation: Option<String>,
+    /// Literal facts checked immediately before navigation/reload, at most 16.
+    expect: Option<Vec<ActionExpectation>>,
+    /// Strict policy only: observed refs or selectors covering the decision regions (requires context).
+    depends_on: Option<Vec<String>>,
 }
 
 async fn page(
@@ -1475,7 +1541,7 @@ async fn page(
         orchestration::validate_positive_timeout_ms(u64::from(ms)).map_err(invalid)?;
     }
     let session = args.session.as_deref().unwrap_or("");
-    let meta = ["scope", "context", "observation"];
+    let meta = ["scope", "context", "observation", "expect", "depends_on"];
     let load = ("wait_until", json!("load"));
     let (method, params) = match args.action {
         PageAction::Navigate => (
@@ -1540,8 +1606,8 @@ async fn page(
         args.scope.as_deref(),
         args.context,
         args.observation,
-        None,
-        None,
+        args.expect,
+        args.depends_on,
     )?;
     ctx.validate_action_metadata(&method, Some(&params))?;
     let link = connect(daemon, control).await?;
@@ -1591,6 +1657,12 @@ struct InspectArgs {
     tab_id: Option<i64>,
     /// read, screenshot (full_page=true), observe (probe_hover=true): optional context_id from the latest sync.
     context: Option<String>,
+    /// screenshot (full_page=true), observe (probe_hover=true): observation_id from the latest sync.
+    observation: Option<String>,
+    /// screenshot (full_page=true), observe (probe_hover=true): literal preconditions checked before action, at most 16.
+    expect: Option<Vec<ActionExpectation>>,
+    /// screenshot (full_page=true), observe (probe_hover=true): strict-policy dependency targets (requires context).
+    depends_on: Option<Vec<String>>,
     /// observe, snapshot: approximate token cap for the rendered tree.
     max_tokens: Option<u32>,
     /// observe, snapshot: tree depth cap.
@@ -1694,9 +1766,9 @@ async fn inspect(
         conn_scope,
         args.scope.as_deref(),
         args.context,
-        None,
-        None,
-        None,
+        args.observation,
+        args.expect,
+        args.depends_on,
     )?;
 
     if matches!(args.action, InspectAction::Screenshot) {
@@ -1718,6 +1790,9 @@ async fn inspect(
                     "out",
                     "overwrite",
                     "context",
+                    "observation",
+                    "expect",
+                    "depends_on",
                 ],
             )?;
             let fp_scope = match args.full_page_scope.as_deref() {
@@ -1730,6 +1805,9 @@ async fn inspect(
                     )));
                 }
             };
+            if let Some(ref out) = args.out {
+                crate::cli::atomic_output::preflight_destination(out)?;
+            }
             let out = args.out.unwrap_or_else(screenshot::default_out_path);
             if !overwrite && out.exists() {
                 return Err(download::output_exists(&out));
@@ -1758,7 +1836,7 @@ async fn inspect(
                     &ctx,
                     Method::ToolScreenshotFullPage,
                     params,
-                    Duration::from_millis(u64::from(timeout_ms) + 5_000),
+                    ipc_timeout(timeout_ms),
                 )
                 .await?;
             let reply: ScreenshotFullPageResult = serde_json::from_value(reply_val)
@@ -1835,11 +1913,11 @@ async fn inspect(
                 "context",
             ],
         )?;
-        if let Some(ref out) = args.out
-            && !overwrite
-            && out.exists()
-        {
-            return Err(download::output_exists(out));
+        if let Some(ref out) = args.out {
+            crate::cli::atomic_output::preflight_destination(out)?;
+            if !overwrite && out.exists() {
+                return Err(download::output_exists(out));
+            }
         }
         let params = protocol::<ScreenshotParams>(
             arguments,
@@ -1898,17 +1976,26 @@ async fn inspect(
         {
             return Err(invalid("discover accepts JSON output only"));
         }
-        if let Some(ref out) = args.out
-            && !overwrite
-            && out.exists()
-        {
-            return Err(download::output_exists(out));
+        if let Some(ref out) = args.out {
+            crate::cli::atomic_output::preflight_destination(out)?;
+            if !overwrite && out.exists() {
+                return Err(download::output_exists(out));
+            }
+            if output_format == extract::OutputFormat::Csv {
+                let meta = extract::metadata_path(out);
+                if !overwrite && meta.exists() {
+                    return Err(download::output_exists(&meta));
+                }
+            }
         }
         let mut input = arguments.as_object().cloned().unwrap();
         input.remove("extract_action");
         input.remove("session");
         input.remove("scope");
         input.remove("context");
+        input.remove("observation");
+        input.remove("expect");
+        input.remove("depends_on");
         input.remove("out");
         input.remove("overwrite");
         input.remove("format");
@@ -1943,10 +2030,9 @@ async fn inspect(
             ));
         }
         ctx.validate_action_metadata(&Method::ToolExtract, Some(&params))?;
+        let timeout = orchestration::tool_ipc_timeout(&Method::ToolExtract, &params);
         let link = connect(daemon, control).await?;
-        let value = link
-            .rpc(&ctx, Method::ToolExtract, params, TOOL_IPC_TIMEOUT)
-            .await?;
+        let value = link.rpc(&ctx, Method::ToolExtract, params, timeout).await?;
         let mut parsed: ExtractResult = serde_json::from_value(value)
             .map_err(|e| CliError::Local(anyhow::anyhow!("decode extract reply: {e}")))?;
         let out = args.out;
@@ -2009,34 +2095,60 @@ async fn inspect(
         }
         InspectAction::Observe => (
             Method::ToolObserve,
-            protocol::<ObserveParams>(arguments, session, &["scope", "context"], &[])?,
+            protocol::<ObserveParams>(
+                arguments,
+                session,
+                &["scope", "context", "observation", "expect", "depends_on"],
+                &[],
+            )?,
             Some("/text"),
         ),
         InspectAction::Snapshot => (
             Method::ToolSnapshot,
-            protocol::<SnapshotParams>(arguments, session, &["scope", "context"], &[])?,
+            protocol::<SnapshotParams>(
+                arguments,
+                session,
+                &["scope", "context", "observation", "expect", "depends_on"],
+                &[],
+            )?,
             Some("/text"),
         ),
         InspectAction::Html => (
             Method::ToolGetHtml,
-            protocol::<GetHtmlParams>(arguments, session, &["scope", "context"], &[])?,
+            protocol::<GetHtmlParams>(
+                arguments,
+                session,
+                &["scope", "context", "observation", "expect", "depends_on"],
+                &[],
+            )?,
             None,
         ),
         InspectAction::Console => (
             Method::ToolConsole,
-            protocol::<ConsoleParams>(arguments, session, &["scope", "context"], &[])?,
+            protocol::<ConsoleParams>(
+                arguments,
+                session,
+                &["scope", "context", "observation", "expect", "depends_on"],
+                &[],
+            )?,
             None,
         ),
         InspectAction::Network => (
             Method::ToolNetwork,
-            protocol::<NetworkParams>(arguments, session, &["scope", "context"], &[])?,
+            protocol::<NetworkParams>(
+                arguments,
+                session,
+                &["scope", "context", "observation", "expect", "depends_on"],
+                &[],
+            )?,
             None,
         ),
         InspectAction::Screenshot | InspectAction::Extract | InspectAction::View => unreachable!(),
     };
     ctx.validate_action_metadata(&method, Some(&params))?;
+    let timeout = orchestration::tool_ipc_timeout(&method, &params);
     let link = connect(daemon, control).await?;
-    let value = link.rpc(&ctx, method, params, TOOL_IPC_TIMEOUT).await?;
+    let value = link.rpc(&ctx, method, params, timeout).await?;
     Ok(Reply {
         vom,
         ..Reply::json(value)
@@ -2103,13 +2215,14 @@ struct InteractArgs {
     scope: Option<String>,
     /// Task tab; defaults to the session's current task tab.
     tab_id: Option<i64>,
-    /// Action fields with protocol names. Targets: ref (observed @eN) or selector (main-document
-    /// CSS). click: button, click_count, modifiers. fill: value, clear_before. select: values.
-    /// press: key (Enter, a, Ctrl+A), modifiers, hold_ms. evaluate: expression, unverified (last
-    /// resort; not with observation, expect or depends_on). wheel: delta_x, delta_y. drag: source
-    /// and target ({ref} or {selector}) or delta ({x, y}), mode, hold_ms. upload: files (array of
-    /// paths), optional mode (input|drop). download: out path, optional overwrite. All accept
-    /// timeout_ms.
+    /// Action fields with protocol names. Targets: ref (observed @eN) or selector (CSS in the
+    /// main document or accessible iframes). click: button, click_count, modifiers. fill: value,
+    /// clear_before. select: values. press: key (Enter, a, Ctrl+A), modifiers, hold_ms. evaluate:
+    /// expression, unverified (last resort; not with observation, expect or depends_on). wheel:
+    /// delta_x, delta_y. drag: source and target ({ref} or {selector}) or delta ({x, y}), mode,
+    /// hold_ms. upload: files (array of paths), optional mode (input|drop; prefer the observed @eN
+    /// ref of the visible upload button/trigger, or target input[type=file] directly via selector
+    /// even when hidden). download: out path, optional overwrite. All accept timeout_ms.
     #[serde(default)]
     params: Map<String, Value>,
     /// context_id from the latest sync. Required for actions on tabs under shared control.
@@ -2126,13 +2239,15 @@ struct InteractArgs {
     /// After the action, wait for until_visible (if given) and return the synchronized state in
     /// the same call, as `bsk step` does. Not available for focus, blur, evaluate, upload or download.
     sync_after: Option<bool>,
-    /// Main-document CSS selector expected to become visible after the action. Implies
-    /// sync_after.
+    /// CSS selector (main document and accessible iframes) expected to become visible after the
+    /// action. Implies sync_after.
     until_visible: Option<String>,
     /// Readiness budget for until_visible, 1-25000 ms. Default 5000.
     wait_timeout_ms: Option<u32>,
     /// Policy for the post-action sync. Default auto.
     policy: Option<Policy>,
+    /// Approximate token cap for the post-action sync observation (requires sync_after or until_visible).
+    max_tokens: Option<u32>,
 }
 
 enum Prepared {
@@ -2191,9 +2306,11 @@ fn interact_prepare(args: InteractArgs, conn_scope: Option<&str>) -> Result<Prep
         args.depends_on,
     )?;
     let stepped = args.sync_after.unwrap_or(false) || args.until_visible.is_some();
-    if !stepped && (args.policy.is_some() || args.wait_timeout_ms.is_some()) {
+    if !stepped
+        && (args.policy.is_some() || args.wait_timeout_ms.is_some() || args.max_tokens.is_some())
+    {
         return Err(invalid(
-            "policy and wait_timeout_ms apply only with sync_after or until_visible",
+            "policy, wait_timeout_ms and max_tokens apply only with sync_after or until_visible",
         ));
     }
     let validate_transfer_target =
@@ -2264,6 +2381,7 @@ fn interact_prepare(args: InteractArgs, conn_scope: Option<&str>) -> Result<Prep
             }
             let input: DownloadInput = serde_json::from_value(Value::Object(args.params))
                 .map_err(|err| invalid(format!("invalid download params: {err}")))?;
+            crate::cli::atomic_output::preflight_destination(&input.out)?;
             if !input.overwrite && input.out.exists() {
                 return Err(download::output_exists(&input.out));
             }
@@ -2349,6 +2467,7 @@ fn interact_prepare(args: InteractArgs, conn_scope: Option<&str>) -> Result<Prep
         params: Value::Object(args.params).to_string(),
         until_visible: args.until_visible,
         wait_timeout_ms,
+        max_tokens: args.max_tokens,
         save_full: None,
         baseline: None,
         match_text: Vec::new(),
@@ -2395,18 +2514,30 @@ async fn interact(link: &Link, prepared: Prepared) -> Result<Reply, CliError> {
             // Only guarded actions receive caller evidence; readiness waits and post-sync stay clean.
             let aux_ctx = ctx.without_action_metadata();
             let (value, exit) = link
-                .blocking(move |rpc| {
-                    step::run(&args, method, params, |method, params, timeout| {
-                        let rpc_ctx = if business_rpc::method_accepts_action_metadata_with_params(
-                            &method,
-                            Some(&params),
-                        ) {
-                            &ctx
-                        } else {
-                            &aux_ctx
-                        };
-                        rpc(rpc_ctx, method, params, timeout)
-                    })
+                .blocking_envelope(move |rpc| {
+                    step::run_with_meta(
+                        &args,
+                        method,
+                        params,
+                        true,
+                        |method, params, timeout, want_meta| {
+                            let rpc_ctx =
+                                if business_rpc::method_accepts_action_metadata_with_params(
+                                    &method,
+                                    Some(&params),
+                                ) {
+                                    &ctx
+                                } else {
+                                    &aux_ctx
+                                };
+                            let meta = crate::ipc_client::IpcRequestMeta {
+                                return_scope_meta: want_meta,
+                                ..Default::default()
+                            };
+                            let (val, resp_meta) = rpc(rpc_ctx, method, params, meta, timeout)?;
+                            Ok((val, resp_meta.scope_meta))
+                        },
+                    )
                 })
                 .await?;
             Ok(Reply {
@@ -2746,10 +2877,13 @@ struct PlanArgs {
     context: Option<String>,
     /// observation_id from the latest sync. Required when the first step is untargeted.
     observation: Option<String>,
-    /// Main-document CSS selector expected to become visible after the last step.
+    /// CSS selector (main document and accessible iframes) expected to become visible after the
+    /// last step.
     until_visible: Option<String>,
     /// Readiness budget for until_visible, 1-25000 ms. Default 5000.
     wait_timeout_ms: Option<u32>,
+    /// Approximate token cap for the post-plan sync observation. Keep the same budget across syncs, steps, and plans to preserve cache reuse.
+    max_tokens: Option<u32>,
 }
 
 /// Validate a plan completely before connecting to the daemon.
@@ -2776,6 +2910,7 @@ fn plan_prepare(
     prepared.tab_id = args.tab_id;
     prepared.until_visible = args.until_visible;
     prepared.wait_timeout_ms = wait_timeout_ms;
+    prepared.max_tokens = args.max_tokens;
     Ok((prepared, ctx))
 }
 
@@ -2846,6 +2981,10 @@ struct TabsArgs {
     context: Option<String>,
     /// close: observation_id from the latest sync, when the action requires it.
     observation: Option<String>,
+    /// close: literal facts checked immediately before closing the tab, at most 16.
+    expect: Option<Vec<ActionExpectation>>,
+    /// close: strict-policy dependency targets (requires context).
+    depends_on: Option<Vec<String>>,
 }
 
 async fn tabs(
@@ -2855,7 +2994,13 @@ async fn tabs(
     args: TabsArgs,
     arguments: &Value,
 ) -> Result<Reply, CliError> {
-    let meta = ["caller_scope", "context", "observation"];
+    let meta = [
+        "caller_scope",
+        "context",
+        "observation",
+        "expect",
+        "depends_on",
+    ];
     let session = args.session.as_deref().unwrap_or("");
     let mut timeout = TOOL_IPC_TIMEOUT;
     let (method, params) = match args.action {
@@ -2899,8 +3044,8 @@ async fn tabs(
         args.caller_scope.as_deref(),
         args.context,
         args.observation,
-        None,
-        None,
+        args.expect,
+        args.depends_on,
     )?;
     ctx.validate_action_metadata(&method, Some(&params))?;
     let link = connect(daemon, control).await?;
@@ -2958,6 +3103,10 @@ struct AssistArgs {
     /// resize, emulate: context and observation explicitly returned by the latest sync.
     context: Option<String>,
     observation: Option<String>,
+    /// resize, emulate: literal facts checked immediately before action, at most 16.
+    expect: Option<Vec<ActionExpectation>>,
+    /// resize, emulate: strict-policy dependency targets (requires context).
+    depends_on: Option<Vec<String>>,
     /// request_help, dialog_status: task tab; defaults to the session's current task tab.
     tab_id: Option<i64>,
     /// request_help: what the user should do, for example sign in or solve a CAPTCHA.
@@ -2992,13 +3141,14 @@ async fn assist(
     arguments: &Value,
 ) -> Result<Reply, CliError> {
     let session = args.session.as_deref().unwrap_or("");
+    let meta = ["scope", "context", "observation", "expect", "depends_on"];
     let ctx = build_ctx(
         conn_scope,
         args.scope.as_deref(),
         args.context.clone(),
         args.observation.clone(),
-        None,
-        None,
+        args.expect.clone(),
+        args.depends_on.clone(),
     )?;
     let (method, params, timeout) = match args.action {
         AssistAction::Resize => {
@@ -3012,6 +3162,8 @@ async fn assist(
                     "height",
                     "context",
                     "observation",
+                    "expect",
+                    "depends_on",
                 ],
             )?;
             let width = args.width.ok_or_else(|| invalid("width is required"))?;
@@ -3047,6 +3199,8 @@ async fn assist(
                     "off",
                     "context",
                     "observation",
+                    "expect",
+                    "depends_on",
                 ],
             )?;
             for size in [args.width, args.height].into_iter().flatten() {
@@ -3090,7 +3244,7 @@ async fn assist(
             let params = protocol::<RequestHelpParams>(
                 arguments,
                 session,
-                &["scope"],
+                &meta,
                 &[("timeout_ms", json!(300_000))],
             )?;
             let timeout = timeout_of(&params, 300_000);
@@ -3098,12 +3252,12 @@ async fn assist(
         }
         AssistAction::DialogStatus => (
             Method::ToolDialogStatus,
-            protocol::<DialogStatusParams>(arguments, session, &["scope"], &[])?,
+            protocol::<DialogStatusParams>(arguments, session, &meta, &[])?,
             DIALOG_TIMEOUT,
         ),
         AssistAction::DialogAccept => (
             Method::ToolDialogAccept,
-            protocol::<DialogHandleParams>(arguments, session, &["scope"], &[])?,
+            protocol::<DialogHandleParams>(arguments, session, &meta, &[])?,
             DIALOG_TIMEOUT,
         ),
         AssistAction::DialogDismiss => {
@@ -3112,7 +3266,7 @@ async fn assist(
             }
             (
                 Method::ToolDialogDismiss,
-                protocol::<DialogHandleParams>(arguments, session, &["scope"], &[])?,
+                protocol::<DialogHandleParams>(arguments, session, &meta, &[])?,
                 DIALOG_TIMEOUT,
             )
         }
@@ -3121,11 +3275,11 @@ async fn assist(
                 return Err(invalid("overwrite requires out"));
             }
             let overwrite = args.overwrite.unwrap_or(false);
-            if let Some(ref out) = args.out
-                && !overwrite
-                && out.exists()
-            {
-                return Err(download::output_exists(out));
+            if let Some(ref out) = args.out {
+                crate::cli::atomic_output::preflight_destination(out)?;
+                if !overwrite && out.exists() {
+                    return Err(download::output_exists(out));
+                }
             }
             let wait_ms = args.wait_ms.unwrap_or(10_000);
             if wait_ms > 60_000 {
@@ -3134,7 +3288,15 @@ async fn assist(
             let params = protocol::<OperationParams>(
                 arguments,
                 session,
-                &["scope", "out", "overwrite"],
+                &[
+                    "scope",
+                    "context",
+                    "observation",
+                    "expect",
+                    "depends_on",
+                    "out",
+                    "overwrite",
+                ],
                 &[("wait_ms", json!(wait_ms))],
             )?;
             ctx.validate_action_metadata(&Method::ToolOperationAwait, Some(&params))?;
@@ -3196,7 +3358,7 @@ async fn assist(
             }
             (
                 Method::ToolOperationCancel,
-                protocol::<OperationParams>(arguments, session, &["scope"], &[])?,
+                protocol::<OperationParams>(arguments, session, &meta, &[])?,
                 DIALOG_TIMEOUT,
             )
         }
@@ -3283,7 +3445,7 @@ async fn ledger(
 #[serde(deny_unknown_fields)]
 struct DebugMcpArgs {
     action: DebugAction,
-    /// Session id; required except for offline action="capabilities".
+    /// Session id; omit to use this caller scope's active session (or offline discovery for action="capabilities" when scope is also omitted).
     session: Option<String>,
     /// Explicit caller scope name for multi-agent isolation.
     scope: Option<String>,
@@ -3331,13 +3493,13 @@ struct DebugMcpArgs {
     command_id: Option<String>,
     /// export: write portable recording JSON to this new file path and return path + byte count.
     output: Option<PathBuf>,
-    /// replay: context_id from latest sync.
+    /// rule_add, rule_enable, rule_disable, rule_remove, replay: context_id from latest sync.
     context: Option<String>,
-    /// replay: observation_id from latest sync.
+    /// rule_add, rule_enable, rule_disable, rule_remove, replay: observation_id from latest sync.
     observation: Option<String>,
-    /// replay: pre-dispatch expectations checked immediately before replay.
+    /// rule_add, rule_enable, rule_disable, rule_remove, replay: pre-dispatch expectations checked immediately before action.
     expect: Option<Vec<ActionExpectation>>,
-    /// replay: strict-policy dependency targets.
+    /// rule_add, rule_enable, rule_disable, rule_remove, replay: strict-policy dependency targets.
     depends_on: Option<Vec<String>>,
 }
 
@@ -3356,12 +3518,6 @@ fn validate_debug_args(
     if !args.action.cooperation_guarded() && ctx.has_any_action_metadata() {
         return Err(invalid(
             "context, depends_on, observation, and expect on bsk_debug apply only to guarded debug actions",
-        ));
-    }
-    if args.action != DebugAction::Capabilities && args.session.as_deref().is_none_or(str::is_empty)
-    {
-        return Err(invalid(
-            "session is required except for offline capabilities",
         ));
     }
     if matches!(
@@ -3552,7 +3708,10 @@ async fn run_debug(
     args: DebugMcpArgs,
 ) -> Result<Reply, CliError> {
     let (ctx, params, output) = validate_debug_args(args, conn_scope)?;
-    if params.action == DebugAction::Capabilities && params.session_id.is_empty() {
+    if params.action == DebugAction::Capabilities
+        && params.session_id.is_empty()
+        && ctx.scope.is_none()
+    {
         return Ok(Reply::json(debug::offline_capabilities_value()));
     }
     let timeout = debug::debug_timeout(&params);
@@ -3762,6 +3921,7 @@ async fn run_video(
             })
         }
     };
+    video::preflight_command(&command)?;
     let link = connect(daemon, control).await?;
     let (value, failed) = link
         .blocking(move |rpc| {
@@ -3810,6 +3970,105 @@ struct RecordArgs {
     output: Option<PathBuf>,
 }
 
+const RECORD_CANCEL_STOP_TIMEOUT: Duration = Duration::from_secs(10);
+const SESSION_BUSY_RETRY_INTERVAL: Duration = Duration::from_millis(50);
+
+/// Dedicated per-MCP-connection transient scope for ephemeral `bsk_record`
+/// sessions so EOF teardown can reap orphaned recording windows without
+/// overwriting or tombstoning the caller's normal browsing session scope.
+pub(crate) fn mcp_record_scope(conn_scope: &str) -> String {
+    format!("{conn_scope}:record")
+}
+
+/// Send `SessionStop` with a fresh, uncancelled control context so MCP client
+/// cancellation or stdio EOF teardown never short-circuits recording cleanup.
+/// Retries transient `session_busy` replies with short backoff until `timeout`
+/// so cleanup bridges the small gap between client `CANCEL_RESPONSE_GRACE` and
+/// daemon `CANCEL_CLEANUP_TIMEOUT`.
+async fn stop_record_session_uncancelled(
+    sock: &Path,
+    aux_ctx: &ClientContext,
+    session_id: &str,
+    recording: bool,
+    timeout: Duration,
+) -> Result<(), CliError> {
+    let cleanup_link = Link {
+        sock: sock.to_path_buf(),
+        control: Arc::new(CallControl::default()),
+    };
+    let params = if recording {
+        json!({"session_id": session_id, "recording": true})
+    } else {
+        json!({"session_id": session_id, "all": false})
+    };
+    let deadline = tokio::time::Instant::now() + timeout;
+    let mut last_busy: Option<CliError> = None;
+    let reply = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if remaining.is_zero() {
+            return Err(last_busy.unwrap_or_else(|| CliError::Rpc {
+                code: ErrorCode::Timeout,
+                message: format!("session {session_id} stayed busy during recording cleanup"),
+                data: Some(json!({
+                    "reason": bsk_protocol::RpcErrorReason::SessionBusy.as_str(),
+                })),
+                source: None,
+            }));
+        }
+        match cleanup_link
+            .rpc(aux_ctx, Method::SessionStop, params.clone(), remaining)
+            .await
+        {
+            Ok(reply) => break reply,
+            Err(err) if err.is_session_busy() => {
+                let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if left.is_zero() {
+                    return Err(err);
+                }
+                last_busy = Some(err);
+                tokio::time::sleep(SESSION_BUSY_RETRY_INTERVAL.min(left)).await;
+            }
+            Err(err) => return Err(err),
+        }
+    };
+    if let Some(failure) = reply
+        .get("failed")
+        .and_then(Value::as_array)
+        .and_then(|arr| arr.first())
+    {
+        let code = failure
+            .get("code")
+            .cloned()
+            .and_then(|v| serde_json::from_value::<ErrorCode>(v).ok())
+            .unwrap_or(ErrorCode::ProtocolError);
+        let message = failure
+            .get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("failed to stop recording session")
+            .to_owned();
+        return Err(CliError::Rpc {
+            code,
+            message,
+            data: Some(json!({
+                "session_id": session_id,
+                "return_failures": reply.get("return_failures").cloned().unwrap_or(Value::Null),
+            })),
+            source: None,
+        });
+    }
+    Ok(())
+}
+
+/// Clear `record-session.json` only when teardown confirmed the session stopped
+/// or is already gone (`NotFound`), preserving the pointer if cleanup failed
+/// while the browser recording session may still be running.
+fn should_clear_record_state(stop_res: &Result<(), CliError>) -> bool {
+    match stop_res {
+        Ok(()) => true,
+        Err(err) => err.code() == Some(ErrorCode::NotFound),
+    }
+}
+
 fn record_reply_json(
     output_dir: &Path,
     trace: &RecordedTrace,
@@ -3850,11 +4109,19 @@ async fn run_record(
             if let Some(ref browser) = args.browser {
                 start_payload["browser_instance_id"] = json!(browser);
             }
-            let session_reply = link
-                .rpc(
+            let start_meta = conn_scope
+                .map(|cs| crate::ipc_client::IpcRequestMeta {
+                    caller_scope: Some(mcp_record_scope(cs)),
+                    bind_scope: true,
+                    ..Default::default()
+                })
+                .unwrap_or_default();
+            let (session_reply, _) = link
+                .rpc_envelope(
                     &aux_ctx,
                     Method::SessionStart,
                     start_payload,
+                    start_meta,
                     SESSION_START_TIMEOUT,
                 )
                 .await?;
@@ -3883,14 +4150,14 @@ async fn run_record(
                 )
                 .await
             {
-                let _ = link
-                    .rpc(
-                        &aux_ctx,
-                        Method::SessionStop,
-                        json!({"session_id": session_id, "all": false}),
-                        SESSION_STOP_TIMEOUT,
-                    )
-                    .await;
+                let _ = stop_record_session_uncancelled(
+                    &link.sock,
+                    &aux_ctx,
+                    &session_id,
+                    false,
+                    RECORD_CANCEL_STOP_TIMEOUT,
+                )
+                .await;
                 return Err(record::annotate_default_start_page_error(
                     err,
                     args.url.as_deref(),
@@ -3904,14 +4171,14 @@ async fn run_record(
                     .map_err(|e| anyhow::anyhow!("write record state failed: {e}"))
                     .and_then(|r| r)
             {
-                let _ = link
-                    .rpc(
-                        &aux_ctx,
-                        Method::SessionStop,
-                        json!({"session_id": session_id, "all": false}),
-                        SESSION_STOP_TIMEOUT,
-                    )
-                    .await;
+                let _ = stop_record_session_uncancelled(
+                    &link.sock,
+                    &aux_ctx,
+                    &session_id,
+                    false,
+                    RECORD_CANCEL_STOP_TIMEOUT,
+                )
+                .await;
                 return Err(CliError::Local(err));
             }
 
@@ -3950,17 +4217,25 @@ async fn run_record(
             }
             .unwrap();
 
-            let stop_res = link
-                .rpc(
-                    &aux_ctx,
-                    Method::SessionStop,
-                    json!({"session_id": session_id, "recording": true}),
-                    SESSION_STOP_TIMEOUT,
-                )
+            let stop_timeout = if control.is_cancelled() || bundle.is_err() {
+                RECORD_CANCEL_STOP_TIMEOUT
+            } else {
+                SESSION_STOP_TIMEOUT
+            };
+            let stop_res = stop_record_session_uncancelled(
+                &link.sock,
+                &aux_ctx,
+                &session_id,
+                !control.is_cancelled(),
+                stop_timeout,
+            )
+            .await;
+            if should_clear_record_state(&stop_res) {
+                let _ = tokio::task::spawn_blocking(move || {
+                    record_state::clear_session(&sid_for_clear)
+                })
                 .await;
-            let _ =
-                tokio::task::spawn_blocking(move || record_state::clear_session(&sid_for_clear))
-                    .await;
+            }
 
             let (trace, exported) = bundle?;
             stop_res?;
@@ -3994,7 +4269,7 @@ async fn run_record(
                     session_id: state.session_id.clone(),
                 })
                 .map_err(|e| invalid(e.to_string()))?;
-                let stop_reply = link
+                let stop_reply = match link
                     .rpc(
                         &aux_ctx,
                         Method::ToolRecordStop,
@@ -4002,7 +4277,28 @@ async fn run_record(
                         TOOL_IPC_TIMEOUT,
                     )
                     .await
-                    .map_err(|err| record::forget_stale_recording(err, &state.session_id))?;
+                {
+                    Ok(reply) => reply,
+                    Err(err) => {
+                        if err.code() == Some(ErrorCode::NotFound) {
+                            // Recording may have already ended while its Agent Window stayed alive
+                            // after a prior teardown failure; close the session before clearing state.
+                            let session_stop = stop_record_session_uncancelled(
+                                &link.sock,
+                                &aux_ctx,
+                                &state.session_id,
+                                false,
+                                RECORD_CANCEL_STOP_TIMEOUT,
+                            )
+                            .await;
+                            if should_clear_record_state(&session_stop) {
+                                return Err(record::forget_stale_recording(err, &state.session_id));
+                            }
+                            return Err(session_stop.unwrap_err());
+                        }
+                        return Err(err);
+                    }
+                };
                 let parsed: RecordStopResult = serde_json::from_value(stop_reply)
                     .map_err(|e| CliError::Local(anyhow::anyhow!("decode record_stop: {e}")))?;
 
@@ -4015,17 +4311,24 @@ async fn run_record(
                 .await
                 .map_err(|e| CliError::Local(anyhow::anyhow!("export task failed: {e}")))?;
 
-                let stop_res = link
-                    .rpc(
-                        &aux_ctx,
-                        Method::SessionStop,
-                        json!({"session_id": state.session_id, "recording": true}),
-                        SESSION_STOP_TIMEOUT,
-                    )
-                    .await;
-                let sid = state.session_id;
-                let _ =
-                    tokio::task::spawn_blocking(move || record_state::clear_session(&sid)).await;
+                let stop_timeout = if control.is_cancelled() {
+                    RECORD_CANCEL_STOP_TIMEOUT
+                } else {
+                    SESSION_STOP_TIMEOUT
+                };
+                let stop_res = stop_record_session_uncancelled(
+                    &link.sock,
+                    &aux_ctx,
+                    &state.session_id,
+                    true,
+                    stop_timeout,
+                )
+                .await;
+                if should_clear_record_state(&stop_res) {
+                    let sid = state.session_id;
+                    let _ = tokio::task::spawn_blocking(move || record_state::clear_session(&sid))
+                        .await;
+                }
                 let (trace, exported) = exported?;
                 stop_res?;
                 return Ok(Reply::json(record_reply_json(&output, &trace, &exported)?));
@@ -4048,8 +4351,137 @@ async fn run_record(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    /// Validate a parsed MCP tool call `(tool_name, args)` against the real
+    /// `#[serde(deny_unknown_fields)]` MCP argument structs AND real dispatch-time
+    /// required-field / action-specific validation (never masking missing required fields).
+    pub(crate) fn assert_valid_mcp_args(tool_name: &str, args: &Value, is_union: bool) {
+        match tool_name {
+            "bsk_session" => {
+                let parsed = parse::<SessionArgs>(args)
+                    .unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                if !is_union && matches!(parsed.action, SessionAction::Open) {
+                    assert!(
+                        parsed.url.as_deref().is_some_and(|u| !u.trim().is_empty()),
+                        "{tool_name} open requires url: {args}"
+                    );
+                }
+            }
+            "bsk_page" => {
+                let parsed =
+                    parse::<PageArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                match parsed.action {
+                    PageAction::Navigate => {
+                        assert!(
+                            parsed.url.is_some(),
+                            "{tool_name} navigate requires url: {args}"
+                        );
+                    }
+                    PageAction::WaitMs => {
+                        assert!(
+                            parsed.duration_ms.is_some(),
+                            "{tool_name} wait_ms requires duration_ms: {args}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            "bsk_inspect" => {
+                let parsed = parse::<InspectArgs>(args)
+                    .unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                if !is_union && matches!(parsed.action, InspectAction::View) {
+                    assert!(
+                        parsed.file.is_some(),
+                        "{tool_name} view requires file: {args}"
+                    );
+                }
+            }
+            "bsk_interact" => {
+                let parsed = parse::<InteractArgs>(args)
+                    .unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                if matches!(parsed.action, InteractAction::Upload) {
+                    let upload: UploadInput = serde_json::from_value(Value::Object(parsed.params))
+                        .unwrap_or_else(|e| panic!("{tool_name} upload params {args}: {e}"));
+                    assert!(
+                        !upload.files.is_empty(),
+                        "{tool_name} upload requires non-empty params.files: {args}"
+                    );
+                }
+            }
+            "bsk_plan" => {
+                parse::<PlanArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+            }
+            "bsk_tabs" => {
+                let parsed =
+                    parse::<TabsArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                if matches!(
+                    parsed.action,
+                    TabsAction::Select
+                        | TabsAction::Close
+                        | TabsAction::Borrow
+                        | TabsAction::Return
+                ) {
+                    assert!(
+                        parsed.tab_id.is_some(),
+                        "{tool_name} {:?} requires tab_id: {args}",
+                        parsed.action
+                    );
+                }
+            }
+            "bsk_assist" => {
+                let parsed =
+                    parse::<AssistArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                match parsed.action {
+                    AssistAction::DialogAccept | AssistAction::DialogDismiss => {
+                        assert!(
+                            parsed.dialog_id.is_some(),
+                            "{tool_name} {:?} requires dialog_id: {args}",
+                            parsed.action
+                        );
+                    }
+                    AssistAction::OperationAwait | AssistAction::OperationCancel => {
+                        assert!(
+                            parsed.operation_id.is_some(),
+                            "{tool_name} {:?} requires operation_id: {args}",
+                            parsed.action
+                        );
+                    }
+                    AssistAction::RequestHelp => {
+                        assert!(
+                            parsed.prompt.is_some(),
+                            "{tool_name} request_help requires prompt: {args}"
+                        );
+                    }
+                    AssistAction::Resize => {
+                        assert!(
+                            parsed.width.is_some() && parsed.height.is_some(),
+                            "{tool_name} resize requires width and height: {args}"
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            "bsk_ledger" => {
+                parse::<LedgerArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+            }
+            "bsk_debug" => {
+                let parsed = parse::<DebugMcpArgs>(args)
+                    .unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+                validate_debug_args(parsed, None).unwrap_or_else(|e| {
+                    panic!("{tool_name} dispatch validation failed {args}: {e}")
+                });
+            }
+            "bsk_video" => {
+                parse::<VideoArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+            }
+            "bsk_record" => {
+                parse::<RecordArgs>(args).unwrap_or_else(|e| panic!("{tool_name} {args}: {e}"));
+            }
+            other => panic!("unknown MCP tool referenced in hint: {other}"),
+        }
+    }
 
     fn args(value: Value) -> InteractArgs {
         serde_json::from_value(value).unwrap()
@@ -4144,10 +4576,39 @@ mod tests {
         .err()
         .unwrap();
         assert!(error.to_string().contains("incompatible"));
-        for illegal in ["expression", "readonly", "observation", "expect"] {
+        for illegal in ["expression", "readonly"] {
             let mut bad = input.clone();
             bad[illegal] = json!("unsafe");
             assert!(parse::<InspectArgs>(&bad).is_err());
+        }
+        // Action metadata other than `context` is valid on `bsk_inspect` for guarded
+        // `screenshot(full_page=true)` / `observe(probe_hover=true)`, but MUST fail closed
+        // offline on `read` before daemon contact.
+        for (illegal, val) in [
+            ("observation", json!("obs-1")),
+            (
+                "expect",
+                json!([{"target": "#x", "field": "exists", "equals": true}]),
+            ),
+            ("depends_on", json!(["@e1"])),
+        ] {
+            let mut bad = input.clone();
+            bad[illegal] = val;
+            let err = inspect(
+                &daemon,
+                &Arc::new(CallControl::default()),
+                None,
+                parse(&bad).unwrap(),
+                &bad,
+            )
+            .await
+            .err()
+            .unwrap();
+            assert_eq!(
+                err.code(),
+                Some(ErrorCode::InvalidParams),
+                "{illegal}: {err}"
+            );
         }
         let definitions = definitions();
         let read = definitions
@@ -4259,6 +4720,10 @@ mod tests {
         );
         assert!(
             error(json!({"action":"click","session":"s","params":{"ref":"e1"},"policy":"target"}))
+                .contains("sync_after")
+        );
+        assert!(
+            error(json!({"action":"click","session":"s","params":{"ref":"e1"},"max_tokens":150}))
                 .contains("sync_after")
         );
         let too_many = vec![json!({"target":"@e1","field":"exists","equals":true}); 17];
@@ -4685,5 +5150,178 @@ mod tests {
             "inner oneOf null branch must survive: {inner:?}"
         );
         assert!(inner.contains(&json!({ "type": "null" })));
+    }
+
+    #[tokio::test]
+    async fn mcp_output_tools_preflight_destination_before_connecting() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = dir.path().join("no-such-dir").join("out.bin");
+        let existing_dir = dir.path().join("existing-dir");
+        std::fs::create_dir(&existing_dir).unwrap();
+        let daemon = Daemon::Fixed {
+            sock: PathBuf::from("/nonexistent/bsk-mcp-out-preflight.sock"),
+            protocol: "2.0".into(),
+        };
+        let control = Arc::new(CallControl::default());
+
+        for (target, expected_code) in [
+            (missing.to_str().unwrap(), "not_found"),
+            (existing_dir.to_str().unwrap(), "invalid_params"),
+        ] {
+            for (tool, args) in [
+                (
+                    "bsk_inspect",
+                    json!({"action":"screenshot","session":"s1","out":target}),
+                ),
+                (
+                    "bsk_inspect",
+                    json!({"action":"screenshot","session":"s1","full_page":true,"out":target}),
+                ),
+                (
+                    "bsk_inspect",
+                    json!({"action":"extract","session":"s1","extract_action":"table","selector":"table","out":target}),
+                ),
+                (
+                    "bsk_interact",
+                    json!({"action":"download","session":"s1","params":{"ref":"@e1","out":target}}),
+                ),
+                (
+                    "bsk_video",
+                    json!({"action":"stop","recording":"vid_0123456789abcdef0123456789abcdef","out":target}),
+                ),
+                (
+                    "bsk_video",
+                    json!({"action":"save","recording":"vid_0123456789abcdef0123456789abcdef","out":target}),
+                ),
+                (
+                    "bsk_assist",
+                    json!({"action":"operation_await","session":"s1","operation_id":"op-1","out":target}),
+                ),
+            ] {
+                let reply = call(&daemon, &control, None, tool, args.clone()).await;
+                assert_eq!(reply["isError"], true, "{tool} {args}: {reply}");
+                let body: Value =
+                    serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(body["code"], expected_code, "{tool} {args}: {body}");
+                assert_eq!(body["data"]["reason"], "local_file_error", "{tool}: {body}");
+            }
+        }
+
+        // CSV extract also rejects an existing `.meta.json` sidecar before connecting.
+        let csv = dir.path().join("rows.csv");
+        let meta = extract::metadata_path(&csv);
+        std::fs::write(&meta, b"{}").unwrap();
+        let reply = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_inspect",
+            json!({
+                "action": "extract",
+                "session": "s1",
+                "extract_action": "table",
+                "selector": "table",
+                "format": "csv",
+                "out": csv.to_str().unwrap(),
+            }),
+        )
+        .await;
+        assert_eq!(reply["isError"], true, "{reply}");
+        let body: Value =
+            serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(body["code"], "invalid_params", "{body}");
+        assert_eq!(body["data"]["reason"], "local_file_error", "{body}");
+    }
+
+    #[tokio::test]
+    async fn session_open_accepts_and_forwards_wait_until() {
+        let defs = base_definitions();
+        let session_def = defs.iter().find(|v| v["name"] == "bsk_session").unwrap();
+        assert!(
+            session_def["inputSchema"]["properties"]["wait_until"].is_object(),
+            "bsk_session schema must expose wait_until"
+        );
+
+        let default_args: SessionArgs =
+            parse(&json!({"action": "open", "url": "https://example.com"}))
+                .expect("bsk_session open without wait_until should parse");
+        assert_eq!(default_args.wait_until, None);
+        let default_params = session_open_navigate_params(
+            "s-open".into(),
+            "https://example.com".into(),
+            default_args.wait_until,
+            30_000,
+        );
+        assert_eq!(default_params.wait_until, Some(WaitUntil::Load));
+        assert_eq!(default_params.timeout_ms, Some(30_000));
+
+        for (value, expected) in [
+            ("load", WaitUntil::Load),
+            ("domcontentloaded", WaitUntil::DomContentLoaded),
+            ("networkidle", WaitUntil::NetworkIdle),
+            ("commit", WaitUntil::Commit),
+        ] {
+            let parsed: SessionArgs = parse(&json!({
+                "action": "open",
+                "url": "https://example.com",
+                "wait_until": value,
+            }))
+            .expect("bsk_session open with valid wait_until should parse");
+            assert_eq!(parsed.wait_until, Some(expected));
+            let params = session_open_navigate_params(
+                "s-open".into(),
+                "https://example.com".into(),
+                parsed.wait_until,
+                15_000,
+            );
+            assert_eq!(params.wait_until, Some(expected));
+            assert_eq!(params.timeout_ms, Some(15_000));
+        }
+
+        assert!(
+            parse::<SessionArgs>(&json!({
+                "action": "open",
+                "url": "https://example.com",
+                "wait_until": "invalid-phase",
+            }))
+            .is_err()
+        );
+
+        let control = Arc::new(CallControl::default());
+        let daemon = Daemon::Fixed {
+            sock: PathBuf::from("/nonexistent/bsk-mcp-open-wait-until.sock"),
+            protocol: bsk_protocol::PROTOCOL_VERSION.into(),
+        };
+        let empty_url = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({"action": "open", "url": "", "wait_until": "domcontentloaded"}),
+        )
+        .await;
+        assert_eq!(empty_url["isError"], true);
+        assert!(
+            empty_url["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("open requires a non-empty url")
+        );
+
+        let wrong_action = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({"action": "sync", "session": "s1", "wait_until": "domcontentloaded"}),
+        )
+        .await;
+        assert_eq!(wrong_action["isError"], true);
+        assert!(
+            wrong_action["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("wait_until does not apply to sync")
+        );
     }
 }
