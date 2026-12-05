@@ -2215,6 +2215,11 @@ describe("resolveKeyDescriptor", () => {
   it("maps digits", () => {
     expect(resolveKeyDescriptor("3")).toMatchObject({ key: "3", code: "Digit3", text: "3" });
   });
+  // `"ß".toUpperCase()` is `"SS"`, which sorts between "A" and "Z"; it must
+  // not be sent as the physical S key (keyCode 83).
+  it.each(["ß", "ı", "ſ", "ﬁ"])("sends non-ASCII letter %s as text only", (ch) => {
+    expect(resolveKeyDescriptor(ch)).toEqual({ key: ch, code: "", text: ch });
+  });
   it("recognises arrow keys", () => {
     expect(resolveKeyDescriptor("ArrowLeft")).toMatchObject({ code: "ArrowLeft" });
   });
