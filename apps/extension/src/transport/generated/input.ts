@@ -592,6 +592,7 @@ export type Method =
   | "tool.upload"
   | "tool.download"
   | "tool.snapshot"
+  | "tool.snapshot_mhtml"
   | "tool.observe"
   | "tool.get_html"
   | "tool.read"
@@ -600,6 +601,7 @@ export type Method =
   | "tool.screenshot_full_page"
   | "tool.screenshot_read"
   | "tool.screenshot_release"
+  | "tool.pdf"
   | "tool.console"
   | "tool.debug"
   | "tool.network"
@@ -672,6 +674,13 @@ export type OperationAwaitResult =
       operation_id: string;
       state: "running";
     };
+/**
+ * Standard paper size presets for `tool.pdf` (`Page.printToPDF`).
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "PdfPaper".
+ */
+export type PdfPaper = "A4" | "Letter";
 /**
  * One recorded user action — discriminated union by `op`.
  *
@@ -1248,6 +1257,9 @@ export interface ProtocolTypes {
   OperationParams: OperationParams;
   PairedDeviceStatus: PairedDeviceStatus;
   PairedDeviceSummary: PairedDeviceSummary;
+  PdfPaper: PdfPaper;
+  PdfParams: PdfParams;
+  PdfResult: PdfResult;
   PendingJavaScriptDialog: PendingJavaScriptDialog;
   PingParams: PingParams;
   PingResult: PingResult;
@@ -1309,6 +1321,8 @@ export interface ProtocolTypes {
   SessionUserInterruptEvent: SessionUserInterruptEvent;
   SessionWindowClosedEvent: SessionWindowClosedEvent;
   SessionWindowClosedReason: SessionWindowClosedReason;
+  SnapshotMhtmlParams: SnapshotMhtmlParams;
+  SnapshotMhtmlResult: SnapshotMhtmlResult;
   SnapshotParams: SnapshotParams;
   SnapshotResult: SnapshotResult;
   StatusParams: StatusParams;
@@ -4170,6 +4184,49 @@ export interface OperationParams {
   wait_ms?: number;
 }
 /**
+ * Parameters for `tool.pdf` — export a tab to PDF via CDP `Page.printToPDF`.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "PdfParams".
+ */
+export interface PdfParams {
+  /**
+   * Include CSS background colors and images (`printBackground`, defaults to `false`).
+   */
+  background?: boolean;
+  /**
+   * Optional cooperation context validated by the extension without renewing control.
+   */
+  context_id?: string;
+  /**
+   * Print in landscape orientation (defaults to portrait / `false`).
+   */
+  landscape?: boolean;
+  /**
+   * Standard paper size preset (`"A4"` or `"Letter"`). Defaults to Chrome's
+   * default (US Letter, 8.5 × 11 in) when omitted.
+   */
+  paper?: PdfPaper;
+  session_id: string;
+  tab_id?: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "PdfResult".
+ */
+export interface PdfResult {
+  /**
+   * Decoded byte length of the PDF payload.
+   */
+  byte_size: number;
+  dialogs?: JavaScriptDialogInfo[];
+  /**
+   * Base64-encoded PDF payload returned by `Page.printToPDF`.
+   */
+  pdf_base64: string;
+  tab_id: number;
+}
+/**
  * `system.ping` request payload. Empty (the response carries `pong`).
  *
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -4985,6 +5042,37 @@ export interface SessionStopOutcome {
  */
 export interface SessionStopParams {
   session_id: string;
+}
+/**
+ * Parameters for `tool.snapshot_mhtml` — capture a single-file MHTML archive
+ * of one tab via CDP `Page.captureSnapshot({ format: "mhtml" })`.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "SnapshotMhtmlParams".
+ */
+export interface SnapshotMhtmlParams {
+  /**
+   * Optional cooperation context validated by the extension without renewing control.
+   */
+  context_id?: string;
+  session_id: string;
+  tab_id?: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "SnapshotMhtmlResult".
+ */
+export interface SnapshotMhtmlResult {
+  /**
+   * UTF-8 byte length of the MHTML archive.
+   */
+  byte_size: number;
+  /**
+   * Raw MHTML archive text returned by `Page.captureSnapshot`.
+   */
+  data: string;
+  dialogs?: JavaScriptDialogInfo[];
+  tab_id: number;
 }
 /**
  * Parameters for `tool.snapshot` — produce an indented accessibility

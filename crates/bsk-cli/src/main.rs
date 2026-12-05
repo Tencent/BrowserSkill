@@ -96,6 +96,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<(), CliError> {
         Command::Window(cmd) => cli::window::dispatch(cmd, &base_ctx, format),
         Command::Emulate(args) => cli::emulate::dispatch(args, &base_ctx, format),
         Command::Screenshot(args) => cli::screenshot::dispatch(args, &base_ctx, format),
+        Command::Pdf(args) => cli::pdf::dispatch(args, &base_ctx, format),
         Command::Snapshot(args) => cli::snapshot::dispatch(args, &base_ctx, format),
         Command::Observe(args) => cli::observe::dispatch(args, &base_ctx, format),
         Command::Console(args) => cli::console::dispatch(args, &base_ctx, format),
