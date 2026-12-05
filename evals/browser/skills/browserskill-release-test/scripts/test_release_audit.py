@@ -1022,7 +1022,7 @@ else:
 
         real_skill = Path(__file__).resolve().parents[1]
         scenarios = audit.load(real_skill / "references/scenarios.json")
-        self.assertEqual(len(scenarios), 113)
+        self.assertEqual(len(scenarios), 145)
         ids = [s["id"] for s in scenarios]
         self.assertEqual(len(ids), len(set(ids)))
         for required_id in [
@@ -1042,6 +1042,39 @@ else:
             "PUBLIC-BILIBILI-PLAYER",
             "PUBLIC-FORUM-TOPICS",
             "PUBLIC-FORUM-THREAD",
+            "LOCAL-THREAD-REPLY-PARENT",
+            "PUBLIC-X-REPLY-PARENT",
+            "LOCAL-ANSWER-COMMENTS",
+            "PUBLIC-ZHIHU-ANSWER-COMMENTS",
+            "LOCAL-NESTED-COMMENT-BODY",
+            "PUBLIC-REDDIT-COMMENT-BODY",
+            "LOCAL-VIDEO-SEGMENT-CONTENT",
+            "PUBLIC-BILIBILI-SEGMENT-CONTENT",
+            "LOCAL-VIDEO-CAPTION-SEEK",
+            "LOCAL-VIDEO-HISTORY-RECALL",
+            "PUBLIC-BILIBILI-CAPTION-SEEK",
+            "LOCAL-VIDEO-PART-PERMALINK",
+            "PUBLIC-BILIBILI-PART-PERMALINK",
+            "LOCAL-MAP-VIEWPORT-ZOOM",
+            "PUBLIC-MAP-VIEWPORT-ZOOM",
+            "LOCAL-MAP-POINT-SELECTION",
+            "PUBLIC-MAP-POINT-SELECTION",
+            "LOCAL-MAP-OBJECT-LINK",
+            "PUBLIC-MAP-OBJECT-LINK",
+            "LOCAL-RETAIL-SKU-QUOTE",
+            "PUBLIC-RETAIL-SKU-QUOTE",
+            "LOCAL-WHOLESALE-ONE-UNIT",
+            "PUBLIC-1688-ONE-UNIT",
+            "LOCAL-SOCIAL-CARD-LINKS",
+            "PUBLIC-SOCIAL-CARD-LINKS",
+            "LOCAL-QUOTED-POST",
+            "PUBLIC-X-QUOTED-POST",
+            "LOCAL-OFFER-POLICY",
+            "PUBLIC-RETAIL-POLICY",
+            "LOCAL-CHART-POINT-TOOLTIP",
+            "LOCAL-RUN-RECEIPT",
+            "PUBLIC-GITHUB-RUN-RECEIPT",
+            "FILE-UPLOAD",
         ]:
             self.assertIn(required_id, ids)
         arena_ids = [i for i in ids if i.startswith("ARENA-")]

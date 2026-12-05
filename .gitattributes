@@ -8,3 +8,4 @@
 /evals/browser/skills/browserskill-release-test/assets/fixtures/*.vtt text eol=lf
 /evals/browser/skills/browserskill-release-test/assets/fixtures/*.wav -text
 /evals/browser/skills/browserskill-release-test/assets/fixtures/*.mp4 -text
+/evals/browser/skills/browserskill-release-test/assets/fixtures/*.webm -text
