@@ -4,7 +4,13 @@
 
 import { isStaleFrameHandleError } from "@/browser-driver/frame-handles";
 import type { RpcError, TransferEffectState } from "@/transport/types";
-import { rpcError, transferError } from "./errors";
+import {
+  FILE_URL_ACCESS_MESSAGE,
+  FILE_URL_ACCESS_RECOVERY,
+  isCdpFileAccessDenied,
+  rpcError,
+  transferError,
+} from "./errors";
 import { resolveNodeGeometry } from "./frame-geometry";
 import type { ResolvedActionTarget } from "./interaction";
 import { type CdpRunner, isRpcError, sendToFrameHandle } from "./shared";
@@ -43,10 +49,14 @@ function failure(
   message: string,
   effectState: TransferEffectState,
   phase: FileDropPhase,
+  recovery?: string,
 ): RpcError {
-  const error = transferError(code, reason, message, { effectState, phase });
-  error.data = { ...error.data, mechanism: "drop" };
-  return error;
+  return transferError(code, reason, message, {
+    effectState,
+    phase,
+    mechanism: "drop",
+    recovery,
+  });
 }
 
 function enrichFailure(
@@ -224,6 +234,16 @@ export async function uploadThroughFileDrop(
                 rpcError("not_found", "ref_not_found", error.message),
                 "none",
                 phase,
+              );
+            }
+            if (type === "dragEnter" && isCdpFileAccessDenied(error, -32602)) {
+              return failure(
+                "cdp_failed",
+                "file_drop_failed",
+                FILE_URL_ACCESS_MESSAGE,
+                "none",
+                phase,
+                FILE_URL_ACCESS_RECOVERY,
               );
             }
             return failure(

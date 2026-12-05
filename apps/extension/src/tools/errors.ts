@@ -49,7 +49,15 @@ export interface TransferErrorOptions {
   effectState: TransferEffectState;
   phase: string;
   cleanupState?: TransferCleanupState;
+  recovery?: string;
+  mechanism?: string;
 }
+
+export const FILE_URL_ACCESS_MESSAGE =
+  "Enable BrowserSkill's 'Allow access to file URLs' permission in the browser extension settings before uploading";
+
+export const FILE_URL_ACCESS_RECOVERY =
+  "Open chrome://extensions (or edge://extensions) -> BrowserSkill -> Details -> enable 'Allow access to file URLs', then retry.";
 
 export function rpcError(
   code: ErrorCode,
@@ -71,7 +79,22 @@ export function transferError(
     effect_state: options.effectState,
     phase: options.phase,
     ...(options.cleanupState ? { cleanup_state: options.cleanupState } : {}),
+    ...(options.recovery ? { recovery: options.recovery } : {}),
+    ...(options.mechanism ? { mechanism: options.mechanism } : {}),
   });
+}
+
+/** Recognize Chrome's file-URL permission denial on `DOM.setFileInputFiles` (-32000)
+ * and `Input.dispatchDragEvent` (-32602). */
+export function isCdpFileAccessDenied(error: unknown, expectedCode: -32000 | -32602): boolean {
+  const raw = error instanceof Error ? error.message : String(error);
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed === "object" && parsed !== null) {
+      return parsed.message === "Not allowed" && parsed.code === expectedCode;
+    }
+  } catch {}
+  return raw === "Not allowed";
 }
 
 /** Recognize only CDP's explicit missing-node errors. A stale selector lookup

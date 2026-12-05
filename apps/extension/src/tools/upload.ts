@@ -8,6 +8,7 @@ import {
 } from "@/lib/capture-suppress-bridge";
 import type { SessionManager } from "@/session-manager/manager";
 import type { RpcError, UploadParams, UploadResult } from "@/transport/types";
+import { FILE_URL_ACCESS_MESSAGE, FILE_URL_ACCESS_RECOVERY, transferError } from "./errors";
 import { uploadThroughFileDrop } from "./file-drop-transaction";
 import { uploadThroughActivatedFileInput } from "./file-input-transaction";
 import { withInputReady } from "./input-readiness";
@@ -20,12 +21,31 @@ import {
   lookupSession,
   resolveTargetTab,
 } from "./shared";
+import { BoundedWaitError, waitBounded } from "./transfer-transaction";
 
 const DEFAULT_TIMEOUT_MS = 120_000;
 
 export interface UploadDeps extends InteractionDeps {
   cdp: CdpRunner;
   sendToTab?: CaptureSuppressSendToTab;
+  isAllowedFileSchemeAccess?: () => Promise<boolean>;
+}
+
+async function hasFileUrlAccess(deps: UploadDeps): Promise<boolean> {
+  if (deps.isAllowedFileSchemeAccess) {
+    return deps.isAllowedFileSchemeAccess();
+  }
+  if (
+    typeof chrome === "undefined" ||
+    typeof chrome.extension?.isAllowedFileSchemeAccess !== "function"
+  ) {
+    return true;
+  }
+  try {
+    return Boolean(await chrome.extension.isAllowedFileSchemeAccess());
+  } catch {
+    return true;
+  }
 }
 
 export async function handleUpload(
@@ -46,12 +66,45 @@ export async function handleUpload(
   ) {
     return { code: "invalid_params", message: "upload requires daemon-staged files" };
   }
-  const address = await resolveActionTarget(deps.cdp, ctx, target, params, "upload");
-  if (isRpcError(address)) return address;
+  const mode = params.mode ?? "input";
   const timeoutMs = params.timeout_ms ?? DEFAULT_TIMEOUT_MS;
   const deadline = Date.now() + timeoutMs;
+  const preflightReason = mode === "drop" ? "file_drop_failed" : "set_file_input_failed";
+  const preflightMechanism = mode === "drop" ? { mechanism: "drop" } : {};
+  let fileAccessAllowed: boolean;
+  try {
+    fileAccessAllowed = await waitBounded(
+      hasFileUrlAccess(deps),
+      deadline,
+      deps.signal,
+      "checking file URL access timed out",
+    );
+  } catch (error) {
+    if (error instanceof BoundedWaitError) {
+      return transferError(
+        error.kind === "aborted" ? "cancelled" : "timeout",
+        preflightReason,
+        error.message,
+        {
+          effectState: "none",
+          phase: "preflight",
+          ...preflightMechanism,
+        },
+      );
+    }
+    fileAccessAllowed = true;
+  }
+  if (!fileAccessAllowed) {
+    return transferError("cdp_failed", preflightReason, FILE_URL_ACCESS_MESSAGE, {
+      effectState: "none",
+      phase: "preflight",
+      recovery: FILE_URL_ACCESS_RECOVERY,
+      ...preflightMechanism,
+    });
+  }
+  const address = await resolveActionTarget(deps.cdp, ctx, target, params, "upload");
+  if (isRpcError(address)) return address;
   const files = params.files.map((file) => file.staged_path as string);
-  const mode = params.mode ?? "input";
   let usedRef = address.usedRef;
   let usedSelector = address.usedSelector;
   if (mode === "drop") {
@@ -83,7 +136,7 @@ export async function handleUpload(
       cdp: deps.cdp,
       actionTarget: address,
       files,
-      timeoutMs,
+      timeoutMs: Math.max(1, deadline - Date.now()),
       signal: deps.signal,
       trigger: () =>
         withInputReady(
