@@ -542,16 +542,21 @@ export default defineBackground(() => {
     cdp,
     frameCoordinator: recordFrameCoordinator,
     sendToTab: (tabId: number, msg: Parameters<typeof chrome.tabs.sendMessage>[1]) =>
-      sendTabMessageBounded(tabId, msg),
+      sendTabMessageBounded(tabId, msg, undefined, { frameId: 0 }),
     bypassOverlay: async (tabId: number, enabled: boolean) => {
       if (enabled) {
         await ensureOverlayInjected(tabId);
       }
       try {
-        await sendTabMessageBounded(tabId, {
-          type: OVERLAY_AUTOMATION_BYPASS,
-          enabled,
-        });
+        await sendTabMessageBounded(
+          tabId,
+          {
+            type: OVERLAY_AUTOMATION_BYPASS,
+            enabled,
+          },
+          undefined,
+          { frameId: 0 },
+        );
       } catch {
         // Content script may be unavailable on restricted pages.
       }
