@@ -5,7 +5,13 @@
 
 import { isStaleFrameHandleError } from "@/browser-driver/frame-handles";
 import type { ClickResult, RpcError, TransferEffectState } from "@/transport/types";
-import { rpcError, transferError } from "./errors";
+import {
+  FILE_URL_ACCESS_MESSAGE,
+  FILE_URL_ACCESS_RECOVERY,
+  isCdpFileAccessDenied,
+  rpcError,
+  transferError,
+} from "./errors";
 import type { ResolvedActionTarget } from "./interaction";
 import {
   type CdpDispatchGuard,
@@ -230,15 +236,27 @@ export async function uploadThroughActivatedFileInput(
           "setting file input files timed out",
         );
       } catch (err) {
-        return isStaleFrameHandleError(err)
-          ? enrichFailure(rpcError("not_found", "ref_not_found", err.message), "none", "set_files")
-          : transferFailure(
-              err instanceof BoundedWaitError ? "timeout" : "cdp_failed",
-              "set_file_input_failed",
-              err instanceof Error ? err.message : String(err),
-              "unknown",
-              "set_files",
-            );
+        if (isStaleFrameHandleError(err)) {
+          return enrichFailure(
+            rpcError("not_found", "ref_not_found", err.message),
+            "none",
+            "set_files",
+          );
+        }
+        if (isCdpFileAccessDenied(err, -32000)) {
+          return transferError("cdp_failed", "set_file_input_failed", FILE_URL_ACCESS_MESSAGE, {
+            effectState: "none",
+            phase: "set_files",
+            recovery: FILE_URL_ACCESS_RECOVERY,
+          });
+        }
+        return transferFailure(
+          err instanceof BoundedWaitError ? "timeout" : "cdp_failed",
+          "set_file_input_failed",
+          err instanceof Error ? err.message : String(err),
+          "unknown",
+          "set_files",
+        );
       }
       return { ...(click ? { click } : {}), multiple };
     };
