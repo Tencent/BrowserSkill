@@ -1067,6 +1067,14 @@ function handleContext(node: VomNode, state: RenderState): string[] {
   ]);
 }
 
+// Cut at a UTF-16 boundary without leaving a lone high surrogate, which
+// JSON.stringify would emit as a literal `\\ud83d` escape in the value.
+function capValueUnits(raw: string): string {
+  const cut = raw.slice(0, MAX_VALUE_LENGTH);
+  const last = cut.charCodeAt(cut.length - 1);
+  return raw.length > MAX_VALUE_LENGTH && last >= 0xd800 && last <= 0xdbff ? cut.slice(0, -1) : cut;
+}
+
 function capCodePoints(raw: string, maxChars: number): string {
   const cps = [...raw];
   return cps.length > maxChars ? `${cps.slice(0, maxChars).join("").trimEnd()}…` : raw;
@@ -1181,7 +1189,9 @@ function renderNodeLine(
       ? hasValue
         ? SENSITIVE_MASK
         : undefined
-      : effectiveValue?.slice(0, MAX_VALUE_LENGTH);
+      : effectiveValue === undefined
+        ? undefined
+        : capValueUnits(effectiveValue);
   if (value !== undefined) line += ` =${JSON.stringify(value)}`;
 
   if (isNativeSelect && !node.sensitive && !redactValues) {
