@@ -1922,7 +1922,10 @@ export class CooperationController implements ControlAuthority {
       try {
         const result = await invoke(cdp);
         if (!isRpcError(result)) {
-          await injectCooperationAllFrames(state.tabId);
+          await injectCooperationAllFrames(state.tabId, {
+            lease: state.lease,
+            hiddenFrames: state.hiddenFrames,
+          });
           await this.observeTab(state.tabId);
         }
         return result;

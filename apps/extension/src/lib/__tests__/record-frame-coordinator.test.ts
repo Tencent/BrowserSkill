@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { COOPERATION_OWNERS } from "@/cooperation/types";
 import { RECORD_FRAME_PORT } from "../recording/frame-bridge";
 import {
   RECORD_SUBFRAME_DEBOUNCE_MS,
@@ -258,7 +259,7 @@ describe("RecordFrameCoordinator", () => {
     ).toBeNull();
   });
 
-  it("default coordinator co-injects cooperation.js alongside record-frame.js across all frames", async () => {
+  it("default coordinator co-injects cooperation.js alongside record-frame.js per frame", async () => {
     const executeScript = vi.fn(async () => []);
     vi.stubGlobal("chrome", {
       runtime: { onConnect, onMessage },
@@ -277,9 +278,64 @@ describe("RecordFrameCoordinator", () => {
     coordinator.begin("rec-co-inject", 10, 9);
     await expect(coordinator.armTab("rec-co-inject", 9)).resolves.toBe(true);
     expect(executeScript).toHaveBeenCalledExactlyOnceWith({
-      target: { tabId: 9, allFrames: true },
+      target: { tabId: 9, documentIds: ["top-document"] },
       files: ["content-scripts/cooperation.js", "content-scripts/record-frame.js"],
       injectImmediately: true,
     });
+  });
+
+  it("retires a proven-hidden wedged child frame after the grace window during armTab", async () => {
+    vi.useFakeTimers();
+    const frames = [
+      { frameId: 0, parentFrameId: -1, documentId: "top-doc", url: "https://app.test/" },
+      {
+        frameId: 2,
+        parentFrameId: 0,
+        documentId: "hidden-child-doc",
+        url: "https://accounts.test/refresh",
+      },
+    ];
+    const executeScript = vi.fn((injection: { target: { documentIds?: string[] } }) =>
+      injection.target.documentIds?.[0] === "top-doc"
+        ? Promise.resolve([])
+        : new Promise<unknown[]>(() => {}),
+    );
+    const sendMessage = vi.fn(
+      (_tabId: number, msg: { kind?: string; type?: string }, target?: { documentId?: string }) => {
+        if (msg.kind === COOPERATION_OWNERS && target?.documentId === "top-doc") {
+          return Promise.resolve([
+            { hidden: true, url: null, declaredSrc: "https://accounts.test/refresh" },
+          ]);
+        }
+        if (target?.documentId === "top-doc") {
+          return Promise.resolve({ ok: true });
+        }
+        return new Promise(() => {});
+      },
+    );
+    vi.stubGlobal("chrome", {
+      runtime: { onConnect, onMessage },
+      scripting: { executeScript },
+      webNavigation: {
+        getAllFrames: vi.fn(async () => frames),
+        onCommitted: new ListenerSet(),
+        onCompleted: new ListenerSet(),
+      },
+      tabs: { sendMessage },
+    });
+
+    const coordinator = new RecordFrameCoordinator();
+    coordinator.attach();
+    coordinator.begin("rec-hidden-wedge", 10, 9);
+
+    let resolved: boolean | undefined;
+    const arming = coordinator.armTab("rec-hidden-wedge", 9).then((ok) => {
+      resolved = ok;
+      return ok;
+    });
+    // Advance past two 150ms grace windows (inject + startFrame) — far below 3000ms timeouts.
+    await vi.advanceTimersByTimeAsync(400);
+    await expect(arming).resolves.toBe(true);
+    expect(resolved).toBe(true);
   });
 });

@@ -65,8 +65,11 @@ jobs:
           - target: x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
+          # Pin to ubuntu-24.04: ubuntu-latest (ubuntu-26.04) enables the
+          # amd64v3 APT variant whose GCC 15 and musl-dev default to
+          # -march=x86-64-v3 (AVX2/BMI2), breaking pre-Haswell x86-64 CPUs.
           - target: x86_64-unknown-linux-musl
-            os: ubuntu-latest
+            os: ubuntu-24.04
             archive: tar.gz
           - target: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
@@ -87,9 +90,25 @@ jobs:
         shell: bash
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
+      - name: Verify baseline x86-64 C toolchain (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        env:
+          CFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+        run: python3 scripts/check-x86-64-baseline.py --check-compiler musl-gcc --cflags "$CFLAGS_x86_64_unknown_linux_musl"
+
       - name: Build bsk
         shell: bash
+        env:
+          CFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+          CXXFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-cpu=x86-64
         run: cargo build --release --locked -p bsk --target "${{ matrix.target }}"
+
+      - name: Verify baseline x86-64 binary compatibility (Linux x86_64)
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: python3 scripts/check-x86-64-baseline.py "target/${{ matrix.target }}/release/bsk"
 
       - name: Package Unix build input (Mac signing happens internally)
         if: matrix.archive == 'tar.gz'
