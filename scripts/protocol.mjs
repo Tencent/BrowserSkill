@@ -39,7 +39,7 @@ function runExporter(binary, extraArgs = []) {
   return exported.stdout;
 }
 const catalog = JSON.parse(runExporter("export-protocol"));
-// Export through the same Rust entry point as cli:build. Even --check writes
+// Export JSON schemas through bsk-protocol's dump-schema binary. Even --check writes
 // only into this temporary directory before comparing checked-in schemas.
 const temporarySchemas = mkdtempSync(join(tmpdir(), "bsk-protocol-"));
 let schemas;

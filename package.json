@@ -3,7 +3,8 @@
   "private": true,
   "packageManager": "pnpm@10.17.0",
   "scripts": {
-    "cli:build": "cargo run -p bsk-protocol --bin dump-schema --locked && pnpm -r build",
+    "cli:build": "cargo build -p bsk --locked",
+    "workspace:build": "node scripts/protocol.mjs && pnpm -r build",
     "protocol:check": "node scripts/protocol.mjs --check",
     "eval:browser": "node evals/browser/cli.mjs",
     "eval:browser:check": "node evals/browser/cli.mjs validate && node --test evals/browser/tests/*.test.mjs",

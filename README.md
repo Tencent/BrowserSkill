@@ -198,6 +198,19 @@ Use `bsk --help` or `bsk <command> --help` for command options. Always stop your
 
 In WorkBuddy/CodeBuddy, or hosts that reap command children, the agent should reuse an existing daemon or run `bsk daemon start --foreground` in a managed background task, then verify it from a separate tool call. Follow the [host setup guide](docs/sandboxed-agents.md) for shared `BSK_HOME`, `BSK_AUTO_START=0`, and the independent-terminal fallback when the host cannot keep a task alive.
 
+### Close an unused Agent Window
+
+Ask your agent to end its browser session when the task finishes. If a task was interrupted and its Agent Window is still open, list sessions from the same daemon:
+
+```sh
+bsk session list
+bsk session stop SESSION_ID
+```
+
+Use the `BROWSER`, `AGENT WINDOW`, and `CONTROLLER / PROJECT` columns to identify the unused task, then replace `SESSION_ID` with the value in the `SESSION` column. When cleanup succeeds, BrowserSkill returns borrowed tabs and closes the task window if no user tabs remain. For a recording you want to save, finish it with `bsk record stop`.
+
+If the window is absent from the list, confirm you're using the `BSK_HOME` from that task. If the window is no longer associated with a session, save any work in it and close it in the browser.
+
 ## DeepSeek Harness plugin
 
 The lightweight [DSH plugin](packages/dsh-plugin-browserskill/README.md) (`@wxg-prc-cpg/browser-skill-dsh-plugin`) packages the canonical `browser-skill` CLI skill for DeepSeek Harness profiles, automatically adds `~/.local/bin` (or a configured `bskPath`) to the host `PATH`, and bundles an on-demand `bsk` CLI + extension setup flow when `bsk` is not yet installed. Under the hood, it shares the exact same `bsk` CLI, daemon (`DSH_SESSION_ID` implicit scoping), and Agent Window runtime as every other agent.
@@ -296,9 +309,9 @@ These features offer export and deletion. Stopping a task or disconnecting does 
 
 ## Updating
 
-**For 0.4.1, update the CLI and restart its running daemon before updating the extension.** CLI/daemon and extension 0.4.1 use protocol 1.8, which the new default target policy requires on both peers. Updating only the binary leaves a foreground or externally managed daemon on its old version until its host restarts it. Use matching 0.4.1 components for the new workflow.
+**Keep the CLI, running daemon, and browser extension on matching protocol 2.0 releases.** Updating only the binary leaves a foreground or externally managed daemon on its previous version until its host restarts it.
 
-Existing scripts must follow the [shared-control workflow](crates/bsk-cli/skill/references/cooperation.md): after initial navigation, synchronize with `bsk cooperate sync` and pass its `context_id` as `--context`. Target-policy DOM actions can reuse that context across actions and supplementary reads; use `--expect` to protect decision facts. Scripts, untargeted keys and visual actions also require the sync's `observation_id` as `--observation`. Synchronize again after human intervention or navigation. Select `--policy strict` on the first sync to retain one action per context. Reload the updated skill before continuing.
+Scripts and agents should follow the [shared-control workflow](crates/bsk-cli/skill/references/cooperation.md): after initial navigation, synchronize with `bsk cooperate sync` and pass its `context_id` as `--context`. Target-policy DOM actions can reuse that context across actions and supplementary reads; use `--expect` to protect decision facts. Scripts, untargeted keys and visual actions also require the sync's `observation_id` as `--observation`. Synchronize again after human intervention or navigation. Select `--policy strict` on the first sync to retain one action per context. Reload the updated skill before continuing.
 
 Finish active browser tasks, then update the CLI:
 
@@ -334,6 +347,7 @@ Stop the daemon in its owning host or supervisor, update with `bsk update --yes 
 | Capture long pages | [Full-page screenshots](docs/long-screenshot.md) |
 | Record and save a task video | [Task video recording](docs/video-recording.md) |
 | Export tables or lists | [Structured extraction](docs/structured-extraction.md) |
+| Read live DOM fields during animation | [Dynamic reading](docs/dynamic-reading.md) |
 | Wait for an element condition | [Element waits](docs/wait-for-element.md) |
 | Run several decided actions together | [Plans](docs/plan.md) |
 | Save and replay a reviewed flow | [Recipes](docs/recipes.md) |
@@ -433,12 +447,3 @@ Thank you to everyone who contributes code, documentation, translations, and fee
 ## License
 
 [MIT](LICENSE)
-
-### Reading dynamic pages (unreleased, protocol 1.9)
-
-Use `bsk read` for current DOM fields during animation, and `extract` for tables/
-lists. MCP exposes it as `bsk_inspect(action=read)`. A script is checked
-against the `--expect` facts it states, or the whole page when it passes `--observation`;
-`evaluate --unverified` is the last resort. Read results never renew action authority: protect
-business facts with expect. See [dynamic reading](docs/dynamic-reading.md) for
-query fields, safety boundaries, compatibility and reproducible browser tests.

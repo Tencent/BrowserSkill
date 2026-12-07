@@ -293,6 +293,7 @@ const ALLOWED_DYNAMIC_SITES = new Set([
   "browser-driver/native-input-probe.ts",
   "debug/network-control.ts",
   "debug/observer.ts",
+  "lib/recording/document-settle.ts",
   "tools/click-overlay.ts",
   "tools/evaluate.ts",
   "tools/extract.ts",

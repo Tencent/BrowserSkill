@@ -12,6 +12,7 @@ import {
   type CdpRunner,
   cdpBlockedUrlReason,
   chromeTabsApi,
+  evictSessionCdpRunner,
   isRpcError,
   type PinnedSelectorTarget,
   readReportedTimeoutMs,
@@ -75,6 +76,8 @@ interface Context {
   refs: number;
   documentRevision: number;
   frames: Frames;
+  /** Viewport snapshot from the last full observation capture; prevents height-tolerance drift across unchanged syncs. */
+  viewportBaseline?: Frames;
   evidence?: ObservationEvidence;
   activityCursor: number;
   observationId?: string;
@@ -170,6 +173,14 @@ export interface CooperationDeps {
 const DEFAULT_FRAME_REPLY_MS = 3_000;
 const MAX_FRAME_REPLY_MS = 25_000;
 const QUIET_MS = 2_000;
+/**
+ * Default wait budget for transient target readiness (`target_hidden`,
+ * `target_disabled`, `target_readonly`) when callers omit `timeout_ms`.
+ * Kept well below the daemon's 30s default tool RPC timeout so permanently
+ * hidden/disabled targets return a structured readiness error instead of
+ * losing the race to a generic transport timeout.
+ */
+const DEFAULT_TARGET_READINESS_TIMEOUT_MS = 5_000;
 /** Idle gap after which a fresh `cooperate sync`/`enable` automatically resumes a paused or editing tab. */
 const IDLE_RESUME_MS = 3_000;
 /** Upper bound on nodes whose self-changing text the default check tolerates. */
@@ -289,6 +300,21 @@ function sameMedia(a: Frames, b: Frames): boolean {
     )
   );
 }
+function sameViewport(a: Frames, b: Frames): boolean {
+  return (
+    a.size === b.size &&
+    [...a].every(([id, frame]) => {
+      const other = b.get(id);
+      if (!frame.viewport || !other?.viewport) return true;
+      // Chrome's debugger infobar slides in asynchronously by ~36-44px vertically
+      // without changing width; explicit window_resize and emulate clear baselines directly.
+      return (
+        frame.viewport.width === other.viewport.width &&
+        Math.abs(frame.viewport.height - other.viewport.height) <= 60
+      );
+    })
+  );
+}
 
 /**
  * Ways out for a script refused because the page changed. Declaring comes
@@ -363,6 +389,7 @@ export class CooperationController implements ControlAuthority {
   private readonly tabs = new Map<number, TabState>();
   /** Keep a lost task target until explicit replacement; never fall back to the active tab. */
   private readonly defaultTabs = new Map<string, number>();
+  private readonly sessionCdps = new Map<string, Set<object>>();
   private readonly now: () => number;
   constructor(private readonly deps: CooperationDeps) {
     this.now = deps.now ?? Date.now;
@@ -795,6 +822,37 @@ export class CooperationController implements ControlAuthority {
   release(sessionId: string) {
     for (const [id, state] of this.tabs) if (state.sessionId === sessionId) this.releaseTab(id);
     this.defaultTabs.delete(sessionId);
+    const cdps = this.sessionCdps.get(sessionId);
+    if (cdps) {
+      for (const cdp of cdps) evictSessionCdpRunner(cdp, sessionId);
+      this.sessionCdps.delete(sessionId);
+    }
+  }
+  replaceTab(addedTabId: number, removedTabId: number) {
+    if (addedTabId === removedTabId) return;
+    const previous = this.tabs.get(removedTabId);
+    for (const [sessionId, tabId] of this.defaultTabs) {
+      if (tabId === removedTabId) this.defaultTabs.set(sessionId, addedTabId);
+    }
+    let next: TabState | undefined;
+    if (previous && (previous.held || previous.stopped || previous.intervened)) {
+      const session = this.deps.sessions.get(previous.sessionId);
+      if (session) {
+        next = this.track(session, addedTabId);
+        next.held = previous.held;
+        next.heldAt = previous.heldAt;
+        next.stopped = previous.stopped;
+        next.intervened = previous.intervened;
+        next.controlRevision = previous.controlRevision + 1;
+        next.authorityRevision = previous.authorityRevision + 1;
+        next.bootstrap = false;
+      }
+    }
+    if (previous) this.releaseTab(removedTabId);
+    if (next) {
+      this.changed(next);
+      this.sessionActivity(next.sessionId);
+    }
   }
   stopSession(sessionId: string) {
     for (const state of this.tabs.values())
@@ -814,8 +872,29 @@ export class CooperationController implements ControlAuthority {
     this.sessionActivity(sessionId);
   }
   syncSessions() {
+    const stale = new Set<string>();
     for (const sessionId of this.defaultTabs.keys())
-      if (!this.deps.sessions.has(sessionId)) this.release(sessionId);
+      if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
+    for (const state of this.tabs.values())
+      if (!this.deps.sessions.has(state.sessionId)) stale.add(state.sessionId);
+    for (const sessionId of this.sessionCdps.keys())
+      if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
+    for (const sessionId of stale) this.release(sessionId);
+  }
+  private runnerForSession<T extends CdpRunner>(cdp: T, session: SessionContext): T {
+    const sessionId = session.sessionId;
+    const sessionRef = new WeakRef(session);
+    const wrapped = sessionCdpRunner(cdp, sessionId, () => {
+      const live = sessionRef.deref();
+      return live !== undefined && this.deps.sessions.get(sessionId) === live;
+    });
+    let tracked = this.sessionCdps.get(sessionId);
+    if (!tracked) {
+      tracked = new Set();
+      this.sessionCdps.set(sessionId, tracked);
+    }
+    tracked.add(cdp);
+    return wrapped;
   }
   private async refresh(
     state: TabState,
@@ -933,11 +1012,7 @@ export class CooperationController implements ControlAuthority {
   ): Promise<CooperateResult | RpcError> {
     const session = this.deps.sessions.get(params.session_id);
     if (!session) return { code: "not_found", message: "Unknown session" };
-    cdp = sessionCdpRunner(
-      cdp,
-      session.sessionId,
-      () => this.deps.sessions.get(session.sessionId) === session,
-    );
+    cdp = this.runnerForSession(cdp, session);
     this.startSession(session.sessionId);
     if (!["enable", "status", "sync", "wait"].includes(params.action))
       return { code: "invalid_params", message: "Unknown cooperation action" };
@@ -1104,6 +1179,7 @@ export class CooperationController implements ControlAuthority {
         );
         const sameBudget = baseline !== undefined && baseline.maxTokens === params.max_tokens;
         const sameRootUrl = baseline?.frames.get(0)?.url === before.get(0)?.url;
+        const baselineViewport = baseline?.viewportBaseline ?? baseline?.frames;
         const comparable =
           baseline &&
           sameBudget &&
@@ -1112,7 +1188,8 @@ export class CooperationController implements ControlAuthority {
           fieldsComplete &&
           baseline.refs === session.refStore.revision &&
           baseline.documentRevision === session.refStore.documentRevision(state.tabId) &&
-          sameMedia(baseline.frames, before);
+          sameMedia(baseline.frames, before) &&
+          sameViewport(baselineViewport!, before);
         const exact =
           comparable &&
           (!targetPolicy || sameFrames(baseline.frames, before, "revision")) &&
@@ -1141,11 +1218,13 @@ export class CooperationController implements ControlAuthority {
                     ? "media_changed"
                     : !sameBudget
                       ? "token_budget_changed"
-                      : typeof patched === "string"
-                        ? patched
-                        : !sameFrames(baseline.frames, before, "structure")
-                          ? "structure_changed"
-                          : "focus_changed";
+                      : !sameViewport(baselineViewport!, before)
+                        ? "structure_changed"
+                        : typeof patched === "string"
+                          ? patched
+                          : !sameFrames(baseline.frames, before, "structure")
+                            ? "structure_changed"
+                            : "focus_changed";
         // The private evidence describes the text and focus as they were captured.
         if (text && (text.lines.length || text.focusMoved)) evidence = undefined;
         // A delta updates the model's field values. Refresh private semantic
@@ -1197,6 +1276,7 @@ export class CooperationController implements ControlAuthority {
           (!targetPolicy &&
             (!sameFields(before, after, true) ||
               !sameMedia(before, after) ||
+              !sameViewport(before, after) ||
               (delta && !sameFrames(before, after, "structure")))) ||
           this.humanActive(state) ||
           state.held
@@ -1223,6 +1303,7 @@ export class CooperationController implements ControlAuthority {
           refs: session.refStore.revision,
           documentRevision: session.refStore.documentRevision(state.tabId),
           frames: before,
+          viewportBaseline: observation ? before : (baseline?.viewportBaseline ?? before),
           evidence,
           activityCursor: state.activitySequence,
           observationId: crypto.randomUUID(),
@@ -1447,6 +1528,7 @@ export class CooperationController implements ControlAuthority {
       );
     } finally {
       if (sent && method === "tool.window_resize") this.clearWindowObservations(state.sessionId);
+      if (sent && method === "tool.emulate") state.baseline = undefined;
       if (sent) state.lastAgentActivity = this.now();
       state.working = false;
       if (
@@ -1542,6 +1624,7 @@ export class CooperationController implements ControlAuthority {
     signal: AbortSignal,
     invoke: (cdp: T, signal?: AbortSignal) => Promise<unknown>,
     returningTabId?: number,
+    preserveContexts = false,
   ): Promise<unknown> {
     const states = [...this.tabs.values()].filter((state) => state.sessionId === session.sessionId);
     if (states.some((state) => state.working))
@@ -1586,10 +1669,16 @@ export class CooperationController implements ControlAuthority {
           try {
             await this.prepareFrames(state, signal);
           } catch (error) {
-            // A blank page offers no human input to miss. A borrowed one has no
-            // collector, and refusing here would also block returning it.
+            // A blank page or an owned (non-borrowed) agent tab stuck on a settled
+            // failed-load error page offers no live document or human input to miss.
+            // Borrowed user tabs remain gated except when returning that tab itself.
+            const failedAgentTab =
+              isAgentControlledTab(session, state.tabId) &&
+              !session.borrowedTabs.has(state.tabId) &&
+              (await this.unobservableFailedRootLoad(state, error));
             if (
               !(await this.unobservableBlank(state, error)) &&
+              !failedAgentTab &&
               !(await this.unobservableReturnTarget(session, state, returningTabId, error))
             )
               throw error;
@@ -1613,7 +1702,7 @@ export class CooperationController implements ControlAuthority {
       );
     for (const state of states) {
       state.working = true;
-      state.context = undefined;
+      if (!preserveContexts) state.context = undefined;
       this.changed(state);
     }
     try {
@@ -1704,11 +1793,7 @@ export class CooperationController implements ControlAuthority {
       return invoke(cdp);
     const session = this.deps.sessions.get(params.session_id);
     if (!session) return invoke(cdp);
-    cdp = sessionCdpRunner(
-      cdp,
-      session.sessionId,
-      () => this.deps.sessions.get(session.sessionId) === session,
-    );
+    cdp = this.runnerForSession(cdp, session);
     const targetPolicy = session.controlPolicy === "target";
     this.startSession(session.sessionId);
     if (
@@ -1730,7 +1815,16 @@ export class CooperationController implements ControlAuthority {
         req.method === "tool.tab_return" && typeof params.tab_id === "number"
           ? params.tab_id
           : undefined;
-      const result = await this.manageTabs(session, cdp, signal, invoke, returningTabId);
+      const backgroundCreate =
+        req.method === "tool.tab_create" && (req.params as { active?: boolean }).active === false;
+      const result = await this.manageTabs(
+        session,
+        cdp,
+        signal,
+        invoke,
+        returningTabId,
+        backgroundCreate,
+      );
       if (req.method === "tool.tab_return") {
         if (!isRpcError(result) && params.tab_id !== undefined) this.releaseTab(params.tab_id);
         return result;
@@ -1743,7 +1837,14 @@ export class CooperationController implements ControlAuthority {
         typeof result.tab_id === "number" &&
         isAgentControlledTab(session, result.tab_id)
       ) {
-        this.defaultTabs.set(session.sessionId, result.tab_id);
+        const currentDefault = this.defaultTabs.get(session.sessionId);
+        const hasLiveDefault =
+          currentDefault !== undefined && isAgentControlledTab(session, currentDefault);
+        const activatesTab =
+          req.method !== "tool.tab_create" || ((req.params as { active?: boolean }).active ?? true);
+        if (activatesTab || !hasLiveDefault) {
+          this.defaultTabs.set(session.sessionId, result.tab_id);
+        }
         await injectCooperationAllFrames(result.tab_id);
         await this.observeTab(result.tab_id);
       }
@@ -2026,16 +2127,27 @@ export class CooperationController implements ControlAuthority {
     const authorityRevision = state.authorityRevision;
     const idleAtEntry = this.canAutoResumeIdle(state, this.now());
     let verifiedFrames = context?.frames;
+    let verifiedViewport = context?.viewportBaseline ?? context?.frames;
     let evidenceTargets: { backendNodeId: number; frameId?: string }[] | undefined;
     let actionTarget: ResolvedActionTarget | undefined;
     let destinationTarget: typeof actionTarget;
     let checkFailure: RpcError | undefined;
-    // Preparation such as scrolling counts as an effect, so a click can be `unknown`
-    // without having been pressed. Only that distinction makes it safe to try again.
-    const unpressed = (effect: unknown) =>
-      effect === "unknown" && req.method === "tool.click" && !nativeInputStarted
-        ? { press_sent: false }
-        : {};
+    // Preparation such as scrolling or pointer positioning counts as an effect, so an
+    // action can be `unknown` without having dispatched its native input. Recording
+    // `press_sent: false` (click) or `dispatched: false` (wheel/drag/press/transfer
+    // without focus side effects) lets callers and the daemon WAL distinguish a safe retry.
+    const undispatched = (effect: unknown) => {
+      if (effect !== "unknown" || nativeInputStarted) return {};
+      if (req.method === "tool.click") return { press_sent: false };
+      if (
+        !preparationFocus &&
+        ["tool.wheel", "tool.drag", "tool.press", "tool.download", "tool.upload"].includes(
+          req.method,
+        )
+      )
+        return { dispatched: false };
+      return {};
+    };
     const describeFailure = (message: string, effect: "none" | "unknown"): RpcError => {
       if (
         checkFailure?.data?.reason === "input_clock_unavailable" &&
@@ -2044,7 +2156,7 @@ export class CooperationController implements ControlAuthority {
       )
         return {
           ...checkFailure,
-          data: { ...checkFailure.data, effect_state: effect, ...unpressed(effect) },
+          data: { ...checkFailure.data, effect_state: effect, ...undispatched(effect) },
         };
       const diagnosis = observed
         ? {
@@ -2064,7 +2176,7 @@ export class CooperationController implements ControlAuthority {
           ...refused,
           data: {
             ...refused.data,
-            ...unpressed(effect),
+            ...undispatched(effect),
             ...diagnosis,
             ...(idleResumable
               ? {
@@ -2110,7 +2222,7 @@ export class CooperationController implements ControlAuthority {
         data: {
           ...issue.data,
           effect_state: effect,
-          ...unpressed(effect),
+          ...undispatched(effect),
           ...diagnosis,
           ...(effect === "unknown"
             ? {
@@ -2186,7 +2298,11 @@ export class CooperationController implements ControlAuthority {
         : undefined;
     const verifyEvidence = async () => {
       if (!context || !verifiedFrames) throw new Error((revoked = "Synchronize before acting"));
-      if (sameFrames(verifiedFrames, state.frames, "revision")) return;
+      if (
+        sameFrames(verifiedFrames, state.frames, "revision") &&
+        sameViewport(verifiedViewport ?? verifiedFrames, state.frames)
+      )
+        return;
       if (!context.evidence) {
         // A text delta carries no evidence. Have the next sync capture the page,
         // or a page that keeps changing would refuse this action after every delta.
@@ -2322,8 +2438,9 @@ export class CooperationController implements ControlAuthority {
       const matches = (keys?: ReadonlySet<string>) => !failing(keys);
       const refusal = failing(volatile);
       if (!refusal) {
-        // Keep the pre-capture revision: later mutations must be checked again.
+        // Keep the pre-capture revision and viewport: later mutations or resizes must be checked again.
         verifiedFrames = before;
+        verifiedViewport = before;
         return;
       }
       observed = {
@@ -2601,21 +2718,18 @@ export class CooperationController implements ControlAuthority {
       }
       // Wait only before execution, and only for transient element readiness.
       // Business facts, missing nodes and ambiguous selectors fail immediately.
-      // Reserve transport headroom below the daemon's RPC timeout and cap
-      // pre-action target readiness at 3s so permanently disabled / readonly /
-      // hidden controls fail structurally and promptly instead of polling for
-      // 28s and flooding content-script IPC. Callers that need longer waits
-      // should use explicit wait / cooperate sync --wait-for conditions.
-      const MAX_READINESS_WAIT_MS = 3_000;
-      const rawTimeoutMs = params.timeout_ms ?? 30_000;
-      const effectiveTimeoutMs =
-        rawTimeoutMs >= 1_000
-          ? Math.max(200, rawTimeoutMs - Math.min(2_000, Math.round(rawTimeoutMs * 0.25)))
-          : rawTimeoutMs;
-      const readinessBudgetMs = Math.min(MAX_READINESS_WAIT_MS, effectiveTimeoutMs);
-      const deadline = Date.now() + rawTimeoutMs;
-      const readinessDeadline = Date.now() + readinessBudgetMs;
-      let readinessAttempts = 0;
+      // Cap the pre-execution readiness poll at `DEFAULT_TARGET_READINESS_TIMEOUT_MS`
+      // (and below the caller's transport timeout with a short reply margin) so
+      // permanently hidden/disabled/readonly controls return structured readiness
+      // diagnostics instead of hanging for 30s/2m and losing the race to the
+      // daemon's RPC timeout.
+      const deadline = runEnteredAt + (params.timeout_ms ?? 30_000);
+      const transportBudgetMs =
+        params.timeout_ms === undefined
+          ? DEFAULT_TARGET_READINESS_TIMEOUT_MS
+          : Math.max(0, params.timeout_ms - Math.min(500, Math.floor(params.timeout_ms / 4)));
+      const readinessDeadline =
+        runEnteredAt + Math.min(DEFAULT_TARGET_READINESS_TIMEOUT_MS, transportBudgetMs);
       while (true) {
         try {
           await verifyDecision();
@@ -2633,9 +2747,7 @@ export class CooperationController implements ControlAuthority {
             checkFailure = { ...error.rpcError, code: "timeout" };
             throw new ActionCheckError(checkFailure);
           }
-          const pollStepMs = readinessAttempts < 4 ? 50 : readinessAttempts < 8 ? 100 : 200;
-          readinessAttempts += 1;
-          const waitMs = Math.max(0, Math.min(pollStepMs, readinessDeadline - Date.now()));
+          const waitMs = Math.max(0, Math.min(50, readinessDeadline - Date.now()));
           await new Promise<void>((resolve, reject) => {
             if (operationSignal?.aborted) {
               reject(operationSignal.reason ?? new DOMException("Aborted", "AbortError"));
@@ -2744,7 +2856,9 @@ export class CooperationController implements ControlAuthority {
           },
           dispatch: (startsInput, method, stepParams) => {
             assert(!startsInput && boundObjectCompletion(undefined, method, stepParams));
-            sent = true;
+            // Temporary focus emulation wakes a hidden/occluded tab and is restored
+            // in finally; it is not an irreversible page mutation on its own.
+            if (method !== "Emulation.setFocusEmulationEnabled") sent = true;
             if (!startsInput && PREPARATION_METHODS.has(method)) {
               preparationSent = true;
               preparationFocus ||= method === "DOM.focus";
@@ -2822,7 +2936,11 @@ export class CooperationController implements ControlAuthority {
         sent &&
         !isRpcError(result) &&
         (req.method !== "tool.evaluate" || (result as { ok?: boolean })?.ok === true);
-      if (["tool.evaluate", "tool.upload"].includes(req.method)) {
+      if (
+        !signal.aborted &&
+        !state.stopped &&
+        ["tool.evaluate", "tool.upload"].includes(req.method)
+      ) {
         const intact = !state.unavailable && state.epoch === epoch;
         const postActionReplyTimeoutMs =
           actionReplyTimeoutMs !== undefined
@@ -2845,16 +2963,22 @@ export class CooperationController implements ControlAuthority {
       // Even a successful CDP reply does not authorize a stale next step.
       if (state.stopped) return stopped(sent ? "unknown" : "none");
       if (signal.aborted) {
-        const effect = sent ? "unknown" : "none";
-        if (targetPolicy && sent) state.context = undefined;
+        const effect =
+          sent ||
+          detachedByHandler ||
+          (isRpcError(result) && result.data?.effect_state === "unknown")
+            ? "unknown"
+            : "none";
+        if (targetPolicy && effect === "unknown") state.context = undefined;
         else maybeRestoreObservation(effect);
         return {
           code: "cancelled",
           message: "Shared-tab action cancelled",
           data: {
             effect_state: effect,
-            phase: sent ? "execution" : "precondition",
-            ...(sent ? { tab_id: state.tabId } : {}),
+            ...undispatched(effect),
+            phase: effect === "unknown" ? "execution" : "precondition",
+            ...(effect === "unknown" ? { tab_id: state.tabId } : {}),
           },
         };
       }
@@ -2896,7 +3020,7 @@ export class CooperationController implements ControlAuthority {
           data: {
             ...result.data,
             effect_state: effect,
-            ...unpressed(effect),
+            ...undispatched(effect),
             phase: result.data?.phase ?? "execution",
             recovery:
               result.data?.recovery ??
@@ -2916,28 +3040,42 @@ export class CooperationController implements ControlAuthority {
     } catch (error) {
       if (state.stopped) return stopped(sent ? "unknown" : "none");
       if (signal.aborted) {
-        const effect = sent ? "unknown" : "none";
-        if (targetPolicy && sent) state.context = undefined;
+        const effect = sent || detachedByHandler ? "unknown" : "none";
+        if (targetPolicy && effect === "unknown") state.context = undefined;
         else maybeRestoreObservation(effect);
         return {
           code: "cancelled",
           message: "Shared-tab action cancelled",
           data: {
             effect_state: effect,
-            phase: sent ? "execution" : "precondition",
-            ...(sent ? { tab_id: state.tabId } : {}),
+            ...undispatched(effect),
+            phase: effect === "unknown" ? "execution" : "precondition",
+            ...(effect === "unknown" ? { tab_id: state.tabId } : {}),
           },
         };
       }
-      failedLoadRecovery =
+      const failedAgentTabClose =
         !sent &&
-        isNavigationAction &&
+        req.method === "tool.tab_close" &&
+        isAgentControlledTab(session, state.tabId) &&
+        !session.borrowedTabs.has(state.tabId) &&
         (!params.context_id || targetPolicy || bound !== undefined) &&
         !state.held &&
         !this.humanActive(state) &&
-        (await this.unrecoverableNavigationSource(state, error));
+        (await this.unobservableFailedRootLoad(state, error));
+      failedLoadRecovery =
+        failedAgentTabClose ||
+        (!sent &&
+          isNavigationAction &&
+          (!params.context_id || targetPolicy || bound !== undefined) &&
+          !state.held &&
+          !this.humanActive(state) &&
+          (await this.unrecoverableNavigationSource(state, error)));
       unresponsiveSourceRecovery =
-        failedLoadRecovery && error instanceof FrameUnresponsiveError && error.frames.length > 0;
+        failedLoadRecovery &&
+        !failedAgentTabClose &&
+        error instanceof FrameUnresponsiveError &&
+        error.frames.length > 0;
       if (
         failedLoadRecovery ||
         (!sent &&
@@ -2960,12 +3098,14 @@ export class CooperationController implements ControlAuthority {
           return {
             code: "invalid_params",
             message: failedLoadRecovery
-              ? "This tab has no responsive or observable document; omit expect, observation_id and depends_on to recover with navigate, reload, navigate_back or navigate_forward"
+              ? failedAgentTabClose
+                ? "This tab is on a failed-load error page with no observed content; omit expect, observation_id and depends_on to close it"
+                : "This tab has no responsive or observable document; omit expect, observation_id and depends_on to recover with navigate, reload, navigate_back or navigate_forward"
               : "The initial blank tab has no observed content; omit expect, observation_id and depends_on or synchronize first",
             data: { phase: "precondition", effect_state: "none" },
           };
         const refreshElapsedMs = Date.now() - runEnteredAt;
-        if (failedLoadRecovery && refreshElapsedMs > 0) {
+        if (failedLoadRecovery && isNavigationAction && refreshElapsedMs > 0) {
           const baseTimeoutMs =
             typeof params.timeout_ms === "number" && Number.isFinite(params.timeout_ms)
               ? params.timeout_ms
@@ -2985,7 +3125,10 @@ export class CooperationController implements ControlAuthority {
         if (error instanceof ActionCheckError) checkFailure = error.rpcError;
         const effect = sent ? "unknown" : "none";
         maybeRestoreObservation(effect);
-        if (error instanceof FrameCollectionError) return error.toRpcError(effect);
+        if (error instanceof FrameCollectionError) {
+          const rpc = error.toRpcError(effect);
+          return { ...rpc, data: { ...rpc.data, ...undispatched(effect) } };
+        }
         return reportFailure(error instanceof Error ? error.message : String(error), effect);
       }
     } finally {
@@ -3000,6 +3143,15 @@ export class CooperationController implements ControlAuthority {
       }
       if (sent && req.method === "tool.window_resize")
         this.clearWindowObservations(state.sessionId);
+      // A hover can restyle the page without one DOM mutation (a `:hover` menu),
+      // so unchanged frame revisions cannot vouch for the observation held.
+      // ponytail: every hover costs one full sync; compare evidence to keep the
+      // delta when a hover is shown to change nothing.
+      if (
+        (sent || nativeInputStarted) &&
+        (req.method === "tool.emulate" || req.method === "tool.hover")
+      )
+        state.baseline = undefined;
       if (sent) state.lastAgentActivity = this.now();
       if (state.interruption === intervention) state.interruption = undefined;
       if (state.completion === completion) state.completion = undefined;

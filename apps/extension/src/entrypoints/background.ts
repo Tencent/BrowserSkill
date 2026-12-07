@@ -55,7 +55,12 @@ import { attachUiChannel } from "@/lib/ui-channel";
 import { attachLongScreenshot } from "@/long-screenshot/background";
 import { createDisconnectCleanup } from "@/session-manager/disconnect-cleanup";
 import { attachSessionEventHandler } from "@/session-manager/event-handler";
-import { isAgentControlledTab, SessionManager } from "@/session-manager/manager";
+import {
+  isAgentControlledTab,
+  type SessionContext,
+  SessionManager,
+} from "@/session-manager/manager";
+import { RefStore } from "@/session-manager/ref-store";
 import { AgentWindowRouting } from "@/session-manager/window-routing";
 import {
   attachBorrowNotificationButtonHandler,
@@ -81,8 +86,13 @@ import {
   type RecordRuntimeDeps,
   subscribeActiveRecordings,
 } from "@/tools/record";
-import { cdpBlockedUrlReason, chromeTabsApi } from "@/tools/shared";
-import { chromeTabMutationApi } from "@/tools/tabs";
+import {
+  cdpBlockedUrlReason,
+  chromeTabsApi,
+  evictSessionCdpRunner,
+  isRpcError,
+} from "@/tools/shared";
+import { chromeTabMutationApi, returnBorrowedTab } from "@/tools/tabs";
 import { detectBrowserMeta, detectBrowserMetaAsync } from "@/transport/handshake";
 import { createLocalAuthenticator } from "@/transport/local-auth";
 import { watchRemoteAuthorization } from "@/transport/remote-authorization";
@@ -143,7 +153,10 @@ export default defineBackground(() => {
     },
     onSessionReleased: (ctx) => {
       dispatcher.cancelSession(ctx.sessionId);
+      void dispatcher.releaseHoverForSession(ctx.sessionId).catch(() => {});
+      void dispatcher.releaseScreenshotExports(ctx.sessionId).catch(() => {});
       cooperation.release(ctx.sessionId);
+      evictSessionCdpRunner(cdp, ctx.sessionId);
       debug.releaseSession(ctx.sessionId);
       void video.stopSession(ctx.sessionId).catch(() => {});
       clearRecordingForSession(ctx.sessionId, recordDeps);
@@ -324,7 +337,7 @@ export default defineBackground(() => {
   const minimizedControlSessions = new Set<string>();
 
   attachLocalPairing(controller, transport);
-  watchRemoteAuthorization();
+  watchRemoteAuthorization({ onAuthorized: () => transport.resetAuthenticationBackoff() });
   const daemonPort = watchDaemonConnection(
     (url, remote) => {
       const key = JSON.stringify([remote ? "remote" : "local", url, remote?.deviceId ?? null]);
@@ -338,6 +351,7 @@ export default defineBackground(() => {
         remoteEndpoint.url === remote.url
       ) {
         remoteEndpoint = remote;
+        transport.resetAuthenticationBackoff();
         return;
       }
       // Connection identity is public metadata. Credential rotation updates the
@@ -345,6 +359,7 @@ export default defineBackground(() => {
       void controller.reconfigureTransport(key, () => {
         connectionPreferenceValid = true;
         remoteEndpoint = remote;
+        transport.resetAuthenticationBackoff();
         transport.setUrl(url);
       });
     },
@@ -508,11 +523,57 @@ export default defineBackground(() => {
     forgetOverlayInjectedTab(tabId);
     void video.stopTab(tabId, "tab_closed").catch(() => {});
     debug.stopTab(tabId, "tab_closed");
-    sessions.forgetClosedTab(tabId, { isWindowClosing: removeInfo.isWindowClosing });
+    const closedSessions = sessions.forgetClosedTab(tabId, {
+      isWindowClosing: removeInfo.isWindowClosing,
+    });
     cdp.forgetClosedTab?.(tabId);
     dispatcher.forgetClosedTab(tabId);
     clearObserveIdentityStreaksForTab(tabId);
     debug.sync();
+    if (!removeInfo.isWindowClosing) {
+      for (const sessionId of closedSessions) {
+        try {
+          transport.send({
+            event: "session.tab_closed",
+            payload: { session_id: sessionId, tab_id: tabId },
+          });
+        } catch (err) {
+          console.debug("[browser-skill] failed to send session.tab_closed", err);
+        }
+      }
+    }
+  });
+  chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+    forgetOverlayInjectedTab(removedTabId);
+    const replacedSessions = sessions.replaceTab(addedTabId, removedTabId);
+    windowRouting.handleTabReplaced(addedTabId, removedTabId);
+    cdp.replaceTab(addedTabId, removedTabId);
+    cooperation.replaceTab(addedTabId, removedTabId);
+    dispatcher.forgetClosedTab(removedTabId);
+    void video.stopTab(removedTabId, "tab_closed").catch(() => {});
+    debug.stopTab(removedTabId, "tab_closed");
+    clearObserveIdentityStreaksForTab(removedTabId);
+    debug.sync();
+    for (const ctx of replacedSessions) {
+      try {
+        transport.send({
+          event: "session.tab_replaced",
+          payload: {
+            session_id: ctx.sessionId,
+            removed_tab_id: removedTabId,
+            added_tab_id: addedTabId,
+          },
+        });
+      } catch (err) {
+        console.debug("[browser-skill] failed to send session.tab_replaced", err);
+      }
+    }
+    if (replacedSessions.length > 0) {
+      void chrome.tabs
+        .get(addedTabId)
+        .then((tab) => pushOverlayStateForTab(addedTabId, tab.windowId))
+        .catch(() => {});
+    }
   });
   // Reconcile dynamic Tier B content-script registrations on SW startup so
   // idle browser startups always begin with zero registered content scripts.
@@ -539,6 +600,19 @@ export default defineBackground(() => {
   } satisfies RecordRuntimeDeps;
   const cleanupAfterDisconnect = createDisconnectCleanup({
     manager: sessions,
+    cancelAll: () => dispatcher.beginDisconnectCleanup(),
+    awaitPendingStarts: () => dispatcher.awaitPendingStarts(),
+    cancelSession: (sessionId) => dispatcher.cancelSession(sessionId),
+    awaitSessionCancelled: (sessionId) => dispatcher.awaitSessionCancelled(sessionId),
+    releaseHover: (sessionId) => dispatcher.releaseHoverForSession(sessionId),
+    onSessionStopped: async (sessionId) => {
+      await video.stopSession(sessionId).catch(() => {});
+      debug.releaseSession(sessionId);
+      await dispatcher.releaseScreenshotExports(sessionId);
+      cooperation.release(sessionId);
+      clearObserveIdentityStreaksForSession(sessionId);
+      evictSessionCdpRunner(cdp, sessionId);
+    },
     // Same contract as the dispatcher's `tool.session_stop`: without these
     // deps the agent-tab cleanup and the window-release path are dead code.
     sessionStopDeps: {
@@ -554,14 +628,23 @@ export default defineBackground(() => {
   attachRecordFinishListener(recordDeps);
   attachRecordQueryListener(recordDeps);
 
+  let lastInteractionPolicy = interactionPolicy(interactionPreferences.get());
   interactionPreferences.subscribe((preferences) => {
+    const nextPolicy = interactionPolicy(preferences);
+    if (
+      nextPolicy.borrow_confirmation === lastInteractionPolicy.borrow_confirmation &&
+      nextPolicy.request_help === lastInteractionPolicy.request_help
+    ) {
+      return;
+    }
+    lastInteractionPolicy = nextPolicy;
     for (const ctx of sessions.list()) {
       try {
         transport.send({
           event: "session.interaction_changed",
           payload: {
             session_id: ctx.sessionId,
-            interaction: interactionPolicy(preferences),
+            interaction: nextPolicy,
           },
         });
       } catch {
@@ -674,6 +757,12 @@ export default defineBackground(() => {
   startKeepalive({
     transport,
     requestConnect: () => controller.requestConnect(),
+    // A live socket without a completed handshake still needs a retry: the
+    // transport reports "connected" while the controller is "disconnected".
+    isConnected: () => {
+      const { state } = controller.snapshot();
+      return state === "connected" || state === "version_skew";
+    },
     onConnectedTick: () => {
       const { state } = controller.snapshot();
       if (state === "connected" || state === "version_skew") {
@@ -703,13 +792,51 @@ export default defineBackground(() => {
   }
 
   void (async () => {
+    // A transient storage failure at cold start must not abort this IIFE:
+    // controller.attach() below would never run and `ready` would stay false.
     const [connectionEnabled, , auditEnabled] = await Promise.all([
-      getConnectionEnabled(),
+      getConnectionEnabled().catch((err) => {
+        console.warn("[browser-skill] connection preference unavailable", err);
+        return true;
+      }),
       daemonPort.ready,
-      getAuditEnabled(),
+      getAuditEnabled().catch((err) => {
+        console.warn("[browser-skill] audit preference unavailable", err);
+        return false;
+      }),
     ]);
+    await cdp
+      .reconcileOrphanedAttachments((tabId) => sessions.findControllingSession(tabId) !== null)
+      .catch((err) => console.warn("[browser-skill] orphan debugger reconciliation failed", err));
+    const orphanContexts = new Map<number, SessionContext>();
+    await sessions
+      .reapOrphanAgentWindows({
+        returnBorrowedTab: async (windowId, borrowed, entry, orphanWindowIds) => {
+          let orphanCtx = orphanContexts.get(windowId);
+          if (!orphanCtx) {
+            orphanCtx = {
+              sessionId: entry.sessionId ?? `orphan-${windowId}`,
+              agentWindowId: windowId,
+              refStore: new RefStore(),
+              borrowedTabs: new Map((entry.borrowedTabs ?? []).map((item) => [item.tabId, item])),
+              agentCreatedTabs: new Set(entry.ownedTabIds),
+              createdAtMs: entry.updatedAtMs,
+            };
+            orphanContexts.set(windowId, orphanCtx);
+          }
+          const outcome = await returnBorrowedTab(orphanCtx, borrowed.tabId, {
+            tabs: chromeTabMutationApi,
+            tabsQuery: chromeTabsApi,
+            isAgentWindowId: (id) => sessions.isTrackedAgentWindow(id) || orphanWindowIds.has(id),
+          });
+          if (!isRpcError(outcome)) orphanCtx.borrowedTabs.delete(borrowed.tabId);
+          return !isRpcError(outcome);
+        },
+      })
+      .catch((err) => console.warn("[browser-skill] orphan window reap failed", err));
     controller.setAuditEnabled(auditEnabled);
     const cleanup = async () => {
+      dispatcher.beginDisconnectCleanup();
       await video
         .disconnect()
         .catch((error) => console.warn("Video finalization failed during disconnect", error));
@@ -729,7 +856,6 @@ export default defineBackground(() => {
       beforeDisconnect: cleanup,
       onDisconnected: cleanup,
     });
-    await sessions.reapOrphanAgentWindows();
   })().catch((err) => {
     console.error("[browser-skill] controller failed to attach", err);
   });
@@ -809,6 +935,11 @@ export default defineBackground(() => {
       post({ kind: "snapshot", data: { ...snap, sessionCount: sessions.list().length } });
     });
     popupSnapshotRefreshers.add(postSnapshot);
+    // Opening the popup is an explicit "is it alive?" action; try a reconnect
+    // now instead of waiting up to 30s for the next alarm tick.
+    if (controller.isConnectionEnabled && !controller.snapshot().daemonUpgradeRequired) {
+      controller.requestConnect();
+    }
     connection.onMessage.addListener((raw: unknown) => {
       const msg = raw as PopupOutbound;
       if (msg && typeof msg === "object" && "kind" in msg) {

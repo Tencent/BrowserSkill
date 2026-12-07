@@ -127,7 +127,7 @@ describe("renderVom single-layer page", () => {
     { checked: false, marker: " [unchecked]" },
     { checked: "mixed" as const, marker: " [mixed]" },
     { checked: undefined, marker: "" },
-  ])("renders checkbox state separately from its value: %j", ({ checked, marker }) => {
+  ])("renders checkbox state separately from explicit values: %j", ({ checked, marker }) => {
     const out = renderVom(
       scene([
         node({
@@ -137,13 +137,53 @@ describe("renderVom single-layer page", () => {
           role: "checkbox",
           name: "Subscribe",
           checked,
-          value: "on",
+          value: "weekly",
+          attrs: { value: "weekly" },
           rect: { x: 0, y: 0, w: 20, h: 20 },
         }),
       ]),
     );
-    expect(out.text).toContain('@e1 checkbox "Subscribe"' + marker + ' ="on"');
+    expect(out.text).toContain('@e1 checkbox "Subscribe"' + marker + ' ="weekly"');
     expect(out.refs).toHaveLength(1);
+  });
+
+  it("omits synthetic default ='on' on checkboxes without an explicit value attribute (including when redacted)", () => {
+    const unchecked = renderVom(
+      scene([
+        node({
+          id: 1,
+          backendNodeId: 1,
+          tag: "input",
+          role: "checkbox",
+          name: "Accept terms",
+          checked: false,
+          value: "on",
+          inputState: "empty",
+          rect: { x: 0, y: 0, w: 20, h: 20 },
+        }),
+      ]),
+    );
+    expect(unchecked.text).toContain('@e1 checkbox "Accept terms" [unchecked]');
+    expect(unchecked.text).not.toContain('="on"');
+
+    const redacted = renderVom(
+      scene([
+        node({
+          id: 1,
+          backendNodeId: 1,
+          tag: "input",
+          role: "checkbox",
+          name: "Accept terms",
+          checked: true,
+          value: "on",
+          inputState: "filled",
+          rect: { x: 0, y: 0, w: 20, h: 20 },
+        }),
+      ]),
+      { redactValues: true },
+    );
+    expect(redacted.text).toContain('@e1 checkbox "Accept terms" [checked]');
+    expect(redacted.text).not.toContain('="•••"');
   });
   it.each([100, 600, 2000])("bounds sibling-context reads for %i repeated actions", (count) => {
     let nameReads = 0;
@@ -704,6 +744,33 @@ describe("renderVom single-layer page", () => {
     expect(out.text).not.toContain("[ctx:");
   });
 
+  it("preserves ordinary Chinese/English form labels and URL contexts", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Filter" }),
+        node({ id: 2, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 3, parentId: 2, role: "StaticText", tag: "span", name: "开始" }),
+        node({ id: 4, parentId: 2, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 5, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 6, parentId: 5, role: "StaticText", tag: "span", name: "结束" }),
+        node({ id: 7, parentId: 5, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 8, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 9, parentId: 8, role: "StaticText", tag: "span", name: "登录" }),
+        node({ id: 10, parentId: 8, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 11, parentId: 1, role: "row", tag: "tr", name: "https://hooks.example.com/a" }),
+        node({ id: 12, parentId: 11, role: "button", tag: "button", name: "Delete" }),
+        node({ id: 13, parentId: 1, role: "row", tag: "tr", name: "https://hooks.example.com/b" }),
+        node({ id: 14, parentId: 13, role: "button", tag: "button", name: "Delete" }),
+      ]),
+    );
+
+    expect(out.text).toContain('@e1 textbox [field: "开始"] [empty]');
+    expect(out.text).toContain('@e2 textbox [field: "结束"] [empty]');
+    expect(out.text).toContain('@e3 textbox [field: "登录"] [empty]');
+    expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/a]');
+    expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/b]');
+  });
+
   it("keeps active-region filtering disabled by default", () => {
     const out = renderVom(
       scene([
@@ -916,6 +983,36 @@ describe("renderVom single-layer page", () => {
       ].join("\n"),
     );
     expect(coreRefs(out.refs)).toEqual([{ ref: "e1", backendNodeId: 2 }]);
+  });
+
+  it("propagates trigger frameId onto active scope header and body rows in prepareObservationRender", () => {
+    const prepared = prepareObservationRender({
+      ...scene([
+        node({ id: 1, role: "RootWebArea", name: "Host", frameId: "main" }),
+        node({
+          id: 2,
+          parentId: 1,
+          role: "tab",
+          name: "Child Tab",
+          tag: "button",
+          frameId: "oopif-1",
+        }),
+      ]),
+      activeScopeBlocks: [
+        {
+          triggerId: 2,
+          label: "Child Tab",
+          lines: ["OOPIF panel line 1", "OOPIF panel line 2"],
+        },
+      ],
+    });
+    const rows = Array.from({ [Symbol.iterator]: () => prepared.rows });
+    const scopeHeader = rows.find((row) => row.text.includes("[§ active: Child Tab]"));
+    const scopeLine1 = rows.find((row) => row.text.includes("OOPIF panel line 1"));
+    const scopeLine2 = rows.find((row) => row.text.includes("OOPIF panel line 2"));
+    expect(scopeHeader?.frameId).toBe("oopif-1");
+    expect(scopeLine1?.frameId).toBe("oopif-1");
+    expect(scopeLine2?.frameId).toBe("oopif-1");
   });
 
   it("does not render redundant children inside named ref controls", () => {

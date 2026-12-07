@@ -726,6 +726,23 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     }
   }
 
+  replaceTab(addedTabId: number, removedTabId: number): void {
+    if (addedTabId === removedTabId) return;
+    for (const [sessionId, tabs] of this.sessionTabs) {
+      if (tabs.delete(removedTabId)) {
+        this.trackSessionTab(sessionId, addedTabId);
+      }
+    }
+    this.forgetClosedTab(removedTabId);
+  }
+
+  async reconcileOrphanedAttachments(
+    _isActiveTab: (tabId: number) => boolean = () => false,
+  ): Promise<number[]> {
+    // Firefox does not use chrome.debugger attachments; nothing to reconcile.
+    return [];
+  }
+
   async closeAgentTab(sessionId: string, tabId: number): Promise<boolean> {
     if (!this.bidi?.isEnhanced()) return false;
     try {

@@ -195,5 +195,83 @@ export function matchParameterizedPageCode(source: string, kind: PageCodeKind): 
     }
   }
 
+  // 9. lib/recording/document-settle.ts — quiet MutationObserver probe & cleanup
+  if (source.includes('Symbol.for("bsk.record.quiet")')) {
+    const addMatch = source.match(/probe\.tokens\.add\(("(?:\\.|[^"\\])*")\);/);
+    const ttlMatch = source.match(/\}, (\d+)\);\s*return \{ idleMs:/);
+    if (addMatch && ttlMatch) {
+      const token = JSON.parse(addMatch[1]) as string;
+      const ttlMs = Number(ttlMatch[1]);
+      return () => {
+        const key = Symbol.for("bsk.record.quiet");
+        const scope = globalThis as unknown as Record<
+          symbol,
+          | {
+              changedAt: number;
+              tokens: Set<string>;
+              timer: ReturnType<typeof setTimeout>;
+              observer: MutationObserver;
+            }
+          | undefined
+        >;
+        const root = document.documentElement;
+        if (!root) return { idleMs: 0, readyState: document.readyState };
+        let probe = scope[key];
+        if (!probe) {
+          const next = {
+            changedAt: Date.now(),
+            tokens: new Set<string>(),
+            timer: 0 as unknown as ReturnType<typeof setTimeout>,
+            observer: new MutationObserver(() => {
+              next.changedAt = Date.now();
+            }),
+          };
+          next.observer.observe(root, {
+            subtree: true,
+            childList: true,
+            attributes: true,
+            characterData: true,
+          });
+          probe = next;
+          scope[key] = probe;
+        }
+        probe.tokens.add(token);
+        clearTimeout(probe.timer);
+        probe.timer = setTimeout(() => {
+          if (scope[key] === probe) {
+            probe.observer.disconnect();
+            delete scope[key];
+          }
+        }, ttlMs);
+        return { idleMs: Date.now() - probe.changedAt, readyState: document.readyState };
+      };
+    }
+    const delMatch = source.match(/probe\.tokens\.delete\(("(?:\\.|[^"\\])*")\);/);
+    if (delMatch) {
+      const token = JSON.parse(delMatch[1]) as string;
+      return () => {
+        const key = Symbol.for("bsk.record.quiet");
+        const scope = globalThis as unknown as Record<
+          symbol,
+          | {
+              tokens: Set<string>;
+              timer: ReturnType<typeof setTimeout>;
+              observer: MutationObserver;
+            }
+          | undefined
+        >;
+        const probe = scope[key];
+        if (!probe) return false;
+        probe.tokens.delete(token);
+        if (probe.tokens.size === 0) {
+          clearTimeout(probe.timer);
+          probe.observer.disconnect();
+          delete scope[key];
+        }
+        return true;
+      };
+    }
+  }
+
   return undefined;
 }

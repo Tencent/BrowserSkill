@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Behavioral tests of the audit helper, not BrowserSkill product tests."""
 
-import contextlib, csv, importlib.util, io, json, tempfile, time, unittest
+import contextlib, csv, importlib.util, io, json, sys, tempfile, time, unittest
 from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import patch
@@ -37,10 +37,10 @@ class AuditTests(unittest.TestCase):
         (self.skill / "references").mkdir(parents=True)
         (self.skill / "assets/fixtures").mkdir(parents=True)
         (self.skill / "assets/fixtures/minimal.html").write_text(
-            "<title>synthetic</title>"
+            "<title>synthetic</title>", encoding="utf-8"
         )
         self.binary = self.base / "bsk"
-        self.binary.write_text(FAKE)
+        self.binary.write_text(FAKE, encoding="utf-8")
         self.binary.chmod(0o755)
         self.patch = patch.object(audit, "SKILL", self.skill)
         self.patch.start()
@@ -50,7 +50,7 @@ class AuditTests(unittest.TestCase):
         self.patch.stop()
         self.tmp.cleanup()
 
-    def init(self, extra=None):
+    def init(self, extra=None, *, root=None, port=4567):
         cases = [
             {"id": "FLOW", "kind": "workflow", "required_commands": ["status"]}
         ] + (extra or [])
@@ -58,12 +58,12 @@ class AuditTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             audit.init(
                 NS(
-                    out=str(self.root),
+                    out=str(root or self.root),
                     bsk=str(self.binary),
                     binary=str(self.binary),
                     browser="synthetic-browser",
                     candidate="synthetic-build",
-                    port=4567,
+                    port=port,
                 )
             )
 
@@ -139,14 +139,16 @@ class AuditTests(unittest.TestCase):
         self.init()
         rid = self.execute()
         self.fill(rid)
-        (self.root / "commands" / rid / "stdout.txt").write_text('{"ok":false}')
+        (self.root / "commands" / rid / "stdout.txt").write_text(
+            '{"ok":false}', encoding="utf-8"
+        )
         self.assertEqual(self.gate()[0], 1)
 
     def test_candidate_change_blocks(self):
         self.init()
         rid = self.execute()
         self.fill(rid)
-        self.binary.write_text(FAKE + "\n# changed\n")
+        self.binary.write_text(FAKE + "\n# changed\n", encoding="utf-8")
         self.assertEqual(self.gate()[0], 1)
 
     def test_deleted_scenario_blocks(self):
@@ -248,7 +250,7 @@ class AuditTests(unittest.TestCase):
             "elif '--unsatisfied'",
             "elif '--eval-false' in args:print(json.dumps({'ok':False,'marker':'present'}))\nelif '--unsatisfied'",
         )
-        self.binary.write_text(body)
+        self.binary.write_text(body, encoding="utf-8")
         self.init()
         good = self.execute()
         bad = self.execute(["evaluate", "--eval-false"], "CMD-evaluate")
@@ -384,7 +386,7 @@ if not p:print('Usage: bsk <COMMAND>\\n\\nCommands:\\n  navigate  Go\\n  navigat
 elif p==['navigate']:print('Usage: bsk navigate [URL]\\n\\nCommands:\\n  back  Back\\n\\nArguments:\\n  [URL] Destination\\n\\nOptions:\\n  --help Help')
 else:print('Usage: bsk '+' '.join(p))
 """
-        self.binary.write_text(body)
+        self.binary.write_text(body, encoding="utf-8")
         inv = audit.discover(str(self.binary), self.base / "help")
         self.assertEqual(
             set(inv["commands"]), {"help", "navigate", "navigate back", "navigate-back"}
@@ -402,7 +404,9 @@ else:print('Usage: bsk '+' '.join(p))
 
     def test_server_routes_and_event_oracle(self):
         root = self.skill / "assets/fixtures"
-        (root / "plan-recipe-lab.html").write_text("<title>plan-recipe-lab</title>")
+        (root / "plan-recipe-lab.html").write_text(
+            "<title>plan-recipe-lab</title>", encoding="utf-8"
+        )
         server = serve.make_server(root, 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
@@ -454,7 +458,7 @@ elif args[:2] == ['recipe', 'save']:
 else:
     print(json.dumps({'ok': True, 'value': 'synthetic'}))
 """
-        self.binary.write_text(body)
+        self.binary.write_text(body, encoding="utf-8")
         inv = audit.discover(str(self.binary), self.base / "help")
         self.assertEqual(
             set(inv["commands"]),
@@ -644,19 +648,115 @@ else:
             )
         )
 
-        # Multi-run aggregation
-        agg = audit.aggregate_multi_run_benchmarks([self.root, self.root])
-        self.assertEqual(agg["runs_count"], 2)
-        self.assertEqual(agg["summary"]["full_pass_runs"], 2)
-        self.assertEqual(agg["summary"]["mean_success_rate"], 1.0)
-        md = audit.render_multi_run_markdown(agg)
-        self.assertIn("PLAN-FLOW", md)
-        self.assertIn("RECIPE-FLOW", md)
+    def test_benchmark_reports_empirical_stability_for_independent_runs(self):
+        roots = [self.root, self.base / "second", self.base / "third"]
+        scenarios = [{"id": "ALWAYS"}, {"id": "NEVER"}]
+        for i, root in enumerate(roots):
+            self.init(scenarios, root=root, port=4567 + i)
+            audit.write(root / "benchmark.json", audit.compute_run_benchmark(root))
+            audit.write(
+                root / "results.json",
+                {
+                    "cases": [
+                        {"id": "FLOW", "status": "passed"},
+                        {"id": "ALWAYS", "status": "passed"},
+                        {"id": "CMD-status", "status": "passed"},
+                    ]
+                },
+            )
+            if i == 1:
+                audit.write(root / "gate.json", {"passed_ids": ["ALWAYS", "CMD-status"]})
+
+        out = self.base / "benchmark-multi.json"
+        markdown = self.base / "benchmark-multi.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                audit.benchmark_cmd(NS(run=roots, runs_dir=None, out=out, markdown=markdown)),
+                0,
+            )
+        agg = audit.load(out)
+        self.assertEqual(agg["runs_count"], 3)
+        self.assertEqual(agg["summary"]["mean_success_rate"], 0.5333)
+        self.assertEqual(agg["summary"]["pass_at_k_overall"], 0.6)
+        self.assertEqual(agg["summary"]["pass_all_k_overall"], 0.4)
+        self.assertEqual(agg["summary"]["flaky_ids"], ["FLOW"])
+        cases = {c["id"]: c for c in agg["cases"]}
+        for case_id, passes, pass_all, flaky in [
+            ("FLOW", 2, False, True),
+            ("ALWAYS", 3, True, False),
+            ("NEVER", 0, False, False),
+        ]:
+            with self.subTest(case=case_id):
+                case = cases[case_id]
+                self.assertEqual(case["runs"], 3)
+                self.assertEqual(case["passes"], passes)
+                self.assertEqual(case["pass_at_k"], passes > 0)
+                self.assertEqual(case["pass_all_k"], pass_all)
+                self.assertEqual(case["flaky"], flaky)
+        md = markdown.read_text(encoding="utf-8")
+        self.assertIn("Flaky cases: `FLOW`", md)
+        self.assertIn("| `FLOW` | 3 | 2 | 66.7% | Yes | No | Yes |", md)
+        self.assertIn("| `CMD-status` | 3 | 3 | 100.0% | Yes | Yes | No |", md)
+
+    def test_benchmark_rejects_mixed_candidates_and_plans(self):
+        self.init()
+        second = self.base / "second"
+        self.init(root=second)
+        cfg_path = second / "run.json"
+        cfg = audit.load(cfg_path)
+        for field, value in [
+            ("candidate", "different-build"),
+            ("entry_sha256", "1" * 64),
+            ("binary_sha256", "2" * 64),
+        ]:
+            with self.subTest(field=field):
+                audit.write(cfg_path, {**cfg, field: value})
+                with self.assertRaisesRegex(ValueError, f"second.*{field}"):
+                    audit.aggregate_multi_run_benchmarks([self.root, second])
+
+        different_plan = self.base / "different-plan"
+        self.init([{"id": "NEW-SCENARIO"}], root=different_plan)
+        with self.assertRaisesRegex(ValueError, r"different-plan.*plan_sha256"):
+            audit.aggregate_multi_run_benchmarks([self.root, different_plan])
+
+        audit.write(cfg_path, {**cfg, "entry_sha256": "invalid"})
+        with self.assertRaisesRegex(ValueError, r"second.*invalid fields: entry_sha256"):
+            audit.aggregate_multi_run_benchmarks([self.root, second])
+
+    def test_benchmark_rejects_duplicate_runs_and_modified_plans(self):
+        self.init()
+        with self.assertRaisesRegex(ValueError, r"Duplicate benchmark run"):
+            audit.aggregate_multi_run_benchmarks([self.root, self.root / ".." / "run"])
+
+        second = self.base / "second"
+        self.init(root=second)
+        plan_path = second / "plan.json"
+        plan = audit.load(plan_path)
+        plan["cases"].pop()
+        audit.write(plan_path, plan)
+        with self.assertRaisesRegex(ValueError, r"second.*changed plan\.json"):
+            audit.aggregate_multi_run_benchmarks([self.root, second])
+
+    def test_single_run_benchmark_keeps_plain_report(self):
+        self.init()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                audit.benchmark_cmd(NS(run=[self.root], runs_dir=None, out=None, markdown=None)),
+                0,
+            )
+        bench = audit.load(self.root / "benchmark.json")
+        self.assertNotIn("pass_at_k_overall", bench["summary"])
+        self.assertNotIn("flaky", bench["cases"][0])
+        self.assertNotIn("Case Stability", (self.root / "benchmark.md").read_text(encoding="utf-8"))
 
     def test_adversarial_server_routes_bfcache_cors_and_media_mimes(self):
         root = self.skill / "assets/fixtures"
-        (root / "arena-bfcache-detail.html").write_text("<title>bfcache</title>")
-        (root / "captions-zh.vtt").write_text("WEBVTT\n\n00:00.000 --> 00:01.000\n你好\n")
+        (root / "arena-bfcache-detail.html").write_text(
+            "<title>bfcache</title>", encoding="utf-8"
+        )
+        (root / "captions-zh.vtt").write_text(
+            "WEBVTT\n\n00:00.000 --> 00:01.000\n你好\n", encoding="utf-8"
+        )
         (root / "arena-audio.wav").write_bytes(b"RIFF\x24\x00\x00\x00WAVE")
         server = serve.make_server(root, 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
@@ -800,15 +900,20 @@ else:
 
     def test_wave_commands_range_assertions_and_long_admin_home(self):
         (self.skill / "assets/fixtures/arena-frame-outer.html").write_text(
-            '<iframe src="http://localhost:4187/a"></iframe><iframe src="http://127.0.0.1:4187/b"></iframe>'
+            '<iframe src="http://localhost:4187/a"></iframe><iframe src="http://127.0.0.1:4187/b"></iframe>',
+            encoding="utf-8",
         )
         self.init()
-        rewritten = (self.root / "fixtures/arena-frame-outer.html").read_text()
+        rewritten = (self.root / "fixtures/arena-frame-outer.html").read_text(
+            encoding="utf-8"
+        )
         self.assertIn("http://localhost:4567/a", rewritten)
         self.assertIn("http://127.0.0.1:4567/b", rewritten)
         rid = self.execute()
         d = self.root / "commands" / rid
-        (d / "stdout.txt").write_text('{"ok": true, "size": 42, "label": "9"}')
+        (d / "stdout.txt").write_text(
+            '{"ok": true, "size": 42, "label": "9"}', encoding="utf-8"
+        )
         m = audit.load(d / "meta.json")
         m["stdout_sha256"] = audit.digest(d / "stdout.txt")
         audit.write(d / "meta.json", m)
@@ -872,6 +977,10 @@ else:
         with patch.object(audit.sys, "platform", "win32"):
             win_home = audit.resolve_admin_home(deep_run)
             self.assertEqual(Path(win_home), (deep_run / "admin-runtime").resolve())
+        if sys.platform == "win32":
+            # Windows daemons use named pipes, so the AF_UNIX 96-byte cap and its
+            # symlink workaround do not apply there.
+            return
         resolved = Path(audit.resolve_admin_home(deep_run))
         try:
             self.assertLessEqual(len(str(resolved / "run" / "daemon.sock")), 96)
@@ -880,12 +989,87 @@ else:
             if resolved.is_symlink():
                 resolved.unlink()
 
+    def test_timeout_records_metadata_instead_of_crashing(self):
+        self.binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import sys, time\n"
+            "if '--help' in sys.argv:\n"
+            "    print('Usage: bsk [OPTIONS] <COMMAND>\\n\\nCommands:\\n  status  Show status\\n\\nOptions:\\n  --help  Help' if sys.argv[1:] == ['--help'] else 'Usage: bsk status [OPTIONS]')\n"
+            "else:\n"
+            "    time.sleep(30)\n",
+            encoding="utf-8",
+        )
+        self.init()
+        with contextlib.redirect_stdout(io.StringIO()):
+            audit.execute(
+                NS(
+                    run=str(self.root),
+                    case="FLOW",
+                    argv=["status"],
+                    timeout=1,
+                    lane="browser",
+                    stdin_file=None,
+                    interactive=False,
+                )
+            )
+        meta = audit.load(next((self.root / "commands").glob("*/meta.json")))
+        self.assertTrue(meta["timed_out"])
+        self.assertNotEqual(meta.get("exit_code"), 0)
+
+    def test_launcher_runs_python_wrappers_through_the_interpreter(self):
+        wrapper = self.base / "bsk-wrapper"
+        wrapper.write_text("#!/usr/bin/env python3\nprint('ok')\n", encoding="utf-8")
+        self.assertEqual(
+            audit.launcher(wrapper, "nt"), [sys.executable or "python", str(wrapper)]
+        )
+        self.assertEqual(audit.launcher(wrapper, "posix"), [wrapper])
+        for suffix in (".exe", ".cmd", ".bat"):
+            native = self.base / ("bsk" + suffix)
+            native.write_bytes(b"MZ")
+            self.assertEqual(audit.launcher(native, "nt"), [native])
+        for suffix in (".py", ".pyw"):
+            script = self.base / ("bsk" + suffix)
+            script.write_text("print('ok')\n", encoding="utf-8")
+            self.assertEqual(
+                audit.launcher(script, "nt"), [sys.executable or "python", str(script)]
+            )
+            self.assertEqual(audit.launcher(script, "posix"), [script])
+        plain = self.base / "bsk-script"
+        plain.write_text("#!/bin/sh\necho ok\n", encoding="utf-8")
+        self.assertEqual(audit.launcher(plain, "nt"), [plain])
+
+    def test_events_endpoint_serves_utf8_payloads(self):
+        root = self.skill / "assets/fixtures"
+        server = serve.make_server(root, 0)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            url = f"http://127.0.0.1:{server.server_port}"
+            with urllib.request.urlopen(
+                urllib.request.Request(
+                    url + "/event",
+                    data=json.dumps(
+                        {"type": "note", "value": "中文事件"}, ensure_ascii=False
+                    ).encode("utf-8"),
+                    headers={"Content-Type": "application/json"},
+                    method="POST",
+                )
+            ) as response:
+                response.read()
+            with urllib.request.urlopen(url + "/events") as response:
+                body = response.read().decode("utf-8")
+            self.assertIn("中文事件", body)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join()
+
     def test_shipped_scenarios_and_fixture_manifest_integrity(self):
         import re as _re
 
         real_skill = Path(__file__).resolve().parents[1]
         scenarios = audit.load(real_skill / "references/scenarios.json")
-        self.assertEqual(len(scenarios), 113)
+        self.assertEqual(len(scenarios), 145)
         ids = [s["id"] for s in scenarios]
         self.assertEqual(len(ids), len(set(ids)))
         for required_id in [
@@ -905,6 +1089,39 @@ else:
             "PUBLIC-BILIBILI-PLAYER",
             "PUBLIC-FORUM-TOPICS",
             "PUBLIC-FORUM-THREAD",
+            "LOCAL-THREAD-REPLY-PARENT",
+            "PUBLIC-X-REPLY-PARENT",
+            "LOCAL-ANSWER-COMMENTS",
+            "PUBLIC-ZHIHU-ANSWER-COMMENTS",
+            "LOCAL-NESTED-COMMENT-BODY",
+            "PUBLIC-REDDIT-COMMENT-BODY",
+            "LOCAL-VIDEO-SEGMENT-CONTENT",
+            "PUBLIC-BILIBILI-SEGMENT-CONTENT",
+            "LOCAL-VIDEO-CAPTION-SEEK",
+            "LOCAL-VIDEO-HISTORY-RECALL",
+            "PUBLIC-BILIBILI-CAPTION-SEEK",
+            "LOCAL-VIDEO-PART-PERMALINK",
+            "PUBLIC-BILIBILI-PART-PERMALINK",
+            "LOCAL-MAP-VIEWPORT-ZOOM",
+            "PUBLIC-MAP-VIEWPORT-ZOOM",
+            "LOCAL-MAP-POINT-SELECTION",
+            "PUBLIC-MAP-POINT-SELECTION",
+            "LOCAL-MAP-OBJECT-LINK",
+            "PUBLIC-MAP-OBJECT-LINK",
+            "LOCAL-RETAIL-SKU-QUOTE",
+            "PUBLIC-RETAIL-SKU-QUOTE",
+            "LOCAL-WHOLESALE-ONE-UNIT",
+            "PUBLIC-1688-ONE-UNIT",
+            "LOCAL-SOCIAL-CARD-LINKS",
+            "PUBLIC-SOCIAL-CARD-LINKS",
+            "LOCAL-QUOTED-POST",
+            "PUBLIC-X-QUOTED-POST",
+            "LOCAL-OFFER-POLICY",
+            "PUBLIC-RETAIL-POLICY",
+            "LOCAL-CHART-POINT-TOOLTIP",
+            "LOCAL-RUN-RECEIPT",
+            "PUBLIC-GITHUB-RUN-RECEIPT",
+            "FILE-UPLOAD",
         ]:
             self.assertIn(required_id, ids)
         arena_ids = [i for i in ids if i.startswith("ARENA-")]
@@ -1059,7 +1276,7 @@ elif cmd in ("sync", "observe", "snapshot"):
     key = "vom" if cmd == "sync" else "text"
     print(json.dumps({key: vom}))
 """
-        self.binary.write_text(nested_cli)
+        self.binary.write_text(nested_cli, encoding="utf-8")
         self.binary.chmod(0o755)
         real_skill = Path(__file__).resolve().parents[1]
         nested_scenario = next(
@@ -1299,7 +1516,7 @@ elif args[:2] == ["extract", "list"]:
             "coverage": {"truncated": False, "dataset_complete": "unknown"}
         }))
 """
-        self.binary.write_text(slotted_cli)
+        self.binary.write_text(slotted_cli, encoding="utf-8")
         self.binary.chmod(0o755)
         real_skill = Path(__file__).resolve().parents[1]
         slotted_scenario = next(

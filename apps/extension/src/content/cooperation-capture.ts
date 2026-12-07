@@ -27,6 +27,7 @@ import {
   isSyntheticAgentInputActive,
   openOrClosedShadowRoot,
   primaryEventTarget,
+  rememberFormerPassword,
   resolveDeepActiveElement,
   SUBFRAME_OWNER_TAGS,
   uncheckedElementShadowRoot,
@@ -97,6 +98,8 @@ export function attachCooperationCapture() {
   let editingTarget: Element | undefined;
   let inputSource: { target: EventTarget | null; agent: boolean; before?: string } | undefined;
   let insertTarget: Element | null | undefined;
+  let scriptedClick = false;
+  let scriptedEditTarget: EventTarget | null | undefined;
   const fields = new Map<Element, FieldChange>();
   const sampledValues = new WeakMap<Element, string>();
   const ids = new WeakMap<object, string>();
@@ -112,22 +115,38 @@ export function attachCooperationCapture() {
   let eventTimer: ReturnType<typeof setTimeout> | undefined;
   let inputTimer: ReturnType<typeof setTimeout> | undefined;
   let scrollTimer: ReturnType<typeof setTimeout> | undefined;
+  let scriptedTimer: ReturnType<typeof setTimeout> | undefined;
+  const clearScripted = () => {
+    clearTimeout(scriptedTimer);
+    scriptedTimer = undefined;
+    scriptedClick = false;
+    scriptedEditTarget = undefined;
+  };
+  const scheduleScriptedClear = () => {
+    clearTimeout(scriptedTimer);
+    scriptedTimer = setTimeout(clearScripted, 0);
+  };
   const formerPasswords = new WeakSet<Element>();
   const markFormerPasswords = (records: MutationRecord[]) => {
     for (const r of records) {
-      if (isPasswordTypeMutation(r)) formerPasswords.add(r.target);
+      if (isPasswordTypeMutation(r)) {
+        formerPasswords.add(r.target);
+        rememberFormerPassword(r.target);
+      }
     }
   };
   // Passwords, codes, card details and file selections never enter field state.
   const secret = (target: Element) => {
     if (target instanceof HTMLInputElement && target.type === "password") {
       formerPasswords.add(target);
+      rememberFormerPassword(target);
       return true;
     }
-    return (
-      (target instanceof HTMLInputElement && ["file", "hidden"].includes(target.type)) ||
-      isSensitiveFormField(target, formerPasswords)
-    );
+    if (isSensitiveFormField(target, formerPasswords)) {
+      formerPasswords.add(target);
+      return true;
+    }
+    return target instanceof HTMLInputElement && ["file", "hidden"].includes(target.type);
   };
   const label = (target: EventTarget | null) => {
     if (!(target instanceof Element)) return "page";
@@ -691,6 +710,13 @@ export function attachCooperationCapture() {
     state.focusNeutral = focusNeutral();
     updateInteraction();
     state.fields = [...fields.values()];
+    const viewportWidth = document.documentElement?.clientWidth || window.innerWidth;
+    const viewportHeight = document.documentElement?.clientHeight || window.innerHeight;
+    if (viewportWidth > 0 && viewportHeight > 0) {
+      state.viewport = { width: viewportWidth, height: viewportHeight };
+    } else {
+      delete state.viewport;
+    }
     return { ...state };
   };
   const matches = (event: Event): boolean => {
@@ -818,7 +844,46 @@ export function attachCooperationCapture() {
         }
       }
       state.revision++;
-      if (event.isTrusted && !agent && value !== undefined && value !== previous) {
+      const scriptedActivation =
+        scriptedClick &&
+        !inputSource &&
+        eventAgent !== false &&
+        pointer?.agent !== false &&
+        target instanceof HTMLInputElement &&
+        (target.type === "checkbox" || target.type === "radio");
+      // Programmatic `document.execCommand(...)` on editable fields dispatches a
+      // trusted `InputEvent("input")` with no preceding `beforeinput`, key, pointer,
+      // wheel, drop, or IME composition. Real user edits in Chromium always emit at
+      // least one of those originating events first.
+      const scriptedExecCommand =
+        event.isTrusted &&
+        event.type === "input" &&
+        typeof InputEvent !== "undefined" &&
+        event instanceof InputEvent &&
+        editable(target) &&
+        !inputSource &&
+        eventAgent === undefined &&
+        pointer === undefined &&
+        !composing;
+      if (scriptedExecCommand) {
+        scriptedEditTarget = target;
+        scheduleScriptedClear();
+      }
+      const scriptedEditCommit =
+        event.type === "change" &&
+        scriptedEditTarget === target &&
+        !inputSource &&
+        eventAgent !== false &&
+        pointer?.agent !== false;
+      if (
+        event.isTrusted &&
+        !agent &&
+        !scriptedActivation &&
+        !scriptedExecCommand &&
+        !scriptedEditCommit &&
+        value !== undefined &&
+        value !== previous
+      ) {
         editingTarget = editable(target) ? (target as Element) : undefined;
         state.editing = !!editingTarget;
         if (pointer && !pointer.agent) {
@@ -839,7 +904,26 @@ export function attachCooperationCapture() {
       } else schedule();
       return;
     }
-    if (!event.isTrusted) return;
+    if (!event.isTrusted) {
+      // Programmatic `checkbox.click()` / `radio.click()` / `label.click()` fires
+      // an untrusted click whose default activation synchronously emits trusted
+      // `input`/`change` events without any human gesture.
+      if (event.type === "click" && eventAgent !== false && pointer?.agent !== false) {
+        scriptedClick = true;
+        scheduleScriptedClear();
+      }
+      return;
+    }
+    if (
+      event.type === "pointerdown" ||
+      event.type === "keydown" ||
+      event.type === "beforeinput" ||
+      event.type === "wheel" ||
+      event.type === "drop" ||
+      event.type === "compositionstart" ||
+      event.type === "click"
+    )
+      clearScripted();
     if (event.type === "dragend" || event.type === "drop") {
       if (event.type === "drop") {
         eventAgent = dragAgent;
@@ -1024,15 +1108,16 @@ export function attachCooperationCapture() {
     if (started) publish();
   };
   const onWindowBlur = () => {
+    if (!enabled) return;
+    clearScripted();
     if (
-      !enabled ||
-      (!pointer &&
-        !composing &&
-        !dragging &&
-        !state.editing &&
-        keys.size === 0 &&
-        !eventAgent &&
-        !inputSource)
+      !pointer &&
+      !composing &&
+      !dragging &&
+      !state.editing &&
+      keys.size === 0 &&
+      !eventAgent &&
+      !inputSource
     )
       return;
     clearTimeout(focusTimer);
@@ -1093,6 +1178,20 @@ export function attachCooperationCapture() {
       return false;
     }
     if (message.kind === COOPERATION_ARM_FRAME) {
+      if (typeof message.lease === "string") {
+        if (retired.has(message.lease)) {
+          reply({ ok: false });
+          return false;
+        }
+        if (lease && lease !== message.lease) {
+          retired.add(lease);
+          expectation = undefined;
+          insertTarget = undefined;
+          inputSource = undefined;
+          clearScripted();
+        }
+        lease = message.lease;
+      }
       enabled = true;
       setListenersAttached(true);
       observeShadowSubtree(document);
@@ -1114,13 +1213,14 @@ export function attachCooperationCapture() {
         expectation = undefined;
         insertTarget = undefined;
         inputSource = undefined;
+        clearScripted();
       }
       lease = message.lease;
       enabled = true;
       setListenersAttached(true);
     } else if (message.kind === COOPERATION_DISABLE) {
       retired.add(message.lease);
-      if (lease !== message.lease) {
+      if (lease !== undefined && lease !== message.lease) {
         reply({ ...state });
         return false;
       }
@@ -1129,12 +1229,16 @@ export function attachCooperationCapture() {
     }
     if (message.kind === COOPERATION_DISABLE) {
       enabled = false;
+      lease = undefined;
       setListenersAttached(false);
+      clearTimeout(timer);
+      timer = undefined;
       clearTimeout(focusTimer);
       clearTimeout(pointerTimer);
       clearTimeout(eventTimer);
       clearTimeout(inputTimer);
       clearTimeout(scrollTimer);
+      clearScripted();
       observer.disconnect();
       roots.clear();
       fields.clear();
@@ -1224,6 +1328,7 @@ export function attachCooperationCapture() {
     clearTimeout(eventTimer);
     clearTimeout(inputTimer);
     clearTimeout(scrollTimer);
+    clearScripted();
     observer.disconnect();
     roots.clear();
     chrome.runtime?.onMessage?.removeListener(onMessage);

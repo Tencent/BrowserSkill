@@ -9,7 +9,7 @@ import {
 } from "@/browser-driver/frame-handles";
 import { SessionManager } from "@/session-manager/manager";
 import { handleClick } from "../interaction";
-import { handleObserve } from "../observation";
+import { handleObserve, handleSnapshot } from "../observation";
 import { type CdpRunner, createStubCdpRunner } from "../shared";
 
 type Send = <T = Record<string, unknown>>(
@@ -32,11 +32,174 @@ const cases = [
   { name: "ignored ARIA modal", width: 64, role: "dialog", ariaModal: true, ignored: true },
   { name: "ARIA modal on a non-dialog", width: 64, ariaModal: true },
   { name: "CSS backdrop", width: 64, backdrop: true },
+  { name: "transparent click-away backdrop", width: 64, backdrop: true, transparentBackdrop: true },
   { name: "pointer-transparent sidebar", width: 95, transparent: true },
   { name: "iframe beside sidebar", width: 64, frame: true },
+  { name: "hidden narrow-nav cover with visible toggle", width: 100, hiddenCoverWithToggle: true },
+  { name: "zero-width overflow-clipped drawer backdrop", width: 100, clippedDrawerBackdrop: true },
+  {
+    name: "transformed zero-width overflow-clipped fixed drawer backdrop",
+    width: 100,
+    transformedClippedFixedDrawer: true,
+  },
+  {
+    name: "zero-height overflow-hidden body with visible absolute ARIA modal",
+    width: 64,
+    zeroHeightBodyModal: true,
+    modal: true,
+  },
+  {
+    name: "negative-z backdrop inside positive-z modal portal wrapper",
+    width: 64,
+    portalNegZBackdrop: true,
+    modal: true,
+  },
+  { name: "fixed app shell wrapping main and iframe", width: 64, fixedAppShell: true, frame: true },
+  {
+    name: "non-main fixed SPA workspace shell with elevated header and 1px collapsed accordion",
+    width: 64,
+    nonMainAppShellAndSliverAccordion: true,
+  },
+  {
+    name: "custom non-ARIA modal with header and h1 over div-soup page",
+    width: 64,
+    customModalOverDivSoup: true,
+    modal: true,
+  },
 ];
 
 function fixture(c: (typeof cases)[number]): string {
+  if (c.hiddenCoverWithToggle) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      main { margin-left:200px; padding:8px; }
+      button { display:block; width:160px; height:32px; margin:0 0 8px; padding:0; }
+      #sidebar { position:fixed; left:0; top:0; width:180px; height:100vh; z-index:11; background:#fff; padding:8px; }
+      #narrow-nav-mask { position:fixed; inset:0; z-index:9; background:#0008; visibility:hidden; opacity:0; }
+      #narrow-nav { position:fixed; inset:0; z-index:10; visibility:hidden; }
+      #nav-toggle { position:absolute; right:8px; top:8px; visibility:visible; width:48px; height:32px; }
+      #offscreen { position:absolute; top:150vh; left:220px; width:120px; }
+    </style>
+    <div style="position:fixed;inset:0;z-index:-1;background:#fafafa"></div>
+    <aside id="sidebar"><button id="publish-nav">发表</button></aside>
+    <main>
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </main>
+    <button id="offscreen">Offscreen action</button>
+    <div id="narrow-nav-mask"></div>
+    <nav id="narrow-nav" aria-label="窄屏导航">
+      <button id="nav-toggle">窄屏开关</button>
+    </nav>`;
+  }
+  if (c.clippedDrawerBackdrop || c.transformedClippedFixedDrawer) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      main { padding:8px; }
+      button { display:block; width:160px; height:32px; margin:0 0 8px; padding:0; }
+      #drawer-host { position:fixed; left:0; top:0; width:0; height:100vh; overflow:hidden; z-index:10; ${c.transformedClippedFixedDrawer ? "transform:translateX(0);" : ""} }
+      #drawer-backdrop { position:${c.transformedClippedFixedDrawer ? "fixed" : "absolute"}; left:0; top:0; width:100vw; height:100vh; background:#0008; }
+    </style><main>
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </main>
+    <div id="drawer-host"><div id="drawer-backdrop"></div></div>`;
+  }
+  if (c.zeroHeightBodyModal) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html { margin:0; }
+      body { margin:0; height:0; overflow:hidden; }
+      main { position:absolute; left:0; top:0; width:100vw; padding:8px; }
+      button { display:block; width:160px; height:32px; margin:0 0 8px; padding:0; }
+      #panel { position:absolute; left:20vw; top:20vh; width:60vw; height:200px; background:#fff; z-index:20; padding:8px; }
+      #offscreen { position:absolute; top:150vh; left:8px; width:120px; }
+    </style><main>
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </main>
+    <button id="offscreen">Offscreen action</button>
+    <div id="panel" role="dialog" aria-modal="true"><button id="inside">Panel action</button></div>`;
+  }
+  if (c.portalNegZBackdrop) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      main { padding:8px; }
+      button { display:block; width:160px; height:32px; margin:0 0 8px; padding:0; }
+      #portal { position:fixed; inset:0; z-index:1000; pointer-events:none; }
+      #portal-backdrop { position:fixed; inset:0; z-index:-1; pointer-events:auto; background:#0008; }
+      #panel { position:relative; margin:80px auto; width:360px; height:160px; background:#fff; padding:8px; pointer-events:auto; }
+      #offscreen { position:absolute; top:150vh; left:8px; width:120px; }
+    </style><main>
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </main>
+    <button id="offscreen">Offscreen action</button>
+    <div id="portal">
+      <div id="portal-backdrop"></div>
+      <div id="panel" role="dialog"><button id="inside">Panel action</button></div>
+    </div>`;
+  }
+  if (c.fixedAppShell) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { position:fixed; inset:0; margin:0; }
+      #app { position:fixed; inset:0; display:flex; }
+      aside { width:180px; height:100%; padding:8px; background:#fff; }
+      main { flex:1; padding:8px; }
+      button { display:block; width:140px; height:32px; margin:0 0 8px; padding:0; }
+      iframe { width:100%; height:120px; border:0; }
+    </style><div id="app">
+      <aside><button id="inside">Panel action</button></aside>
+      <main>
+        <button id="main">Main action</button>
+        <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+        <iframe srcdoc="<button id='child' onclick='parent.frameClicks++'>Frame action</button>"></iframe>
+      </main>
+    </div>`;
+  }
+  if (c.nonMainAppShellAndSliverAccordion) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      #top-header { position:fixed; top:0; left:0; right:0; height:48px; z-index:10; background:#fff; padding:8px; }
+      #workspace { position:fixed; inset:0; padding-top:56px; z-index:2; background:#f8fafc; display:flex; }
+      aside { width:180px; height:100%; padding:8px; background:#fff; }
+      .pane { flex:1; padding:8px; }
+      #sliver-accordion { width:320px; height:1px; overflow:hidden; }
+      #sliver-drawer { position:fixed; left:0; top:0; width:1px; height:100vh; padding:0; overflow:hidden; z-index:20; }
+      button { display:block; width:140px; height:32px; margin:0 0 8px; padding:0; }
+    </style>
+    <header id="top-header"><button id="inside">Panel action</button></header>
+    <div id="workspace">
+      <aside><button id="sidebar-btn">Sidebar nav</button></aside>
+      <div class="pane">
+        <h1>Workspace Studio</h1>
+        <button id="main">Main action</button>
+        <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+        <div id="sliver-accordion"><button id="hidden-acc-btn">Collapsed accordion action</button></div>
+      </div>
+    </div>
+    <aside id="sliver-drawer"><button id="hidden-drawer-btn">Collapsed drawer action</button></aside>`;
+  }
+  if (c.customModalOverDivSoup) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      .soup { padding:8px; }
+      #custom-modal { position:fixed; inset:0; z-index:10; background:#0008; padding:40px; }
+      #custom-card { width:360px; background:#fff; padding:12px; }
+      button { display:block; width:140px; height:32px; margin:0 0 8px; padding:0; }
+    </style>
+    <div class="soup">
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </div>
+    <button id="offscreen" style="position:absolute;top:150vh;left:8px;width:120px">Offscreen action</button>
+    <div id="custom-modal">
+      <div id="custom-card">
+        <header>Confirm Action</header>
+        <h1>Delete Item?</h1>
+        <button id="inside">Panel action</button>
+      </div>
+    </div>`;
+  }
   const tag = c.native ? "dialog" : "aside";
   return `<!doctype html><style>
     * { box-sizing: border-box; } html,body { margin:0; }
@@ -47,7 +210,7 @@ function fixture(c: (typeof cases)[number]): string {
       background:white; border:0; padding:8px; z-index:10; ${c.transparent ? "pointer-events:none;" : ""} }
     #covered { position:absolute; top:200px; left:60vw; width:80px; }
     #offscreen { position:absolute; top:150vh; left:8px; width:120px; }
-    #backdrop { position:fixed; inset:0; z-index:9; background:#0008; }
+    #backdrop { position:fixed; inset:0; z-index:9; background:${c.transparentBackdrop ? "transparent" : "#0008"}; }
     iframe { width:100%; height:120px; border:0; }
   </style><main>
     <button id="main">Main action</button>
@@ -59,6 +222,47 @@ function fixture(c: (typeof cases)[number]): string {
   <${tag} id="panel" ${c.role ? `role="${c.role}"` : ""} ${c.ariaModal || (c.modal && !c.native) ? 'aria-modal="true"' : c.role ? 'aria-modal="false"' : ""} ${c.ignored ? 'aria-hidden="true"' : ""}>
     <button id="inside">Panel action</button>
   </${tag}>`;
+}
+
+function partialOverlapFixture(): string {
+  return `<!doctype html><style>
+    * { box-sizing: border-box; } html,body { margin:0; min-height:2000px; }
+    #sticky-bar { position:sticky; top:0; height:48px; width:100%; background:#fff; z-index:10; }
+    #card-wrap { position:absolute; left:24px; top:180px; width:240px; height:180px; }
+    #product-card { display:block; width:240px; height:180px; padding:12px; background:#f5f5f5; }
+    #card-badge { position:absolute; top:4px; right:4px; width:48px; height:24px; background:#f50; color:#fff; }
+    #sticky-grazed { position:absolute; left:300px; top:138px; width:160px; height:44px; }
+    #fab-card { position:fixed; right:16px; bottom:16px; width:240px; height:120px; display:block; padding:12px; background:#f0f8ff; z-index:1; }
+    #fab-ball { position:fixed; right:16px; bottom:16px; width:56px; height:56px; z-index:10; }
+    #covered-container { position:absolute; left:40px; top:400px; width:160px; height:80px; background:#eee; }
+    #escaped-child { position:absolute; left:190px; top:20px; width:130px; height:36px; }
+    #partial-panel { position:fixed; left:30px; top:290px; width:180px; height:160px; z-index:10; background:#fff; padding:8px; }
+    #truly-covered { position:absolute; left:50px; top:490px; width:120px; height:32px; }
+    #neg-z-card { position:absolute; left:520px; top:220px; width:220px; height:100px; z-index:0; padding:16px; }
+    #neg-z-bg { position:absolute; inset:0; z-index:-1; background:#eef; }
+    #neg-z-bg-img { position:absolute; inset:0; width:100%; height:100%; }
+    #neg-z-btn { width:150px; height:36px; }
+  </style>
+  <header id="sticky-bar"><span>Top Nav</span></header>
+  <main>
+    <div id="card-wrap">
+      <a id="product-card" href="#product">Product Card</a>
+      <span id="card-badge">促销</span>
+    </div>
+    <button id="sticky-grazed">Sticky Grazed</button>
+    <a id="fab-card" href="#support-card">Corner Card</a>
+    <div id="covered-container" role="button" tabindex="0">
+      <span>Covered Container</span>
+      <button id="escaped-child">Escaped Child</button>
+    </div>
+    <button id="truly-covered">Truly Covered</button>
+    <div id="neg-z-card">
+      <div id="neg-z-bg"><img id="neg-z-bg-img" alt="Decor" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" /></div>
+      <button id="neg-z-btn">Over Negative Z</button>
+    </div>
+  </main>
+  <aside id="partial-panel"><button id="panel-btn">Panel Button</button></aside>
+  <button id="fab-ball">客服</button>`;
 }
 
 describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers", () => {
@@ -197,6 +401,11 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
               expect(clicked, c.name + ": " + JSON.stringify(clicked)).not.toHaveProperty("code");
               expect(await evaluate("mainClicks"), c.name).toEqual([true]);
             }
+            if (c.hiddenCoverWithToggle) {
+              expect(result.text, c.name).toContain('button "窄屏开关"');
+              expect(result.text, c.name).toContain('button "发表"');
+              expect(result.text, c.name).toContain('button "Offscreen action"');
+            }
             if (!c.transparent && !c.small && !c.ignored && !blocked)
               expect(result.text, c.name).not.toContain('button "Covered action"');
             if (c.frame) {
@@ -210,7 +419,107 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
               expect(clicked).not.toHaveProperty("code");
               expect(await evaluate("frameClicks")).toBe(1);
             }
+            if (c.nonMainAppShellAndSliverAccordion) {
+              expect(result.text, c.name).toContain('button "Panel action"');
+              expect(result.text, c.name).toContain('button "Sidebar nav"');
+              expect(result.text, c.name).not.toContain("Collapsed accordion action");
+              expect(result.text, c.name).not.toContain("Collapsed drawer action");
+            }
+            if (
+              c.hiddenCoverWithToggle ||
+              c.clippedDrawerBackdrop ||
+              c.transformedClippedFixedDrawer ||
+              c.fixedAppShell ||
+              c.nonMainAppShellAndSliverAccordion ||
+              c.customModalOverDivSoup ||
+              c.zeroHeightBodyModal ||
+              c.portalNegZBackdrop
+            ) {
+              const snap = await handleSnapshot(
+                manager,
+                { session_id: ctx.sessionId },
+                { cdp, tabsApi },
+              );
+              expect(snap, c.name).not.toHaveProperty("code");
+              if ("text" in snap) {
+                if (blocked) {
+                  expect(snap.text, c.name).toContain("@layers 2 focus=L1");
+                  expect(snap.text, c.name).toContain('button "Panel action"');
+                  expect(snap.text, c.name).not.toContain('button "Main action"');
+                } else {
+                  expect(snap.text, c.name).toContain("@layers 1 focus=L1");
+                  expect(snap.text, c.name).toContain("L1 page");
+                  expect(snap.text, c.name).toMatch(/(@e\d+) button "Main action"/);
+                  if (c.nonMainAppShellAndSliverAccordion) {
+                    expect(snap.text, c.name).not.toContain("Collapsed accordion action");
+                    expect(snap.text, c.name).not.toContain("Collapsed drawer action");
+                  }
+                }
+              }
+            }
           }
+
+          // Real-DOM partial-overlap, sticky graze, floating widget graze, covered-container
+          // child rescue, and negative z-index background regression check.
+          await evaluate(`document.open(); document.write(${JSON.stringify(partialOverlapFixture())}); document.close();
+          window.clicks = {};
+          for (const id of ['product-card', 'sticky-grazed', 'fab-card', 'escaped-child', 'neg-z-btn']) {
+            const el = document.getElementById(id);
+            el.onclick = (e) => { e.preventDefault(); window.clicks[id] = [...(window.clicks[id] || []), e.isTrusted]; };
+          }
+          scrollTo(0, 100);`);
+          await expect.poll(() => evaluate<number>("Math.round(scrollY)")).toBe(100);
+
+          const partialObs = await handleObserve(
+            manager,
+            { session_id: ctx.sessionId },
+            { cdp, tabsApi, conditionalSurfaceProbe: false },
+          );
+          expect(partialObs, JSON.stringify(partialObs)).not.toHaveProperty("code");
+          if (!("text" in partialObs)) throw new Error("Partial-overlap observation failed");
+          expect(partialObs.text).toContain("@layers 1 focus=L1");
+          expect(partialObs.text).toContain("L1 page");
+          expect(partialObs.text).not.toContain('button "Covered Container"');
+          expect(partialObs.text).not.toContain('button "Truly Covered"');
+          expect(partialObs.text).toContain('button "Panel Button"');
+          expect(partialObs.text).toContain('button "客服"');
+
+          const expectedTargets = [
+            { id: "sticky-grazed", pattern: /(@e\d+) button "Sticky Grazed"/ },
+            { id: "product-card", pattern: /(@e\d+) link "Product Card"/ },
+            { id: "fab-card", pattern: /(@e\d+) link "Corner Card"/ },
+            { id: "escaped-child", pattern: /(@e\d+) button "Escaped Child"/ },
+            { id: "neg-z-btn", pattern: /(@e\d+) button "Over Negative Z"/ },
+          ];
+          for (const item of expectedTargets) {
+            const ref = partialObs.text.match(item.pattern)?.[1];
+            expect(ref, `${item.id}\n${partialObs.text}`).toBeDefined();
+            const hit = await evaluate<boolean>(
+              `(() => { const el=document.getElementById(${JSON.stringify(item.id)}), r=el.getBoundingClientRect(); const hit=document.elementFromPoint(r.x+r.width/2, r.y+r.height/2); return hit === el || el.contains(hit); })()`,
+            );
+            expect(hit, `elementFromPoint(${item.id})`).toBe(true);
+            const clicked = await handleClick(
+              manager,
+              { session_id: ctx.sessionId, ref },
+              { cdp, tabsApi },
+            );
+            expect(clicked, `${item.id}: ${JSON.stringify(clicked)}`).not.toHaveProperty("code");
+            expect(await evaluate(`window.clicks[${JSON.stringify(item.id)}]`), item.id).toEqual([
+              true,
+            ]);
+          }
+
+          const partialSnap = await handleSnapshot(
+            manager,
+            { session_id: ctx.sessionId },
+            { cdp, tabsApi },
+          );
+          expect(partialSnap, JSON.stringify(partialSnap)).not.toHaveProperty("code");
+          if (!("text" in partialSnap)) throw new Error("Partial-overlap snapshot failed");
+          for (const item of expectedTargets) {
+            expect(partialSnap.text, item.id).toMatch(item.pattern);
+          }
+          expect(partialSnap.text).not.toContain('button "Truly Covered"');
         },
       );
     } finally {

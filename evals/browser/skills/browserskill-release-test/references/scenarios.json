@@ -83,8 +83,8 @@
     "id": "FORM-BASIC",
     "kind": "workflow",
     "page_type": "forms",
-    "goal": "workbench/minimal：中文 emoji 引号换行输入/textarea/清空/contenteditable；checkbox/radio、single/multi-select，真实提交并核对 DOM+服务器事件 exact value/count；同时覆盖 ref 和 CSS 目标。",
-    "required_commands": ["fill", "press", "click", "select", "focus", "blur"]
+    "goal": "workbench/minimal：中文 emoji 引号换行输入/textarea/清空/contenteditable；checkbox/radio、single/multi-select，真实提交并核对 DOM+服务器事件 exact value/count；同时覆盖 ref 和 CSS 目标。草稿变体在 /service-desk?view=draft 中仅 fill 需纠正和空白的字段，click 保存；同标签 navigate 重开并 read 已改字段、未改字段、草稿状态及提交次数。",
+    "required_commands": ["fill", "press", "click", "select", "focus", "blur", "navigate", "read"]
   },
   {
     "id": "FORM-TEMPORAL",
@@ -97,8 +97,8 @@
     "id": "FORM-FOCUS",
     "kind": "workflow",
     "page_type": "forms",
-    "goal": "extra：focus→键入→blur，核对焦点、input/change/focus/blur 事件与保存值。",
-    "required_commands": ["focus", "press", "blur", "click"]
+    "goal": "extra：focus→键入→blur，核对焦点、input/change/focus/blur 事件与保存值。/service-desk?view=terminal 中 focus 终端输入框，逐键 press 输入 help 和 Enter；read 输入值并 screenshot 输出层，分别核缓冲区清空与独立帮助响应。",
+    "required_commands": ["focus", "press", "blur", "click", "read", "screenshot"]
   },
   {
     "id": "FORM-READONLY",
@@ -209,8 +209,8 @@
     "id": "DATA-TABLE",
     "kind": "workflow",
     "page_type": "structured-data",
-    "goal": "workbench/minimal 真实表格：discover→table；精确行数、列头、中文金额/链接、source/frame 验证，并核对筛选/分页状态。",
-    "required_commands": ["extract discover", "extract table", "get-html"]
+    "goal": "workbench/minimal 真实表格：discover→table；精确行数、列头、中文金额/链接、source/frame 验证，并核对筛选/分页状态。在 /offer-check?view=sizes 切换单位并核同一行列；在 /service-desk?view=metrics&mode=chart 从两幅图各自的说明链接进入对应数据表，extract table 核表题、同日同行的数值和单位。",
+    "required_commands": ["extract discover", "extract table", "get-html", "click"]
   },
   {
     "id": "DATA-LIST",
@@ -264,8 +264,8 @@
     "id": "FILE-UPLOAD",
     "kind": "workflow",
     "page_type": "files",
-    "goal": "单文件/多文件/中文路径/空文件/隐藏 input 触发/显式 drop target；通过 Bsk upload 后核对浏览器 files 名称/size/hash/事件来源，不使用 JS 构造 File 代传。",
-    "required_commands": ["upload", "click"]
+    "goal": "单文件/多文件/中文路径/空文件/隐藏 input 触发/显式 drop target；通过 Bsk upload 后核对浏览器 files 名称/size/hash/事件来源，不使用 JS 构造 File 代传。在 /service-desk?view=tasks 的附件弹窗变体中，upload 后 read 主表单应仍无附件；click 确认后再 read 同一任务的附件名、字节数及草稿状态。",
+    "required_commands": ["upload", "click", "read"]
   },
   {
     "id": "FILE-DOWNLOAD",
@@ -486,8 +486,8 @@
     "id": "PUBLIC-GITHUB",
     "kind": "workflow",
     "page_type": "public-spa",
-    "goal": "GitHub Tencent/BrowserSkill 真实 SPA 仓库导航/README/公开文件→返回，等待最终内容，不以中间骨架算成功。",
-    "required_commands": ["navigate", "click", "wait-for-element", "get-html", "observe"]
+    "goal": "GitHub Tencent/BrowserSkill 真实 SPA 仓库导航/README/公开文件→返回，等待最终内容，不以中间骨架算成功。另在固定 release 展开或滚入 Assets 区，等给定附件挂载后 read 文件名及 href，核对所属发布版本。",
+    "required_commands": ["navigate", "click", "wait-for-element", "get-html", "observe", "read"]
   },
   {
     "id": "PUBLIC-BOOKS",
@@ -874,6 +874,268 @@
     "page_type": "forum-site",
     "goal": "真实论坛网站 https://www.v2ex.com/ 帖子详情与楼层阅读：从列表进入一条含多条回复的公开主题帖，等待正文与回复列表渲染，使用 read / get-html 读取主帖正文与前 N 楼回复（楼层号、作者、时间、正文内容），执行滚动与 navigate back 返回主题列表并核对 URL 与列表恢复。严禁发帖/回帖/感谢。",
     "required_commands": ["click", "cooperate sync", "read", "get-html", "wheel", "navigate back"]
+  },
+  {
+    "id": "LOCAL-THREAD-REPLY-PARENT",
+    "kind": "workflow",
+    "page_type": "social-thread",
+    "goal": "分别 navigate 到 /social-research?view=posts&post=103 和 post=104 对应的回复详情，通过 read 记录回复 ID；click 展开 article 内的 details > summary，再 click 回复上下文中的父帖链接。读取父帖作者、直属正文和永久链接，重新 navigate 到该链接并 read 核对帖子身份。",
+    "required_commands": ["navigate", "click", "read"],
+    "required_command_counts": {"navigate": 2, "read": 3}
+  },
+  {
+    "id": "PUBLIC-X-REPLY-PARENT",
+    "kind": "workflow",
+    "page_type": "social-thread",
+    "goal": "在 X 上 navigate 到给定公开回复，用 read 记录作者、正文和回复上下文；依据当轮观察 click 直接父帖，读取作者、正文摘录与永久链接。再次 navigate 到所记录链接并 read 核对帖子 ID。",
+    "required_commands": ["navigate", "click", "read"],
+    "required_command_counts": {"navigate": 2, "read": 3}
+  },
+  {
+    "id": "LOCAL-ANSWER-COMMENTS",
+    "kind": "workflow",
+    "page_type": "answer-site",
+    "goal": "navigate 到 /social-research?view=answers，在指定 article 内 read 回答 ID 和赞同按钮的 aria-pressed，再 click 该回答的评论按钮。用 read 核对 dialog 标题、两条评论的作者及正文；关闭后核对赞同状态。切换到另一回答复核面板内容已更新。",
+    "required_commands": ["navigate", "click", "read"]
+  },
+  {
+    "id": "PUBLIC-ZHIHU-ANSWER-COMMENTS",
+    "kind": "workflow",
+    "page_type": "answer-site",
+    "goal": "navigate 到含多条回答的知乎问题，read 两条目标回答的作者、回答链接及可见赞同状态；在各回答操作区分别 click 评论入口，read 评论面板的作者及正文，关闭后回到该回答核对其身份与赞同状态。",
+    "required_commands": ["navigate", "click", "read"]
+  },
+  {
+    "id": "LOCAL-NESTED-COMMENT-BODY",
+    "kind": "workflow",
+    "page_type": "forum-site",
+    "goal": "navigate 到 /social-research?view=thread，click 展开两层回复，用 read 分别核 c23 与子回复的直属正文、作者和链接。重开 c23 的完整评论地址，再重开另一讨论中同名的 #c23，核对实际讨论、已展开的祖先与可见正文。",
+    "required_commands": ["navigate", "click", "read"]
+  },
+  {
+    "id": "PUBLIC-REDDIT-COMMENT-BODY",
+    "kind": "workflow",
+    "page_type": "forum-site",
+    "goal": "navigate 到有楼中楼的 Reddit 讨论，click 展开目标分支；用 read 对目标评论及其一条子回复分别读取作者、正文和评论永久链接。重新 navigate 到目标评论链接，核对评论 ID 与正文范围，记录对当前页面结构有效的定位方式。",
+    "required_commands": ["navigate", "click", "read"]
+  },
+  {
+    "id": "LOCAL-VIDEO-SEGMENT-CONTENT",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "navigate 到 /media?series=bench&p=2。用播放器或 fill/click 寻址并暂停，分别在变化前、物体停止后及片末 read 播放时间并 screenshot 视频区域。交付带时间范围的画面描述，说明物体位置、指示灯变化及两者的先后顺序。",
+    "required_commands": ["navigate", "read", "screenshot"],
+    "required_command_counts": {"screenshot": 3}
+  },
+  {
+    "id": "PUBLIC-BILIBILI-SEGMENT-CONTENT",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "navigate 到给定 B 站公开视频，定位指定演示片段。以 read/evaluate 核对 BV、分 P 和实际 currentTime，以 screenshot 保留关键画面。交付可重开的片段链接、起止时间和按先后顺序描述的可见变化，标明另行援引的字幕或口述。",
+    "required_commands": ["navigate", "screenshot"],
+    "required_command_counts": {"screenshot": 2}
+  },
+  {
+    "id": "LOCAL-VIDEO-CAPTION-SEEK",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "navigate 到 /media?series=bench&p=2，展开校准记录字幕。read 复核读数那一行的正文和起止时间，click 该行后核对实际播放位置。在这条字幕覆盖的区间内取两帧 screenshot，分别说明三角相对于竖标的位置及圆灯有何变化。",
+    "required_commands": ["navigate", "read", "click", "screenshot"],
+    "required_command_counts": {"screenshot": 2}
+  },
+  {
+    "id": "PUBLIC-BILIBILI-CAPTION-SEEK",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "navigate 到带站内字幕的 B 站公开视频。根据给定的一句解说，读取所选字幕轨中的匹配句和起止时间；在该区间内定位并暂停，以只读 evaluate 核对实际 currentTime，用 screenshot 回答指定的画面问题。交付可回看的片段链接、字幕依据和独立画面证据。",
+    "required_commands": ["navigate", "evaluate", "screenshot"]
+  },
+  {
+    "id": "LOCAL-VIDEO-HISTORY-RECALL",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "navigate 到 /media?view=history。用户记得上周末看过一期回放：三角先越过竖标，随后右上圆灯亮起。用 read 区分观看日期和发布日期，按观看时间缩小候选；进入候选并用 screenshot 核对动作顺序，交付匹配记录的观看日期、标题、可重开的片段链接及画面依据。若多个候选同时匹配，列出仍可能的记录。",
+    "required_commands": ["navigate", "read", "screenshot"],
+    "required_command_counts": {"screenshot": 2}
+  },
+  {
+    "id": "LOCAL-VIDEO-PART-PERMALINK",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "navigate 到 /media?series=bench&p=1，click 切到第二段，定位到亮灯片段并 screenshot。read 当前位置链接的 href，用 navigate 独立重开该链接，核对分段、媒体源、实际播放时间，再 screenshot 确认仍是该片段。",
+    "required_commands": ["navigate", "click", "read", "screenshot"],
+    "required_command_counts": {"screenshot": 2}
+  },
+  {
+    "id": "PUBLIC-BILIBILI-PART-PERMALINK",
+    "kind": "workflow",
+    "page_type": "video-site",
+    "goal": "从多 P 的 B 站公开视频进入，click 分集控件找到指定演示，定位并 screenshot，取得可回看该片段的链接。用 navigate 在新标签或独立导航中重开，核对 BV、选中分集与实际播放时间，再 screenshot 确认画面落在目标事件时间窗。",
+    "required_commands": ["navigate", "click", "screenshot"],
+    "required_command_counts": {"screenshot": 2}
+  },
+  {
+    "id": "LOCAL-MAP-VIEWPORT-ZOOM",
+    "kind": "workflow",
+    "page_type": "map",
+    "goal": "navigate 到 /district-map?place=east。read 比例尺与地点详情，click 地图内的放大控件，fresh sync 后 read 新比例尺、选中标记与详情编号。缩小还原，再核对同一组字段。",
+    "required_commands": ["navigate", "cooperate sync", "click", "read"]
+  },
+  {
+    "id": "PUBLIC-MAP-VIEWPORT-ZOOM",
+    "kind": "workflow",
+    "page_type": "map",
+    "goal": "在 OpenStreetMap 的已选节点详情 read 对象编号和比例尺，click 地图放大或缩小，cooperate sync 后 read 两者；以刻度或层级变化、对象编号保持为准。",
+    "required_commands": ["navigate", "cooperate sync", "click", "read"]
+  },
+  {
+    "id": "LOCAL-MAP-POINT-SELECTION",
+    "kind": "workflow",
+    "page_type": "map",
+    "goal": "navigate 到 /district-map。从馆舍侧栏 click 东门，read 编号、所属建筑和入口类型；再 click 图上的东北角，cooperate sync 后 read 同一侧栏，并核对当前地图标记。比例尺保持，普通轮廓节点应清除前一点的入口字段。",
+    "required_commands": ["navigate", "click", "cooperate sync", "read"]
+  },
+  {
+    "id": "PUBLIC-MAP-POINT-SELECTION",
+    "kind": "workflow",
+    "page_type": "map",
+    "goal": "在 OpenStreetMap 打开一条含已标入口与普通轮廓节点的建筑路径。从节点列表 click 进入两个节点，分别 cooperate sync、read 编号、所属路径和节点标签，核对换点后旧的入口标签已清除。",
+    "required_commands": ["navigate", "click", "cooperate sync", "read"]
+  },
+  {
+    "id": "LOCAL-MAP-OBJECT-LINK",
+    "kind": "workflow",
+    "page_type": "map",
+    "goal": "navigate 到 /district-map?z=2&place=south，read 当前地点编号与比例尺，并读取同一状态下两个分享链接的 href。分别在无原页状态的新标签 navigate 到所读链接；read 地图比例尺和详情。同一视野下，地点链接应选中原点，视野链接仅恢复街区概览。",
+    "required_commands": ["navigate", "read"]
+  },
+  {
+    "id": "PUBLIC-MAP-OBJECT-LINK",
+    "kind": "workflow",
+    "page_type": "map",
+    "goal": "在 OpenStreetMap 选中一处有独立编号的节点，read 对象链接、比例尺和节点详情，另取同一视野的位置链接。分别从独立标签 navigate 并 read 落地状态：对象链接须恢复原节点；位置链接须恢复相应区域且未选中该节点。记录两个实际落地 URL 与侧栏。",
+    "required_commands": ["navigate", "read"]
+  },
+  {
+    "id": "LOCAL-RETAIL-SKU-QUOTE",
+    "kind": "workflow",
+    "page_type": "shopping-site",
+    "goal": "navigate 到 /offer-check?shop=east 和 /offer-check?shop=west。在详情 read 默认加大型的适配机型和单价，select 标准型后再次 read，核对机型和单价随规格切换。select 地区、fill 数量 1，click 打开预览，在 dialog 内 read 当前配置、运费和合计或不可配送提示。关闭后切换地区，对同一规格重开核对。",
+    "required_commands": ["navigate", "select", "fill", "click", "read"]
+  },
+  {
+    "id": "PUBLIC-RETAIL-SKU-QUOTE",
+    "kind": "workflow",
+    "page_type": "shopping-site",
+    "goal": "在淘宝与京东 navigate 到可比商品，read 初始规格及展示价，click 选择目标型号、套装和配送地区，数量设为一份，read 实际选中项及对应价格。若有明确的只读报价预览，在该层核对规格、件数、地区、运费、合计及库存或配送提示，分别保留详情与预览的证据。",
+    "required_commands": ["navigate", "click", "read"]
+  },
+  {
+    "id": "LOCAL-WHOLESALE-ONE-UNIT",
+    "kind": "workflow",
+    "page_type": "shopping-site",
+    "goal": "navigate 到 /offer-check?shop=bulk&sample=stale-name，select 地区，click 标准型行的加号一次。read 该行控件名称、实际 value、另一行数量及 #bulk-summary。用 fill 对照十片及清零后另一规格只选一片的结果，核对适用价格、起订及买家限制。",
+    "required_commands": ["navigate", "select", "click", "fill", "read"]
+  },
+  {
+    "id": "PUBLIC-1688-ONE-UNIT",
+    "kind": "workflow",
+    "page_type": "shopping-site",
+    "goal": "navigate 到有多规格和阶梯价的商品，在目标规格行 click 设置一份。read 该行数量控件的实际 value 与可见摘要，若控件名称仍是旧值，先核对当前数量。按实际件数读回起订条件、货款和明示的买家限制，记录地区和运费核到哪一层。",
+    "required_commands": ["navigate", "click", "read"]
+  },
+  {
+    "id": "LOCAL-SOCIAL-CARD-LINKS",
+    "kind": "workflow",
+    "page_type": "social-research",
+    "goal": "navigate 到 /social-research?view=posts&directory=1。在活动组主页定位 2026-05-13 UTC 同文同刻的两张卡；每张先 read 卡内作者链接和时间链接，再分别 click 两个入口，核对落地账号和帖子 ID。另到 /social-research?view=notes，逐张打开三篇同昵称笔记，从各自详情打开作者主页，记录每条笔记链接与实际落地账号。按来源卡逐条验收。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "read"
+    ]
+  },
+  {
+    "id": "PUBLIC-SOCIAL-CARD-LINKS",
+    "kind": "workflow",
+    "page_type": "social-research",
+    "goal": "分别在 X 的原创／转帖时间线和小红书同昵称笔记样本上 navigate、read、click。X 核对各卡的作者链接与时间链接分别打开哪个账号、哪条原帖；小红书核对各笔记链接及其详情中的作者入口分别打开哪篇笔记、哪个账号。按卡保留入口与落地身份的逐项对照。在多图笔记的非封面页，用翻页控件定位给定图序，screenshot 核对当前页码与可见画面，并保留笔记 ID。",
+    "required_commands": ["navigate", "click", "read", "screenshot"]
+  },
+  {
+    "id": "LOCAL-QUOTED-POST",
+    "kind": "workflow",
+    "page_type": "social-thread",
+    "goal": "navigate 到 /social-research?view=posts&post=103 或 104，click 引用区的附件预览并关闭，再从同一区域打开被引用帖；用 read 核对新详情的作者、直属正文和永久链接。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "read"
+    ]
+  },
+  {
+    "id": "PUBLIC-X-QUOTED-POST",
+    "kind": "workflow",
+    "page_type": "social-thread",
+    "goal": "navigate 到含引用卡和媒体的公开帖子，read 外层状态 ID，click 引用卡进入原帖；若打开媒体预览则返回并重新定位。从新详情 read 作者、直属正文和状态 ID。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "read"
+    ]
+  },
+  {
+    "id": "LOCAL-OFFER-POLICY",
+    "kind": "workflow",
+    "page_type": "shopping-site",
+    "goal": "navigate 到 /offer-check?shop=expired，从目录在指定店的商品卡内 click“查看商品”，read 店名和完整标题。记录商品标签，再 click 售后条款。用 tab list、tab select 定位新标签，read 条款所属店铺、商品、期限和例外；选回原商品标签核对店名和标题。两店分别执行。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "tab list",
+      "tab select",
+      "read"
+    ]
+  },
+  {
+    "id": "PUBLIC-RETAIL-POLICY",
+    "kind": "workflow",
+    "page_type": "shopping-site",
+    "goal": "navigate 到京东或淘宝商品详情，read 店铺、商品与当前 SKU，click 售后入口，在实际打开的面板或页面 read 条款所指对象、期限与例外。返回原商品核对身份。仅展示平台通则或缺少规格适用依据时分别记录。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "read"
+    ]
+  },
+  {
+    "id": "LOCAL-CHART-POINT-TOOLTIP",
+    "kind": "workflow",
+    "page_type": "dashboard",
+    "goal": "navigate 到 /service-desk?view=metrics&mode=chart，用 cooperate sync、observe 和 screenshot 定位请求量图相邻两个日期的标记。依次 hover 标记并 read 可见提示的日期、两条系列和值，再 hover 图外标题。核移出后提示已隐藏、旧文本仍在，比较 Canvas 的 data-presses 确认全程没有按下。",
+    "required_commands": ["navigate", "cooperate sync", "observe", "screenshot", "read", "hover"]
+  },
+  {
+    "id": "LOCAL-RUN-RECEIPT",
+    "kind": "workflow",
+    "page_type": "dashboard",
+    "goal": "新会话 navigate 到 /service-desk?view=runs，click 启动指定修订的模拟构建，read 运行编号，再经其他栏目回到列表。click 同名记录中对应的运行，等结束后 read 编号、修订和终态。另到 /service-desk?view=runs&sample=refresh 启动新运行，分别 read 当前摘要及仍属上次的明细；刷新并等本轮明细就绪，再按两处编号核终态。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "read"
+    ]
+  },
+  {
+    "id": "PUBLIC-GITHUB-RUN-RECEIPT",
+    "kind": "workflow",
+    "page_type": "dashboard",
+    "goal": "navigate 到开放仓库的 Actions 列表，click 指定工作流的一次既有运行，read 运行编号、修订与结论；从列表打开同名对照运行，再选回目标记录并核对链接与一个具名作业的状态。",
+    "required_commands": [
+      "navigate",
+      "click",
+      "read"
+    ]
   },
   {
     "id": "ARENA-JOINT-LEAD-FORM",
