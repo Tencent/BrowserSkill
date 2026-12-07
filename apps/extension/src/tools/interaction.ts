@@ -2007,8 +2007,10 @@ export function resolveKeyDescriptor(key: string): KeyDescriptor | null {
   }
   if (key.length === 1) {
     const ch = key;
-    const upper = ch.toUpperCase();
-    if (upper >= "A" && upper <= "Z") {
+    // Test the input itself: Unicode case mapping folds some non-ASCII
+    // letters into ASCII ("ß" -> "SS", "ı" -> "I").
+    if (/^[a-z]$/i.test(ch)) {
+      const upper = ch.toUpperCase();
       return {
         key: ch,
         code: `Key${upper}`,
