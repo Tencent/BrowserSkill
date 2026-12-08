@@ -1,14 +1,32 @@
 import type { VomNode, VomScene } from "@browser-skill/vom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { ChromiumCdp } from "@/browser-driver/chromium-cdp";
+import {
+  type CdpDebuggerApi,
+  ChromiumCdp,
+  DEFAULT_IDLE_DETACH_MS,
+} from "@/browser-driver/chromium-cdp";
+import { toRootFrameHandle } from "@/browser-driver/frame-handles";
 import { SessionManager } from "@/session-manager/manager";
 import { handleEmulate } from "@/tools/emulate";
 import { resolveActionTarget } from "@/tools/interaction";
 import { captureVomObservation, handleSnapshot } from "@/tools/observation";
-import type { CdpRunner } from "@/tools/shared";
-import { handleTabBorrow, handleTabCreate, handleTabReturn, handleTabSelect } from "@/tools/tabs";
+import {
+  type CdpRunner,
+  createStubCdpRunner,
+  sessionCdpRunner,
+  withObjectGroup,
+  withRemoteObject,
+} from "@/tools/shared";
+import {
+  handleTabBorrow,
+  handleTabClose,
+  handleTabCreate,
+  handleTabReturn,
+  handleTabSelect,
+} from "@/tools/tabs";
+import { validateToolResult } from "@/transport/protocol";
 import { CooperationController } from "./controller";
-import { FrameCollectionError } from "./frame-error";
+import { FrameCollectionError, FrameUnresponsiveError } from "./frame-error";
 import type { CooperationFrames, FrameState } from "./types";
 
 vi.mock("@/tools/observation", () => ({
@@ -24,7 +42,7 @@ vi.mock("@/tools/interaction", () => ({
   resolveActionTarget: vi.fn(async () => ({
     backendNodeId: 4,
     frameId: "frame",
-    cdpTarget: { tabId: 7 },
+    handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 },
     tab: { tabId: 7 },
   })),
 }));
@@ -66,16 +84,16 @@ async function fixture(options: { url?: string; sync?: boolean } = {}) {
     pendingUrl: undefined as string | undefined,
   };
   vi.stubGlobal("chrome", { tabs: { get: async () => tab, query: async () => [tab] } });
-  const native = vi.fn(async () => ({}));
+  const native = vi.fn(async (): Promise<any> => ({}));
   let beforeDispatch: (() => Promise<void>) | undefined;
-  const cdp = {
-    send: native,
-    sendGuarded: async (_target, _method, _params, guard) => {
+  const cdp: CdpRunner = createStubCdpRunner({
+    send: native as CdpRunner["send"],
+    sendToFrame: async (_handle, _method, _params, guard) => {
       await beforeDispatch?.();
-      guard.onDispatch?.();
+      guard?.onDispatch?.();
       return native();
     },
-  } as CdpRunner;
+  });
   const readFrames = vi.fn(
     async (): Promise<CooperationFrames> => ({
       frames: new Map([[0, structuredClone(frame)]]),
@@ -679,15 +697,15 @@ describe("shared-tab dispatch fences", () => {
     });
     // Resolves "eN" refs to backend node N.
     const refs = () =>
-      vi.mocked(resolveActionTarget).mockImplementation(
-        async (_c, _s, _t, params) =>
-          ({
-            backendNodeId: Number((params as { ref?: string }).ref?.replace(/^@?e/, "")),
-            frameId: "frame",
-            cdpTarget: { tabId: 7 },
-            tab: { tabId: 7 },
-          }) as Awaited<ReturnType<typeof resolveActionTarget>>,
-      );
+      vi.mocked(resolveActionTarget).mockImplementation(async (_c, _s, _t, params) => {
+        const backendNodeId = Number((params as { ref?: string }).ref?.replace(/^@?e/, ""));
+        return {
+          backendNodeId,
+          frameId: "frame",
+          handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId },
+          tab: { tabId: 7 },
+        } as Awaited<ReturnType<typeof resolveActionTarget>>;
+      });
     const run = (
       f: Awaited<ReturnType<typeof fixture>>,
       context: string,
@@ -968,15 +986,15 @@ describe("shared-tab dispatch fences", () => {
 
     it("keeps explicit dependencies exact after learning page activity", async () => {
       live((tick) => scene(`10:00:0${tick}`));
-      vi.mocked(resolveActionTarget).mockImplementation(
-        async (_c, _s, _t, params) =>
-          ({
-            backendNodeId: (params as { ref?: string }).ref === "e5" ? 5 : 4,
-            frameId: "frame",
-            cdpTarget: { tabId: 7 },
-            tab: { tabId: 7 },
-          }) as Awaited<ReturnType<typeof resolveActionTarget>>,
-      );
+      vi.mocked(resolveActionTarget).mockImplementation(async (_c, _s, _t, params) => {
+        const backendNodeId = (params as { ref?: string }).ref === "e5" ? 5 : 4;
+        return {
+          backendNodeId,
+          frameId: "frame",
+          handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId },
+          tab: { tabId: 7 },
+        } as Awaited<ReturnType<typeof resolveActionTarget>>;
+      });
       const f = await fixture();
       expect((await cycle(f, f.first.context_id)).message).toContain("changed by itself");
       const synced = await f.command("sync");
@@ -1035,7 +1053,7 @@ describe("shared-tab dispatch fences", () => {
       expect(f.native).not.toHaveBeenCalled();
     });
 
-    it("keeps untargeted scripts strict even when they declare unrelated dependencies", async () => {
+    it("checks untargeted scripts against their declared dependencies", async () => {
       live((tick) => scene(`10:00:0${tick}`));
       refs();
       const f = await fixture();
@@ -1056,8 +1074,8 @@ describe("shared-tab dispatch fences", () => {
         f.abort.signal,
         (runner) => runner.send(7, "Runtime.evaluate", { expression: "buy()" }),
       );
-      expect(result).toMatchObject({ message: changed, data: { effect_state: "none" } });
-      expect(f.native).not.toHaveBeenCalled();
+      expect(result).toEqual({});
+      expect(f.native).toHaveBeenCalledOnce();
     });
 
     it("does not let a refused context retry with newly learned tolerance", async () => {
@@ -1097,15 +1115,15 @@ describe("shared-tab dispatch fences", () => {
         })),
       });
       live((tick) => shop(`$${100 + tick}`));
-      vi.mocked(resolveActionTarget).mockImplementation(
-        async (_c, _s, _t, params) =>
-          ({
-            backendNodeId: (params as { ref?: string }).ref === "e8" ? 8 : 4,
-            frameId: "frame",
-            cdpTarget: { tabId: 7 },
-            tab: { tabId: 7 },
-          }) as Awaited<ReturnType<typeof resolveActionTarget>>,
-      );
+      vi.mocked(resolveActionTarget).mockImplementation(async (_c, _s, _t, params) => {
+        const backendNodeId = (params as { ref?: string }).ref === "e8" ? 8 : 4;
+        return {
+          backendNodeId,
+          frameId: "frame",
+          handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId },
+          tab: { tabId: 7 },
+        } as Awaited<ReturnType<typeof resolveActionTarget>>;
+      });
       const click = (f: Awaited<ReturnType<typeof fixture>>, context: string, ref: string) => {
         f.change({ structure: f.controller.view(7)!.revision + 100 });
         return f.controller.run(
@@ -1487,6 +1505,46 @@ describe("shared-tab dispatch fences", () => {
     expect(await f.act()).toMatchObject({ data: { reason, effect_state: "none" } });
     expect(f.controller.view(7)?.mode).toBe("unavailable");
     expect(f.native).not.toHaveBeenCalled();
+  });
+  it("names a silent frame on action, sync and tab refusals while keeping them retryable", async () => {
+    const f = await fixture();
+    const collect = f.readFrames.getMockImplementation()!;
+    const silent = { frame_id: 3, url: "https://frame.test/widget" };
+    const retryable = {
+      reason: "cooperation_sync_required",
+      effect_state: "none",
+      recovery: expect.stringContaining("stop the session, which also returns borrowed tabs"),
+    };
+    f.readFrames.mockRejectedValue(new FrameUnresponsiveError([silent]));
+    expect(await f.act()).toMatchObject({ data: { effect_state: "none", frames: [silent] } });
+    expect(await f.command("sync")).toMatchObject({
+      code: "permission_denied",
+      message: "A page frame is not responding: 3 (https://frame.test/widget)",
+      data: { ...retryable, frames: [silent] },
+    });
+    // Unlike a permanent frame failure, wait keeps polling a frame that may be busy.
+    expect(await f.command("wait")).toMatchObject({ ready: false, state: { mode: "unavailable" } });
+    const invoke = vi.fn();
+    expect(
+      await f.controller.run(
+        { id: "return", method: "tool.tab_return", params: { session_id: "shared", tab_id: 7 } },
+        f.cdp,
+        f.abort.signal,
+        invoke,
+      ),
+    ).toMatchObject({
+      code: "permission_denied",
+      data: { ...retryable, frames: [{ tab_id: 7, ...silent }] },
+    });
+    expect(invoke).not.toHaveBeenCalled();
+    expect(f.native).not.toHaveBeenCalled();
+    // A successful collection forgets the silent frame.
+    f.readFrames.mockImplementation(collect);
+    expect(await f.command("sync")).toHaveProperty("context_id");
+    f.readFrames.mockRejectedValueOnce(new Error("frame is loading"));
+    const loading = await f.command("sync");
+    expect(loading).toMatchObject({ data: { reason: "cooperation_sync_required" } });
+    expect(loading.data).not.toHaveProperty("frames");
   });
   it("exposes skipped frame gaps and leaves the policy unset until a successful sync", async () => {
     const f = await fixture({ sync: false });
@@ -2234,6 +2292,18 @@ describe("legacy capabilities under default cooperation", () => {
     expect(f.native).toHaveBeenCalledTimes(3);
   });
 
+  it("recaptures after a hover, whose CSS-only effects mutate no DOM", async () => {
+    const f = await fixture();
+    const move = (cdp: CdpRunner) =>
+      cdp.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 5 });
+    // Control: nothing was done, so the held observation still stands.
+    const held = await f.command("sync");
+    expect(held).toMatchObject({ kind: "unchanged" });
+    expect(await f.act(held.context_id, move, "tool.hover")).toEqual({});
+    // No frame reported a change, yet a `:hover` rule may have opened a menu.
+    expect(await f.command("sync")).toMatchObject({ kind: "baseline" });
+  });
+
   it("allows explicit hover observation with fresh context, and blocks stale probes", async () => {
     const f = await fixture();
     const run = (context: string) =>
@@ -2757,7 +2827,7 @@ describe.each([false, true])("selection action guards, explicit dependency=%s", 
     vi.mocked(resolveActionTarget).mockResolvedValue({
       backendNodeId: 4,
       frameId: "frame",
-      cdpTarget: { tabId: 7 },
+      handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 },
       tab: { tabId: 7, windowId: 100, active: true },
     });
     const f = await fixture();
@@ -3262,7 +3332,7 @@ describe("strict evidence around the action's own preparation", () => {
     vi.mocked(resolveActionTarget).mockResolvedValue({
       backendNodeId,
       frameId: "frame",
-      cdpTarget: { tabId: 7 },
+      handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId },
       tab: { tabId: 7 },
     } as Awaited<ReturnType<typeof resolveActionTarget>>);
   const run = (
@@ -3398,13 +3468,13 @@ describe("strict evidence around the action's own preparation", () => {
     vi.mocked(resolveActionTarget).mockResolvedValueOnce({
       backendNodeId: 5,
       frameId: "frame",
-      cdpTarget: { tabId: 7 },
+      handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 5 },
       tab: { tabId: 7 },
     } as Awaited<ReturnType<typeof resolveActionTarget>>);
     vi.mocked(resolveActionTarget).mockResolvedValueOnce({
       backendNodeId: 8,
       frameId: "frame",
-      cdpTarget: { tabId: 7 },
+      handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 8 },
       tab: { tabId: 7 },
     } as Awaited<ReturnType<typeof resolveActionTarget>>);
     const f = await fixture();
@@ -3624,5 +3694,794 @@ describe("strict evidence around the action's own preparation", () => {
           data: { observed_change: { part: expect.any(String), field: "value" } },
         });
     }
+  });
+});
+
+describe("tool.record_start cooperation guard", () => {
+  it("rejects record_start when the task was stopped", async () => {
+    const f = await fixture();
+    f.controller.stopSession("shared");
+    const invoke = vi.fn(async () => ({ tab_id: 7, recording: true }));
+    const result = await f.controller.run(
+      { id: "rec-stopped", method: "tool.record_start", params: { session_id: "shared" } },
+      f.cdp,
+      f.abort.signal,
+      invoke,
+    );
+    expect(result).toMatchObject({
+      code: "user_aborted",
+      data: { effect_state: "none" },
+    });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("rejects record_start while the user is actively holding control", async () => {
+    const f = await fixture();
+    const view = f.controller.view(7)!;
+    await f.controller.control(7, view.revision, "hold");
+    const invoke = vi.fn(async () => ({ tab_id: 7, recording: true }));
+    const result = await f.controller.run(
+      { id: "rec-held", method: "tool.record_start", params: { session_id: "shared" } },
+      f.cdp,
+      f.abort.signal,
+      invoke,
+    );
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      message: "The user is still operating this tab; wait for hand-back",
+      data: { reason: "cooperation_sync_required", effect_state: "none" },
+    });
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("invalidates prior control contexts when record_start begins on an owned tab", async () => {
+    const f = await fixture();
+    const invoke = vi.fn(async () => ({ tab_id: 7, recording: true }));
+    const started = await f.controller.run(
+      { id: "rec-ok", method: "tool.record_start", params: { session_id: "shared" } },
+      f.cdp,
+      f.abort.signal,
+      invoke,
+    );
+    expect(started).toEqual({ tab_id: 7, recording: true });
+    expect(invoke).toHaveBeenCalledOnce();
+
+    const followUp = await f.act(f.first.context_id);
+    expect(followUp).toMatchObject({
+      code: "permission_denied",
+      data: { effect_state: "none" },
+    });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("omits static guidance text from cooperate sync replies under both policies", async () => {
+    for (const controlPolicy of ["strict", "target"] as const) {
+      const f = await fixture({ sync: false });
+      const synced = await f.controller.command(
+        {
+          session_id: "shared",
+          action: "sync",
+          control_policy: controlPolicy,
+        },
+        f.cdp,
+        f.abort.signal,
+      );
+      expect(synced).toMatchObject({
+        tab_id: 7,
+        control_policy: controlPolicy,
+      });
+      expect(synced).not.toHaveProperty("guidance");
+    }
+  });
+
+  it("remaps unchanged OOPIF @eN sessions across idle soft-detach and refreshes sync snapshot when an OOPIF changes or disappears", async () => {
+    vi.useFakeTimers();
+    type DebuggeeEvent = Parameters<CdpDebuggerApi["onEvent"]["addListener"]>[0];
+    const listeners = new Set<DebuggeeEvent>();
+    const onEvent = {
+      addListener: (cb: DebuggeeEvent) => listeners.add(cb),
+      removeListener: (cb: DebuggeeEvent) => listeners.delete(cb),
+      fire: (...args: Parameters<DebuggeeEvent>) => {
+        for (const cb of listeners) cb(...args);
+      },
+    };
+    const detachListeners = new Set<(source: chrome.debugger.Debuggee, reason: string) => void>();
+    const onDetach = {
+      addListener: (cb: (source: chrome.debugger.Debuggee, reason: string) => void) =>
+        detachListeners.add(cb),
+      removeListener: (cb: (source: chrome.debugger.Debuggee, reason: string) => void) =>
+        detachListeners.delete(cb),
+    };
+
+    let attachGen = 0;
+    let oopifPresent = true;
+    const activeChildSessions = new Set<string>();
+    const api: CdpDebuggerApi = {
+      attach: vi.fn(async () => {
+        attachGen += 1;
+        activeChildSessions.clear();
+      }),
+      detach: vi.fn(async () => {
+        activeChildSessions.clear();
+      }),
+      sendCommand: vi.fn(async (target, method) => {
+        if (target.sessionId && !activeChildSessions.has(target.sessionId)) {
+          throw new Error(`Session with given id not found: ${target.sessionId}`);
+        }
+        if (!target.sessionId && method === "Target.setAutoAttach") {
+          if (oopifPresent) {
+            const childSession = `oopif-${attachGen}`;
+            activeChildSessions.add(childSession);
+            onEvent.fire({ tabId: 7 }, "Target.attachedToTarget", {
+              sessionId: childSession,
+              targetInfo: { type: "iframe", targetId: "child-t", url: "https://oopif.test/form" },
+            });
+          }
+          return {};
+        }
+        if (method === "Page.getFrameTree") {
+          if (!target.sessionId) {
+            return {
+              frameTree: {
+                frame: { id: "root", loaderId: "root-l1", url: "https://fixture.test" },
+                ...(oopifPresent
+                  ? {
+                      childFrames: [
+                        {
+                          frame: { id: "child", parentId: "root", url: "https://oopif.test/form" },
+                        },
+                      ],
+                    }
+                  : {}),
+              },
+            };
+          }
+          return {
+            frameTree: {
+              frame: {
+                id: "child",
+                parentId: "root",
+                loaderId: "child-l1",
+                url: "https://oopif.test/form",
+              },
+            },
+          };
+        }
+        if (method === "DOM.getDocument") {
+          return { root: { backendNodeId: 1, documentURL: "https://fixture.test" } };
+        }
+        if (method === "DOM.resolveNode") {
+          return { sessionId: target.sessionId };
+        }
+        return {};
+      }),
+      // biome-ignore lint/suspicious/noExplicitAny: minimal chrome.events.Event shim
+      onEvent: onEvent as any,
+      // biome-ignore lint/suspicious/noExplicitAny: minimal chrome.events.Event shim
+      onDetach: onDetach as any,
+    };
+
+    const f = await fixture({ sync: false });
+    const cdp = new ChromiumCdp(api, {
+      idleDetachMs: DEFAULT_IDLE_DETACH_MS,
+      onDocumentChanged: (tabId) => {
+        f.sessions.invalidateTabRefs(tabId);
+      },
+      onChildFramesInvalidated: (tabId, stale) => {
+        f.sessions.invalidateTabChildFrames(tabId, stale);
+        f.controller.invalidateChildFrames(tabId);
+      },
+      onSoftDetached: (tabId) => {
+        f.controller.markAccessibilityNeedsEnable(tabId);
+      },
+    });
+    const runner = sessionCdpRunner(cdp, "shared", () => f.sessions.has("shared"));
+
+    let snapshotCount = 0;
+    vi.mocked(handleSnapshot).mockImplementation(async (_mgr, _params, deps) => {
+      snapshotCount += 1;
+      await deps!.cdp.send(7, "Accessibility.getFullAXTree", {});
+      await vi.advanceTimersByTimeAsync(50);
+      deps!.refStore?.replace(
+        oopifPresent
+          ? [
+              ["e1", { backendNodeId: 10, tabId: 7, frameId: "root", loaderId: "root-l1" }],
+              [
+                "e2",
+                {
+                  backendNodeId: 20,
+                  tabId: 7,
+                  frameId: "child",
+                  loaderId: "child-l1",
+                },
+              ],
+            ]
+          : [["e1", { backendNodeId: 10, tabId: 7, frameId: "root", loaderId: "root-l1" }]],
+      );
+      return {
+        text: oopifPresent ? "Main [ref=@e1]; Child [ref=@e2]" : "Main [ref=@e1]",
+        ref_count: oopifPresent ? 2 : 1,
+        tab_id: 7,
+        truncated: false,
+      };
+    });
+
+    try {
+      const initialSync = await f.controller.command(
+        { session_id: "shared", tab_id: 7, action: "sync", timeout_ms: 0 },
+        runner,
+        f.abort.signal,
+      );
+      expect(initialSync).toMatchObject({ kind: "baseline" });
+      expect(snapshotCount).toBe(1);
+      expect(f.sessions.get("shared")?.refStore.resolve("e2", { tabId: 7 })).toBe(20);
+
+      // 1. Soft-detach after 75s idle; OOPIF remains unchanged (`oopif-1` -> `oopif-2`).
+      await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_DETACH_MS);
+      expect(cdp.isAttached(7)).toBe(false);
+
+      const unchanged = f.controller.command(
+        { session_id: "shared", tab_id: 7, action: "sync", timeout_ms: 0 },
+        runner,
+        f.abort.signal,
+      );
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await unchanged).toMatchObject({ kind: "unchanged" });
+      expect(snapshotCount).toBe(1);
+
+      // Existing `@e2` FrameNodeHandle transparently routes to `oopif-2` without storing `cdpSessionId`!
+      const e2Entry = f.sessions.get("shared")!.refStore.resolveEntry("e2");
+      if (!e2Entry || e2Entry.kind !== "dom" || !e2Entry.handle) {
+        throw new Error("expected e2 DOM FrameNodeHandle");
+      }
+      const resolved = await runner.sendToFrame!<{ sessionId: string }>(
+        e2Entry.handle,
+        "DOM.resolveNode",
+        { backendNodeId: 20 },
+      );
+      expect(resolved.sessionId).toBe("oopif-2");
+
+      // 2. Soft-detach again; OOPIF disappears while soft-detached -> `sync` MUST self-heal via full snapshot!
+      await vi.advanceTimersByTimeAsync(DEFAULT_IDLE_DETACH_MS);
+      expect(cdp.isAttached(7)).toBe(false);
+      oopifPresent = false;
+
+      const healed = f.controller.command(
+        { session_id: "shared", tab_id: 7, action: "sync", timeout_ms: 0 },
+        runner,
+        f.abort.signal,
+      );
+      await vi.advanceTimersByTimeAsync(50);
+      expect(await healed).toMatchObject({
+        kind: "baseline",
+        observation: { text: "Main [ref=@e1]", ref_count: 1 },
+      });
+      expect(snapshotCount).toBe(2);
+      expect(f.sessions.get("shared")?.refStore.resolve("e2", { tabId: 7 })).toBeNull();
+      expect(f.sessions.get("shared")?.refStore.resolve("e1", { tabId: 7 })).toBe(10);
+    } finally {
+      cdp.dispose();
+      vi.useRealTimers();
+    }
+  });
+
+  it("tags strict-policy post-dispatch tool errors with effect_state unknown and bootstrap aborts with none", async () => {
+    vi.mocked(handleSnapshot).mockImplementation(async () => ({
+      text: "City: Shanghai; Submit [ref=@e1]",
+      ref_count: 1,
+      tab_id: 7,
+      truncated: false,
+    }));
+
+    // 1. Strict policy: `fixture()` syncs under `strict` policy; fail AFTER `beginDomMutation` / guarded `sendToFrame`.
+    const f = await fixture();
+    expect(f.first.control_policy).toBe("strict");
+
+    expect(
+      await f.controller.run(
+        {
+          id: "strict-fill",
+          method: "tool.fill",
+          params: {
+            session_id: "shared",
+            tab_id: 7,
+            ref: "@e1",
+            value: "secret",
+            context_id: f.first.context_id,
+          },
+        },
+        f.cdp,
+        f.abort.signal,
+        async (runner) => {
+          await runner.sendToFrame(
+            toRootFrameHandle(7),
+            "Input.insertText",
+            { text: "secret" },
+            { signal: f.abort.signal },
+          );
+          return {
+            code: "permission_denied",
+            message: "fill verification failed after write",
+            data: { reason: "fill_value_mismatch" },
+          };
+        },
+      ),
+    ).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "fill_value_mismatch",
+        effect_state: "unknown",
+        phase: "execution",
+      },
+    });
+
+    // 2. Bootstrap initial blank-tab navigation cancelled BEFORE dispatch tags `effect_state: "none"`.
+    const blank = await fixture({ url: "about:blank", sync: false });
+    blank.abort.abort();
+    expect(
+      await blank.controller.run(
+        {
+          id: "bootstrap-nav-abort",
+          method: "tool.navigate",
+          params: { session_id: "shared", tab_id: 7, url: "https://example.test" },
+        },
+        blank.cdp,
+        blank.abort.signal,
+        async () => ({ tab_id: 7, url: "https://example.test" }),
+      ),
+    ).toMatchObject({
+      code: "cancelled",
+      data: {
+        effect_state: "none",
+        phase: "precondition",
+      },
+    });
+
+    // 3. Strict-policy `depends_on` validation and pre-dispatch resolution failures carry `effect_state: "none"`.
+    const strictDep = await fixture();
+    expect(
+      await strictDep.controller.run(
+        {
+          id: "strict-bad-dep",
+          method: "tool.evaluate",
+          params: {
+            session_id: "shared",
+            tab_id: 7,
+            expression: "1",
+            context_id: strictDep.first.context_id,
+            depends_on: [""],
+          },
+        },
+        strictDep.cdp,
+        strictDep.abort.signal,
+        async () => ({ ok: true }),
+      ),
+    ).toMatchObject({
+      code: "invalid_params",
+      data: {
+        effect_state: "none",
+        phase: "precondition",
+      },
+    });
+    vi.mocked(resolveActionTarget).mockResolvedValueOnce({
+      code: "cdp_failed",
+      message: "DOM.querySelector failed",
+    });
+    expect(
+      await strictDep.controller.run(
+        {
+          id: "strict-missing-dep",
+          method: "tool.evaluate",
+          params: {
+            session_id: "shared",
+            tab_id: 7,
+            expression: "1",
+            context_id: strictDep.first.context_id,
+            depends_on: ["@e999"],
+          },
+        },
+        strictDep.cdp,
+        strictDep.abort.signal,
+        async () => ({ ok: true }),
+      ),
+    ).toMatchObject({
+      data: {
+        effect_state: "none",
+      },
+    });
+
+    // 4. `manageTabs` (`tool.tab_select`) stamps `effect_state` onto untagged RpcErrors.
+    expect(
+      await strictDep.controller.run(
+        {
+          id: "tab-select-err",
+          method: "tool.tab_select",
+          params: { session_id: "shared", tab_id: 7 },
+        },
+        strictDep.cdp,
+        strictDep.abort.signal,
+        async () => ({ code: "cdp_failed", message: "tab activation failed before mutation" }),
+      ),
+    ).toMatchObject({
+      code: "cdp_failed",
+      data: {
+        effect_state: "none",
+        phase: "precondition",
+      },
+    });
+  });
+
+  it("validates cooperate status/sync against CooperateResult and fails wait immediately when the tab closes", async () => {
+    const f = await fixture();
+    expect(validateToolResult("tool.cooperate", f.first)).toBeUndefined();
+    const status = await f.command("status");
+    expect(validateToolResult("tool.cooperate", status)).toBeUndefined();
+
+    await f.controller.control(7, f.controller.view(7)!.revision, "hold");
+    const waiting = f.controller.command(
+      { session_id: "shared", tab_id: 7, action: "wait", timeout_ms: 15000 },
+      f.cdp,
+      f.abort.signal,
+    );
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    f.controller.releaseTab(7);
+    await expect(waiting).resolves.toMatchObject({
+      code: "permission_denied",
+      message: "Shared-tab control has ended",
+      data: { effect_state: "none" },
+    });
+  });
+
+  it("forwards default 15s wait budget to refresh and bounds post-action evaluate/upload refresh", async () => {
+    const f = await fixture();
+    f.readFrames.mockClear();
+    const waitRes = await f.controller.command(
+      { session_id: "shared", tab_id: 7, action: "wait" },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(waitRes).toMatchObject({ ready: true });
+    const waitCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(waitCall?.[5]).toBeGreaterThan(14000);
+    expect(waitCall?.[6]).toBe(f.abort.signal);
+
+    f.readFrames.mockClear();
+    const evalRes = await f.controller.run(
+      {
+        id: "eval-timeout-forward",
+        method: "tool.evaluate",
+        params: {
+          session_id: "shared",
+          tab_id: 7,
+          context_id: f.first.context_id,
+          expression: "1 + 1",
+          unverified: true,
+          timeout_ms: 12000,
+        },
+      },
+      f.cdp,
+      f.abort.signal,
+      async (cdp) => {
+        await cdp.send(7, "Runtime.evaluate", { expression: "1 + 1" });
+        return { ok: true, value: 2, tab_id: 7 };
+      },
+    );
+    expect(evalRes).toMatchObject({ ok: true, value: 2 });
+    const postActionCall = (f.readFrames.mock.calls as unknown[][]).at(-1);
+    expect(postActionCall?.[5]).toBeGreaterThan(11000);
+    expect(postActionCall?.[6]).toBe(f.abort.signal);
+  });
+
+  it("preserves pre-dispatch cooperation rejections inside withObjectGroup and withRemoteObject when no tab resources were owned yet", async () => {
+    const f = await fixture();
+    f.change({ human: 1, lastInput: 10000 });
+    const groupOutcome = await f.act(f.first.context_id, async (cdp) =>
+      withObjectGroup(cdp, toRootFrameHandle(7), "pre-dispatch", async (objectGroup) =>
+        cdp.send(7, "Runtime.callFunctionOn", {
+          objectId: "never-dispatched",
+          objectGroup,
+          functionDeclaration: "function() {}",
+        }),
+      ),
+    );
+    expect(groupOutcome).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "cooperation_sync_required", effect_state: "none" },
+    });
+
+    const remoteOutcome = await f.act(f.first.context_id, async (cdp) =>
+      withRemoteObject(cdp, toRootFrameHandle(7), "never-owned-obj", async (objectId) =>
+        cdp.send(7, "Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: "function() {}",
+        }),
+      ),
+    );
+    expect(remoteOutcome).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "cooperation_sync_required", effect_state: "none" },
+    });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("evicts sessionCdpRunner entries on release, migrates default tab across replaceTab, and refuses local tab_close on unmanaged tabs", async () => {
+    const f = await fixture();
+    // 1) Evicting sessionRunners on release: before release, sessionCdpRunner returns the cached runner;
+    //    after release(), a subsequent sessionCdpRunner call creates a brand-new wrapper instead of leaking the old one.
+    const cachedBefore = sessionCdpRunner(f.cdp, "shared", () => true);
+    expect(sessionCdpRunner(f.cdp, "shared", () => true)).toBe(cachedBefore);
+    f.controller.release("shared");
+    const createdAfter = sessionCdpRunner(f.cdp, "shared", () => true);
+    expect(createdAfter).not.toBe(cachedBefore);
+
+    // 2) replaceTab migrates defaultTabs and clears stale TabState on removedTabId.
+    const f2 = await fixture();
+    expect(f2.controller.view(7)).toBeDefined();
+    f2.tab.id = 77;
+    f2.sessions.replaceTab(77, 7);
+    f2.controller.replaceTab(77, 7);
+    expect(f2.controller.view(7)).toBeUndefined();
+    const statusAfterReplace = await f2.controller.command(
+      { session_id: "shared", action: "status" },
+      f2.cdp,
+      f2.abort.signal,
+    );
+    expect(statusAfterReplace).toMatchObject({ tab_id: 77 });
+
+    // 3) Local tool.tab_close routed through CooperationController refuses an unmanaged user tab in Agent Window.
+    const f3 = await fixture();
+    const userTab = {
+      id: 99,
+      windowId: 100,
+      active: false,
+      url: "https://user-opened.example/",
+      title: "User Tab",
+    } as chrome.tabs.Tab;
+    const tabsApi = {
+      get: vi.fn(async (tabId: number) =>
+        tabId === 99 ? userTab : ({ id: tabId, windowId: 100 } as chrome.tabs.Tab),
+      ),
+      query: vi.fn(async () => [userTab]),
+      remove: vi.fn(async () => {}),
+    };
+    const closed = await f3.controller.run(
+      {
+        id: "close-unmanaged",
+        method: "tool.tab_close",
+        params: { session_id: "shared", tab_id: 99 },
+      },
+      f3.cdp,
+      f3.abort.signal,
+      () =>
+        handleTabClose(
+          f3.sessions,
+          { session_id: "shared", tab_id: 99 },
+          { tabs: tabsApi as never },
+        ),
+    );
+    expect(closed).toMatchObject({
+      code: "permission_denied",
+      data: { effect_state: "none" },
+    });
+    expect(tabsApi.remove).not.toHaveBeenCalled();
+    // Direct handleTabClose in a local session also enforces controlled-tab scope.
+    const closedDirect = await handleTabClose(
+      f3.sessions,
+      { session_id: "shared", tab_id: 99 },
+      { tabs: tabsApi as never },
+    );
+    expect(closedDirect).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope" },
+    });
+    expect(tabsApi.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "hold",
+    "stop",
+  ] as const)("preserves user %s authority across replaceTab while invalidating the old document context", async (decision) => {
+    const f = await fixture();
+    if (decision === "hold") {
+      await f.controller.control(7, f.controller.view(7)!.revision, "hold");
+    } else {
+      f.controller.stopSession("shared");
+    }
+    expect(f.controller.view(7)).toMatchObject({ mode: "held" });
+    f.sessionActivity.mockClear();
+
+    // Chrome replaces tab 7 -> 77 (Memory Saver / prerender).
+    f.tab.id = 77;
+    f.sessions.replaceTab(77, 7);
+    f.controller.replaceTab(77, 7);
+
+    expect(f.controller.view(7)).toBeUndefined();
+    expect(f.controller.view(77)).toMatchObject({ mode: "held" });
+    if (decision === "hold") {
+      // Replacing a held tab must keep idle_protected=true without any intermediate false drop.
+      expect(f.sessionActivity).not.toHaveBeenCalledWith("shared", false);
+      expect(f.sessionActivity).toHaveBeenLastCalledWith("shared", true);
+    }
+
+    // Agent must remain blocked on the replacement tab without bypassing user Hold/Stop.
+    const blocked = await f.controller.run(
+      {
+        id: "post-replace-act",
+        method: "tool.click",
+        params: { session_id: "shared", tab_id: 77, context_id: f.first.context_id },
+      },
+      f.cdp,
+      f.abort.signal,
+      (runner) => runner.send(77, "Input.dispatchMouseEvent", { type: "mousePressed" }),
+    );
+    expect(blocked).toMatchObject({
+      code: decision === "stop" ? "user_aborted" : "permission_denied",
+      data: { effect_state: "none" },
+    });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("re-verifies strict observation evidence when the viewport changes without DOM mutations", async () => {
+    const sceneFor = (label: string): VomScene => ({
+      viewport: { width: 900, height: 700 },
+      rootFrameId: "root",
+      nodes: [
+        {
+          id: 1,
+          parentId: null,
+          frameId: "root",
+          tag: "body",
+          role: "RootWebArea",
+          rect: { x: 0, y: 0, w: 900, h: 700 },
+          paintOrder: 0,
+          position: "static",
+          pointerEvents: "auto",
+        },
+        {
+          id: 2,
+          parentId: 1,
+          frameId: "root",
+          backendNodeId: 20,
+          tag: "button",
+          role: "button",
+          name: label,
+          rect: { x: 20, y: 20, w: 120, h: 36 },
+          paintOrder: 1,
+          position: "static",
+          pointerEvents: "auto",
+          referenceable: true,
+        },
+      ],
+    });
+    vi.mocked(handleSnapshot).mockImplementationOnce(async (_sessions, _params, opts) => {
+      opts?.onScene?.(sceneFor("Desktop Publish"));
+      return { text: '@e1 button "Desktop Publish"', ref_count: 1, tab_id: 7, truncated: false };
+    });
+    vi.mocked(captureVomObservation).mockImplementationOnce(async (_cdp, _tabId, _url, opts) => {
+      opts?.onScene?.(sceneFor("Mobile Drawer Toggle"));
+      return { text: '@e1 button "Mobile Drawer Toggle"', refs: [], truncated: false } as never;
+    });
+
+    const f = await fixture({ sync: false });
+    f.change({ revision: 0, viewport: { width: 900, height: 700 } }, false);
+    const synced = await f.command("sync");
+    expect(synced.kind).toBe("baseline");
+
+    // Narrow viewport with zero DOM mutations (revision stays unchanged).
+    f.change({ revision: 0, viewport: { width: 500, height: 700 } }, true);
+
+    const invoke = vi.fn(async () => ({ ok: true }));
+    const res = await f.act(synced.context_id, invoke, "tool.press");
+    expect(res).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "cooperation_sync_required", effect_state: "none" },
+    });
+    expect(captureVomObservation).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("prevents stepped viewport height changes from drifting past the tolerance across unchanged syncs", async () => {
+    const f = await fixture({ sync: false });
+    f.change({ revision: 0, viewport: { width: 1000, height: 800 } }, false);
+    const s1 = await f.command("sync");
+    expect(s1.kind).toBe("baseline");
+
+    // Shrink by 50px (within 60px tolerance): stays unchanged, but keeps 800px as viewportBaseline.
+    f.change({ revision: 0, viewport: { width: 1000, height: 750 } }, true);
+    const s2 = await f.command("sync");
+    expect(s2.kind).toBe("unchanged");
+
+    // Shrink another 50px (cumulative 100px > 60px from the last full capture): must force full re-capture.
+    f.change({ revision: 0, viewport: { width: 1000, height: 700 } }, true);
+    const s3 = await f.command("sync");
+    expect(s3.kind).toBe("baseline");
+    expect(s3.baseline_reason).toBe("structure_changed");
+  });
+
+  it("preserves the live default tab and its target context on background tab_create(active:false)", async () => {
+    const f = await fixture({ sync: false });
+    const session = f.sessions.get("shared")!;
+    const synced = await f.controller.command(
+      { session_id: "shared", action: "sync", control_policy: "target" },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(synced).toMatchObject({ tab_id: 7, control_policy: "target" });
+    const ctxId = (synced as { context_id: string }).context_id;
+
+    // Tab 7 is the current live default tab; creating background tab 8 must keep both
+    // defaultTabs=7 and Tab 7's live control context intact.
+    const bgCreate = await f.controller.run(
+      {
+        id: "tab-create-bg",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://bg.test/", active: false },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(8);
+        return { tab_id: 8, window_id: session.agentWindowId, url: "https://bg.test/" };
+      },
+    );
+    expect(bgCreate).toMatchObject({ tab_id: 8 });
+    expect(f.controller.enabled(8)).toBe(true);
+
+    // An omitted-tab_id click using Tab 7's pre-create target context must succeed on Tab 7
+    // (never failing with `control_context_invalid` or routing to background tab 8).
+    const obsId = (synced as { observation_id: string }).observation_id;
+    let clickedTabId: number | undefined;
+    const clickReq = {
+      id: "click-omitted-tab",
+      method: "tool.click" as const,
+      params: { session_id: "shared", context_id: ctxId, observation_id: obsId },
+    };
+    const clickRes = await f.controller.run(clickReq, f.cdp, f.abort.signal, async () => {
+      clickedTabId = (clickReq.params as { tab_id?: number }).tab_id;
+      return { tab_id: clickedTabId, ok: true };
+    });
+    expect(clickRes).toMatchObject({ tab_id: 7, ok: true });
+    expect(clickedTabId).toBe(7);
+
+    // Foreground tab_create (default active: true) switches the default tab to 9.
+    const fgCreate = await f.controller.run(
+      {
+        id: "tab-create-fg",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://fg.test/" },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(9);
+        return { tab_id: 9, window_id: session.agentWindowId, url: "https://fg.test/" };
+      },
+    );
+    expect(fgCreate).toMatchObject({ tab_id: 9 });
+    expect(
+      (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
+    ).toBe(9);
+
+    // When the current default tab (9) is closed, a subsequent background tab_create(active:false)
+    // adopts the new tab (10) to match daemon `scopes.active_tab_id.is_none()`.
+    f.sessions.forgetClosedTab(9);
+    f.controller.releaseTab(9);
+    const recoverCreate = await f.controller.run(
+      {
+        id: "tab-create-recover",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://recover.test/", active: false },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(10);
+        return { tab_id: 10, window_id: session.agentWindowId, url: "https://recover.test/" };
+      },
+    );
+    expect(recoverCreate).toMatchObject({ tab_id: 10 });
+    expect(
+      (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
+    ).toBe(10);
   });
 });
