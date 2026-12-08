@@ -1624,6 +1624,7 @@ export class CooperationController implements ControlAuthority {
     signal: AbortSignal,
     invoke: (cdp: T, signal?: AbortSignal) => Promise<unknown>,
     returningTabId?: number,
+    preserveContexts = false,
   ): Promise<unknown> {
     const states = [...this.tabs.values()].filter((state) => state.sessionId === session.sessionId);
     if (states.some((state) => state.working))
@@ -1701,7 +1702,7 @@ export class CooperationController implements ControlAuthority {
       );
     for (const state of states) {
       state.working = true;
-      state.context = undefined;
+      if (!preserveContexts) state.context = undefined;
       this.changed(state);
     }
     try {
@@ -1814,7 +1815,16 @@ export class CooperationController implements ControlAuthority {
         req.method === "tool.tab_return" && typeof params.tab_id === "number"
           ? params.tab_id
           : undefined;
-      const result = await this.manageTabs(session, cdp, signal, invoke, returningTabId);
+      const backgroundCreate =
+        req.method === "tool.tab_create" && (req.params as { active?: boolean }).active === false;
+      const result = await this.manageTabs(
+        session,
+        cdp,
+        signal,
+        invoke,
+        returningTabId,
+        backgroundCreate,
+      );
       if (req.method === "tool.tab_return") {
         if (!isRpcError(result) && params.tab_id !== undefined) this.releaseTab(params.tab_id);
         return result;
@@ -1827,7 +1837,14 @@ export class CooperationController implements ControlAuthority {
         typeof result.tab_id === "number" &&
         isAgentControlledTab(session, result.tab_id)
       ) {
-        this.defaultTabs.set(session.sessionId, result.tab_id);
+        const currentDefault = this.defaultTabs.get(session.sessionId);
+        const hasLiveDefault =
+          currentDefault !== undefined && isAgentControlledTab(session, currentDefault);
+        const activatesTab =
+          req.method !== "tool.tab_create" || ((req.params as { active?: boolean }).active ?? true);
+        if (activatesTab || !hasLiveDefault) {
+          this.defaultTabs.set(session.sessionId, result.tab_id);
+        }
         await injectCooperationAllFrames(result.tab_id);
         await this.observeTab(result.tab_id);
       }
@@ -1905,7 +1922,10 @@ export class CooperationController implements ControlAuthority {
       try {
         const result = await invoke(cdp);
         if (!isRpcError(result)) {
-          await injectCooperationAllFrames(state.tabId);
+          await injectCooperationAllFrames(state.tabId, {
+            lease: state.lease,
+            hiddenFrames: state.hiddenFrames,
+          });
           await this.observeTab(state.tabId);
         }
         return result;
@@ -3104,7 +3124,15 @@ export class CooperationController implements ControlAuthority {
       }
       if (sent && req.method === "tool.window_resize")
         this.clearWindowObservations(state.sessionId);
-      if ((sent || nativeInputStarted) && req.method === "tool.emulate") state.baseline = undefined;
+      // A hover can restyle the page without one DOM mutation (a `:hover` menu),
+      // so unchanged frame revisions cannot vouch for the observation held.
+      // ponytail: every hover costs one full sync; compare evidence to keep the
+      // delta when a hover is shown to change nothing.
+      if (
+        (sent || nativeInputStarted) &&
+        (req.method === "tool.emulate" || req.method === "tool.hover")
+      )
+        state.baseline = undefined;
       if (sent) state.lastAgentActivity = this.now();
       if (state.interruption === intervention) state.interruption = undefined;
       if (state.completion === completion) state.completion = undefined;

@@ -75,11 +75,11 @@ pub struct OpenArgs {
     #[arg(long, value_parser = window_size)]
     pub height: Option<u32>,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
 
@@ -114,11 +114,11 @@ pub struct SyncArgs {
     #[arg(long, value_enum, default_value_t = Policy::Auto)]
     pub policy: Policy,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
 
@@ -204,9 +204,7 @@ pub fn dispatch_open(
     let info = ensure_daemon().context("ensure daemon is running")?;
     let session_id = resolve_or_start_open_session(&info.sock_path, &aux_ctx, &args, format)?;
 
-    let nav_timeout_ms = args
-        .timeout_ms
-        .map_or(DEFAULT_NAV_TIMEOUT_MS, |ms| ms.max(DEFAULT_NAV_TIMEOUT_MS));
+    let nav_timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_NAV_TIMEOUT_MS);
     let nav_reply: NavigateResult = op_ctx.call(
         info.sock_path.clone(),
         "open-nav",
@@ -218,6 +216,21 @@ pub fn dispatch_open(
         )),
         business_rpc::ipc_timeout(nav_timeout_ms),
     )?;
+    if nav_reply.reached == "timeout" {
+        let target_url = nav_reply
+            .final_url
+            .as_deref()
+            .unwrap_or(nav_reply.url.as_str());
+        return Err(CliError::from_rpc(
+            super::orchestration::open_navigation_timeout_error(
+                &session_id,
+                Some(nav_reply.tab_id),
+                target_url,
+                nav_reply.error_text.as_deref(),
+                nav_timeout_ms,
+            ),
+        ));
+    }
 
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(
@@ -681,9 +694,10 @@ struct WaitEvaluation {
 
 impl WaitEvaluation {
     fn new(text: &str, truncated: bool, wait_for: Option<&str>, wait_not: Option<&str>) -> Self {
+        use crate::cli::recipe::vom::vom_contains_substring;
         Self {
-            for_ok: wait_for.is_none_or(|needle| text.contains(needle)),
-            not_ok: wait_not.is_none_or(|needle| !text.contains(needle)),
+            for_ok: wait_for.is_none_or(|needle| vom_contains_substring(text, needle)),
+            not_ok: wait_not.is_none_or(|needle| !vom_contains_substring(text, needle)),
             truncated,
         }
     }
@@ -1383,7 +1397,7 @@ mod tests {
                 "observation": {
                     "url": "https://app.test/search",
                     "title": "Search",
-                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"\""
+                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [empty]"
                 }
             }),
         );
@@ -1405,7 +1419,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\"",
+                            "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\"",
                             "ref_count": 1,
                             "tab_id": 7,
                             "truncated": false
@@ -1442,7 +1456,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1467,7 +1481,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 3 }
                             }),
@@ -1513,7 +1527,7 @@ mod tests {
         assert_eq!(state.reply["context_id"], "ctx-4-done");
         assert_eq!(
             state.reply["observation"]["text"],
-            "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+            "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
         );
         assert!(state.reply.get("settle").is_none());
     }
@@ -1615,7 +1629,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\"",
+                            "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\"",
                             "ref_count": 1,
                             "tab_id": 4,
                             "truncated": false
@@ -1647,7 +1661,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/note",
                                     "title": "Note",
-                                    "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\""
+                                    "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1816,7 +1830,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"",
+                        "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"",
                         "ref_count": 1,
                         "tab_id": 5,
                         "truncated": false
@@ -1843,7 +1857,7 @@ mod tests {
                             "context_id": "ctx-3",
                             "control_policy": "strict",
                             "kind": "baseline",
-                            "observation": { "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"" },
+                            "observation": { "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"" },
                         }),
                         IpcResponseMeta::default(),
                     ))
@@ -1880,7 +1894,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Total 10\n@e1 textbox \"Amount\" value=\"1000\"",
+                        "text": "@vom 1\n  status \"Total 10\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"",
                         "ref_count": 1,
                         "tab_id": 7,
                         "truncated": false
@@ -1923,7 +1937,7 @@ mod tests {
                                 "kind": "baseline",
                                 "history_complete": true,
                                 "activity": [],
-                                "observation": { "text": "Total 1000\n@e1 textbox \"Amount\" value=\"1000\"" },
+                                "observation": { "text": "@vom 1\n  status \"Total 1000\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"" },
                             }),
                         },
                         IpcResponseMeta::default(),

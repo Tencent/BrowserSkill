@@ -31,6 +31,14 @@ import { frameBackendKey } from "./types";
 const FORM_TAGS = new Set(["input", "textarea", "select"]);
 const NATIVE_CONTROL_TAGS = new Set(["button", "input", "select", "textarea"]);
 const TEXT_AX_ROLES = new Set(["statictext", "inlinetextbox", "labeltext", "text"]);
+const GRAPHIC_AX_ROLES = new Set([
+  "image",
+  "img",
+  "graphicssymbol",
+  "graphics-symbol",
+  "graphicsobject",
+  "graphics-object",
+]);
 const INTERACTIVE_ROLES = INTERACTIVE_ARIA_ROLES;
 const SENSITIVE_INPUT_TYPES = new Set([
   "password",
@@ -397,7 +405,14 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     resolvingText.add(nodeId);
     const parts: string[] = [];
     let joinedLength = 0;
-    const own = clean(node.dom?.textContent);
+    const domTag = node.dom?.tag.toLowerCase() ?? "";
+    const own =
+      clean(node.dom?.textContent) ??
+      (domTag === "img" || domTag === "area"
+        ? clean(node.dom?.attrs.alt ?? node.dom?.attrs["aria-label"])
+        : domTag === "svg" || (node.dom?.attrs.role ?? "").trim().toLowerCase() === "img"
+          ? clean(node.dom?.attrs["aria-label"] ?? node.dom?.attrs.title)
+          : undefined);
     if (own) {
       parts.push(own);
       joinedLength = own.length;
@@ -421,46 +436,6 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
       parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP));
     textMemo.set(nodeId, result);
     return result;
-  };
-
-  const axTextMemo = new Map<SemanticNodeId, string | undefined>();
-  const resolvingAxText = new Set<SemanticNodeId>();
-  const axText = (nodeId: SemanticNodeId): string | undefined => {
-    if (axTextMemo.has(nodeId)) return axTextMemo.get(nodeId);
-    if (resolvingAxText.has(nodeId)) return undefined;
-    const node = graph.nodes.get(nodeId);
-    if (!node || node.excluded) {
-      axTextMemo.set(nodeId, undefined);
-      return undefined;
-    }
-    resolvingAxText.add(nodeId);
-    const complete = (value: string | undefined): string | undefined => {
-      resolvingAxText.delete(nodeId);
-      axTextMemo.set(nodeId, value);
-      return value;
-    };
-    const role = axRoleLower.get(nodeId) ?? "";
-    if (TEXT_AX_ROLES.has(role)) {
-      const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
-      if (own) return complete(own);
-    }
-    const parts: string[] = [];
-    let joinedLength = 0;
-    for (const childId of axChildren.get(nodeId) ?? []) {
-      const child = graph.nodes.get(childId);
-      if (!child || child.excluded) continue;
-      const childRole = axRoleLower.get(childId) ?? "";
-      if (INTERACTIVE_ROLES.has(childRole)) continue;
-      const childText = axText(childId);
-      if (childText) {
-        joinedLength += (parts.length > 0 ? 1 : 0) + childText.length;
-        parts.push(childText);
-      }
-      if (joinedLength >= VOM_DERIVED_NAME_CAP) break;
-    }
-    return complete(
-      parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP)),
-    );
   };
 
   const excludedAxSubtreeMemo = new Map<SemanticNodeId, boolean>();
@@ -517,6 +492,49 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     visitingExcludedAxDescendant.delete(nodeId);
     excludedAxDescendantMemo.set(nodeId, found);
     return found;
+  };
+
+  const axTextMemo = new Map<SemanticNodeId, string | undefined>();
+  const resolvingAxText = new Set<SemanticNodeId>();
+  const axText = (nodeId: SemanticNodeId): string | undefined => {
+    if (axTextMemo.has(nodeId)) return axTextMemo.get(nodeId);
+    if (resolvingAxText.has(nodeId)) return undefined;
+    const node = graph.nodes.get(nodeId);
+    if (!node || node.excluded) {
+      axTextMemo.set(nodeId, undefined);
+      return undefined;
+    }
+    resolvingAxText.add(nodeId);
+    const complete = (value: string | undefined): string | undefined => {
+      resolvingAxText.delete(nodeId);
+      axTextMemo.set(nodeId, value);
+      return value;
+    };
+    const role = axRoleLower.get(nodeId) ?? "";
+    if (
+      TEXT_AX_ROLES.has(role) ||
+      (GRAPHIC_AX_ROLES.has(role) && !hasExcludedAxTextDescendant(nodeId))
+    ) {
+      const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
+      if (own) return complete(own);
+    }
+    const parts: string[] = [];
+    let joinedLength = 0;
+    for (const childId of axChildren.get(nodeId) ?? []) {
+      const child = graph.nodes.get(childId);
+      if (!child || child.excluded) continue;
+      const childRole = axRoleLower.get(childId) ?? "";
+      if (INTERACTIVE_ROLES.has(childRole)) continue;
+      const childText = axText(childId);
+      if (childText) {
+        joinedLength += (parts.length > 0 ? 1 : 0) + childText.length;
+        parts.push(childText);
+      }
+      if (joinedLength >= VOM_DERIVED_NAME_CAP) break;
+    }
+    return complete(
+      parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP)),
+    );
   };
 
   const nativeMemo = new Map<SemanticNodeId, boolean>();
@@ -1162,6 +1180,7 @@ export function resolveSemanticGraph(
     const mayBeReferenced =
       node.backendNodeId !== undefined &&
       !node.excluded &&
+      !node.dom?.clippedOut &&
       (INTERACTIVE_ROLES.has(role?.toLowerCase() ?? "") ||
         NATIVE_CONTROL_TAGS.has(tag) ||
         tag === "a" ||

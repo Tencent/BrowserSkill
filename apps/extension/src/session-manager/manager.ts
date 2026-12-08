@@ -294,16 +294,24 @@ export class SessionManager {
    * Forget a tab Chrome has removed, including any uncommitted borrow.
    * Whole-window closures keep committed borrows until the window-removed
    * handler reports which user tabs could not be returned.
+   *
+   * Returns the owning session ids that tracked `tabId` so callers can emit
+   * `session.tab_closed` notifications to the daemon.
    */
-  forgetClosedTab(tabId: number, { isWindowClosing = false } = {}): void {
+  forgetClosedTab(tabId: number, { isWindowClosing = false } = {}): string[] {
     this.borrowReservations.delete(tabId);
     this.invalidateTabRefs(tabId);
+    const affected: string[] = [];
     for (const ctx of this.sessions.values()) {
-      ctx.agentCreatedTabs.delete(tabId);
-      ctx.observedTabs?.delete(tabId);
-      ctx.temporaryInputTabs?.delete(tabId);
-      if (!isWindowClosing) ctx.borrowedTabs.delete(tabId);
+      const removedCreated = ctx.agentCreatedTabs.delete(tabId);
+      const removedObserved = ctx.observedTabs?.delete(tabId) ?? false;
+      const removedTemp = ctx.temporaryInputTabs?.delete(tabId) ?? false;
+      const removedBorrowed = !isWindowClosing && ctx.borrowedTabs.delete(tabId);
+      if (removedCreated || removedObserved || removedTemp || removedBorrowed) {
+        affected.push(ctx.sessionId);
+      }
     }
+    return affected;
   }
 
   /**

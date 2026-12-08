@@ -482,11 +482,18 @@ def init(args):
         "site_urls": [
             "https://www.oceanengine.com/",
             "https://www.taobao.com/",
+            "https://www.jd.com/",
+            "https://www.1688.com/",
             "https://www.bilibili.com/",
             "https://www.v2ex.com/",
+            "https://x.com/",
+            "https://www.xiaohongshu.com/",
+            "https://www.zhihu.com/",
+            "https://www.reddit.com/",
             "https://developer.mozilla.org/zh-CN/",
             "https://github.com/Tencent/BrowserSkill",
             "https://books.toscrape.com/",
+            "https://www.openstreetmap.org/",
             "https://news.ycombinator.com/",
         ],
     }

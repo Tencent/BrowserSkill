@@ -744,6 +744,33 @@ describe("renderVom single-layer page", () => {
     expect(out.text).not.toContain("[ctx:");
   });
 
+  it("preserves ordinary Chinese/English form labels and URL contexts", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Filter" }),
+        node({ id: 2, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 3, parentId: 2, role: "StaticText", tag: "span", name: "开始" }),
+        node({ id: 4, parentId: 2, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 5, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 6, parentId: 5, role: "StaticText", tag: "span", name: "结束" }),
+        node({ id: 7, parentId: 5, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 8, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 9, parentId: 8, role: "StaticText", tag: "span", name: "登录" }),
+        node({ id: 10, parentId: 8, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 11, parentId: 1, role: "row", tag: "tr", name: "https://hooks.example.com/a" }),
+        node({ id: 12, parentId: 11, role: "button", tag: "button", name: "Delete" }),
+        node({ id: 13, parentId: 1, role: "row", tag: "tr", name: "https://hooks.example.com/b" }),
+        node({ id: 14, parentId: 13, role: "button", tag: "button", name: "Delete" }),
+      ]),
+    );
+
+    expect(out.text).toContain('@e1 textbox [field: "开始"] [empty]');
+    expect(out.text).toContain('@e2 textbox [field: "结束"] [empty]');
+    expect(out.text).toContain('@e3 textbox [field: "登录"] [empty]');
+    expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/a]');
+    expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/b]');
+  });
+
   it("keeps active-region filtering disabled by default", () => {
     const out = renderVom(
       scene([

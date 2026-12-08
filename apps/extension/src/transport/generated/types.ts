@@ -250,6 +250,8 @@ export type { SessionStartResult } from './output';
 export type { SessionStatusEntry } from './output';
 export type { SessionStopOutcome } from './output';
 export type { SessionStopParams } from './input';
+export type { SessionTabClosedEvent } from './output';
+export type { SessionTabReplacedEvent } from './output';
 export type { SessionUserInterruptEvent } from './output';
 export type { SessionWindowClosedEvent } from './output';
 export type { SessionWindowClosedReason } from './output';

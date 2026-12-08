@@ -482,11 +482,25 @@ export default defineBackground(() => {
     forgetOverlayInjectedTab(tabId);
     void video.stopTab(tabId, "tab_closed").catch(() => {});
     debug.stopTab(tabId, "tab_closed");
-    sessions.forgetClosedTab(tabId, { isWindowClosing: removeInfo.isWindowClosing });
+    const closedSessions = sessions.forgetClosedTab(tabId, {
+      isWindowClosing: removeInfo.isWindowClosing,
+    });
     cdp.forgetClosedTab?.(tabId);
     dispatcher.forgetClosedTab(tabId);
     clearObserveIdentityStreaksForTab(tabId);
     debug.sync();
+    if (!removeInfo.isWindowClosing) {
+      for (const sessionId of closedSessions) {
+        try {
+          transport.send({
+            event: "session.tab_closed",
+            payload: { session_id: sessionId, tab_id: tabId },
+          });
+        } catch (err) {
+          console.debug("[browser-skill] failed to send session.tab_closed", err);
+        }
+      }
+    }
   });
   chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
     forgetOverlayInjectedTab(removedTabId);
@@ -499,6 +513,20 @@ export default defineBackground(() => {
     debug.stopTab(removedTabId, "tab_closed");
     clearObserveIdentityStreaksForTab(removedTabId);
     debug.sync();
+    for (const ctx of replacedSessions) {
+      try {
+        transport.send({
+          event: "session.tab_replaced",
+          payload: {
+            session_id: ctx.sessionId,
+            removed_tab_id: removedTabId,
+            added_tab_id: addedTabId,
+          },
+        });
+      } catch (err) {
+        console.debug("[browser-skill] failed to send session.tab_replaced", err);
+      }
+    }
     if (replacedSessions.length > 0) {
       void chrome.tabs
         .get(addedTabId)
@@ -514,16 +542,21 @@ export default defineBackground(() => {
     cdp,
     frameCoordinator: recordFrameCoordinator,
     sendToTab: (tabId: number, msg: Parameters<typeof chrome.tabs.sendMessage>[1]) =>
-      sendTabMessageBounded(tabId, msg),
+      sendTabMessageBounded(tabId, msg, undefined, { frameId: 0 }),
     bypassOverlay: async (tabId: number, enabled: boolean) => {
       if (enabled) {
         await ensureOverlayInjected(tabId);
       }
       try {
-        await sendTabMessageBounded(tabId, {
-          type: OVERLAY_AUTOMATION_BYPASS,
-          enabled,
-        });
+        await sendTabMessageBounded(
+          tabId,
+          {
+            type: OVERLAY_AUTOMATION_BYPASS,
+            enabled,
+          },
+          undefined,
+          { frameId: 0 },
+        );
       } catch {
         // Content script may be unavailable on restricted pages.
       }

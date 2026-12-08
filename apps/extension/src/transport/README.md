@@ -70,11 +70,13 @@ names, route by id, or re-order frames. Higher-level concerns
 
 ### Handshake responsibility
 
-A fresh `Transport` instance is **not** authenticated. The first frame
-sent over the wire **must** be `system.handshake`. Forks are expected to
-preserve that contract — see `lib/instance-id.ts` and
-`transport/handshake.ts` (added in M4.3) for the helper that owns the
-extension side.
+A fresh `Transport` instance is **not** authenticated. On local daemon
+connections, local pairing/authentication completes first (starting with an
+authenticated `system.ping` frame; see `transport/local-auth.ts` and
+`crates/bsk-protocol/README.md`) before `system.handshake` registers the
+browser instance. Forks are expected to preserve that contract — see
+`lib/instance-id.ts` and `transport/handshake.ts` for the extension-side
+helpers.
 
 ### Testing forks
 
