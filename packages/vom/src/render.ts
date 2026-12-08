@@ -307,7 +307,14 @@ function isNoisyText(value: string): boolean {
   if (!clean) return true;
   if (clean.includes("<![endif]") || clean.includes("<!--") || clean.includes("-->")) return true;
   if (/<\/?[a-z][^>]*>/i.test(clean)) return true;
-  if (/\$\(function|document\.|window\.|\.onclick\s*=|function\s*\(|var\s+\w+\s*=/.test(clean)) {
+  // Script syntax only: a document/window member chain that is called, assigned or
+  // compared, or a function declaration. File names ("scan-document.pdf"), captions
+  // ("Job function (optional)") and sentences ("Close this window.") are labels.
+  if (
+    /\$\(function|(?<![\w$-])(?:document|window)(?:\.[A-Za-z_$][\w$]*|\[[^\]\n]+\])+(?:\(|\s*(?:[-+*/%|&^]?=(?!=)|[!=]==?|&&|\|\|))|\.onclick\s*=|\bfunction(?:\s+[\w$]+\s*\(|\s*\([^)]*\)\s*\{)|var\s+\w+\s*=/.test(
+      clean,
+    )
+  ) {
     return true;
   }
   if (/(encodeURIComponent|site_code|target="_blank")/.test(clean)) return true;

@@ -771,6 +771,61 @@ describe("renderVom single-layer page", () => {
     expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/b]');
   });
 
+  const rowsWithEditButtons = (first: string) =>
+    renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Files" }),
+        node({ id: 2, parentId: 1, role: "row", tag: "tr", name: first }),
+        node({ id: 3, parentId: 2, role: "button", tag: "button", name: "Edit" }),
+        node({ id: 4, parentId: 1, role: "row", tag: "tr", name: "Billing address" }),
+        node({ id: 5, parentId: 4, role: "button", tag: "button", name: "Edit" }),
+      ]),
+    ).text;
+
+  it.each([
+    "scan-document.pdf",
+    "scan-document.pdf(2MB)",
+    "Final document.docx (2 MB)",
+    "Upload your document.",
+    "Delivery window. Mon–Fri",
+    "Business function (e.g. Sales)",
+  ])("keeps the ordinary row context %s", (label) => {
+    expect(rowsWithEditButtons(label)).toContain(`@e1 button "Edit" [ctx: ${label}]`);
+  });
+
+  it.each([
+    "document.write('x')",
+    "window.location.href = '/'",
+    "document.title += ' - 首页'",
+    "window['dataLayer'] = []",
+    "if (window.top != window.self) top.location = self.location",
+    "function (e) { return e }",
+    "function setTab(n) { show(n) }",
+  ])("still drops leaked script %s from row context", (script) => {
+    const text = rowsWithEditButtons(script);
+    expect(text).toContain('@e1 button "Edit"\n');
+    expect(text).toContain('@e2 button "Edit" [ctx: Billing address]');
+  });
+
+  it("keeps a caption that mentions function as the field label", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Apply" }),
+        node({ id: 2, parentId: 1, role: "group", tag: "div" }),
+        node({
+          id: 3,
+          parentId: 2,
+          role: "StaticText",
+          tag: "span",
+          name: "Job function (optional)",
+        }),
+        node({ id: 4, parentId: 2, role: "textbox", tag: "input", inputState: "empty" }),
+      ]),
+    );
+
+    expect(out.text).toContain('@e1 textbox [field: "Job function (optional)"] [empty]');
+  });
+
   it("keeps active-region filtering disabled by default", () => {
     const out = renderVom(
       scene([
