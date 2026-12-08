@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed VOM dropping ordinary text that merely mentions `document`, `window` or `function` from `[ctx: …]` and `[field: …]`: file names such as `scan-document.pdf`, captions such as `Job function (optional)` and sentences such as `Delivery window. Mon–Fri` were treated as inline script, so duplicate `Download` / `Edit` buttons lost the row context that tells them apart. `isNoisyText` in `packages/vom` now matches script syntax only (a `document`/`window` member chain that is called, assigned or compared, or a function declaration).
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

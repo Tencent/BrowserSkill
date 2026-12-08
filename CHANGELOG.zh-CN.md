@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 修复 VOM 把只是提到 `document`、`window`、`function` 的普通文字从 `[ctx: …]` 和 `[field: …]` 里去掉的问题：`scan-document.pdf` 这样的文件名、`Job function (optional)` 这样的表单说明、`Delivery window. Mon–Fri` 这样的句子会被当成内联脚本，导致同名的 `Download` / `Edit` 按钮丢掉用来区分它们的行上下文。现在 `packages/vom` 的 `isNoisyText` 只匹配脚本语法（对 `document`/`window` 成员链的调用、赋值或比较，或函数声明）。
+
 ## [0.7.0] - 2026-12-14
 
 ### 新增
