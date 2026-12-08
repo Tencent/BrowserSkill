@@ -116,6 +116,22 @@ was replaced, check session state before continuing; do not blindly replay actio
 A local process identity warning permits browser commands when IPC works.
 For other startup failures, retry once, then use `bsk doctor`.
 
+## Idle timeouts
+
+Local sessions and daemons honor environment fallbacks when the corresponding
+CLI flags are omitted:
+
+- `BSK_SESSION_IDLE` (default `5m`): Inactive session lifetime before the
+  daemon reaps the session (e.g. `10m`, `30m`, `1h`). Overridden by
+  `bsk daemon start --session-idle <DURATION>`.
+- `BSK_DAEMON_IDLE` (default `10m`): Total inactivity window before an
+  unattached local daemon exits (e.g. `30m`, `2h`). Overridden by
+  `bsk daemon start --daemon-idle <DURATION>`; ignored in `--mode server`.
+
+Both variables apply to automatic startup (`ensure_daemon`) as well as explicit
+`bsk daemon start`, `bsk daemon restart`, and `bsk update` restarts. When a
+daemon is already running, pass `bsk daemon restart` to apply new timeout values.
+
 ## Extension connection
 
 If the intended extension is still disconnected after the applicable setup above,
@@ -125,3 +141,12 @@ If installation or browser-side connection steps are needed, direct the user to
 the [extension setup guide](https://github.com/Tencent/BrowserSkill/blob/main/AGENT_INSTALL.md#4-connect-the-browser-extension).
 After setup or repair, rerun `bsk doctor` with the same environment and address
 any remaining `fail` checks before starting a session.
+
+On `pairing_required` or a local-pairing hint, run `bsk daemon pair` with that
+same environment and have the user paste the private link into extension
+connection settings. Wait for Connected / Verified, then recheck doctor.
+Do not put pairing secrets in logs or shared reports. `already_paired` preserves
+the current connection; use `pair --replace BROWSER_ID` only for an intended
+replacement. `replace_mismatch` needs a normal link for the new profile; revoke
+an unused old device separately. Never enable skip/trust-local automatically.
+Independent bsk homes require separate pairings.
