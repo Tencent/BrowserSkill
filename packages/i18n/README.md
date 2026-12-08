@@ -2,8 +2,9 @@
 
 The extension ships English (`en-US`), Simplified Chinese (`zh-CN`),
 Traditional Chinese (`zh-TW`), Korean (`ko-KR`), Japanese (`ja-JP`), French
-(`fr-FR`), Italian (`it-IT`), Spanish (`es-ES`), German (`de-DE`) and
-Brazilian Portuguese (`pt-BR`) in the `common` and `extension` namespaces.
+(`fr-FR`), Italian (`it-IT`), Spanish (`es-ES`), German (`de-DE`),
+Brazilian Portuguese (`pt-BR`) and Arabic (`ar-EG`) in the `common` and
+`extension` namespaces.
 These resources cover the popup, page overlays and extension notifications;
 they do not translate CLI output or extension store metadata.
 
