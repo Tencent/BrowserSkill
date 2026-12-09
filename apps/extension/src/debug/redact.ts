@@ -2,7 +2,7 @@ import { type JsonSource, parseJsonSource } from "./json-source";
 
 /** Redact before retaining evidence, including URLs and JSON/form values. */
 const SECRET =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|pwd|secret|client[_-]?secret|(?:(?:access|refresh|id|auth|csrf|xsrf)[_-]?)?token|api[_-]?key|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|session[_-]?(?:id|key)|credentials?)$/i;
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|pass|pwd|secret|client[_-]?secret|(?:(?:access|refresh|id|auth|csrf|xsrf)[_-]?)?token|api[_-]?key|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|session[_-]?(?:id|key)|credentials?)$/i;
 // Exact vendor credential names. A generic `*token` suffix would also hide
 // pagination cursors such as pageToken (#555), so each name is listed.
 const VENDOR_SECRET =
