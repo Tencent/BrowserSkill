@@ -1804,7 +1804,7 @@ function renderPageOcclusionLine(hiddenNodeCount: number): string {
 }
 
 function isPositionedRegionCandidate(node: VomNode): boolean {
-  if (node.pointerEvents === "none" || node.rect === null) return false;
+  if (node.pointerEvents === "none" || node.hitThrough === true || node.rect === null) return false;
   if (!(node.rect.w > 0 && node.rect.h > 0)) return false;
   if (!ACTIVE_REGION_POSITIONS.has(node.position)) return false;
   if (isRootDocumentShell(node)) return false;
