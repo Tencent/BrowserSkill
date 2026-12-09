@@ -18,6 +18,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 Rust 侧 VOM 解析器（`recipe::vom` 与 `daemon::run_log`）无法解析 `[field: "..."]` 绑定标签以及无引号名称控件（因缺少前导空格导致 `[filled] ="•••"` 漏判）的问题，恢复无标签输入框的 Recipe 唯一匹配与密码掩码 `="•••"` 敏感标记记录；同步修复 `run_log` 在无正文补丁的 `delta` 回执下未更新 `tab.context` 的问题，并将 v0.5/v0.6 VOM 语法全量补入跨语言契约夹具 `vom_contract.json`。
 - 修复 `scripts/release.mjs` 仅更新并暂存 `CHANGELOG.md` 而遗漏 `CHANGELOG.zh-CN.md` 的问题，统一 `scripts/check-crate-skill.mjs` 的 `SKILL.md` 2,000 字节上限校验，新增根目录 `AGENTS.md` 工程护栏，并清理文档与 Rust 测试中过期的协议/CLI 说明及假 VOM 语法。
 - 修复 `bsk click`、`bsk hover` 以及以同样方式解析 `--selector` 的其他命令（`fill`、`press`、`select`、`scroll-to`、`wheel`、`wait-for-element`）在选择器无法被 Chrome 解析时（例如 Playwright 写法的 `button:has-text("Go")` 或 `text=Go`）报 `cdp_failed` 并附带原始内容 `{"code":-32000,"message":"DOM Error while querying"}` 的问题：现在返回 `invalid_params` 和 `Invalid CSS selector: …`，与 `bsk read`、`bsk extract` 原有的行为一致（#848）。
+- 修复 `bsk fill` 在自行维护文本模型的富文本编辑器（例如 X 发帖框使用的 Draft.js）上的问题：清空时直接移除了编辑器渲染的节点，编辑器并不知情，导致再次填写时页面显示新值、编辑器内部却仍是旧草稿后接新文本，首次填写则可能使编辑器显示为空（`actual_value: ""`、`formatted: true`）。现在 `fill` 先选中编辑器内容，再插入新值将其覆盖，与全选后输入一致；空值以同样方式删除，编辑器因此会收到 `beforeinput` 与 `input`（`insertText`、`deleteContentBackward`）；已经为空的编辑器不再清空。与在选区上输入一样，替换段落文本时会保留第一个段落。
 
 ## [0.6.0] - 2026-11-30
 
