@@ -10,6 +10,7 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { type CdpDebuggerApi, ChromiumCdp } from "@/browser-driver/chromium-cdp";
 import { ControlOverlay } from "@/content/ControlOverlay";
+import { checkActionTarget } from "@/cooperation/action-checks";
 import {
   INPUT_PASSTHROUGH,
   INPUT_PASSTHROUGH_TTL_MS,
@@ -17,7 +18,7 @@ import {
 } from "@/lib/input-passthrough-bridge";
 import { SessionManager } from "@/session-manager/manager";
 import { prepareBackgroundExecution } from "../background-execution";
-import { handleClick, handlePress } from "../interaction";
+import { handleClick, handlePress, resolveActionTarget } from "../interaction";
 import { handleObserve } from "../observation";
 import { type CdpRunner, createStubCdpRunner } from "../shared";
 import { handleWheel } from "../wheel";
@@ -789,5 +790,159 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
         expect(await evaluate("getComputedStyle(overlay).display")).toBe("block");
       },
     );
+  }, 30_000);
+
+  it("allows clicking a wide horizontally-scrolled table row while still rejecting recycled virtual rows", async () => {
+    const server = createServer((_request, response) => {
+      response.setHeader("Content-Type", "text/html");
+      response.end(`<!doctype html>
+        <div id="scroller" style="width:420px;padding:12px 0 28px;overflow-x:auto;border:1px solid #ccc">
+          <table style="border-collapse:collapse;table-layout:fixed;width:1600px">
+            <tbody>
+              <tr style="height:48px">
+                <td id="key" style="width:200px">ORD-9001</td>
+                <td style="width:1200px">Wide detail column</td>
+                <td style="width:200px"><button id="edit" type="button">Edit</button></td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <script>
+          window.edits = 0;
+          document.querySelector('#edit').addEventListener('click', () => { window.edits += 1; });
+        </script>`);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const url = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+    try {
+      const { withChrome } = await import(
+        new URL(
+          "../../../../../evals/browser/cases/regression/snapshot-coordinates/chrome.mjs",
+          import.meta.url,
+        ).href
+      );
+      await withChrome(
+        {
+          executable: process.env.BSK_TEST_CHROME,
+          deviceScale: 1,
+          zoom: 1,
+          startupTimeout: 30_000,
+        },
+        async (send: Send) => {
+          const { targetId } = await send<{ targetId: string }>("Target.createTarget", {
+            url,
+            background: false,
+          });
+          const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", {
+            targetId,
+            flatten: true,
+          });
+          await send("Page.enable", {}, sessionId);
+          await send("Page.bringToFront", {}, sessionId);
+          await send(
+            "Emulation.setDeviceMetricsOverride",
+            { width: 1280, height: 720, deviceScaleFactor: 1, mobile: false },
+            sessionId,
+          );
+          const evaluate = async <T>(expression: string) => {
+            const reply = await send<{ result: { value: T }; exceptionDetails?: unknown }>(
+              "Runtime.evaluate",
+              { expression, returnByValue: true },
+              sessionId,
+            );
+            expect(reply.exceptionDetails).toBeUndefined();
+            return reply.result.value;
+          };
+          for (let i = 0; i < 100; i++) {
+            if (await evaluate("window.edits === 0")) break;
+            await new Promise((resolve) => setTimeout(resolve, 20));
+          }
+          expect(await evaluate("window.edits")).toBe(0);
+
+          const manager = new SessionManager({
+            agentWindow: {
+              create: async () => ({ windowId: 100, initialTabIds: [] }),
+              remove: async () => {},
+              ensureActiveTab: async () => 4,
+            },
+          });
+          const ctx = await manager.start("wide-table-row-anchor");
+          ctx.agentCreatedTabs.add(4);
+          const cdp: CdpRunner = createStubCdpRunner({
+            send: <T>(_tabId: number, method: string, params?: object) =>
+              send<T>(method, params, sessionId),
+            getAttachmentId: () => sessionId,
+          });
+          const tabsApi = {
+            get: vi.fn(async (tabId: number) => ({
+              id: tabId,
+              windowId: 100,
+              url,
+              active: true,
+            })),
+            query: vi.fn(async () => [{ id: 4, windowId: 100, url, active: true }]),
+          } as unknown as typeof chrome.tabs;
+
+          const observed = await handleObserve(
+            manager,
+            { session_id: ctx.sessionId, tab_id: 4 },
+            { cdp, tabsApi },
+          );
+          expect(observed).not.toHaveProperty("code");
+          const editMatch = (observed as { text: string }).text.match(/@(e\d+) button "Edit"/);
+          expect(editMatch).not.toBeNull();
+          const editRef = `@${editMatch![1]}`;
+          expect(ctx.refStore.resolveEntry(editRef)).toMatchObject({ rowAnchor: "ORD-9001" });
+
+          // Scroll the wide table horizontally past 500px so the first column sits at rect.right < -500
+          // while the rightmost Edit button sits inside the visible scroller viewport.
+          const firstColRight = await evaluate<number>(`(() => {
+            const scroller = document.querySelector('#scroller');
+            scroller.scrollLeft = 1180;
+            return document.querySelector('#key').getBoundingClientRect().right;
+          })()`);
+          expect(firstColRight).toBeLessThan(-500);
+
+          const resolvedTarget = await resolveActionTarget(
+            cdp,
+            ctx,
+            { tabId: 4, windowId: 100, url, active: true },
+            { ref: editRef },
+            "click",
+          );
+          expect(resolvedTarget).not.toHaveProperty("code");
+          if ("code" in resolvedTarget) throw new Error(resolvedTarget.message);
+
+          // Pre-action target check in real Chrome must recognize the scrolled first column
+          // (rect.right < -500 inside overflow-x:auto) and NOT trigger false virtual_row_recycled.
+          const preCheck = await checkActionTarget(cdp, resolvedTarget, "tool.click");
+          expect(preCheck).toBeUndefined();
+
+          const clicked = await handleClick(
+            manager,
+            { session_id: ctx.sessionId, tab_id: 4, ref: editRef },
+            { cdp, tabsApi },
+          );
+          expect(clicked).not.toHaveProperty("code");
+          expect(await evaluate("window.edits")).toBe(1);
+
+          // Genuine row recycling must still be caught and blocked before input.
+          await evaluate(`document.querySelector('#key').textContent = 'ORD-9999'`);
+          const recycled = await checkActionTarget(cdp, resolvedTarget, "tool.click");
+          expect(recycled).toMatchObject({
+            code: "permission_denied",
+            data: {
+              reason: "virtual_row_recycled",
+              effect_state: "none",
+              expected_row: "ORD-9001",
+              actual_row: "ORD-9999",
+            },
+          });
+          expect(await evaluate("window.edits")).toBe(1);
+        },
+      );
+    } finally {
+      server.close();
+    }
   }, 30_000);
 });

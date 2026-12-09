@@ -1235,6 +1235,7 @@ export interface CaptureVomObservationOptions extends VomOptions {
   conditionalSurfaceProbe?: boolean;
   hoverProbeBypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
   redactUnverifiedAxValues?: boolean;
+  childReadTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -1256,6 +1257,9 @@ export async function captureVomObservation(
     {
       includeVisualFacts: options.includeVisualFacts,
       accessibilityLease: options.accessibilityLease,
+      ...(options.childReadTimeoutMs !== undefined
+        ? { childReadTimeoutMs: options.childReadTimeoutMs }
+        : {}),
     },
   );
 }

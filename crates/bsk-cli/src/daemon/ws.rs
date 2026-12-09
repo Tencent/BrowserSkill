@@ -16,7 +16,8 @@ use bsk_protocol::system::{
 };
 use bsk_protocol::{
     AuditContextEvent, EventFrame, Frame, RequestFrame, ResponseBody, ResponseFrame, RpcError,
-    RpcId, SessionEndedEvent, SessionUserInterruptEvent, SessionWindowClosedEvent,
+    RpcId, SessionEndedEvent, SessionTabClosedEvent, SessionTabReplacedEvent,
+    SessionUserInterruptEvent, SessionWindowClosedEvent,
 };
 use futures_util::{SinkExt, StreamExt};
 use semver::Version;
@@ -380,10 +381,11 @@ async fn handle_connection(
 }
 
 /// Hard cap on how long the daemon will wait for a freshly-upgraded
-/// WebSocket client to send its first frame (which MUST be
-/// `system.handshake` per §4.2). Without this, a passing-Origin client
-/// that completes the WS upgrade but never speaks pins a tokio task +
-/// socket FD indefinitely (review M4/M5 round 3 I-R3-1).
+/// WebSocket client to complete local authentication and send its initial
+/// framing (authenticated `system.ping` during local pairing, followed by
+/// `system.handshake`; see `crates/bsk-protocol/README.md`). Without this, a
+/// passing-Origin client that completes the WS upgrade but never speaks pins a
+/// tokio task + socket FD indefinitely (review M4/M5 round 3 I-R3-1).
 const HANDSHAKE_FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Periodic server-side WS Ping interval to detect half-open or dead peers
@@ -996,6 +998,12 @@ fn handle_inbound_frame(
                     change.interaction,
                 );
             }
+            EventFrame::SessionTabClosed(closed) => {
+                handle_session_tab_closed(state, &client.id, &closed);
+            }
+            EventFrame::SessionTabReplaced(replaced) => {
+                handle_session_tab_replaced(state, &client.id, &replaced);
+            }
             EventFrame::SessionWindowClosed(closed) => {
                 handle_session_window_closed(state, &client.id, &closed);
             }
@@ -1175,6 +1183,86 @@ fn handle_session_ended(state: &Arc<DaemonState>, sender: &BrowserId, ended: &Se
     if state.teardown_session(&sid, bsk_protocol::RpcErrorReason::UserMovedTab.as_str()) {
         info!(session = %sid, tab_id = ended.tab_id, "session ended: user moved a controlled tab");
     }
+}
+
+fn handle_session_tab_closed(
+    state: &Arc<DaemonState>,
+    sender: &BrowserId,
+    closed: &SessionTabClosedEvent,
+) {
+    if closed.session_id.is_empty() || closed.tab_id <= 0 {
+        warn!("invalid session.tab_closed resource identity");
+        return;
+    }
+    let sid = super::sessions::SessionId(closed.session_id.clone());
+    let Some(session) = state.sessions.get(&sid) else {
+        debug!(session = %sid, tab_id = closed.tab_id, "session.tab_closed for unknown session id");
+        return;
+    };
+    if session.browser_id != *sender {
+        warn!(
+            session = %sid,
+            sender = %sender,
+            owner = %session.browser_id,
+            "ignoring session.tab_closed from a browser that does not own this session"
+        );
+        return;
+    }
+    state.scopes.record_tab_closed(&sid, closed.tab_id);
+    state.run_logs.record_tab_closed(&sid.0, closed.tab_id);
+    debug!(session = %sid, tab_id = closed.tab_id, "evicted daemon tab cache after tab closure");
+}
+
+fn handle_session_tab_replaced(
+    state: &Arc<DaemonState>,
+    sender: &BrowserId,
+    replaced: &SessionTabReplacedEvent,
+) {
+    if replaced.session_id.is_empty()
+        || replaced.removed_tab_id <= 0
+        || replaced.added_tab_id <= 0
+        || replaced.removed_tab_id == replaced.added_tab_id
+    {
+        warn!("invalid session.tab_replaced resource identity");
+        return;
+    }
+    let sid = super::sessions::SessionId(replaced.session_id.clone());
+    let Some(session) = state.sessions.get(&sid) else {
+        debug!(
+            session = %sid,
+            removed_tab_id = replaced.removed_tab_id,
+            added_tab_id = replaced.added_tab_id,
+            "session.tab_replaced for unknown session id"
+        );
+        return;
+    };
+    if session.browser_id != *sender {
+        warn!(
+            session = %sid,
+            sender = %sender,
+            owner = %session.browser_id,
+            "ignoring session.tab_replaced from a browser that does not own this session"
+        );
+        return;
+    }
+    // Migrate IntentWal BEFORE exposing `added_tab_id` in scopes/run_logs so a
+    // concurrent omitted-tab mutation resolving `active_tab_id` hits the freeze
+    // whether it reads `removed_tab_id` (redirected) or `added_tab_id`.
+    state
+        .intent_wal
+        .replace_tab(&sid, replaced.removed_tab_id, replaced.added_tab_id);
+    state
+        .scopes
+        .record_tab_replaced(&sid, replaced.removed_tab_id, replaced.added_tab_id);
+    state
+        .run_logs
+        .record_tab_replaced(&sid.0, replaced.removed_tab_id, replaced.added_tab_id);
+    debug!(
+        session = %sid,
+        removed_tab_id = replaced.removed_tab_id,
+        added_tab_id = replaced.added_tab_id,
+        "migrated daemon tab state after Chrome tab replacement"
+    );
 }
 
 /// Extension-originated request to interrupt every inflight + queued

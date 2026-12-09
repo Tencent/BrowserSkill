@@ -859,7 +859,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
             *promote_next_ext.lock().unwrap() = true;
             ResponseBody::Ok(json!({
                 "tab_id": 7,
-                "text": "Status: Ready\n@e1 textbox \"Email\" value=\"new@app.test\"",
+                "text": "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"new@app.test\"",
                 "ref_count": 1,
                 "truncated": false
             }))
@@ -883,7 +883,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
                         "tab_id": 7,
                         "url": "https://app.test/form",
                         "title": "Form",
-                        "text": "Status: Ready\n@e1 textbox \"Email\" value=\"new@app.test\"",
+                        "text": "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"new@app.test\"",
                         "ref_count": 1,
                         "truncated": false
                     },
@@ -902,7 +902,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
                         "tab_id": 7,
                         "url": "https://app.test/form",
                         "title": "Form",
-                        "text": "Status: Ready\n@e1 textbox \"Email\" value=\"old@app.test\"",
+                        "text": "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"old@app.test\"",
                         "ref_count": 1,
                         "truncated": false
                     },
@@ -958,7 +958,7 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
         "got: {delta_stdout}"
     );
     assert!(
-        !delta_stdout.contains("@e1 textbox \"Email\" value=\"old@app.test\""),
+        !delta_stdout.contains("@e1 textbox \"Email\" [filled] =\"old@app.test\""),
         "must not print stale pre-delta VOM: {delta_stdout}"
     );
     let delta_reqs = env.take_requests();
@@ -998,7 +998,9 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
     assert!(promoted_wait.status.success());
     let promoted_stdout = String::from_utf8(promoted_wait.stdout).unwrap();
     assert!(
-        promoted_stdout.contains("Status: Ready\n@e1 textbox \"Email\" value=\"new@app.test\""),
+        promoted_stdout.contains(
+            "@vom 1\n  status \"Status: Ready\"\n  @e1 textbox \"Email\" [filled] =\"new@app.test\""
+        ),
         "got: {promoted_stdout}"
     );
     let promoted_reqs: Vec<Method> = env.take_requests().into_iter().map(|r| r.method).collect();
@@ -1178,6 +1180,216 @@ async fn concurrent_open_in_same_scope_serializes_and_tab_create_isolates_implic
         reqs[0].params.as_ref().unwrap()["context_id"],
         "aaaaaaaa-1111-4111-8111-111111111111"
     );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn open_honors_short_timeout_and_fails_on_navigation_timeout_without_syncing() {
+    let seen_nav_timeouts = Arc::new(Mutex::new(Vec::<u64>::new()));
+    let seen_nav_timeouts_ext = Arc::clone(&seen_nav_timeouts);
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolSessionStart => ResponseBody::Ok(json!({
+            "window_id": 100,
+            "initial_tab_ids": [7]
+        })),
+        Method::ToolNavigate => {
+            if let Some(ms) = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("timeout_ms"))
+                .and_then(Value::as_u64)
+            {
+                seen_nav_timeouts_ext.lock().unwrap().push(ms);
+            }
+            ResponseBody::Ok(json!({
+                "tab_id": 7,
+                "url": "https://slow.test/app",
+                "final_url": "https://slow.test/app",
+                "reached": "timeout",
+                "error_text": "Timed out waiting for load after 1500ms"
+            }))
+        }
+        Method::ToolCooperate => {
+            panic!("bsk open must NOT call tool.cooperate after navigation timed out")
+        }
+        Method::ToolSessionStop => ResponseBody::Ok(json!({
+            "returned_tab_ids": [],
+            "return_failures": []
+        })),
+        other => panic!("unexpected extension method: {other:?}"),
+    })
+    .await;
+
+    let open_out = env
+        .run_bsk(
+            &[
+                "open",
+                "https://slow.test/app",
+                "--timeout-ms",
+                "1500",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert_eq!(
+        open_out.status.code(),
+        Some(4),
+        "bsk open navigation timeout must exit 4, stdout={} stderr={}",
+        String::from_utf8_lossy(&open_out.stdout),
+        String::from_utf8_lossy(&open_out.stderr),
+    );
+    assert_eq!(
+        *seen_nav_timeouts.lock().unwrap(),
+        vec![1500],
+        "bsk open must forward explicit short --timeout-ms instead of clamping to 30000"
+    );
+    let err_json: Value = serde_json::from_slice(&open_out.stdout).unwrap();
+    assert_eq!(err_json["code"], "timeout");
+    assert_eq!(err_json["data"]["tab_id"], 7);
+    assert_eq!(err_json["data"]["reached"], "timeout");
+    assert_eq!(err_json["data"]["timeout_ms"], 1500);
+    assert!(
+        err_json["data"]["session_id"]
+            .as_str()
+            .is_some_and(|s| !s.is_empty()),
+        "timeout payload must retain opened session_id for follow-up sync: {err_json}"
+    );
+    let methods: Vec<Method> = env.take_requests().into_iter().map(|r| r.method).collect();
+    assert_eq!(
+        methods,
+        vec![Method::ToolSessionStart, Method::ToolNavigate]
+    );
+
+    env.shutdown().await;
+}
+
+#[tokio::test]
+async fn wait_for_and_wait_not_preserve_vom_substrings_and_layer_queries_while_skipping_framing_collisions()
+ {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sync_seq = Arc::new(AtomicUsize::new(0));
+    let sync_seq_ext = Arc::clone(&sync_seq);
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolSessionStart => ResponseBody::Ok(json!({
+            "window_id": 100,
+            "initial_tab_ids": [7]
+        })),
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 7,
+            "url": "https://app.test/billing",
+            "final_url": "https://app.test/billing",
+            "reached": "load"
+        })),
+        Method::ToolCooperate => {
+            let step = sync_seq_ext.fetch_add(1, Ordering::SeqCst) + 1;
+            let text = match step {
+                // Poll 1: header has `L1 page`, while body has a textless `progressbar` and no `"page"` substring.
+                // `--wait-for "page"` MUST NOT false-pass on `L1 page`, and `--wait-not "progressbar"` MUST wait!
+                1 => concat!(
+                    "@vom 1\n",
+                    "@view 1280x800\n",
+                    "@layers 1 focus=L1\n",
+                    "L1 page\n",
+                    "  progressbar\n",
+                    "  @e1 button \"Submit\" [disabled]"
+                ),
+                // Poll 2: modal backdrop `L1 mask` is open — `--wait-not "L1 mask"` checked later must also see `L1 mask`.
+                2 => concat!(
+                    "@vom 1\n",
+                    "@view 1280x800\n",
+                    "@layers 2 focus=L1\n",
+                    "L1 mask cover=100%\n",
+                    "  heading \"Billing page\"\n",
+                    "  progressbar\n",
+                    "L2 page … occluded by L1 (~2 nodes, not actionable)"
+                ),
+                // Poll 3+: `progressbar` gone and `"Billing page"` + enabled `button "Submit"` visible!
+                _ => concat!(
+                    "@vom 1\n",
+                    "@view 1280x800\n",
+                    "@layers 1 focus=L1\n",
+                    "L1 page\n",
+                    "  heading \"Billing page\"\n",
+                    "  @e1 button \"Submit\""
+                ),
+            };
+            ResponseBody::Ok(json!({
+                "tab_id": 7,
+                "control_policy": "target",
+                "kind": "baseline",
+                "context_id": format!("00000000-0000-4000-8000-{step:012}"),
+                "observation_id": format!("11111111-1111-4111-8111-{step:012}"),
+                "observation": {
+                    "tab_id": 7,
+                    "url": "https://app.test/billing",
+                    "title": "Billing",
+                    "text": text,
+                    "ref_count": 1,
+                    "truncated": false
+                },
+                "state": { "mode": "ready", "revision": step }
+            }))
+        }
+        other => panic!("unexpected extension method: {other:?}"),
+    })
+    .await;
+
+    let out = env
+        .run_bsk(
+            &[
+                "open",
+                "https://app.test/billing",
+                "--wait-for",
+                "page",
+                "--wait-not",
+                "progressbar",
+                "--timeout-ms",
+                "3000",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert!(
+        out.status.success(),
+        "open with --wait-for page --wait-not progressbar failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        sync_seq.load(Ordering::SeqCst) >= 3,
+        "must not false-pass on Poll 1 `L1 page` or Poll 2 `progressbar`"
+    );
+    let reply: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(
+        reply["observation"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Billing page")
+    );
+
+    // Direct framing query `--wait-not "L1 mask"` and badge query `--wait-for 'button "Submit"'` succeed cleanly.
+    let sync_out = env
+        .run_bsk(
+            &[
+                "sync",
+                "--wait-for",
+                "button \"Submit\"",
+                "--wait-not",
+                "L1 mask",
+                "--timeout-ms",
+                "2000",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert!(sync_out.status.success());
 
     env.shutdown().await;
 }
