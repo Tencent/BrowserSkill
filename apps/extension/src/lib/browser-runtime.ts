@@ -37,6 +37,7 @@ interface FirefoxBrowserGlobal {
   };
   webRequest?: {
     filterResponseData?: (requestId: string) => {
+      status?: string;
       ondata: ((event: { data: ArrayBuffer }) => void) | null;
       onstop: (() => void) | null;
       onerror: (() => void) | null;

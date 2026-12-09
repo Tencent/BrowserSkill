@@ -110,6 +110,11 @@ fn render(reply: &ConsoleResult, format: Format) -> Result<(), CliError> {
                     }
                 }
             }
+            if reply.degraded == Some(true) {
+                eprintln!(
+                    "warning: browser-level console messages are unavailable in Firefox standard mode (degraded); run `bsk browser enhance --wait` for full logs."
+                );
+            }
             if reply.truncated {
                 eprintln!(
                     "warning: console output truncated (next_since={}). Use --since / --limit / --max-text-chars to request a different slice.",

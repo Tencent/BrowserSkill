@@ -77,7 +77,7 @@ async function bounded<T>(promise: Promise<T>, ms = 2500): Promise<T> {
 }
 
 /** Serialized into a dedicated isolated world; keep this function closure-free. */
-async function replayInPage(input: {
+export async function replayInPage(input: {
   origin: string;
   id: string;
   url: string;

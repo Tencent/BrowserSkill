@@ -47,7 +47,8 @@ describe("pointerTargetValidator", () => {
     });
 
     await expect(pointerTargetValidator(cdp)(target, { x: 474, y: 520 })).rejects.toSatisfy(
-      (err: unknown) => err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
+      (err: unknown) =>
+        err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
     );
   });
 
@@ -61,7 +62,8 @@ describe("pointerTargetValidator", () => {
     });
 
     await expect(pointerTargetValidator(cdp)(target, { x: 474, y: 520 })).rejects.toSatisfy(
-      (err: unknown) => err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
+      (err: unknown) =>
+        err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
     );
   });
 
@@ -77,7 +79,8 @@ describe("pointerTargetValidator", () => {
     await expect(
       pointerTargetValidator(cdp)(target, { x: 484, y: 520 }, { x: 10, y: 0 }),
     ).rejects.toSatisfy(
-      (err: unknown) => err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
+      (err: unknown) =>
+        err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
     );
   });
 

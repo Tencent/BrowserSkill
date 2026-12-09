@@ -12,6 +12,7 @@ import type { NetworkEntry, NetworkResult } from "@/transport/types";
 
 const MAX_BUFFERED_ENTRIES_PER_TAB = 500;
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_TOTAL_BODY_BYTES = 64 * 1024 * 1024;
 
 /**
  * Resource types whose bodies are never retained by `debug/network-store.ts`
@@ -54,11 +55,17 @@ const PROTECTED_SECURITY_HEADERS = new Set([
   "permissions-policy",
 ]);
 
-export type NetworkEventSink = (tabId: number, method: string, params: Record<string, unknown>) => void;
+export type NetworkEventSink = (
+  tabId: number,
+  method: string,
+  params: Record<string, unknown>,
+) => void;
 
 interface StoredResponseBody {
   body: string;
   base64Encoded: boolean;
+  tabId: number;
+  byteLength: number;
 }
 
 interface PendingFetchRule {
@@ -84,22 +91,140 @@ export class FirefoxNetworkDomain {
   private readonly entriesByTab = new Map<number, NetworkEntry[]>();
   private readonly seqByTab = new Map<number, number>();
   private readonly bodies = new Map<string, StoredResponseBody>();
+  private totalBodyBytes = 0;
   private readonly pendingBodies = new Map<string, Promise<StoredResponseBody | undefined>>();
-  private readonly inflightCountByTab = new Map<number, number>();
+  private readonly pendingBodyTabs = new Map<string, number>();
+  private readonly inflightRequestsByTab = new Map<number, Set<string>>();
   private readonly pendingFetch = new Map<string, PendingFetchRule>();
+  private readonly pendingRequestHeaders = new Map<string, chrome.webRequest.HttpHeader[]>();
   private attached = false;
-  private blockingAttached = false;
-  private readonly blockingBeforeRequestListener = (
+  private readonly blockingListenersByTab = new Map<
+    number,
+    (
+      details: chrome.webRequest.WebRequestBodyDetails,
+    ) => chrome.webRequest.BlockingResponse | undefined
+  >();
+  private readonly beforeSendHeadersListenersByTab = new Map<
+    number,
+    (
+      details: chrome.webRequest.WebRequestHeadersDetails,
+    ) => chrome.webRequest.BlockingResponse | undefined
+  >();
+
+  private readonly onBeforeRequestListener = (
     details: chrome.webRequest.WebRequestBodyDetails,
-  ): chrome.webRequest.BlockingResponse | undefined => {
-    if (details.tabId < 0) return undefined;
-    if (this.bodyCaptureTabs.has(details.tabId) && isBodyFilterEligible(details)) {
-      this.attachResponseBodyFilter(details.requestId, details.tabId);
+  ): void => {
+    if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
+    let set = this.inflightRequestsByTab.get(details.tabId);
+    if (!set) {
+      set = new Set();
+      this.inflightRequestsByTab.set(details.tabId, set);
     }
-    if (this.fetchTabs.has(details.tabId)) {
-      return this.handleFetchIntercept(details) as unknown as chrome.webRequest.BlockingResponse;
+    set.add(details.requestId);
+    const postData = extractPostData(details.requestBody);
+    const documentUrl = (details as { documentUrl?: string }).documentUrl;
+    this.emitEvent(details.tabId, "Network.requestWillBeSent", {
+      requestId: details.requestId,
+      loaderId: String(details.frameId),
+      documentURL: documentUrl ?? details.url,
+      request: {
+        url: details.url,
+        method: details.method,
+        headers: {},
+        ...(postData !== undefined ? { postData, hasPostData: true } : {}),
+      },
+      timestamp: details.timeStamp / 1000,
+      wallTime: details.timeStamp / 1000,
+      type: mapResourceType(details.type),
+      frameId: String(details.frameId),
+    });
+  };
+
+  private readonly onSendHeadersListener = (
+    details: chrome.webRequest.WebRequestHeadersDetails,
+  ): void => {
+    if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
+    const headers: Record<string, string> = {};
+    for (const h of details.requestHeaders ?? []) {
+      if (h.value !== undefined) headers[h.name] = h.value;
     }
-    return undefined;
+    this.emitEvent(details.tabId, "Network.requestWillBeSentExtraInfo", {
+      requestId: details.requestId,
+      headers,
+    });
+  };
+
+  private readonly onHeadersReceivedListener = (
+    details: chrome.webRequest.WebResponseHeadersDetails,
+  ): void => {
+    if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
+    const headers: Record<string, string> = {};
+    for (const h of details.responseHeaders ?? []) {
+      if (h.value !== undefined) headers[h.name] = h.value;
+    }
+    const mimeType =
+      (headers["content-type"] ?? headers["Content-Type"] ?? "").split(";")[0]?.trim() || "";
+    this.pushEntry(details.tabId, {
+      kind: "response",
+      method: details.method,
+      url: details.url,
+      status: details.statusCode,
+      status_text: details.statusLine,
+      mime_type: mimeType || undefined,
+      resource_type: details.type,
+      timestamp: details.timeStamp / 1000,
+      truncated: false,
+    });
+    this.emitEvent(details.tabId, "Network.responseReceived", {
+      requestId: details.requestId,
+      loaderId: String(details.frameId),
+      timestamp: details.timeStamp / 1000,
+      type: mapResourceType(details.type),
+      response: {
+        url: details.url,
+        status: details.statusCode,
+        statusText: details.statusLine,
+        headers,
+        mimeType,
+      },
+      frameId: String(details.frameId),
+    });
+  };
+
+  private readonly onCompletedListener = (
+    details: chrome.webRequest.WebResponseCacheDetails,
+  ): void => {
+    this.pendingRequestHeaders.delete(details.requestId);
+    if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
+    this.inflightRequestsByTab.get(details.tabId)?.delete(details.requestId);
+    this.emitEvent(details.tabId, "Network.loadingFinished", {
+      requestId: details.requestId,
+      timestamp: details.timeStamp / 1000,
+      encodedDataLength: 0,
+    });
+  };
+
+  private readonly onErrorOccurredListener = (
+    details: chrome.webRequest.WebResponseErrorDetails,
+  ): void => {
+    this.pendingRequestHeaders.delete(details.requestId);
+    if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
+    this.inflightRequestsByTab.get(details.tabId)?.delete(details.requestId);
+    this.pushEntry(details.tabId, {
+      kind: "failure",
+      method: details.method,
+      url: details.url,
+      error_text: details.error,
+      resource_type: details.type,
+      timestamp: details.timeStamp / 1000,
+      truncated: false,
+    });
+    this.emitEvent(details.tabId, "Network.loadingFailed", {
+      requestId: details.requestId,
+      timestamp: details.timeStamp / 1000,
+      type: mapResourceType(details.type),
+      errorText: details.error,
+    });
   };
 
   constructor(private readonly emitEvent: NetworkEventSink) {}
@@ -119,21 +244,21 @@ export class FirefoxNetworkDomain {
           Math.min(MAX_BODY_BYTES, Math.floor(options.maxResourceBufferSize)),
         );
       }
-      this.syncBlockingListener();
+      this.syncBlockingListenerForTab(tabId);
     }
   }
 
   disableBodyCapture(tabId: number): void {
     this.bodyCaptureTabs.delete(tabId);
     this.bodyByteLimitByTab.delete(tabId);
-    this.syncBlockingListener();
+    this.syncBlockingListenerForTab(tabId);
   }
 
   enableFetch(tabId: number): void {
     this.fetchTabs.add(tabId);
     this.capturedTabs.add(tabId);
     this.attachListeners();
-    this.syncBlockingListener();
+    this.syncBlockingListenerForTab(tabId);
   }
 
   disableFetch(tabId: number): void {
@@ -144,10 +269,10 @@ export class FirefoxNetworkDomain {
         pending.resolve({ kind: "continue" });
       }
     }
-    this.syncBlockingListener();
+    this.syncBlockingListenerForTab(tabId);
   }
 
-  async getResponseBody(requestId: string): Promise<StoredResponseBody> {
+  async getResponseBody(requestId: string): Promise<{ body: string; base64Encoded: boolean }> {
     let found = this.bodies.get(requestId);
     if (!found) {
       const pending = this.pendingBodies.get(requestId);
@@ -162,11 +287,11 @@ export class FirefoxNetworkDomain {
     if (!found) {
       throw new Error(`No response body recorded for request ${requestId}`);
     }
-    return found;
+    return { body: found.body, base64Encoded: found.base64Encoded };
   }
 
   inflightCount(tabId: number): number {
-    return this.inflightCountByTab.get(tabId) ?? 0;
+    return this.inflightRequestsByTab.get(tabId)?.size ?? 0;
   }
 
   continueRequest(requestId: string, headers?: Array<{ name: string; value: string }>): void {
@@ -237,7 +362,20 @@ export class FirefoxNetworkDomain {
     this.disableFetch(tabId);
     this.entriesByTab.delete(tabId);
     this.seqByTab.delete(tabId);
-    this.inflightCountByTab.delete(tabId);
+    this.inflightRequestsByTab.delete(tabId);
+    for (const [reqId, stored] of this.bodies) {
+      if (stored.tabId === tabId) {
+        this.totalBodyBytes = Math.max(0, this.totalBodyBytes - stored.byteLength);
+        this.bodies.delete(reqId);
+      }
+    }
+    for (const [reqId, ownerTab] of this.pendingBodyTabs) {
+      if (ownerTab === tabId) {
+        this.pendingBodyTabs.delete(reqId);
+        this.pendingBodies.delete(reqId);
+      }
+    }
+    this.detachListenersIfIdle();
   }
 
   private pushEntry(tabId: number, partial: Omit<NetworkEntry, "sequence">): void {
@@ -256,139 +394,102 @@ export class FirefoxNetworkDomain {
     this.attached = true;
     const filter: chrome.webRequest.RequestFilter = { urls: ["<all_urls>"] };
 
-    chrome.webRequest.onBeforeRequest.addListener(
-      (details) => {
-        if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
-        this.inflightCountByTab.set(details.tabId, (this.inflightCountByTab.get(details.tabId) ?? 0) + 1);
-        const postData = extractPostData(details.requestBody);
-        const documentUrl = (details as { documentUrl?: string }).documentUrl;
-        this.emitEvent(details.tabId, "Network.requestWillBeSent", {
-          requestId: details.requestId,
-          loaderId: String(details.frameId),
-          documentURL: documentUrl ?? details.url,
-          request: {
-            url: details.url,
-            method: details.method,
-            headers: {},
-            ...(postData !== undefined ? { postData, hasPostData: true } : {}),
-          },
-          timestamp: details.timeStamp / 1000,
-          wallTime: details.timeStamp / 1000,
-          type: mapResourceType(details.type),
-          frameId: String(details.frameId),
-        });
-      },
-      filter,
-      ["requestBody"],
-    );
-
-    chrome.webRequest.onSendHeaders.addListener(
-      (details) => {
-        if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
-        const headers: Record<string, string> = {};
-        for (const h of details.requestHeaders ?? []) {
-          if (h.value !== undefined) headers[h.name] = h.value;
-        }
-        this.emitEvent(details.tabId, "Network.requestWillBeSentExtraInfo", {
-          requestId: details.requestId,
-          headers,
-        });
-      },
-      filter,
-      ["requestHeaders"],
-    );
-
-    chrome.webRequest.onHeadersReceived.addListener(
-      (details) => {
-        if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
-        const headers: Record<string, string> = {};
-        for (const h of details.responseHeaders ?? []) {
-          if (h.value !== undefined) headers[h.name] = h.value;
-        }
-        const mimeType =
-          (headers["content-type"] ?? headers["Content-Type"] ?? "").split(";")[0]?.trim() || "";
-        this.pushEntry(details.tabId, {
-          kind: "response",
-          method: details.method,
-          url: details.url,
-          status: details.statusCode,
-          status_text: details.statusLine,
-          mime_type: mimeType || undefined,
-          resource_type: details.type,
-          timestamp: details.timeStamp / 1000,
-          truncated: false,
-        });
-        this.emitEvent(details.tabId, "Network.responseReceived", {
-          requestId: details.requestId,
-          loaderId: String(details.frameId),
-          timestamp: details.timeStamp / 1000,
-          type: mapResourceType(details.type),
-          response: {
-            url: details.url,
-            status: details.statusCode,
-            statusText: details.statusLine,
-            headers,
-            mimeType,
-          },
-          frameId: String(details.frameId),
-        });
-      },
-      filter,
-      ["responseHeaders"],
-    );
-
-    chrome.webRequest.onCompleted.addListener((details) => {
-      if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
-      this.decrementInflight(details.tabId);
-      this.emitEvent(details.tabId, "Network.loadingFinished", {
-        requestId: details.requestId,
-        timestamp: details.timeStamp / 1000,
-        encodedDataLength: 0,
-      });
-    }, filter);
-
-    chrome.webRequest.onErrorOccurred.addListener((details) => {
-      if (details.tabId < 0 || !this.capturedTabs.has(details.tabId)) return;
-      this.decrementInflight(details.tabId);
-      this.pushEntry(details.tabId, {
-        kind: "failure",
-        method: details.method,
-        url: details.url,
-        error_text: details.error,
-        resource_type: details.type,
-        timestamp: details.timeStamp / 1000,
-        truncated: false,
-      });
-      this.emitEvent(details.tabId, "Network.loadingFailed", {
-        requestId: details.requestId,
-        timestamp: details.timeStamp / 1000,
-        type: mapResourceType(details.type),
-        errorText: details.error,
-      });
-    }, filter);
+    chrome.webRequest.onBeforeRequest.addListener(this.onBeforeRequestListener, filter, [
+      "requestBody",
+    ]);
+    chrome.webRequest.onSendHeaders.addListener(this.onSendHeadersListener, filter, [
+      "requestHeaders",
+    ]);
+    chrome.webRequest.onHeadersReceived.addListener(this.onHeadersReceivedListener, filter, [
+      "responseHeaders",
+    ]);
+    chrome.webRequest.onCompleted.addListener(this.onCompletedListener, filter);
+    chrome.webRequest.onErrorOccurred.addListener(this.onErrorOccurredListener, filter);
   }
 
-  private syncBlockingListener(): void {
+  private detachListenersIfIdle(): void {
+    if (!this.attached || this.capturedTabs.size > 0) return;
+    if (typeof chrome === "undefined" || !chrome.webRequest) return;
+    this.attached = false;
+    chrome.webRequest.onBeforeRequest?.removeListener?.(this.onBeforeRequestListener);
+    chrome.webRequest.onSendHeaders?.removeListener?.(this.onSendHeadersListener);
+    chrome.webRequest.onHeadersReceived?.removeListener?.(this.onHeadersReceivedListener);
+    chrome.webRequest.onCompleted?.removeListener?.(this.onCompletedListener);
+    chrome.webRequest.onErrorOccurred?.removeListener?.(this.onErrorOccurredListener);
+  }
+
+  private syncBlockingListenerForTab(tabId: number): void {
     if (typeof chrome === "undefined" || !chrome.webRequest?.onBeforeRequest) return;
-    const needed = this.bodyCaptureTabs.size > 0 || this.fetchTabs.size > 0;
-    if (needed && !this.blockingAttached) {
-      this.blockingAttached = true;
-      chrome.webRequest.onBeforeRequest.addListener(
-        this.blockingBeforeRequestListener,
-        { urls: ["<all_urls>"] },
-        ["blocking"],
-      );
-    } else if (!needed && this.blockingAttached) {
-      this.blockingAttached = false;
+    const needed = this.bodyCaptureTabs.has(tabId) || this.fetchTabs.has(tabId);
+    const existing = this.blockingListenersByTab.get(tabId);
+    if (needed && !existing) {
+      const listener = (
+        details: chrome.webRequest.WebRequestBodyDetails,
+      ): chrome.webRequest.BlockingResponse | undefined => {
+        if (details.tabId !== tabId) return undefined;
+        if (this.bodyCaptureTabs.has(tabId) && isBodyFilterEligible(details)) {
+          this.attachResponseBodyFilter(details.requestId, tabId);
+        }
+        if (this.fetchTabs.has(tabId)) {
+          return this.handleFetchIntercept(
+            details,
+          ) as unknown as chrome.webRequest.BlockingResponse;
+        }
+        return undefined;
+      };
+      this.blockingListenersByTab.set(tabId, listener);
+      // Scope the blocking listener strictly to `tabId` so normal user tabs never block on extension IPC.
+      chrome.webRequest.onBeforeRequest.addListener(listener, { urls: ["<all_urls>"], tabId }, [
+        "blocking",
+      ]);
+    } else if (!needed && existing) {
+      this.blockingListenersByTab.delete(tabId);
       if (typeof chrome.webRequest.onBeforeRequest.removeListener === "function") {
-        chrome.webRequest.onBeforeRequest.removeListener(this.blockingBeforeRequestListener);
+        chrome.webRequest.onBeforeRequest.removeListener(existing);
       }
+    }
+
+    const fetchNeeded = this.fetchTabs.has(tabId);
+    const existingHeaders = this.beforeSendHeadersListenersByTab.get(tabId);
+    if (fetchNeeded && !existingHeaders && chrome.webRequest.onBeforeSendHeaders) {
+      const headerListener = (
+        details: chrome.webRequest.WebRequestHeadersDetails,
+      ): chrome.webRequest.BlockingResponse | undefined => {
+        const override = this.pendingRequestHeaders.get(details.requestId);
+        if (!override) return undefined;
+        this.pendingRequestHeaders.delete(details.requestId);
+        return { requestHeaders: override };
+      };
+      this.beforeSendHeadersListenersByTab.set(tabId, headerListener);
+      chrome.webRequest.onBeforeSendHeaders.addListener(
+        headerListener,
+        { urls: ["<all_urls>"], tabId },
+        ["blocking", "requestHeaders"],
+      );
+    } else if (!fetchNeeded && existingHeaders) {
+      this.beforeSendHeadersListenersByTab.delete(tabId);
+      chrome.webRequest.onBeforeSendHeaders?.removeListener?.(existingHeaders);
     }
   }
 
-  private decrementInflight(tabId: number): void {
-    const cur = this.inflightCountByTab.get(tabId) ?? 0;
-    this.inflightCountByTab.set(tabId, Math.max(0, cur - 1));
+  private storeBody(requestId: string, stored: StoredResponseBody): void {
+    const prev = this.bodies.get(requestId);
+    if (prev) {
+      this.totalBodyBytes = Math.max(0, this.totalBodyBytes - prev.byteLength);
+      this.bodies.delete(requestId);
+    }
+    this.bodies.set(requestId, stored);
+    this.totalBodyBytes += stored.byteLength;
+    while (
+      this.bodies.size > MAX_BUFFERED_ENTRIES_PER_TAB ||
+      this.totalBodyBytes > MAX_TOTAL_BODY_BYTES
+    ) {
+      const oldestKey = this.bodies.keys().next().value;
+      if (oldestKey === undefined) break;
+      const oldest = this.bodies.get(oldestKey);
+      this.bodies.delete(oldestKey);
+      if (oldest) this.totalBodyBytes = Math.max(0, this.totalBodyBytes - oldest.byteLength);
+    }
   }
 
   private attachResponseBodyFilter(requestId: string, tabId: number): void {
@@ -405,10 +506,12 @@ export class FirefoxNetworkDomain {
         resolvePending = resolve;
       });
       this.pendingBodies.set(requestId, pendingPromise);
+      this.pendingBodyTabs.set(requestId, tabId);
       const settle = (body: StoredResponseBody | undefined) => {
         if (settled) return;
         settled = true;
         this.pendingBodies.delete(requestId);
+        this.pendingBodyTabs.delete(requestId);
         resolvePending(body);
       };
       stream.ondata = (event) => {
@@ -417,7 +520,11 @@ export class FirefoxNetworkDomain {
           stream.write(event.data);
           // Disconnect once the configured body cap is exceeded so large or
           // streaming responses flow natively in Gecko without extra IPC hops.
-          stream.disconnect();
+          try {
+            stream.disconnect();
+          } catch {
+            // Stream may already be disconnected/failed.
+          }
           chunks.length = 0;
           settle(undefined);
           return;
@@ -432,23 +539,37 @@ export class FirefoxNetworkDomain {
           const combined = concatBytes(chunks, total);
           try {
             const text = new TextDecoder("utf-8", { fatal: true }).decode(combined);
-            stored = { body: text, base64Encoded: false };
+            stored = { body: text, base64Encoded: false, tabId, byteLength: combined.byteLength };
           } catch {
-            stored = { body: bytesToBase64(combined), base64Encoded: true };
+            stored = {
+              body: bytesToBase64(combined),
+              base64Encoded: true,
+              tabId,
+              byteLength: combined.byteLength,
+            };
           }
-          this.bodies.set(requestId, stored);
-          if (this.bodies.size > MAX_BUFFERED_ENTRIES_PER_TAB) {
-            const oldest = this.bodies.keys().next().value;
-            if (oldest !== undefined) this.bodies.delete(oldest);
+          if (this.capturedTabs.has(tabId)) {
+            this.storeBody(requestId, stored);
           }
         } finally {
-          stream.close();
+          try {
+            stream.close();
+          } catch {
+            // Stream may already be closed/failed.
+          }
           settle(stored);
         }
       };
       stream.onerror = () => {
-        stream.disconnect();
-        settle(undefined);
+        try {
+          if (stream.status !== "disconnected" && stream.status !== "closed") {
+            stream.disconnect();
+          }
+        } catch {
+          // Firefox StreamFilter is often already in failed/disconnected state on error.
+        } finally {
+          settle(undefined);
+        }
       };
     } catch {
       // Some internal requests reject filterResponseData.
@@ -470,6 +591,11 @@ export class FirefoxNetworkDomain {
           clearTimeout(timer);
           if (decision.kind === "fail") {
             resolve({ cancel: true });
+            return;
+          }
+          if (decision.kind === "continue" && decision.requestHeaders?.length) {
+            this.pendingRequestHeaders.set(details.requestId, decision.requestHeaders);
+            resolve({});
             return;
           }
           if (decision.kind === "fulfill") {
@@ -518,7 +644,9 @@ export function sanitizeModifiedResponseHeaders(
   return result;
 }
 
-function extractPostData(body: chrome.webRequest.WebRequestBody | null | undefined): string | undefined {
+function extractPostData(
+  body: chrome.webRequest.WebRequestBody | null | undefined,
+): string | undefined {
   if (!body) return undefined;
   if (body.formData) {
     const params = new URLSearchParams();

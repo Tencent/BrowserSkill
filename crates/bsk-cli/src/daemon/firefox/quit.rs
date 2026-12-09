@@ -20,11 +20,27 @@ pub async fn quit_firefox_gracefully(
     profile_dir: &Path,
     timeout: Duration,
 ) -> Result<()> {
-    send_graceful_quit_signal(pid, profile_dir)?;
-
     let deadline = Instant::now() + timeout;
+    let profile_owned = profile_dir.to_path_buf();
+    let quit_handle =
+        tokio::task::spawn_blocking(move || send_graceful_quit_signal(pid, &profile_owned));
+    match tokio::time::timeout(timeout, quit_handle).await {
+        Ok(Ok(Ok(()))) => {}
+        Ok(Ok(Err(err))) => return Err(err),
+        Ok(Err(join_err)) => return Err(anyhow!("quit worker panicked: {join_err}")),
+        Err(_) => {
+            return Err(anyhow!(
+                "Firefox (pid {pid}) did not exit within {}s — a beforeunload or download prompt may be blocking shutdown",
+                timeout.as_secs()
+            ));
+        }
+    }
+
     while Instant::now() < deadline {
-        if !is_process_alive(pid) {
+        let alive = tokio::task::spawn_blocking(move || is_process_alive(pid))
+            .await
+            .unwrap_or(false);
+        if !alive {
             return Ok(());
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -60,7 +76,9 @@ fn send_graceful_quit_signal(pid: u32, profile_dir: &Path) -> Result<()> {
         let outcome = String::from_utf8_lossy(&output.stdout).trim().to_string();
         match outcome.as_str() {
             "sent" => Ok(()),
-            "missing" => Err(anyhow!("macOS NSRunningApplication not found for pid {pid}")),
+            "missing" => Err(anyhow!(
+                "macOS NSRunningApplication not found for pid {pid}"
+            )),
             "refused" => Err(anyhow!(
                 "macOS refused NSRunningApplication.terminate for pid {pid}"
             )),
@@ -82,6 +100,8 @@ fn send_graceful_quit_signal(pid: u32, profile_dir: &Path) -> Result<()> {
 
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         let _ = pid;
         let lock_file = profile_dir.join("parent.lock");
         let ps = format!(
@@ -93,11 +113,12 @@ fn send_graceful_quit_signal(pid: u32, profile_dir: &Path) -> Result<()> {
               [DllImport(\"rstrtmgr.dll\")] public static extern int RmShutdown(uint h, uint flags, IntPtr cb);\n\
               [DllImport(\"rstrtmgr.dll\")] public static extern int RmEndSession(uint h);\n\
             }}\n\
-            '@; $h = 0; $rc = [RmQuit]::RmStartSession([ref]$h, 0, [Guid]::NewGuid().ToString()); if ($rc -ne 0) {{ exit $rc }}; try {{ [RmQuit]::RmRegisterResources($h, 1, @($p), 0, [IntPtr]::Zero, 0, $null) | Out-Null; $rc = [RmQuit]::RmShutdown($h, 0, [IntPtr]::Zero); if ($rc -ne 0) {{ exit $rc }} }} finally {{ [RmQuit]::RmEndSession($h) | Out-Null }}",
+            '@; [uint32]$h = 0; $rc = [RmQuit]::RmStartSession([ref]$h, 0, [Guid]::NewGuid().ToString()); if ($rc -ne 0) {{ exit $rc }}; try {{ [RmQuit]::RmRegisterResources($h, 1, @($p), 0, [IntPtr]::Zero, 0, $null) | Out-Null; $rc = [RmQuit]::RmShutdown($h, 0, [IntPtr]::Zero); if ($rc -ne 0) {{ exit $rc }} }} finally {{ [RmQuit]::RmEndSession($h) | Out-Null }}",
             lock_file.to_string_lossy().replace('\'', "''")
         );
         let output = std::process::Command::new("powershell")
             .args(["-NoProfile", "-NonInteractive", "-Command", &ps])
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .context("invoke Windows Restart Manager RmShutdown")?;
         if !output.status.success() {
@@ -113,21 +134,62 @@ pub fn is_process_alive(pid: u32) -> bool {
     {
         use nix::sys::signal::kill;
         use nix::unistd::Pid;
-        match kill(Pid::from_raw(pid as i32), None) {
+        // Reap immediately if this PID happens to be a direct child of the daemon.
+        let mut status: libc::c_int = 0;
+        let waited = unsafe { libc::waitpid(pid as libc::pid_t, &mut status, libc::WNOHANG) };
+        if waited == pid as libc::pid_t {
+            return false;
+        }
+        let alive = match kill(Pid::from_raw(pid as i32), None) {
             Ok(()) => true,
             Err(nix::errno::Errno::EPERM) => true,
             Err(_) => false,
+        };
+        if !alive {
+            return false;
         }
+        // Reject zombie processes (`Z`), for which `kill(pid, 0)` still returns Ok(()).
+        #[cfg(target_os = "linux")]
+        {
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                && let Some(after_comm) = stat.rsplit_once(')').map(|(_, rest)| rest.trim_start())
+                && after_comm.starts_with('Z')
+            {
+                return false;
+            }
+        }
+        #[cfg(target_os = "macos")]
+        {
+            if let Ok(output) = std::process::Command::new("ps")
+                .args(["-o", "stat=", "-p", &pid.to_string()])
+                .output()
+            {
+                let stat = String::from_utf8_lossy(&output.stdout);
+                let trimmed = stat.trim();
+                if trimmed.is_empty() || trimmed.starts_with('Z') {
+                    return false;
+                }
+            }
+        }
+        true
     }
 
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("tasklist")
-            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
-            .output();
-        match output {
-            Ok(out) => String::from_utf8_lossy(&out.stdout).contains(&pid.to_string()),
-            Err(_) => false,
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::Threading::{
+            GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+        };
+        const STILL_ACTIVE: u32 = 259;
+        unsafe {
+            let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if handle.is_null() {
+                return false;
+            }
+            let mut exit_code: u32 = 0;
+            let ok = GetExitCodeProcess(handle, &mut exit_code);
+            CloseHandle(handle);
+            ok != 0 && exit_code == STILL_ACTIVE
         }
     }
 }

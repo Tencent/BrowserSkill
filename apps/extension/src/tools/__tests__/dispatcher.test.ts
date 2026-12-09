@@ -3566,13 +3566,12 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
     });
     // Spy on invokeTool to verify it receives the guarded runner intact (NOT unwrapped by withRequestContext).
     let receivedVerifyPointerTarget = false;
-    (
-      dispatcher as unknown as { invokeTool: (...args: unknown[]) => Promise<unknown> }
-    ).invokeTool = async (...args: unknown[]) => {
-      const passedCdp = args[3] as { verifyPointerTarget?: unknown };
-      receivedVerifyPointerTarget = typeof passedCdp.verifyPointerTarget === "function";
-      return { tab_id: 1, x: 10, y: 20 };
-    };
+    (dispatcher as unknown as { invokeTool: (...args: unknown[]) => Promise<unknown> }).invokeTool =
+      async (...args: unknown[]) => {
+        const passedCdp = args[3] as { verifyPointerTarget?: unknown };
+        receivedVerifyPointerTarget = typeof passedCdp.verifyPointerTarget === "function";
+        return { tab_id: 1, x: 10, y: 20 };
+      };
 
     dispatcher.start();
     try {

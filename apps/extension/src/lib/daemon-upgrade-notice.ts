@@ -85,7 +85,9 @@ export function attachDaemonUpgradeNotice(options: UpgradeNoticeOptions) {
       iconUrl: chrome.runtime.getURL("icon/logo.png"),
       title: copy("title"),
       message: copy("notificationMessage"),
-      ...(supportsNotificationButtons() ? { buttons: [{ title: copy("notificationButton") }] } : {}),
+      ...(supportsNotificationButtons()
+        ? { buttons: [{ title: copy("notificationButton") }] }
+        : {}),
     };
     await chrome.notifications.create(NOTIFICATION_ID, notifOptions);
     // An update or disable may finish while Chrome is creating the notice.
@@ -116,7 +118,10 @@ export function attachDaemonUpgradeNotice(options: UpgradeNoticeOptions) {
     if (index === 0) showInstructions(id);
   };
   chrome.notifications.onClicked.addListener(showInstructions);
-  if (supportsNotificationButtons() && typeof chrome.notifications?.onButtonClicked?.addListener === "function") {
+  if (
+    supportsNotificationButtons() &&
+    typeof chrome.notifications?.onButtonClicked?.addListener === "function"
+  ) {
     chrome.notifications.onButtonClicked.addListener(onButtonClicked);
   }
   const unsubscribe = options.controller.subscribe((next) => {
@@ -141,7 +146,10 @@ export function attachDaemonUpgradeNotice(options: UpgradeNoticeOptions) {
       unsubscribe();
       i18n.off("languageChanged", refresh);
       chrome.notifications.onClicked.removeListener(showInstructions);
-      if (supportsNotificationButtons() && typeof chrome.notifications?.onButtonClicked?.removeListener === "function") {
+      if (
+        supportsNotificationButtons() &&
+        typeof chrome.notifications?.onButtonClicked?.removeListener === "function"
+      ) {
         chrome.notifications.onButtonClicked.removeListener(onButtonClicked);
       }
     },

@@ -35,6 +35,7 @@ import { isRequestFrame } from "@/transport/types";
 const CONSENT_STORAGE_PREFIX = "bsk_enhance_consent:";
 const MANIFEST_STORAGE_KEY = "bsk_firefox_enhance_manifest";
 const SESSION_WINDOW_KEY = "bsk_session_id";
+const SESSION_OLD_WINDOW_KEY = "bsk_old_window_id";
 const SESSION_TAB_KEY = "bsk_tab_meta";
 const WINDOW_PROBE_URL_PREFIX = "about:blank#bsk-probe-";
 const WINDOW_PROBE_TTL_MS = 3_000;
@@ -56,6 +57,8 @@ interface SavedTabMeta {
 
 export interface FirefoxEnhanceBridgeOptions {
   onConsentDecision?: (params: EnhanceConsentRequestParams, result: EnhanceConsentResult) => void;
+  onSessionTabRestored?: (sessionId: string, tabId: number) => void;
+  onSessionsChanged?: () => void | Promise<void>;
 }
 
 export const FIREFOX_ENHANCE_BRIDGE_METHODS: ReadonlySet<string> = new Set([
@@ -103,7 +106,11 @@ async function handleEnhanceRpc(
     } else if (req.method === "enhance.prepare") {
       result = await handlePrepare(req.params as unknown as EnhancePrepareParams, sessions);
     } else if (req.method === "enhance.recover") {
-      result = await handleRecover(req.params as unknown as EnhanceRecoverParams, sessions);
+      result = await handleRecover(
+        req.params as unknown as EnhanceRecoverParams,
+        sessions,
+        options,
+      );
     } else if (req.method === "enhance.probe_window") {
       result = await handleProbeWindow(req.params as unknown as EnhanceProbeWindowParams, sessions);
     }
@@ -216,6 +223,7 @@ async function runConsentDialog(
   return new Promise<EnhanceConsentResult>((resolve) => {
     let settled = false;
     let popupWindowId: number | undefined;
+    const closedBeforeCreate = new Set<number>();
 
     const cleanup = () => {
       clearTimeout(timer);
@@ -256,7 +264,11 @@ async function runConsentDialog(
     };
 
     const onWindowRemoved = (closedId: number) => {
-      if (popupWindowId !== undefined && closedId === popupWindowId) {
+      if (popupWindowId === undefined) {
+        closedBeforeCreate.add(closedId);
+        return;
+      }
+      if (closedId === popupWindowId) {
         finish({ approved: false, reason: "enhance_declined" });
       }
     };
@@ -273,6 +285,8 @@ async function runConsentDialog(
         popupWindowId = win?.id;
         if (settled && popupWindowId !== undefined) {
           void chrome.windows.remove(popupWindowId).catch(() => {});
+        } else if (popupWindowId !== undefined && closedBeforeCreate.has(popupWindowId)) {
+          finish({ approved: false, reason: "enhance_declined" });
         }
       })
       .catch((err) => {
@@ -298,10 +312,13 @@ async function handlePrepare(
     if (typeof win.id !== "number") continue;
     if (win.incognito) privateWindowCount += 1;
     const session = sessions.findByWindowId(win.id);
-    if (session && ffSessions?.setWindowValue) {
-      await ffSessions
-        .setWindowValue(win.id, SESSION_WINDOW_KEY, session.sessionId)
-        .catch(() => {});
+    if (ffSessions?.setWindowValue) {
+      await ffSessions.setWindowValue(win.id, SESSION_OLD_WINDOW_KEY, win.id).catch(() => {});
+      if (session) {
+        await ffSessions
+          .setWindowValue(win.id, SESSION_WINDOW_KEY, session.sessionId)
+          .catch(() => {});
+      }
     }
     windows.push({
       window_id: win.id,
@@ -356,11 +373,15 @@ async function handlePrepare(
 async function handleRecover(
   params: EnhanceRecoverParams,
   sessions: SessionManager,
+  options?: FirefoxEnhanceBridgeOptions,
 ): Promise<EnhanceRecoverResult> {
   const ffSessions = firefoxBrowserApi()?.sessions;
   const allWindows = await chrome.windows.getAll({ populate: true });
   const tabMappings: EnhanceTabIdMapping[] = [];
   const sessionWindowMap = new Map<string, { windowId: number; incognito: boolean }>();
+  const oldToNewWindowId = new Map<number, number>();
+  const windowSessionIds = new Map<number, string>();
+  let fallbackUserWindowId: number | undefined;
   const sessionTabMappings = new Map<string, EnhanceTabIdMapping[]>();
   const sessionCreatedTabs = new Map<string, number[]>();
   const sessionBorrowedTabs = new Map<
@@ -368,6 +389,42 @@ async function handleRecover(
     Array<{ tabId: number; originalWindowId: number; originalIndex?: number }>
   >();
   const restoredOldTabIds = new Set<number>();
+
+  // First pass: map restored window IDs (both Agent Windows and user origin windows)
+  // and clear ephemeral session tags so they do not linger across later normal restarts.
+  for (const win of allWindows) {
+    if (typeof win.id !== "number") continue;
+    const savedOldWindowId = ffSessions?.getWindowValue
+      ? await ffSessions.getWindowValue(win.id, SESSION_OLD_WINDOW_KEY).catch(() => undefined)
+      : undefined;
+    if (typeof savedOldWindowId === "number") {
+      oldToNewWindowId.set(savedOldWindowId, win.id);
+      await ffSessions?.removeWindowValue?.(win.id, SESSION_OLD_WINDOW_KEY).catch(() => {});
+    }
+    const savedSessionId = ffSessions?.getWindowValue
+      ? await ffSessions.getWindowValue(win.id, SESSION_WINDOW_KEY).catch(() => undefined)
+      : undefined;
+    if (typeof savedSessionId === "string" && savedSessionId.length > 0) {
+      sessionWindowMap.set(savedSessionId, {
+        windowId: win.id,
+        incognito: Boolean(win.incognito),
+      });
+      windowSessionIds.set(win.id, savedSessionId);
+      await ffSessions?.removeWindowValue?.(win.id, SESSION_WINDOW_KEY).catch(() => {});
+    } else if (!win.incognito && fallbackUserWindowId === undefined) {
+      fallbackUserWindowId = win.id;
+    }
+  }
+
+  const remapOriginWindowId = (sessionId: string, oldOriginWindowId: number): number => {
+    const agentWinId = sessionWindowMap.get(sessionId)?.windowId;
+    const mapped = oldToNewWindowId.get(oldOriginWindowId);
+    if (mapped !== undefined && mapped !== agentWinId) return mapped;
+    if (fallbackUserWindowId !== undefined && fallbackUserWindowId !== agentWinId) {
+      return fallbackUserWindowId;
+    }
+    return oldOriginWindowId;
+  };
 
   const recordSessionTab = (
     sessionId: string,
@@ -377,7 +434,10 @@ async function handleRecover(
   ) => {
     if (borrowed && typeof originWindowId === "number") {
       const list = sessionBorrowedTabs.get(sessionId) ?? [];
-      list.push({ tabId: newTabId, originalWindowId: originWindowId });
+      list.push({
+        tabId: newTabId,
+        originalWindowId: remapOriginWindowId(sessionId, originWindowId),
+      });
       sessionBorrowedTabs.set(sessionId, list);
     } else {
       const list = sessionCreatedTabs.get(sessionId) ?? [];
@@ -386,17 +446,10 @@ async function handleRecover(
     }
   };
 
+  // Second pass: reclaim tagged tabs and clean up ephemeral tab values.
   for (const win of allWindows) {
     if (typeof win.id !== "number") continue;
-    const savedSessionId = ffSessions?.getWindowValue
-      ? await ffSessions.getWindowValue(win.id, SESSION_WINDOW_KEY).catch(() => undefined)
-      : undefined;
-    if (typeof savedSessionId === "string" && savedSessionId.length > 0) {
-      sessionWindowMap.set(savedSessionId, {
-        windowId: win.id,
-        incognito: Boolean(win.incognito),
-      });
-    }
+    const savedSessionId = windowSessionIds.get(win.id);
     for (const tab of win.tabs ?? []) {
       if (typeof tab.id !== "number") continue;
       const savedMeta = ffSessions?.getTabValue
@@ -404,14 +457,17 @@ async function handleRecover(
             | SavedTabMeta
             | undefined)
         : undefined;
+      if (savedMeta !== undefined) {
+        await ffSessions?.removeTabValue?.(tab.id, SESSION_TAB_KEY).catch(() => {});
+      }
       if (savedMeta && typeof savedMeta.oldTabId === "number") {
         restoredOldTabIds.add(savedMeta.oldTabId);
-        const mapping: EnhanceTabIdMapping = {
-          old_tab_id: savedMeta.oldTabId,
-          new_tab_id: tab.id,
-        };
-        tabMappings.push(mapping);
         if (savedMeta.sessionId) {
+          const mapping: EnhanceTabIdMapping = {
+            old_tab_id: savedMeta.oldTabId,
+            new_tab_id: tab.id,
+          };
+          tabMappings.push(mapping);
           const list = sessionTabMappings.get(savedMeta.sessionId) ?? [];
           list.push(mapping);
           sessionTabMappings.set(savedMeta.sessionId, list);
@@ -424,7 +480,7 @@ async function handleRecover(
             );
           }
         }
-      } else if (typeof savedSessionId === "string" && savedSessionId.length > 0) {
+      } else if (savedSessionId) {
         recordSessionTab(savedSessionId, tab.id, false);
       }
     }
@@ -448,28 +504,26 @@ async function handleRecover(
         ...(targetWindow !== undefined ? { windowId: targetWindow.windowId } : {}),
       });
       reopenedTabCount += 1;
-      if (typeof created.id === "number") {
+      if (typeof created.id === "number" && expected.session_id) {
         const mapping: EnhanceTabIdMapping = {
           old_tab_id: expected.tab_id,
           new_tab_id: created.id,
         };
         tabMappings.push(mapping);
-        if (expected.session_id) {
-          const list = sessionTabMappings.get(expected.session_id) ?? [];
-          list.push(mapping);
-          sessionTabMappings.set(expected.session_id, list);
-          if (expected.controlled) {
-            recordSessionTab(
-              expected.session_id,
-              created.id,
-              Boolean(expected.borrowed),
-              expected.origin_window_id,
-            );
-          }
-          const urls = reopenedBySession.get(expected.session_id) ?? [];
-          urls.push(expected.url);
-          reopenedBySession.set(expected.session_id, urls);
+        const list = sessionTabMappings.get(expected.session_id) ?? [];
+        list.push(mapping);
+        sessionTabMappings.set(expected.session_id, list);
+        if (expected.controlled) {
+          recordSessionTab(
+            expected.session_id,
+            created.id,
+            Boolean(expected.borrowed),
+            expected.origin_window_id,
+          );
         }
+        const urls = reopenedBySession.get(expected.session_id) ?? [];
+        urls.push(expected.url);
+        reopenedBySession.set(expected.session_id, urls);
       }
     } catch {
       // Best-effort reopen.
@@ -480,19 +534,31 @@ async function handleRecover(
   // so subsequent tool RPCs can immediately act on the restored session without re-starting.
   const recoveredSessions: EnhanceRecoveredSession[] = [];
   for (const [sessionId, { windowId, incognito }] of sessionWindowMap) {
+    const createdTabs = sessionCreatedTabs.get(sessionId) ?? [];
+    const borrowedTabs = sessionBorrowedTabs.get(sessionId) ?? [];
     sessions.restoreSession({
       sessionId,
       agentWindowId: windowId,
-      agentCreatedTabIds: sessionCreatedTabs.get(sessionId) ?? [],
-      borrowedTabs: sessionBorrowedTabs.get(sessionId) ?? [],
+      agentCreatedTabIds: createdTabs,
+      borrowedTabs,
       incognito,
     });
+    for (const tabId of createdTabs) {
+      options?.onSessionTabRestored?.(sessionId, tabId);
+    }
+    for (const borrowed of borrowedTabs) {
+      options?.onSessionTabRestored?.(sessionId, borrowed.tabId);
+    }
     recoveredSessions.push({
       session_id: sessionId,
       agent_window_id: windowId,
       tab_mappings: sessionTabMappings.get(sessionId) ?? [],
       reopened_urls: reopenedBySession.get(sessionId) ?? [],
     });
+  }
+
+  if (recoveredSessions.length > 0) {
+    await options?.onSessionsChanged?.();
   }
 
   await chrome.storage.local.remove(MANIFEST_STORAGE_KEY).catch(() => {});

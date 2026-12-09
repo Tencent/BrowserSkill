@@ -308,8 +308,7 @@ pub fn run_stop() -> Result<()> {
 pub fn run_restart(args: StartArgs) -> Result<()> {
     args.server_config()?;
     args.with_env_idle()?;
-    let stopped_port =
-        stop_running_and_port().context("restart failed during stop phase")?;
+    let stopped_port = stop_running_and_port().context("restart failed during stop phase")?;
     let restart_args = resolve_cli_restart_args(args, stopped_port);
     run_start(restart_args)
 }
@@ -952,6 +951,7 @@ pub(crate) fn spawn_session_idle_reaper(state: Arc<DaemonState>) -> tokio::task:
                 {
                     continue;
                 }
+                let owner_browser = state.sessions.get(&session_id).map(|s| s.browser_id);
                 let idle_reason = bsk_protocol::RpcErrorReason::SessionIdleTimeout.as_str();
                 match state
                     .stop_session_with_reason(
@@ -964,12 +964,24 @@ pub(crate) fn spawn_session_idle_reaper(state: Arc<DaemonState>) -> tokio::task:
                 {
                     Ok(_) => {
                         info!(session = %session_id, "idle session stopped");
+                        if let Some(browser_id) = owner_browser {
+                            super::enhance::EnhanceCoordinator::on_session_ended(
+                                Arc::clone(&state),
+                                &browser_id,
+                            );
+                        }
                     }
                     Err(StopSessionError::SessionBusy | StopSessionError::Stopping) => {
                         debug!(session = %session_id, "idle session still active; retrying later");
                     }
                     Err(StopSessionError::NotFound | StopSessionError::BrowserGone) => {
                         state.teardown_session(&session_id, idle_reason);
+                        if let Some(browser_id) = owner_browser {
+                            super::enhance::EnhanceCoordinator::on_session_ended(
+                                Arc::clone(&state),
+                                &browser_id,
+                            );
+                        }
                     }
                     Err(err) => {
                         warn!(session = %session_id, error = %err, "failed to stop idle session");

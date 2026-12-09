@@ -256,6 +256,10 @@ impl QueueSlot {
         self.wal_ticket = Some(ticket);
     }
 
+    pub fn take_wal_ticket(&mut self) -> Option<IntentTicket> {
+        self.wal_ticket.take()
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }

@@ -13,17 +13,14 @@
  *   node scripts/firefox/generate-fn-registry.mjs --check  # CI gate: fail if stale or unregistered
  */
 
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import ts from "../../apps/extension/node_modules/typescript/lib/typescript.js";
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const EXT_SRC = join(ROOT, "apps/extension/src");
-const OUT_FILE = join(
-  EXT_SRC,
-  "browser-driver/firefox-cdp-shim/function-registry.generated.ts",
-);
+const OUT_FILE = join(EXT_SRC, "browser-driver/firefox-cdp-shim/function-registry.generated.ts");
 const CHECK = process.argv.includes("--check");
 
 const SKIP_DIRS = new Set(["__tests__", "generated", "firefox-cdp-shim"]);
@@ -82,7 +79,11 @@ function buildFileConstEnv(filePath) {
   function collect(node) {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
       const target = resolveImportPath(filePath, node.moduleSpecifier.text);
-      if (target && node.importClause?.namedBindings && ts.isNamedImports(node.importClause.namedBindings)) {
+      if (
+        target &&
+        node.importClause?.namedBindings &&
+        ts.isNamedImports(node.importClause.namedBindings)
+      ) {
         for (const el of node.importClause.namedBindings.elements) {
           imports.set(el.name.text, {
             file: target,
@@ -106,7 +107,8 @@ function buildFileConstEnv(filePath) {
   const env = {
     evalNode(node, locals = new Map(), depth = 0) {
       if (!node || depth > 16) return undefined;
-      if (ts.isParenthesizedExpression(node)) return env.evalNode(node.expression, locals, depth + 1);
+      if (ts.isParenthesizedExpression(node))
+        return env.evalNode(node.expression, locals, depth + 1);
       if (ts.isAsExpression(node) || ts.isSatisfiesExpression(node)) {
         return env.evalNode(node.expression, locals, depth + 1);
       }
@@ -149,7 +151,10 @@ function buildFileConstEnv(filePath) {
       }
       if (ts.isPropertyAccessExpression(node)) {
         const target = env.evalNode(node.expression, locals, depth + 1);
-        if (target instanceof RegExp && (node.name.text === "source" || node.name.text === "flags")) {
+        if (
+          target instanceof RegExp &&
+          (node.name.text === "source" || node.name.text === "flags")
+        ) {
           return target[node.name.text];
         }
       }
@@ -209,7 +214,11 @@ function buildFileConstEnv(filePath) {
         ) {
           const target = env.evalNode(node.expression.expression, locals, depth + 1);
           const arrow = node.arguments[0];
-          if (Array.isArray(target) && arrow.parameters.length >= 1 && ts.isIdentifier(arrow.parameters[0].name)) {
+          if (
+            Array.isArray(target) &&
+            arrow.parameters.length >= 1 &&
+            ts.isIdentifier(arrow.parameters[0].name)
+          ) {
             const pName = arrow.parameters[0].name.text;
             const mapped = [];
             for (const item of target) {
@@ -246,7 +255,12 @@ function buildFileConstEnv(filePath) {
       const fn = fnNodes.get(name);
       if (fn) return env.invokeFn(fn, evaluatedArgs, depth + 1);
       const imp = imports.get(name);
-      if (imp) return buildFileConstEnv(imp.file).invokeExportedFn(imp.importedName, evaluatedArgs, depth + 1);
+      if (imp)
+        return buildFileConstEnv(imp.file).invokeExportedFn(
+          imp.importedName,
+          evaluatedArgs,
+          depth + 1,
+        );
       return undefined;
     },
     invokeFn(fn, evaluatedArgs, depth = 0) {
@@ -441,5 +455,7 @@ if (CHECK) {
   console.log(`Checked ${sorted.length} precompiled Firefox page functions (0 unregistered).`);
 } else {
   writeFileSync(OUT_FILE, output);
-  console.log(`Generated ${sorted.length} precompiled Firefox page functions -> ${relative(ROOT, OUT_FILE)}`);
+  console.log(
+    `Generated ${sorted.length} precompiled Firefox page functions -> ${relative(ROOT, OUT_FILE)}`,
+  );
 }

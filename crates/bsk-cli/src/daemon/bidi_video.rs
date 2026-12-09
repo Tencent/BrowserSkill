@@ -79,13 +79,18 @@ pub struct BidiVideoRegistry {
 
 impl Default for BidiVideoRegistry {
     fn default() -> Self {
-        let dir = super::paths::bsk_home().ok().map(|home| home.join("videos"));
+        let dir = super::paths::bsk_home()
+            .ok()
+            .map(|home| home.join("videos"));
         Self::new(dir)
     }
 }
 
 impl BidiVideoRegistry {
     pub fn new(video_dir: Option<PathBuf>) -> Self {
+        if let Some(ref dir) = video_dir {
+            sweep_orphaned_video_files(dir);
+        }
         Self {
             recordings: Mutex::new(HashMap::new()),
             request_index: Mutex::new(HashMap::new()),
@@ -126,8 +131,7 @@ impl BidiVideoRegistry {
                 entry.recording.state = VideoState::Failed;
                 entry.recording.stop_reason = Some("browser_restarted".into());
                 entry.recording.completeness = Some(VideoCompleteness::Partial);
-                entry.recording.error =
-                    Some("Firefox BiDi session closed while recording".into());
+                entry.recording.error = Some("Firefox BiDi session closed while recording".into());
                 entry.recording.duration_ms = elapsed_ms(&entry.recording, now);
             }
         }
@@ -183,11 +187,15 @@ impl BidiVideoRegistry {
 
     /// Run `stop_internal` on a detached task. `wait_for` bounds only the caller;
     /// dropping the join handle detaches the task instead of cancelling it.
-    async fn spawn_stop(self: &Arc<Self>, recording_id: String, reason: String, wait_for: Duration) {
+    async fn spawn_stop(
+        self: &Arc<Self>,
+        recording_id: String,
+        reason: String,
+        wait_for: Duration,
+    ) {
         let registry = Arc::clone(self);
-        let task = tokio::spawn(async move {
-            registry.stop_internal(&recording_id, &reason).await
-        });
+        let task =
+            tokio::spawn(async move { registry.stop_internal(&recording_id, &reason).await });
         let _ = tokio::time::timeout(wait_for, task).await;
     }
 
@@ -354,7 +362,12 @@ impl BidiVideoRegistry {
             handle: Some(start_handle),
             permit: Some(start_permit),
         };
-        let start_result = match cancel_guard.handle.as_mut().expect("start handle present").await {
+        let start_result = match cancel_guard
+            .handle
+            .as_mut()
+            .expect("start handle present")
+            .await
+        {
             Ok(res) => {
                 // Disarm: caller owns the result now.
                 cancel_guard.handle = None;
@@ -532,7 +545,10 @@ impl BidiVideoRegistry {
         {
             let guard = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
             let entry = self.authorize_entry(&guard, browser_id, recording_id, capability)?;
-            if matches!(entry.recording.state, VideoState::Ready | VideoState::Failed) {
+            if matches!(
+                entry.recording.state,
+                VideoState::Ready | VideoState::Failed
+            ) {
                 return Ok(entry.recording.clone());
             }
         }
@@ -540,8 +556,10 @@ impl BidiVideoRegistry {
         // and leave the recording permanently in `Finalizing`.
         let registry = Arc::clone(self);
         let recording_id = recording_id.to_string();
-        match tokio::spawn(async move { registry.stop_internal(&recording_id, "user_stopped").await })
-            .await
+        match tokio::spawn(
+            async move { registry.stop_internal(&recording_id, "user_stopped").await },
+        )
+        .await
         {
             Ok(result) => result,
             Err(join_err) => Err(RpcError {
@@ -567,7 +585,10 @@ impl BidiVideoRegistry {
                     data: None,
                 });
             };
-            if matches!(entry.recording.state, VideoState::Ready | VideoState::Failed) {
+            if matches!(
+                entry.recording.state,
+                VideoState::Ready | VideoState::Failed
+            ) {
                 return Ok(entry.recording.clone());
             }
             if entry.recording.state == VideoState::Finalizing {
@@ -676,6 +697,9 @@ impl BidiVideoRegistry {
                     entry.recording.error = None;
                 }
                 Some(size) if size > VIDEO_MAX_BYTES => {
+                    if let Some(oversized_path) = entry.file_path.take() {
+                        let _ = std::fs::remove_file(&oversized_path);
+                    }
                     entry.recording.state = VideoState::Failed;
                     entry.recording.byte_size = size;
                     entry.recording.stop_reason = Some("size_limit".into());
@@ -699,6 +723,51 @@ impl BidiVideoRegistry {
         Ok(final_recording)
     }
 
+    pub async fn read_async(
+        &self,
+        browser_id: &BrowserId,
+        recording_id: &str,
+        capability: &str,
+        offset: u64,
+    ) -> Result<VideoReadResult, RpcError> {
+        let (path, byte_size) = self.resolve_readable_file(browser_id, recording_id, capability)?;
+        let recording_id_owned = recording_id.to_string();
+        tokio::task::spawn_blocking(move || {
+            read_video_chunk(&path, &recording_id_owned, byte_size, offset)
+        })
+        .await
+        .map_err(|err| RpcError {
+            code: ErrorCode::CdpFailed,
+            message: format!("Video read worker failed: {err}"),
+            data: None,
+        })?
+    }
+
+    fn resolve_readable_file(
+        &self,
+        browser_id: &BrowserId,
+        recording_id: &str,
+        capability: &str,
+    ) -> Result<(PathBuf, u64), RpcError> {
+        let guard = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = self.authorize_entry(&guard, browser_id, recording_id, capability)?;
+        if entry.recording.state != VideoState::Ready {
+            return Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: "Recording is not ready; stop it before reading".into(),
+                data: None,
+            });
+        }
+        let Some(path) = entry.file_path.clone() else {
+            return Err(RpcError {
+                code: ErrorCode::NotFound,
+                message: "Recording file is unavailable".into(),
+                data: None,
+            });
+        };
+        Ok((path, entry.recording.byte_size))
+    }
+
     pub fn read(
         &self,
         browser_id: &BrowserId,
@@ -706,70 +775,8 @@ impl BidiVideoRegistry {
         capability: &str,
         offset: u64,
     ) -> Result<VideoReadResult, RpcError> {
-        let (path, byte_size) = {
-            let guard = self.recordings.lock().unwrap_or_else(|e| e.into_inner());
-            let entry = self.authorize_entry(&guard, browser_id, recording_id, capability)?;
-            if entry.recording.state != VideoState::Ready {
-                return Err(RpcError {
-                    code: ErrorCode::InvalidParams,
-                    message: "Recording is not ready; stop it before reading".into(),
-                    data: None,
-                });
-            }
-            let Some(path) = entry.file_path.clone() else {
-                return Err(RpcError {
-                    code: ErrorCode::NotFound,
-                    message: "Recording file is unavailable".into(),
-                    data: None,
-                });
-            };
-            (path, entry.recording.byte_size)
-        };
-
-        if offset >= byte_size {
-            return Err(RpcError {
-                code: ErrorCode::InvalidParams,
-                message: format!("Read offset {offset} out of bounds for {byte_size}-byte video"),
-                data: None,
-            });
-        }
-
-        let mut file = std::fs::File::open(&path).map_err(|err| RpcError {
-            code: ErrorCode::NotFound,
-            message: format!("Failed to open video file {}: {err}", path.display()),
-            data: None,
-        })?;
-        file.seek(SeekFrom::Start(offset)).map_err(|err| RpcError {
-            code: ErrorCode::CdpFailed,
-            message: format!("Failed to seek video file: {err}"),
-            data: None,
-        })?;
-        let to_read = usize::try_from((byte_size - offset).min(VIDEO_CHUNK_BYTES as u64))
-            .unwrap_or(VIDEO_CHUNK_BYTES);
-        let mut buf = vec![0u8; to_read];
-        let mut total_read = 0;
-        while total_read < to_read {
-            let n = file.read(&mut buf[total_read..]).map_err(|err| RpcError {
-                code: ErrorCode::CdpFailed,
-                message: format!("Failed to read video file: {err}"),
-                data: None,
-            })?;
-            if n == 0 {
-                break;
-            }
-            total_read += n;
-        }
-        buf.truncate(total_read);
-        let next_offset = offset + buf.len() as u64;
-        let data_base64 = base64::engine::general_purpose::STANDARD.encode(&buf);
-
-        Ok(VideoReadResult {
-            recording_id: recording_id.to_string(),
-            offset,
-            byte_size,
-            next_offset,
-            data_base64,
-        })
+        let (path, byte_size) = self.resolve_readable_file(browser_id, recording_id, capability)?;
+        read_video_chunk(&path, recording_id, byte_size, offset)
     }
 
     pub fn discard(
@@ -797,12 +804,11 @@ impl BidiVideoRegistry {
         if let Some(entry) = removed {
             let mut idx = self.request_index.lock().unwrap_or_else(|e| e.into_inner());
             idx.remove(&(entry.recording.session_id, entry.request_id));
-            if let Some(path) = entry.file_path {
-                if let Err(err) = std::fs::remove_file(&path)
-                    && err.kind() != std::io::ErrorKind::NotFound
-                {
-                    debug!(path = %path.display(), %err, "failed to remove discarded video file");
-                }
+            if let Some(path) = entry.file_path
+                && let Err(err) = std::fs::remove_file(&path)
+                && err.kind() != std::io::ErrorKind::NotFound
+            {
+                debug!(path = %path.display(), %err, "failed to remove discarded video file");
             }
         }
         Ok(json!({ "discarded": true }))
@@ -895,8 +901,10 @@ impl BidiVideoRegistry {
             let ids: Vec<String> = guard
                 .values()
                 .filter(|entry| {
-                    matches!(entry.recording.state, VideoState::Ready | VideoState::Failed)
-                        && entry.recording.expires_at <= now
+                    matches!(
+                        entry.recording.state,
+                        VideoState::Ready | VideoState::Failed
+                    ) && entry.recording.expires_at <= now
                 })
                 .map(|entry| entry.recording.recording_id.clone())
                 .collect();
@@ -974,7 +982,11 @@ impl Drop for StartScreencastCancelGuard {
                     None => json!({ "context": context }),
                 };
                 let stopped_path = bidi
-                    .send_command("browsingContext.stopScreencast", stop_params, Duration::from_secs(10))
+                    .send_command(
+                        "browsingContext.stopScreencast",
+                        stop_params,
+                        Duration::from_secs(10),
+                    )
                     .await
                     .ok()
                     .and_then(|resp| {
@@ -1069,11 +1081,17 @@ async fn wait_for_video_file(path: &Path) -> Option<u64> {
         }
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
-    std::fs::metadata(path).ok().map(|m| m.len()).filter(|&n| n > 0)
+    std::fs::metadata(path)
+        .ok()
+        .map(|m| m.len())
+        .filter(|&n| n > 0)
 }
 
 pub fn parse_major_version(version: &str) -> Option<u32> {
-    version.split('.').next().and_then(|s| s.parse::<u32>().ok())
+    version
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
 }
 
 fn now_unix_ms() -> u64 {
@@ -1088,6 +1106,72 @@ fn elapsed_ms(rec: &VideoRecording, now_ms: u64) -> u64 {
     now_ms
         .saturating_sub(started)
         .min(u64::from(rec.max_duration_ms))
+}
+
+fn sweep_orphaned_video_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("webm") {
+            continue;
+        }
+        if entry.file_type().is_ok_and(|ft| ft.is_file()) {
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+}
+
+fn read_video_chunk(
+    path: &Path,
+    recording_id: &str,
+    byte_size: u64,
+    offset: u64,
+) -> Result<VideoReadResult, RpcError> {
+    if offset >= byte_size {
+        return Err(RpcError {
+            code: ErrorCode::InvalidParams,
+            message: format!("Read offset {offset} out of bounds for {byte_size}-byte video"),
+            data: None,
+        });
+    }
+    let mut file = std::fs::File::open(path).map_err(|err| RpcError {
+        code: ErrorCode::NotFound,
+        message: format!("Failed to open video file {}: {err}", path.display()),
+        data: None,
+    })?;
+    file.seek(SeekFrom::Start(offset)).map_err(|err| RpcError {
+        code: ErrorCode::CdpFailed,
+        message: format!("Failed to seek video file: {err}"),
+        data: None,
+    })?;
+    let to_read = usize::try_from((byte_size - offset).min(VIDEO_CHUNK_BYTES as u64))
+        .unwrap_or(VIDEO_CHUNK_BYTES);
+    let mut buf = vec![0u8; to_read];
+    let mut total_read = 0;
+    while total_read < to_read {
+        let n = file.read(&mut buf[total_read..]).map_err(|err| RpcError {
+            code: ErrorCode::CdpFailed,
+            message: format!("Failed to read video file: {err}"),
+            data: None,
+        })?;
+        if n == 0 {
+            break;
+        }
+        total_read += n;
+    }
+    buf.truncate(total_read);
+    let next_offset = offset + buf.len() as u64;
+    let data_base64 = base64::engine::general_purpose::STANDARD.encode(&buf);
+
+    Ok(VideoReadResult {
+        recording_id: recording_id.to_string(),
+        offset,
+        byte_size,
+        next_offset,
+        data_base64,
+    })
 }
 
 #[cfg(test)]
@@ -1508,11 +1592,19 @@ mod tests {
         };
 
         let (r1, r2) = tokio::join!(
-            registry.stop(&browser.id, &grant.recording.recording_id, &grant.capability),
+            registry.stop(
+                &browser.id,
+                &grant.recording.recording_id,
+                &grant.capability
+            ),
             async {
                 tokio::time::sleep(Duration::from_millis(30)).await;
                 registry
-                    .stop(&browser.id, &grant.recording.recording_id, &grant.capability)
+                    .stop(
+                        &browser.id,
+                        &grant.recording.recording_id,
+                        &grant.capability,
+                    )
                     .await
             }
         );
@@ -1555,9 +1647,8 @@ mod tests {
                         "path": path_for_server.to_string_lossy(),
                     }),
                     "browsingContext.stopScreencast" => {
-                        *stopped_for_server.lock().unwrap() = req["params"]["context"]
-                            .as_str()
-                            .map(ToString::to_string);
+                        *stopped_for_server.lock().unwrap() =
+                            req["params"]["context"].as_str().map(ToString::to_string);
                         json!({})
                     }
                     _ => json!({}),
@@ -1645,7 +1736,10 @@ mod tests {
             Some("ctx-miss-1"),
             "must send best-effort stopScreencast for the context"
         );
-        assert!(!leaked_path.exists(), "must remove leaked partial video file");
+        assert!(
+            !leaked_path.exists(),
+            "must remove leaked partial video file"
+        );
     }
 
     #[tokio::test]
@@ -1675,9 +1769,8 @@ mod tests {
                         ]
                     }),
                     "browsingContext.startScreencast" => {
-                        *started_for_server.lock().unwrap() = req["params"]["context"]
-                            .as_str()
-                            .map(ToString::to_string);
+                        *started_for_server.lock().unwrap() =
+                            req["params"]["context"].as_str().map(ToString::to_string);
                         json!({
                             "screencast": "sc-remap",
                             "path": out_for_server.to_string_lossy(),
@@ -1884,7 +1977,9 @@ mod tests {
             agent_window_id: Some(1),
             created_at_ms: 0,
         });
-        state.enhance.install_test_bidi(&browser.id, bidi, &[(7, "ctx-race")]);
+        state
+            .enhance
+            .install_test_bidi(&browser.id, bidi, &[(7, "ctx-race")]);
         let registry = Arc::new(BidiVideoRegistry::new(Some(dir.path().to_path_buf())));
         let first = {
             let registry = Arc::clone(&registry);
@@ -1893,13 +1988,29 @@ mod tests {
             let sid = sid.clone();
             tokio::spawn(async move {
                 registry
-                    .start(&state, &browser, &sid, Some(7), 60_000, VideoQuality::Standard, "req-race-a".into())
+                    .start(
+                        &state,
+                        &browser,
+                        &sid,
+                        Some(7),
+                        60_000,
+                        VideoQuality::Standard,
+                        "req-race-a".into(),
+                    )
                     .await
             })
         };
         tokio::time::sleep(Duration::from_millis(30)).await;
         let second = registry
-            .start(&state, &browser, &sid, Some(7), 60_000, VideoQuality::Standard, "req-race-b".into())
+            .start(
+                &state,
+                &browser,
+                &sid,
+                Some(7),
+                60_000,
+                VideoQuality::Standard,
+                "req-race-b".into(),
+            )
             .await;
         let first = first.await.unwrap();
         let outcomes = [first, second];
@@ -2151,7 +2262,15 @@ mod tests {
 
         let registry = Arc::new(BidiVideoRegistry::new(Some(dir.path().to_path_buf())));
         let grant1 = match registry
-            .start(&state, &browser, &sid, Some(88), 60_000, VideoQuality::Standard, "req-close-1".into())
+            .start(
+                &state,
+                &browser,
+                &sid,
+                Some(88),
+                60_000,
+                VideoQuality::Standard,
+                "req-close-1".into(),
+            )
             .await
             .unwrap()
         {
@@ -2162,7 +2281,11 @@ mod tests {
         // Simulate BiDi closing unexpectedly without an explicit stop.
         bidi1.shutdown_gracefully().await;
         let st = registry
-            .status(&browser.id, &grant1.recording.recording_id, &grant1.capability)
+            .status(
+                &browser.id,
+                &grant1.recording.recording_id,
+                &grant1.capability,
+            )
             .unwrap();
         assert_eq!(st.state, VideoState::Failed);
         assert_eq!(st.stop_reason.as_deref(), Some("browser_restarted"));
@@ -2173,7 +2296,15 @@ mod tests {
             .enhance
             .install_test_bidi(&browser.id, Arc::clone(&bidi2), &[(88, "ctx-close-1")]);
         let grant2 = match registry
-            .start(&state, &browser, &sid, Some(88), 60_000, VideoQuality::Standard, "req-close-2".into())
+            .start(
+                &state,
+                &browser,
+                &sid,
+                Some(88),
+                60_000,
+                VideoQuality::Standard,
+                "req-close-2".into(),
+            )
             .await
             .unwrap()
         {
@@ -2186,7 +2317,11 @@ mod tests {
             .stop_browser_recordings(&browser.id, "browser_restarted")
             .await;
         let st2 = registry
-            .status(&browser.id, &grant2.recording.recording_id, &grant2.capability)
+            .status(
+                &browser.id,
+                &grant2.recording.recording_id,
+                &grant2.capability,
+            )
             .unwrap();
         assert_eq!(st2.state, VideoState::Ready);
         assert_eq!(st2.stop_reason.as_deref(), Some("browser_restarted"));

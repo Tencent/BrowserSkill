@@ -371,7 +371,12 @@ export async function collectCooperationFrames(
     !failed.some((frame) => frame.frameId === 0)
   ) {
     for (const id of await raceAbort(
-      provenHiddenFrames(tabId, frames, unconfirmedFailed, new Set([...skipped, ...earlyConcealed])),
+      provenHiddenFrames(
+        tabId,
+        frames,
+        unconfirmedFailed,
+        new Set([...skipped, ...earlyConcealed]),
+      ),
       signal,
     )) {
       concealed.add(id);

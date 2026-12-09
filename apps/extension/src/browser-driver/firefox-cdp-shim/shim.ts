@@ -118,7 +118,11 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
       }
       return current ? path : undefined;
     };
-    const updates: Array<{ frameId: string; map: { path: number[]; frameId: string }[]; serialized: string }> = [];
+    const updates: Array<{
+      frameId: string;
+      map: { path: number[]; frameId: string }[];
+      serialized: string;
+    }> = [];
     for (const frame of list) {
       const map = list
         .filter((other) => other !== frame)
@@ -671,6 +675,25 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
         return {};
       }
       case "Input.dispatchDragEvent": {
+        let frameId = await root(signal);
+        let x = Number(p.x) || 0;
+        let y = Number(p.y) || 0;
+        if (x >= 0 && y >= 0) {
+          const seen = new Set<string>([frameId]);
+          for (let depth = 0; depth < 8; depth++) {
+            const next = await transport
+              .call(frameId, "childFrameAtPoint", [x, y], signal)
+              .catch((error) => {
+                if (signal?.aborted) throw error;
+                return null;
+              });
+            if (!next || !next.frameId || seen.has(next.frameId)) break;
+            seen.add(next.frameId);
+            frameId = next.frameId;
+            x = next.x;
+            y = next.y;
+          }
+        }
         const rawData = p.data as
           | {
               items?: Array<{ mimeType: string; data: string }>;
@@ -681,13 +704,15 @@ export function createFirefoxCdpShim(transport: ShimTransport, tabId: number) {
           rawData && Array.isArray(rawData.files)
             ? {
                 ...p,
+                x,
+                y,
                 data: {
                   ...rawData,
                   files: normalizeUploadFiles(rawData.files),
                 },
               }
-            : p;
-        await transport.call(await root(signal), "drag", [normalizedEvent], signal);
+            : { ...p, x, y };
+        await transport.call(frameId, "drag", [normalizedEvent], signal);
         return {};
       }
       case "Input.dispatchKeyEvent": {

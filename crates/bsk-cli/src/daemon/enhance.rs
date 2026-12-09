@@ -6,7 +6,7 @@
 //! `bidi.send` / `bidi.event` bridging (R-11), and AMO-compliant daemon-side
 //! `tool.evaluate` over BiDi `script.evaluate` (D3).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -23,8 +23,7 @@ use bsk_protocol::enhance::{
 };
 use bsk_protocol::tools::{EvaluateParams, EvaluateResult};
 use bsk_protocol::{
-    ErrorCode, EventFrame, Frame, Method, RequestFrame, ResponseBody, RpcError,
-    RpcErrorReason,
+    ErrorCode, EventFrame, Frame, Method, RequestFrame, ResponseBody, RpcError, RpcErrorReason,
 };
 use serde_json::{Map, Value, json};
 use tokio::sync::watch;
@@ -41,7 +40,8 @@ use super::firefox::locate::{
 use super::firefox::privacy::inspect_profile_privacy;
 use super::firefox::quit::quit_firefox_gracefully;
 use super::firefox::user_js::{
-    drop_resume_once_keep_recommended, remove_marker_block, write_prepare_block,
+    drop_resume_once_keep_recommended, remove_marker_block, restore_injected_prefs_in_prefs_js,
+    write_prepare_block, write_resume_once_only,
 };
 use super::sessions::SessionId;
 use super::state::DaemonState;
@@ -80,10 +80,6 @@ struct BrowserEnhanceRecord {
     enhanced_since_ms: Option<i64>,
     degraded_reason: Option<String>,
     grace_until: Option<Instant>,
-    profile_dir: Option<PathBuf>,
-    executable: Option<PathBuf>,
-    original_args: Vec<String>,
-    manifest: Option<EnhanceTabManifest>,
     bidi: Option<Arc<BidiClient>>,
     context_map: Arc<ContextMap>,
     /// Stable external `old_tab_id -> current_tab_id` after restart (7.4).
@@ -93,6 +89,8 @@ struct BrowserEnhanceRecord {
     /// True while a recovery consent popup (`degraded_recovery` / `unexpected_enhanced`)
     /// is currently displayed so duplicate reconnects never open a second window.
     recovery_prompt_active: bool,
+    /// True while an automatic `on_session_ended` restore-normal prompt is open.
+    restore_prompt_active: bool,
     /// Set before clearing grace period when `run_enhance_workflow` enters `Degraded`
     /// and schedules `spawn_degraded_recovery_after_reconnect`, preventing
     /// `on_firefox_connected` from racing and opening a second prompt.
@@ -110,16 +108,13 @@ impl Default for BrowserEnhanceRecord {
             enhanced_since_ms: None,
             degraded_reason: None,
             grace_until: None,
-            profile_dir: None,
-            executable: None,
-            original_args: Vec::new(),
-            manifest: None,
             bidi: None,
             context_map: Arc::new(ContextMap::new()),
             tab_id_remap: HashMap::new(),
             affected_sessions: Vec::new(),
             watcher: None,
             recovery_prompt_active: false,
+            restore_prompt_active: false,
             pending_degraded_prompt: false,
             recovery_prompt_dismissed_pid: None,
         }
@@ -180,7 +175,8 @@ impl EnhanceCoordinator {
             &journal,
             inspect_journal_profile_process,
             |exe, args, enable_remote| {
-                spawn_firefox_detached(exe, args, enable_remote).map(|_| ())
+                spawn_firefox_detached(exe, args, Some(&journal.profile_dir), enable_remote)
+                    .map(|_| ())
             },
         );
         clear_journal(path);
@@ -191,7 +187,8 @@ impl EnhanceCoordinator {
     pub fn is_in_restart_grace(&self, browser_id: &BrowserId) -> bool {
         let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
         guard.get(browser_id).is_some_and(|rec| {
-            rec.grace_until.is_some_and(|deadline| Instant::now() < deadline)
+            rec.grace_until
+                .is_some_and(|deadline| Instant::now() < deadline)
         })
     }
 
@@ -264,19 +261,31 @@ impl EnhanceCoordinator {
         // created BrowserClient *synchronously* before `ws.rs` builds `HandshakeResponse`
         // so both `bsk browsers` and the extension immediately see the enhanced state.
         let (has_record, has_live_bidi, skip_probe) = {
-            let guard = state
+            let mut guard = state
                 .enhance
                 .records
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            match guard.get(&client.id) {
-                Some(rec) => (
-                    true,
-                    rec.bidi.as_ref().is_some_and(|b| !b.is_closed()),
-                    rec.recovery_prompt_active
-                        || rec.pending_degraded_prompt
-                        || rec.state.is_in_progress(),
-                ),
+            match guard.get_mut(&client.id) {
+                Some(rec) => {
+                    let live_bidi = rec.bidi.as_ref().is_some_and(|b| !b.is_closed());
+                    if live_bidi
+                        && rec.state == EnhanceState::Degraded
+                        && rec.degraded_reason.as_deref() == Some("extension_reconnect_timeout")
+                    {
+                        // Extension finished reconnecting after the initial 45s wait; promote back to Enhanced.
+                        rec.state = EnhanceState::Enhanced;
+                        rec.degraded_reason = None;
+                        rec.enhanced_since_ms = Some(now_unix_ms());
+                    }
+                    (
+                        true,
+                        live_bidi,
+                        rec.recovery_prompt_active
+                            || rec.pending_degraded_prompt
+                            || rec.state.is_in_progress(),
+                    )
+                }
                 None => (false, false, false),
             }
         };
@@ -294,13 +303,48 @@ impl EnhanceCoordinator {
         tokio::spawn(async move {
             let Ok(inst) = tokio::task::spawn_blocking(move || locate_firefox_for_origin(&origin))
                 .await
-                .unwrap_or(Err(super::firefox::locate::UnsupportedReason::ProfileNotFound(
-                    "join failed".into(),
-                )))
+                .unwrap_or(Err(
+                    super::firefox::locate::UnsupportedReason::ProfileNotFound(
+                        "join failed".into(),
+                    ),
+                ))
             else {
                 return;
             };
             if !inst.has_remote_debugging_arg {
+                // User manually restarted Firefox into normal mode: remove any leftover
+                // BrowserSkill `user.js` marker block and clear stale in-memory enhance state.
+                if let Err(err) = remove_marker_block(&inst.profile_dir) {
+                    warn!(browser = %client.id, %err, "failed to clean stale user.js marker after normal Firefox start");
+                }
+                let had_stale_state = {
+                    let mut guard = state
+                        .enhance
+                        .records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = guard.get_mut(&client.id) {
+                        if !rec.state.is_in_progress() {
+                            let stale = rec.state != EnhanceState::Unavailable
+                                || rec.bidi.is_some()
+                                || !rec.tab_id_remap.is_empty();
+                            rec.state = EnhanceState::Unavailable;
+                            rec.enhanced_since_ms = None;
+                            rec.degraded_reason = None;
+                            rec.bidi = None;
+                            rec.tab_id_remap.clear();
+                            rec.context_map.clear();
+                            stale
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                };
+                if had_stale_state {
+                    state.enhance.sync_client_runtime(&client);
+                }
                 return;
             }
             let Some(bidi_file) = probe_bidi_server(&inst.profile_dir).await else {
@@ -348,9 +392,6 @@ impl EnhanceCoordinator {
                         let rec = guard.entry(client.id.clone()).or_default();
                         rec.state = EnhanceState::UnexpectedEnhanced;
                         rec.enhanced_since_ms = Some(now_unix_ms());
-                        rec.profile_dir = Some(inst.profile_dir);
-                        rec.executable = Some(inst.executable);
-                        rec.original_args = inst.args;
                         rec.bidi = Some(Arc::clone(&bidi));
                         Arc::clone(&rec.context_map)
                     };
@@ -371,15 +412,27 @@ impl EnhanceCoordinator {
                 }
                 Err(BidiConnectError::SessionOrphaned(msg)) => {
                     warn!(browser = %client.id, %msg, "unexpected enhanced Firefox has orphaned BiDi session");
-                    {
+                    let already_claimed = {
                         let mut guard = state
                             .enhance
                             .records
                             .lock()
                             .unwrap_or_else(|e| e.into_inner());
                         let rec = guard.entry(client.id.clone()).or_default();
-                        rec.state = EnhanceState::Degraded;
-                        rec.degraded_reason = Some(RpcErrorReason::BidiSessionOrphaned.as_str().into());
+                        if rec.bidi.as_ref().is_some_and(|b| !b.is_closed())
+                            || rec.state.is_in_progress()
+                        {
+                            true
+                        } else {
+                            rec.state = EnhanceState::Degraded;
+                            rec.degraded_reason =
+                                Some(RpcErrorReason::BidiSessionOrphaned.as_str().into());
+                            false
+                        }
+                    };
+                    if already_claimed {
+                        state.enhance.sync_client_runtime(&client);
+                        return;
                     }
                     state.enhance.sync_client_runtime(&client);
                     spawn_recovery_consent_prompt(
@@ -399,42 +452,74 @@ impl EnhanceCoordinator {
 
     /// Notify Firefox extension when the last session ends while in enhanced mode (D9 / R-12).
     pub fn on_session_ended(state: Arc<DaemonState>, browser_id: &BrowserId) {
-        if state.sessions.count_for_browser(browser_id) > 0 {
+        if state.config.server.is_some() || state.sessions.count_for_browser(browser_id) > 0 {
             return;
         }
-        let is_enhanced = {
-            let guard = state
+        let should_prompt = {
+            let mut guard = state
                 .enhance
                 .records
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.get(browser_id).is_some_and(|r| {
-                matches!(
-                    r.state,
-                    EnhanceState::Enhanced | EnhanceState::UnexpectedEnhanced
-                )
-            })
+            let Some(rec) = guard.get_mut(browser_id) else {
+                return;
+            };
+            let is_enhanced = matches!(
+                rec.state,
+                EnhanceState::Enhanced | EnhanceState::UnexpectedEnhanced
+            );
+            if !is_enhanced || rec.restore_prompt_active || rec.state.is_in_progress() {
+                false
+            } else {
+                rec.restore_prompt_active = true;
+                true
+            }
         };
-        if !is_enhanced {
+        if !should_prompt {
             return;
         }
         let Some(client) = state.browsers.get(browser_id) else {
+            let mut guard = state
+                .enhance
+                .records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(rec) = guard.get_mut(browser_id) {
+                rec.restore_prompt_active = false;
+            }
             return;
         };
+        let browser_id_owned = browser_id.clone();
         let enhance_id = format!("restore-prompt-{}", uuid::Uuid::new_v4());
         tokio::spawn(async move {
             let req_params = EnhanceConsentRequestParams {
                 enhance_id: enhance_id.clone(),
                 action: EnhanceConsentAction::RestoreNormal,
                 capability: None,
-                reason: Some("All BrowserSkill sessions have ended. Restart Firefox back to normal mode?".into()),
+                reason: Some(
+                    "All BrowserSkill sessions have ended. Restart Firefox back to normal mode?"
+                        .into(),
+                ),
                 affected_sessions: Vec::new(),
                 privacy_warnings: Vec::new(),
                 timeout_ms: CONSENT_TIMEOUT_MS,
             };
-            if let Ok(reply) = request_extension_consent(&client, req_params).await
-                && reply.approved
+            let approved = request_extension_consent(&client, req_params)
+                .await
+                .is_ok_and(|reply| reply.approved);
             {
+                let mut guard = state
+                    .enhance
+                    .records
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.get_mut(&browser_id_owned) {
+                    rec.restore_prompt_active = false;
+                }
+            }
+            // Re-check active session count after consent so we never restart Firefox
+            // mid-way through a new session that started while the prompt was open.
+            if approved && state.sessions.count_for_browser(&browser_id_owned) == 0 {
                 let _ = Self::execute_restore_normal(
                     Arc::clone(&state),
                     client,
@@ -462,7 +547,11 @@ impl EnhanceCoordinator {
                         } else {
                             None
                         },
-                        bidi_port: rec.bidi.as_ref().map(|b| b.port()),
+                        bidi_port: rec
+                            .bidi
+                            .as_ref()
+                            .filter(|b| !b.is_closed())
+                            .map(|b| b.port()),
                         enhanced_since_ms: rec.enhanced_since_ms,
                     },
                     rec.enhance_id.clone(),
@@ -475,14 +564,16 @@ impl EnhanceCoordinator {
         let detail = runtime.bidi_mode.clone();
         client.set_enhance_runtime(runtime);
         if client.is_firefox() {
-            let _ = client.sink.send(Frame::Event(EventFrame::BrowserEnhanceProgress(
-                BrowserEnhanceProgressEvent {
-                    enhance_id: enhance_id.unwrap_or_default(),
-                    browser_instance_id: client.id.0.clone(),
-                    state,
-                    detail,
-                },
-            )));
+            let _ = client
+                .sink
+                .send(Frame::Event(EventFrame::BrowserEnhanceProgress(
+                    BrowserEnhanceProgressEvent {
+                        enhance_id: enhance_id.unwrap_or_default(),
+                        browser_instance_id: client.id.0.clone(),
+                        state,
+                        detail,
+                    },
+                )));
         }
     }
 
@@ -530,6 +621,13 @@ impl EnhanceCoordinator {
         state: Arc<DaemonState>,
         params: BrowserEnhanceParams,
     ) -> Result<BrowserEnhanceResult, RpcError> {
+        if state.config.server.is_some() {
+            return Err(RpcError {
+                code: ErrorCode::EnhanceUnsupported,
+                message: "browser.enhance is unavailable in --server remote mode because Firefox runs on a remote host".into(),
+                data: Some(json!({ "reason": "remote_server_unsupported" })),
+            });
+        }
         let client = select_target_browser(&state, params.browser_instance_id.as_deref())?;
         if !client.is_firefox() {
             return Err(RpcError {
@@ -566,6 +664,13 @@ impl EnhanceCoordinator {
                     .enhance_id
                     .clone()
                     .unwrap_or_else(|| format!("enh-{}", uuid::Uuid::new_v4()));
+                rec.enhance_id = Some(id.clone());
+                let mut idx = state
+                    .enhance
+                    .enhance_index
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                idx.insert(id.clone(), client.id.clone());
                 return Ok(BrowserEnhanceResult {
                     enhance_id: id,
                     browser_instance_id: client.id.0.clone(),
@@ -595,12 +700,19 @@ impl EnhanceCoordinator {
             rec.recovery_prompt_dismissed_pid = None;
             rec.affected_sessions = affected_sessions.clone();
             rec.watcher = Some(tx.clone());
-            state
+            let mut idx = state
                 .enhance
                 .enhance_index
                 .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(new_id.clone(), client.id.clone());
+                .unwrap_or_else(|e| e.into_inner());
+            if idx.len() >= 256 {
+                let active_ids: HashSet<String> = guard
+                    .values()
+                    .filter_map(|r| r.enhance_id.clone())
+                    .collect();
+                idx.retain(|k, _| active_ids.contains(k));
+            }
+            idx.insert(new_id.clone(), client.id.clone());
             (new_id, tx)
         };
         state.enhance.sync_client_runtime(&client);
@@ -725,6 +837,13 @@ impl EnhanceCoordinator {
         state: Arc<DaemonState>,
         params: BrowserRestoreNormalParams,
     ) -> Result<BrowserRestoreNormalResult, RpcError> {
+        if state.config.server.is_some() {
+            return Err(RpcError {
+                code: ErrorCode::EnhanceUnsupported,
+                message: "browser.restore_normal is unavailable in --server remote mode".into(),
+                data: Some(json!({ "reason": "remote_server_unsupported" })),
+            });
+        }
         let client = select_target_browser(&state, params.browser_instance_id.as_deref())?;
         if !client.is_firefox() {
             return Err(RpcError {
@@ -749,10 +868,9 @@ impl EnhanceCoordinator {
             enhance_id: enhance_id.clone(),
             action: EnhanceConsentAction::RestoreNormal,
             capability: None,
-            reason: params
-                .reason
-                .clone()
-                .or_else(|| Some("Restart Firefox back to normal mode (navigator.webdriver=false)".into())),
+            reason: params.reason.clone().or_else(|| {
+                Some("Restart Firefox back to normal mode (navigator.webdriver=false)".into())
+            }),
             affected_sessions,
             privacy_warnings: Vec::new(),
             timeout_ms: CONSENT_TIMEOUT_MS,
@@ -794,7 +912,7 @@ impl EnhanceCoordinator {
             })?;
 
         let enhance_id = format!("restore-{}", uuid::Uuid::new_v4());
-        // 7.13: Always end BiDi session gracefully before quitting Firefox.
+        // Serialize with any in-progress enhance or restore-normal workflow on this browser.
         let existing_bidi = {
             let mut guard = state
                 .enhance
@@ -802,6 +920,16 @@ impl EnhanceCoordinator {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let rec = guard.entry(client.id.clone()).or_default();
+            if rec.state.is_in_progress() {
+                return Err(RpcError {
+                    code: ErrorCode::EnhanceFailed,
+                    message: format!(
+                        "browser '{}' already has an enhance or restore-normal restart in progress ({:?})",
+                        client.id, rec.state
+                    ),
+                    data: None,
+                });
+            }
             rec.grace_until = Some(Instant::now() + MAX_ENHANCE_GRACE);
             rec.state = EnhanceState::Preparing;
             rec.pending_degraded_prompt = false;
@@ -817,8 +945,25 @@ impl EnhanceCoordinator {
         if let Some(bidi) = existing_bidi {
             bidi.shutdown_gracefully().await;
         }
-        // Keep resume_session_once for this restart only, then strip entire block after relaunch.
-        let _ = write_prepare_block(&inst.profile_dir, true);
+        // Write ONLY `resume_session_once` (without re-applying enhanced overrides); propagate
+        // failures before quitting Firefox so we never lose the user's open tabs.
+        if let Err(err) = write_resume_once_only(&inst.profile_dir) {
+            reset_restore_normal_after_failure(
+                &state,
+                &client.id,
+                inst.has_remote_debugging_arg,
+                "restore_user_js_failed",
+            );
+            return Err(RpcError {
+                code: ErrorCode::EnhanceFailed,
+                message: format!("failed to prepare user.js before restore-normal restart: {err}"),
+                data: None,
+            });
+        }
+        let pre_quit_generation = state
+            .browsers
+            .get(&client.id)
+            .map_or(client.generation, |c| c.generation);
         set_state(&state, &client.id, EnhanceState::Quitting, None);
         persist_journal(
             &state,
@@ -849,6 +994,12 @@ impl EnhanceCoordinator {
                 data: None,
             });
         }
+        // Firefox is now completely stopped: revert any BrowserSkill-injected prefs copied into
+        // `prefs.js` (e.g. `dom.successive_dialog_time_limit`, `dom.require_user_interaction_for_beforeunload`)
+        // before launching normal Firefox.
+        if let Err(err) = restore_injected_prefs_in_prefs_js(&inst.profile_dir) {
+            warn!(browser = %client.id, %err, "failed to restore original prefs.js entries before normal launch");
+        }
         set_state(&state, &client.id, EnhanceState::Relaunching, None);
         persist_journal(
             &state,
@@ -858,15 +1009,26 @@ impl EnhanceCoordinator {
             &inst,
             None,
         );
-        let mut launch_res = spawn_firefox_detached(&inst.executable, &inst.args, false);
+        let mut launch_res =
+            spawn_firefox_detached(&inst.executable, &inst.args, Some(&inst.profile_dir), false);
         if launch_res.is_err() {
             tokio::time::sleep(Duration::from_millis(300)).await;
-            launch_res = spawn_firefox_detached(&inst.executable, &inst.args, false);
+            launch_res = spawn_firefox_detached(
+                &inst.executable,
+                &inst.args,
+                Some(&inst.profile_dir),
+                false,
+            );
         }
         if let Err(err) = launch_res {
             let _ = remove_marker_block(&inst.profile_dir);
             clear_persisted_journal(&state);
-            reset_restore_normal_after_failure(&state, &client.id, false, "restore_relaunch_failed");
+            reset_restore_normal_after_failure(
+                &state,
+                &client.id,
+                false,
+                "restore_relaunch_failed",
+            );
             return Err(RpcError {
                 code: ErrorCode::EnhanceFailed,
                 message: err.to_string(),
@@ -879,12 +1041,18 @@ impl EnhanceCoordinator {
         let _ = wait_for_browser_reconnect(
             &state,
             &client.id,
-            client.generation,
+            pre_quit_generation,
             Duration::from_secs(15),
         )
         .await;
         let _ = remove_marker_block(&inst.profile_dir);
         clear_persisted_journal(&state);
+
+        // Tear down any pre-restart sessions on this browser because restore-normal restarts
+        // Firefox cleanly without reclaiming old sessions in the extension's SessionManager.
+        for sid in state.sessions.ids_for_browser(&client.id) {
+            state.teardown_session(&sid, RpcErrorReason::BrowserRestarted.as_str());
+        }
 
         {
             let mut guard = state
@@ -899,6 +1067,7 @@ impl EnhanceCoordinator {
             rec.grace_until = None;
             rec.pending_degraded_prompt = false;
             rec.recovery_prompt_dismissed_pid = None;
+            rec.tab_id_remap.clear();
             rec.context_map.clear();
         }
         if let Some(latest) = state.browsers.get(&client.id) {
@@ -940,7 +1109,10 @@ impl EnhanceCoordinator {
         if session.browser_id != *browser_id {
             return Err(RpcError {
                 code: ErrorCode::PermissionDenied,
-                message: format!("session '{}' does not belong to browser '{}'", session_id.0, browser_id.0),
+                message: format!(
+                    "session '{}' does not belong to browser '{}'",
+                    session_id.0, browser_id.0
+                ),
                 data: None,
             });
         }
@@ -990,7 +1162,10 @@ impl EnhanceCoordinator {
         }
         .ok_or_else(|| RpcError {
             code: ErrorCode::NotFound,
-            message: format!("target tab {physical_tab_id} does not belong to session '{}'", session_id.0),
+            message: format!(
+                "target tab {physical_tab_id} does not belong to session '{}'",
+                session_id.0
+            ),
             data: None,
         })?;
 
@@ -1009,7 +1184,10 @@ impl EnhanceCoordinator {
         })?
         .ok_or_else(|| RpcError {
             code: ErrorCode::NotFound,
-            message: format!("could not resolve BiDi browsingContext for tab {}", target.tab_id),
+            message: format!(
+                "could not resolve BiDi browsingContext for tab {}",
+                target.tab_id
+            ),
             data: None,
         })?;
 
@@ -1163,7 +1341,13 @@ impl EnhanceCoordinator {
             .await
             {
                 Ok(Some(ctx)) => {
-                    bidi_params.insert("context".into(), Value::String(ctx.context));
+                    if params.method.starts_with("emulation.") {
+                        bidi_params.insert("contexts".into(), json!([ctx.context]));
+                    } else if params.method.starts_with("script.") {
+                        bidi_params.insert("target".into(), json!({ "context": ctx.context }));
+                    } else {
+                        bidi_params.insert("context".into(), Value::String(ctx.context));
+                    }
                 }
                 Ok(None) => {
                     return ResponseBody::Err(RpcError {
@@ -1185,12 +1369,16 @@ impl EnhanceCoordinator {
         }
 
         match bidi
-            .send_command(&params.method, Value::Object(bidi_params), Duration::from_secs(25))
+            .send_command(
+                &params.method,
+                Value::Object(bidi_params),
+                Duration::from_secs(25),
+            )
             .await
         {
-            Ok(result) => {
-                ResponseBody::Ok(serde_json::to_value(BidiSendResult { result }).unwrap_or(Value::Null))
-            }
+            Ok(result) => ResponseBody::Ok(
+                serde_json::to_value(BidiSendResult { result }).unwrap_or(Value::Null),
+            ),
             Err(err) => ResponseBody::Err(RpcError {
                 code: ErrorCode::CdpFailed,
                 message: err.to_string(),
@@ -1199,28 +1387,44 @@ impl EnhanceCoordinator {
         }
     }
 
-    /// D3 AMO Policy 4.2: Execute `tool.evaluate` directly inside daemon via BiDi
-    /// `script.evaluate` for enhanced Firefox browsers (extension never handles arbitrary JS).
-    pub async fn try_execute_firefox_evaluate(
+    /// D3 AMO Policy 4.2: Execute `tool.evaluate` inside daemon via BiDi `script.evaluate`
+    /// for Firefox browsers. Invoked from `handle_tool_dispatch` under the session's serial
+    /// queue, Intent WAL gate/ticket, inflight cancel token, and dialog gate.
+    pub async fn execute_firefox_evaluate(
         state: &Arc<DaemonState>,
         session_id: &SessionId,
         raw_params: &Value,
-    ) -> Option<ResponseBody> {
-        let session = state.sessions.get(session_id)?;
-        let client = state.browsers.get(&session.browser_id)?;
-        if !client.is_firefox() {
-            return None;
+        inflight: &Arc<super::inflight::ToolInflightEntry>,
+    ) -> Result<Value, super::queue::DispatchError> {
+        use super::queue::DispatchError;
+
+        let session = state.sessions.get(session_id).ok_or_else(|| {
+            DispatchError::Rpc(RpcError {
+                code: ErrorCode::NotFound,
+                message: "session not registered or already stopped".into(),
+                data: None,
+            })
+        })?;
+        let client = state.browsers.get(&session.browser_id).ok_or_else(|| {
+            DispatchError::Rpc(RpcError {
+                code: ErrorCode::NoBrowserConnected,
+                message: "target Firefox browser is disconnected".into(),
+                data: None,
+            })
+        })?;
+        if inflight.is_cancelled() {
+            return Err(DispatchError::Rpc(
+                inflight.cancel_error("evaluate cancelled before dispatch"),
+            ));
         }
-        let params: EvaluateParams = match serde_json::from_value(raw_params.clone()) {
-            Ok(p) => p,
-            Err(err) => {
-                return Some(ResponseBody::Err(RpcError {
-                    code: ErrorCode::InvalidParams,
-                    message: format!("invalid evaluate params: {err}"),
-                    data: None,
-                }));
-            }
-        };
+
+        let params: EvaluateParams = serde_json::from_value(raw_params.clone()).map_err(|err| {
+            DispatchError::Rpc(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid evaluate params: {err}"),
+                data: None,
+            })
+        })?;
 
         let (bidi_opt, context_map) = {
             let guard = state
@@ -1237,7 +1441,7 @@ impl EnhanceCoordinator {
         };
 
         let Some(bidi) = bidi_opt else {
-            // D6: Auto-initiate consent flow and return EnhancedModeRequired with enhance_id.
+            // D6: Auto-initiate consent flow (local mode only) and return EnhancedModeRequired.
             let enhance_id = Self::handle_enhance(
                 Arc::clone(state),
                 BrowserEnhanceParams {
@@ -1250,80 +1454,187 @@ impl EnhanceCoordinator {
             .await
             .ok()
             .map(|r| r.enhance_id);
-            return Some(ResponseBody::Err(RpcError {
+            return Err(DispatchError::Rpc(RpcError {
                 code: ErrorCode::EnhancedModeRequired,
                 message: "tool.evaluate requires Firefox enhanced mode (AMO Policy 4.2)".into(),
                 data: Some(json!({
                     "capability": "evaluate",
                     "enhance_id": enhance_id,
+                    "effect_state": "none",
+                    "dispatched": false,
                     "hint": "approve the restart prompt in Firefox and run `bsk browser enhance --wait`, then re-observe and retry",
                 })),
             }));
         };
 
-        let requested_tab_id = params
-            .tab_id
-            .map(|tid| state.enhance.resolve_tab_id(&client.id, tid))
-            .unwrap_or(0);
+        // Respect daemon-tracked dialog gate before touching the page.
+        if let Some(dialog_tab_id) = state.dialog_operations.active_dialog_tab_id(&session_id.0) {
+            return Err(DispatchError::Rpc(RpcError {
+                code: ErrorCode::DialogPending,
+                message: "Resolve the pending dialog before running evaluate; this action was not dispatched".into(),
+                data: Some(json!({
+                    "reason": RpcErrorReason::DialogPending.as_str(),
+                    "dispatched": false,
+                    "effect_state": "none",
+                    "tab_id": dialog_tab_id,
+                })),
+            }));
+        }
+
+        // Run extension-side cooperation, dialog, human-intervention, and `expect` precondition
+        // checks through `ToolDispatcher` (the Firefox extension never executes `expression`;
+        // once all guards pass in enhanced mode it replies with `daemon_execute: true` and the
+        // resolved physical `tab_id`). Fail closed if the preflight cannot complete so BiDi
+        // never bypasses cooperation or tab-ownership checks.
+        let mut resolved_physical_tab = params.tab_id.unwrap_or(0);
+        let preflight_rx = client
+            .dispatch(RequestFrame {
+                id: format!("ff-eval-preflight-{}", uuid::Uuid::new_v4()),
+                method: Method::ToolEvaluate,
+                params: Some(raw_params.clone()),
+                audit_id: None,
+                operation_id: None,
+            })
+            .map_err(|err| {
+                DispatchError::Rpc(RpcError {
+                    code: ErrorCode::NoBrowserConnected,
+                    message: format!("failed to send evaluate precondition check: {err:?}"),
+                    data: Some(json!({ "effect_state": "none", "dispatched": false })),
+                })
+            })?;
+        let preflight_timeout = Duration::from_secs(10);
+        let cancel_tok = inflight.cancel_token();
+        let preflight_res = tokio::select! {
+            _ = cancel_tok.cancelled() => {
+                return Err(DispatchError::Rpc(
+                    inflight.cancel_error("evaluate cancelled during precondition check"),
+                ));
+            }
+            res = tokio::time::timeout(preflight_timeout, preflight_rx) => res,
+        };
+        let resp = match preflight_res {
+            Ok(Ok(resp)) => resp,
+            Ok(Err(_)) => {
+                return Err(DispatchError::Rpc(RpcError {
+                    code: ErrorCode::NoBrowserConnected,
+                    message: "Firefox extension disconnected during evaluate precondition check"
+                        .into(),
+                    data: Some(json!({ "effect_state": "none", "dispatched": false })),
+                }));
+            }
+            Err(_) => {
+                return Err(DispatchError::Rpc(RpcError {
+                    code: ErrorCode::Timeout,
+                    message: "Firefox evaluate precondition check timed out".into(),
+                    data: Some(json!({ "effect_state": "none", "dispatched": false })),
+                }));
+            }
+        };
+        match resp.body {
+            ResponseBody::Err(err) => {
+                let daemon_execute = err
+                    .data
+                    .as_ref()
+                    .and_then(|d| d.get("daemon_execute"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if daemon_execute {
+                    if let Some(tid) = err
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("tab_id"))
+                        .and_then(Value::as_i64)
+                    {
+                        resolved_physical_tab = tid;
+                    }
+                } else if err.code != ErrorCode::EnhancedModeRequired {
+                    // Propagate cooperation rejections (`human_intervention`, `control_held`,
+                    // `expect_failed`, `dialog_pending`, `not_found`, etc.) fail-closed.
+                    return Err(DispatchError::Rpc(err));
+                }
+            }
+            ResponseBody::Ok(val) => {
+                return Ok(val);
+            }
+        }
+
+        if inflight.is_cancelled() {
+            return Err(DispatchError::Rpc(
+                inflight.cancel_error("evaluate cancelled before BiDi dispatch"),
+            ));
+        }
+
         let ctx_info = match resolve_browsing_context_with_probe(
             Some(client.as_ref()),
             &session_id.0,
             &bidi,
             &context_map,
-            requested_tab_id,
+            resolved_physical_tab,
         )
         .await
         {
             Ok(Some(info)) => info,
             Ok(None) => {
-                return Some(ResponseBody::Err(RpcError {
+                return Err(DispatchError::Rpc(RpcError {
                     code: ErrorCode::NotFound,
                     message: "no active Firefox browsing context available for evaluate".into(),
-                    data: None,
+                    data: Some(json!({ "effect_state": "none", "dispatched": false })),
                 }));
             }
             Err(err) => {
-                return Some(ResponseBody::Err(RpcError {
+                return Err(DispatchError::Rpc(RpcError {
                     code: ErrorCode::CdpFailed,
                     message: err.to_string(),
-                    data: None,
+                    data: Some(json!({ "effect_state": "none", "dispatched": false })),
                 }));
             }
         };
-        let tab_id = params.tab_id.unwrap_or_else(|| {
-            context_map
-                .tab_for_context(&ctx_info.context)
-                .map(|phys| state.enhance.external_tab_id(&client.id, phys))
-                .unwrap_or(0)
-        });
+        let physical_tab_id = if resolved_physical_tab > 0 {
+            resolved_physical_tab
+        } else {
+            context_map.tab_for_context(&ctx_info.context).unwrap_or(0)
+        };
 
         // Section 13.1: BiDi cannot run script in privileged `about:` pages (except about:blank).
         if ctx_info.url.starts_with("about:") && ctx_info.url != "about:blank" {
-            return Some(ResponseBody::Err(RpcError {
+            return Err(DispatchError::Rpc(RpcError {
                 code: ErrorCode::Unsupported,
                 message: format!(
                     "tool.evaluate is not supported on privileged Firefox page {}",
                     ctx_info.url
                 ),
-                data: None,
+                data: Some(json!({ "effect_state": "none", "dispatched": false })),
             }));
         }
 
         let await_promise = params.await_promise.unwrap_or(true);
         let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(30_000) as u64);
-        match bidi
-            .send_command(
-                "script.evaluate",
-                json!({
-                    "expression": params.expression,
-                    "target": { "context": ctx_info.context },
-                    "awaitPromise": await_promise,
-                    "resultOwnership": "none",
-                }),
-                timeout,
-            )
-            .await
-        {
+        let eval_fut = bidi.send_command(
+            "script.evaluate",
+            json!({
+                "expression": params.expression,
+                "target": { "context": ctx_info.context },
+                "awaitPromise": await_promise,
+                "resultOwnership": "none",
+            }),
+            timeout,
+        );
+        let cancel_tok = inflight.cancel_token();
+        let eval_res = tokio::select! {
+            _ = cancel_tok.cancelled() => {
+                return Err(DispatchError::Rpc(RpcError {
+                    code: ErrorCode::Cancelled,
+                    message: "evaluate cancelled after dispatch; page side effects are unknown".into(),
+                    data: Some(json!({
+                        "effect_state": "unknown",
+                        "dispatched": true,
+                        "tab_id": physical_tab_id,
+                    })),
+                }));
+            }
+            res = eval_fut => res,
+        };
+        match eval_res {
             Ok(res) => {
                 let eval_type = res.get("type").and_then(Value::as_str).unwrap_or("success");
                 if eval_type == "exception" {
@@ -1333,19 +1644,17 @@ impl EnhanceCoordinator {
                         .and_then(Value::as_str)
                         .unwrap_or("Uncaught exception")
                         .to_string();
-                    let line = details.and_then(|d| d.get("lineNumber")).and_then(Value::as_i64);
+                    let line = details
+                        .and_then(|d| d.get("lineNumber"))
+                        .and_then(Value::as_i64);
                     let column = details
                         .and_then(|d| d.get("columnNumber"))
                         .and_then(Value::as_i64);
                     let reply = EvaluateResult {
                         ok: false,
-                        tab_id,
+                        tab_id: physical_tab_id,
                         value: None,
-                        error: Some(bsk_protocol::tools::EvaluateError {
-                            text,
-                            line,
-                            column,
-                        }),
+                        error: Some(bsk_protocol::tools::EvaluateError { text, line, column }),
                         dialogs: Vec::new(),
                         verified: if params.unverified == Some(true) {
                             Some(false)
@@ -1353,15 +1662,13 @@ impl EnhanceCoordinator {
                             None
                         },
                     };
-                    Some(ResponseBody::Ok(
-                        serde_json::to_value(reply).unwrap_or(Value::Null),
-                    ))
+                    Ok(serde_json::to_value(reply).unwrap_or(Value::Null))
                 } else {
                     let remote = res.get("result");
                     let (value, _remote_type) = decode_bidi_remote_value(remote);
                     let reply = EvaluateResult {
                         ok: true,
-                        tab_id,
+                        tab_id: physical_tab_id,
                         value,
                         error: None,
                         dialogs: Vec::new(),
@@ -1371,15 +1678,28 @@ impl EnhanceCoordinator {
                             None
                         },
                     };
-                    Some(ResponseBody::Ok(
-                        serde_json::to_value(reply).unwrap_or(Value::Null),
-                    ))
+                    Ok(serde_json::to_value(reply).unwrap_or(Value::Null))
                 }
             }
-            Err(err) => Some(ResponseBody::Err(RpcError {
+            Err(super::bidi::BidiCommandError::Timeout { method }) => {
+                Err(DispatchError::Rpc(RpcError {
+                    code: ErrorCode::Timeout,
+                    message: format!("BiDi command {method} timed out"),
+                    data: Some(json!({
+                        "effect_state": "unknown",
+                        "dispatched": true,
+                        "tab_id": physical_tab_id,
+                    })),
+                }))
+            }
+            Err(err) => Err(DispatchError::Rpc(RpcError {
                 code: ErrorCode::CdpFailed,
                 message: err.to_string(),
-                data: None,
+                data: Some(json!({
+                    "effect_state": "unknown",
+                    "dispatched": true,
+                    "tab_id": physical_tab_id,
+                })),
             })),
         }
     }
@@ -1405,7 +1725,10 @@ async fn run_enhance_workflow(
             agent: s.controller.as_ref().map(|c| c.name.clone()),
         })
         .collect();
-    let affected_ids: Vec<String> = affected_sessions.iter().map(|s| s.session_id.clone()).collect();
+    let affected_ids: Vec<String> = affected_sessions
+        .iter()
+        .map(|s| s.session_id.clone())
+        .collect();
 
     let finish = |state_arc: &Arc<DaemonState>,
                   final_state: EnhanceState,
@@ -1550,7 +1873,12 @@ async fn run_enhance_workflow(
     );
 
     // --- Step 2: Preparing (grace period, tab manifest, user.js marker block, restart journal) ---
-    set_state(&state, &browser_id, EnhanceState::Preparing, Some(Instant::now() + MAX_ENHANCE_GRACE));
+    set_state(
+        &state,
+        &browser_id,
+        EnhanceState::Preparing,
+        Some(Instant::now() + MAX_ENHANCE_GRACE),
+    );
     let manifest = match request_extension_prepare(&client, &enhance_id, &affected_ids).await {
         Ok(res) => res.manifest,
         Err(err) => {
@@ -1601,9 +1929,23 @@ async fn run_enhance_workflow(
         return;
     }
 
+    // Snapshot current generation right before quitting Firefox (after the 0-120s consent prompt)
+    // so an interim MV3 event-page reconnect never satisfies `wait_for_browser_reconnect` prematurely.
+    let pre_quit_generation = state
+        .browsers
+        .get(&browser_id)
+        .map_or(client.generation, |c| c.generation);
+
     // --- Step 3: Graceful Quit (7.3) ---
     set_state(&state, &browser_id, EnhanceState::Quitting, None);
-    persist_journal(&state, &enhance_id, &browser_id, EnhanceState::Quitting, &inst, Some(&manifest));
+    persist_journal(
+        &state,
+        &enhance_id,
+        &browser_id,
+        EnhanceState::Quitting,
+        &inst,
+        Some(&manifest),
+    );
     if let Err(err) = quit_firefox_gracefully(inst.pid, &inst.profile_dir, QUIT_TIMEOUT).await {
         let _ = remove_marker_block(&inst.profile_dir);
         clear_persisted_journal(&state);
@@ -1639,10 +1981,17 @@ async fn run_enhance_workflow(
         Some(&manifest),
     );
     let launched_at = SystemTime::now();
-    if let Err(err) = spawn_firefox_detached(&inst.executable, &inst.args, true) {
-        let _ = remove_marker_block(&inst.profile_dir);
+    if let Err(err) =
+        spawn_firefox_detached(&inst.executable, &inst.args, Some(&inst.profile_dir), true)
+    {
+        let _ = restore_injected_prefs_in_prefs_js(&inst.profile_dir);
+        let _ = write_resume_once_only(&inst.profile_dir);
         // Attempt rollback relaunch without remote debugging flag.
-        let _ = spawn_firefox_detached(&inst.executable, &inst.args, false);
+        if spawn_firefox_detached(&inst.executable, &inst.args, Some(&inst.profile_dir), false)
+            .is_err()
+        {
+            let _ = remove_marker_block(&inst.profile_dir);
+        }
         clear_persisted_journal(&state);
         record_enhance_audit(
             &state,
@@ -1667,7 +2016,9 @@ async fn run_enhance_workflow(
 
     // --- Step 5: Connect BiDi & claim exclusive session (R-06 / 7.13) ---
     set_state(&state, &browser_id, EnhanceState::Connecting, None);
-    let bidi_file = match wait_for_bidi_server(&inst.profile_dir, launched_at, BIDI_CONNECT_TIMEOUT).await {
+    let bidi_file = match wait_for_bidi_server(&inst.profile_dir, launched_at, BIDI_CONNECT_TIMEOUT)
+        .await
+    {
         Ok(f) => f,
         Err(err) => {
             let _ = drop_resume_once_keep_recommended(&inst.profile_dir);
@@ -1688,7 +2039,7 @@ async fn run_enhance_workflow(
             spawn_degraded_recovery_after_reconnect(
                 Arc::clone(&state),
                 browser_id.clone(),
-                client.generation,
+                pre_quit_generation,
                 "Enhanced Mode startup failed (BiDi server did not respond). Restart Firefox back to normal mode?".into(),
             );
             return;
@@ -1725,7 +2076,7 @@ async fn run_enhance_workflow(
             spawn_degraded_recovery_after_reconnect(
                 Arc::clone(&state),
                 browser_id.clone(),
-                client.generation,
+                pre_quit_generation,
                 "Enhanced Mode startup failed (BiDi session slot is occupied). Restart Firefox back to normal mode?".into(),
             );
             return;
@@ -1749,7 +2100,7 @@ async fn run_enhance_workflow(
             spawn_degraded_recovery_after_reconnect(
                 Arc::clone(&state),
                 browser_id.clone(),
-                client.generation,
+                pre_quit_generation,
                 "Enhanced Mode startup failed (BiDi connection failed). Restart Firefox back to normal mode?".into(),
             );
             return;
@@ -1768,35 +2119,57 @@ async fn run_enhance_workflow(
             .unwrap_or_else(|e| e.into_inner());
         let rec = guard.entry(browser_id.clone()).or_default();
         rec.bidi = Some(Arc::clone(&bidi));
-        rec.profile_dir = Some(inst.profile_dir.clone());
-        rec.executable = Some(inst.executable.clone());
-        rec.original_args = inst.args.clone();
-        rec.manifest = Some(manifest.clone());
         rec.context_map.clear();
         Arc::clone(&rec.context_map)
     };
-    spawn_bidi_event_forwarder(Arc::clone(&state), browser_id.clone(), Arc::clone(&bidi), context_map);
+    spawn_bidi_event_forwarder(
+        Arc::clone(&state),
+        browser_id.clone(),
+        Arc::clone(&bidi),
+        context_map,
+    );
 
     // --- Step 6: Recovering (wait for extension reconnect & claim restored windows/tabs) ---
     set_state(&state, &browser_id, EnhanceState::Recovering, None);
-    let reconnected = wait_for_browser_reconnect(&state, &browser_id, client.generation, EXTENSION_RECONNECT_TIMEOUT).await;
+    let reconnected = wait_for_browser_reconnect(
+        &state,
+        &browser_id,
+        pre_quit_generation,
+        EXTENSION_RECONNECT_TIMEOUT,
+    )
+    .await;
     if let Some(new_client) = reconnected {
-        if let Ok(recovered) = request_extension_recover(&new_client, &enhance_id, manifest).await {
-            let mut guard = state
-                .enhance
-                .records
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if let Some(rec) = guard.get_mut(&browser_id) {
-                rec.tab_id_remap.clear();
-                for m in recovered.tab_mappings {
-                    rec.tab_id_remap.insert(m.old_tab_id, m.new_tab_id);
-                }
-                for sess in recovered.recovered_sessions {
-                    for m in sess.tab_mappings {
-                        rec.tab_id_remap.insert(m.old_tab_id, m.new_tab_id);
+        match request_extension_recover(&new_client, &enhance_id, manifest).await {
+            Ok(recovered) => {
+                let mut guard = state
+                    .enhance
+                    .records
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.get_mut(&browser_id) {
+                    rec.tab_id_remap.clear();
+                    // Only remap session-owned tabs so user tabs never collide with newly opened
+                    // post-restart session tabs.
+                    if !recovered.recovered_sessions.is_empty() {
+                        for sess in recovered.recovered_sessions {
+                            for m in sess.tab_mappings {
+                                rec.tab_id_remap.insert(m.old_tab_id, m.new_tab_id);
+                            }
+                        }
+                    } else {
+                        for m in recovered.tab_mappings {
+                            rec.tab_id_remap.insert(m.old_tab_id, m.new_tab_id);
+                        }
                     }
                 }
+            }
+            Err(err) => {
+                warn!(
+                    browser = %browser_id,
+                    enhance_id = %enhance_id,
+                    %err,
+                    "enhance.recover failed after Firefox reconnect; pre-restart session tab mappings unavailable"
+                );
             }
         }
         record_enhance_audit(
@@ -1805,7 +2178,14 @@ async fn run_enhance_workflow(
             "firefox.enhance_completed",
             json!({ "enhance_id": enhance_id, "bidi_port": bidi.port() }),
         );
-        finish(&state, EnhanceState::Enhanced, true, Some(bidi.port()), None, None);
+        finish(
+            &state,
+            EnhanceState::Enhanced,
+            true,
+            Some(bidi.port()),
+            None,
+            None,
+        );
     } else {
         record_enhance_audit(
             &state,
@@ -1835,96 +2215,129 @@ fn spawn_bidi_event_forwarder(
     context_map: Arc<ContextMap>,
 ) {
     let mut rx = bidi.subscribe_events();
+    let shutdown = bidi.shutdown_notifier();
     tokio::spawn(async move {
+        // Negative cache for non-agent browsing contexts (user's personal tabs) so
+        // `log.entryAdded` storms from normal browsing never trigger repeated `getTree`/`tab_list`.
+        let mut non_agent_contexts: HashSet<String> = HashSet::new();
         loop {
-            let ev = match rx.recv().await {
-                Ok(ev) => ev,
-                Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
-                    warn!(browser = %browser_id, skipped, "BiDi event forwarder lagged; continuing");
-                    continue;
-                }
-                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+            let ev = tokio::select! {
+                _ = shutdown.notified() => break,
+                res = rx.recv() => match res {
+                    Ok(ev) => ev,
+                    Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => {
+                        warn!(browser = %browser_id, skipped, "BiDi event forwarder lagged; continuing");
+                        continue;
+                    }
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
             };
+            if bidi.is_closed() {
+                break;
+            }
             let ctx_id = ev
                 .params
                 .get("context")
                 .or_else(|| ev.params.get("source").and_then(|s| s.get("context")))
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
+            let cached_tab_before_destroy = ctx_id
+                .as_deref()
+                .and_then(|c| context_map.tab_for_context(c));
             if ev.method == "browsingContext.contextDestroyed"
                 && let Some(ref c) = ctx_id
             {
                 context_map.invalidate_context(c);
+                non_agent_contexts.remove(c);
             }
             let Some(client) = state.browsers.get(&browser_id) else {
                 continue;
             };
             let sessions = state.sessions.ids_for_browser(&browser_id);
             if sessions.is_empty() {
+                non_agent_contexts.clear();
                 continue;
             }
-            let mut tab_id = ctx_id.as_deref().and_then(|c| context_map.tab_for_context(c));
-            if tab_id.is_none()
-                && let Some(ref cid) = ctx_id
+            let resolved: Option<(Option<SessionId>, i64)> = if let Some(tid) =
+                cached_tab_before_destroy
+            {
+                let owner_sid = if sessions.len() == 1 {
+                    Some(sessions[0].clone())
+                } else {
+                    None
+                };
+                Some((owner_sid, tid))
+            } else if let Some(ref cid) = ctx_id
                 && ev.method != "browsingContext.contextDestroyed"
             {
-                tab_id = resolve_tab_id_for_bidi_context(
-                    &client,
-                    &sessions,
-                    &bidi,
-                    &context_map,
-                    cid,
-                )
-                .await;
-            }
-            for sid in sessions {
-                let payload = BidiEventPayload {
-                    session_id: sid.0,
-                    tab_id,
-                    method: ev.method.clone(),
-                    params: ev.params.clone(),
-                };
-                let _ = client
-                    .sink
-                    .send(Frame::Event(EventFrame::BidiEvent(payload)));
-            }
+                if non_agent_contexts.contains(cid) {
+                    continue;
+                }
+                match resolve_tab_id_for_bidi_context(&client, &sessions, &bidi, &context_map, cid)
+                    .await
+                {
+                    Some((sid, tid)) => Some((Some(sid), tid)),
+                    None => {
+                        if non_agent_contexts.len() >= 512 {
+                            non_agent_contexts.clear();
+                        }
+                        non_agent_contexts.insert(cid.clone());
+                        continue;
+                    }
+                }
+            } else {
+                None
+            };
+            let Some((owner_sid, tab_id)) = resolved else {
+                // Never forward unowned / personal-tab BiDi events to agent sessions.
+                continue;
+            };
+            let target_sid = owner_sid.unwrap_or_else(|| sessions[0].clone());
+            let payload = BidiEventPayload {
+                session_id: target_sid.0,
+                tab_id: Some(tab_id),
+                method: ev.method.clone(),
+                params: ev.params.clone(),
+            };
+            let _ = client
+                .sink
+                .send(Frame::Event(EventFrame::BidiEvent(payload)));
         }
     });
 }
 
-/// Resolve an uncached BiDi `browsingContext` id back to an agent-owned Firefox `tab_id`
-/// so early BiDi events (such as `browsingContext.userPromptOpened` before any prior
-/// `evaluate` / `bidi.send`) are never dropped by the extension.
+/// Resolve an uncached BiDi `browsingContext` id back to an agent-owned Firefox `(session_id, tab_id)`
+/// strictly within a session's known `clientWindow` so user personal tabs on the same URL can never
+/// hijack `context_map` or leak events into agent sessions.
 async fn resolve_tab_id_for_bidi_context(
     client: &BrowserClient,
     sessions: &[SessionId],
     bidi: &BidiClient,
     context_map: &ContextMap,
     ctx_id: &str,
-) -> Option<i64> {
-    if let Some(cached) = context_map.tab_for_context(ctx_id) {
-        return Some(cached);
-    }
+) -> Option<(SessionId, i64)> {
     let contexts = ContextMap::list_top_level_contexts(bidi).await.ok()?;
     let target_ctx = contexts.iter().find(|c| c.context == ctx_id)?;
+    let target_cw = target_ctx.client_window.as_deref()?;
 
-    let mut all_agent_tabs: Vec<ExtensionTabSummary> = Vec::new();
-    for sid in sessions {
-        if let Some(tabs) = query_session_tabs(client, &sid.0).await {
-            all_agent_tabs.extend(tabs);
-        }
-    }
-    if all_agent_tabs.is_empty() {
+    // Require proven `clientWindow` ownership before binding or forwarding any event.
+    let owner_sid = context_map
+        .session_for_client_window(target_cw)
+        .map(SessionId)
+        .filter(|sid| sessions.contains(sid))?;
+
+    let tabs = query_session_tabs(client, &owner_sid.0).await?;
+    if tabs.is_empty() {
         return None;
     }
-    let exact: Vec<&ExtensionTabSummary> = all_agent_tabs
+    let exact: Vec<&ExtensionTabSummary> = tabs
         .iter()
         .filter(|t| !t.url.is_empty() && t.url == target_ctx.url)
         .collect();
     let matched = if exact.len() == 1 {
         Some(exact[0].tab_id)
     } else {
-        let compat: Vec<&ExtensionTabSummary> = all_agent_tabs
+        let compat: Vec<&ExtensionTabSummary> = tabs
             .iter()
             .filter(|t| !t.url.is_empty() && urls_compatible(&t.url, &target_ctx.url))
             .collect();
@@ -1938,8 +2351,9 @@ async fn resolve_tab_id_for_bidi_context(
     };
     if let Some(tid) = matched {
         context_map.bind(tid, ctx_id.to_string());
+        return Some((owner_sid, tid));
     }
-    matched
+    None
 }
 
 async fn request_extension_consent(
@@ -2056,7 +2470,8 @@ fn select_target_browser(
         },
         SelectError::MultipleBrowsersOnline => RpcError {
             code: ErrorCode::MultipleBrowsersOnline,
-            message: "multiple browsers are connected; specify --browser <instance_id-or-label>".into(),
+            message: "multiple browsers are connected; specify --browser <instance_id-or-label>"
+                .into(),
             data: None,
         },
         SelectError::NotFound => RpcError {
@@ -2129,6 +2544,9 @@ fn clear_persisted_journal(state: &DaemonState) {
 }
 
 fn requires_browsing_context(method: &str) -> bool {
+    if matches!(method, "browsingContext.getTree" | "browsingContext.create") {
+        return false;
+    }
     method.starts_with("input.")
         || method.starts_with("browsingContext.")
         || method.starts_with("emulation.")
@@ -2207,16 +2625,22 @@ fn recover_journal_entry<FInspect, FSpawn>(
             }
         }
         JournalProfileProcess::NotRunning => {
-            if let Err(err) = remove_marker_block(&journal.profile_dir) {
-                warn!(%err, "failed to clean user.js marker during journal recovery");
-            }
+            let _ = restore_injected_prefs_in_prefs_js(&journal.profile_dir);
             if matches!(
                 journal.state,
                 EnhanceState::Quitting | EnhanceState::Relaunching
             ) {
+                // Keep `resume_session_once = true` so Firefox restores the user's open windows/tabs
+                // on crash-recovery relaunch; `on_firefox_connected` strips it once Firefox reconnects.
+                let _ = write_resume_once_only(&journal.profile_dir);
                 if let Err(err) = spawn(&journal.executable, &journal.original_args, false) {
                     warn!(%err, "failed to rollback-relaunch Firefox during journal recovery");
+                    if let Err(clean_err) = remove_marker_block(&journal.profile_dir) {
+                        warn!(%clean_err, "failed to clean user.js marker after rollback-relaunch failure");
+                    }
                 }
+            } else if let Err(err) = remove_marker_block(&journal.profile_dir) {
+                warn!(%err, "failed to clean user.js marker during journal recovery");
             }
         }
     }
@@ -2412,7 +2836,10 @@ fn decode_bidi_remote_value(remote: Option<&Value>) -> (Option<Value>, Option<St
     let Some(obj) = remote.and_then(Value::as_object) else {
         return (None, Some("undefined".into()));
     };
-    let rtype = obj.get("type").and_then(Value::as_str).map(ToString::to_string);
+    let rtype = obj
+        .get("type")
+        .and_then(Value::as_str)
+        .map(ToString::to_string);
     match rtype.as_deref() {
         Some("undefined") => (None, rtype),
         Some("null") => (Some(Value::Null), rtype),
@@ -2536,8 +2963,11 @@ async fn discover_session_client_window(
     let open_res: EnhanceProbeWindowResult = serde_json::from_value(val).ok()?;
     let probe_tab_id = open_res.tab_id?;
 
-    let mut discovered: Option<(String, String, Vec<super::bidi::context_map::BidiContextInfo>)> =
-        None;
+    let mut discovered: Option<(
+        String,
+        String,
+        Vec<super::bidi::context_map::BidiContextInfo>,
+    )> = None;
     let poll_delays_ms: &[u64] = &[0, 15, 25, 40, 50, 50, 50, 50, 50, 50];
     for &delay_ms in poll_delays_ms {
         if delay_ms > 0 {
@@ -2546,11 +2976,11 @@ async fn discover_session_client_window(
         let Ok(tree) = ContextMap::list_top_level_contexts(bidi).await else {
             break;
         };
-        if let Some((cw, probe_ctx_id)) = tree
-            .iter()
-            .find(|c| c.url == probe_url)
-            .and_then(|c| c.client_window.as_ref().map(|cw| (cw.clone(), c.context.clone())))
-        {
+        if let Some((cw, probe_ctx_id)) = tree.iter().find(|c| c.url == probe_url).and_then(|c| {
+            c.client_window
+                .as_ref()
+                .map(|cw| (cw.clone(), c.context.clone()))
+        }) {
             let non_probe: Vec<_> = tree
                 .into_iter()
                 .filter(|c| !is_window_probe_url(&c.url))
@@ -2583,9 +3013,7 @@ async fn discover_session_client_window(
             closed_by_ext = true;
         }
     }
-    if !closed_by_ext
-        && let Some((_, ref probe_ctx_id, _)) = discovered
-    {
+    if !closed_by_ext && let Some((_, ref probe_ctx_id, _)) = discovered {
         let _ = bidi
             .send_command(
                 "browsingContext.close",
@@ -2651,7 +3079,10 @@ async fn resolve_browsing_context_with_probe(
     let target_tab = if physical_tab_id > 0 {
         tabs.iter().find(|t| t.tab_id == physical_tab_id).cloned()
     } else {
-        tabs.iter().find(|t| t.active).cloned().or_else(|| tabs.first().cloned())
+        tabs.iter()
+            .find(|t| t.active)
+            .cloned()
+            .or_else(|| tabs.first().cloned())
     };
     let Some(target) = target_tab else {
         return Ok(None);
@@ -2672,7 +3103,9 @@ async fn resolve_browsing_context_with_probe(
     // validating that the window is still present in the live BiDi tree.
     let mut session_client_window = context_map.client_window_for_session(session_id);
     if let Some(ref cw) = session_client_window
-        && !contexts.iter().any(|c| c.client_window.as_deref() == Some(cw.as_str()))
+        && !contexts
+            .iter()
+            .any(|c| c.client_window.as_deref() == Some(cw.as_str()))
     {
         context_map.invalidate_session(session_id);
         session_client_window = None;
@@ -2752,7 +3185,8 @@ async fn resolve_browsing_context_with_probe(
     // or URL drift prevent unique resolution, briefly open an ephemeral background
     // `about:blank#bsk-probe-<uuid>` tab inside this session's Agent Window to learn its
     // exact BiDi `clientWindow` without touching any user window.
-    if session_client_window.is_none() && (url_candidates.len() > 1 || contexts.len() > 1)
+    if session_client_window.is_none()
+        && (url_candidates.len() > 1 || contexts.len() > 1)
         && let Some((cw, fresh_contexts)) =
             discover_session_client_window(browser, session_id, bidi).await
     {
@@ -2792,40 +3226,41 @@ async fn resolve_browsing_context_with_probe(
         }
     }
 
-    // 3. Activation probe (V9): disambiguate identical-URL tabs inside the Agent Window.
-    // Note: if the session has only a single tab (already `active: true` in its window),
-    // activating a foreign window's context leaves the session tab `active: true` too,
-    // so we cannot rely on `tabs.active` transitions to distinguish cross-window duplicates.
+    // 3. Activation probe (V9): disambiguate identical-URL tabs strictly inside the session's
+    // own Agent Window (`session_client_window`). Never probe unknown/foreign windows so we
+    // never steal focus from the user's personal Firefox windows.
     let can_observe_tab_switch = tabs.len() > 1;
-    let probe_pool = if url_candidates.is_empty() {
-        if can_observe_tab_switch {
-            if let Some(ref cw) = session_client_window {
-                let in_win: Vec<_> = contexts
-                    .iter()
-                    .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
-                    .cloned()
-                    .collect();
-                if in_win.is_empty() { contexts.clone() } else { in_win }
-            } else {
-                contexts.clone()
-            }
-        } else {
-            return Ok(None);
-        }
-    } else if !can_observe_tab_switch {
+    let Some(ref cw) = session_client_window else {
         return Ok(None);
-    } else if let Some(ref cw) = session_client_window {
-        let same_win: Vec<_> = url_candidates
-            .iter()
-            .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
-            .cloned()
-            .collect();
-        if same_win.is_empty() { url_candidates } else { same_win }
-    } else {
-        url_candidates
     };
+    if !can_observe_tab_switch {
+        return Ok(None);
+    }
+    let same_win_all: Vec<_> = contexts
+        .iter()
+        .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+        .cloned()
+        .collect();
+    let probe_pool: Vec<_> = if url_candidates.is_empty() {
+        same_win_all
+    } else {
+        let same_win_url: Vec<_> = url_candidates
+            .into_iter()
+            .filter(|c| c.client_window.as_deref() == Some(cw.as_str()))
+            .collect();
+        if same_win_url.is_empty() {
+            same_win_all
+        } else {
+            same_win_url
+        }
+    };
+    if probe_pool.is_empty() {
+        return Ok(None);
+    }
     let original_active = tabs.iter().find(|t| t.active).map(|t| t.tab_id);
     let mut matched = None;
+    let mut focus_changed = false;
+    let mut unswitched_candidates = Vec::new();
     for cand in &probe_pool {
         if let Some(known_tab) = context_map.tab_for_context(&cand.context)
             && known_tab != target.tab_id
@@ -2836,7 +3271,10 @@ async fn resolve_browsing_context_with_probe(
             .await
             .and_then(|t| t.into_iter().find(|x| x.active))
             .map(|x| x.tab_id);
-        if ContextMap::activate_context(bidi, &cand.context).await.is_err() {
+        if ContextMap::activate_context(bidi, &cand.context)
+            .await
+            .is_err()
+        {
             continue;
         }
         if let Some(after_tabs) = query_session_tabs(browser, session_id).await
@@ -2844,6 +3282,43 @@ async fn resolve_browsing_context_with_probe(
         {
             let observed_switch = before_active != Some(active_now.tab_id);
             if observed_switch {
+                focus_changed = true;
+                bind_resolved_context(context_map, session_id, active_now.tab_id, cand);
+                if active_now.tab_id == target.tab_id {
+                    matched = Some(cand.clone());
+                    break;
+                }
+            } else {
+                // `cand` was likely already active when probed; remember it for a follow-up
+                // pass once another candidate moves focus away from `original_active`.
+                unswitched_candidates.push(cand.clone());
+            }
+        }
+    }
+    // Second pass: if `target` was already active during pass 1 (so activating it produced no
+    // tab switch), probing a sibling tab moved focus away — re-probing the unswitched candidate
+    // will now produce an observable switch directly back to `target`.
+    if matched.is_none() && focus_changed {
+        for cand in &unswitched_candidates {
+            if let Some(known_tab) = context_map.tab_for_context(&cand.context)
+                && known_tab != target.tab_id
+            {
+                continue;
+            }
+            let before_active = query_session_tabs(browser, session_id)
+                .await
+                .and_then(|t| t.into_iter().find(|x| x.active))
+                .map(|x| x.tab_id);
+            if ContextMap::activate_context(bidi, &cand.context)
+                .await
+                .is_err()
+            {
+                continue;
+            }
+            if let Some(after_tabs) = query_session_tabs(browser, session_id).await
+                && let Some(active_now) = after_tabs.iter().find(|t| t.active)
+                && before_active != Some(active_now.tab_id)
+            {
                 bind_resolved_context(context_map, session_id, active_now.tab_id, cand);
                 if active_now.tab_id == target.tab_id {
                     matched = Some(cand.clone());
@@ -2852,9 +3327,9 @@ async fn resolve_browsing_context_with_probe(
             }
         }
     }
-    // Restore original active tab if activation probe changed focus inside the Agent Window.
-    if let Some(orig_id) = original_active
-        && orig_id != target.tab_id
+    // Restore original active tab whenever activation probe moved focus inside the Agent Window.
+    if focus_changed
+        && let Some(orig_id) = original_active
         && let Some(orig_ctx) = context_map.context_for_tab(orig_id)
     {
         let _ = ContextMap::activate_context(bidi, &orig_ctx).await;
@@ -2914,7 +3389,10 @@ async fn query_session_tabs(
             .and_then(Value::as_str)
             .unwrap_or_default()
             .to_string();
-        let active = entry.get("active").and_then(Value::as_bool).unwrap_or(false);
+        let active = entry
+            .get("active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         out.push(ExtensionTabSummary {
             tab_id,
             url,
@@ -2925,12 +3403,7 @@ async fn query_session_tabs(
     Some(out)
 }
 
-fn record_enhance_audit(
-    state: &Arc<DaemonState>,
-    browser_id: &BrowserId,
-    kind: &str,
-    data: Value,
-) {
+fn record_enhance_audit(state: &Arc<DaemonState>, browser_id: &BrowserId, kind: &str, data: Value) {
     state.audit.browser_event(&browser_id.0, kind, data);
 }
 
@@ -3005,11 +3478,18 @@ mod tests {
             },
         );
 
-        assert!(!prof.join("user.js").exists());
+        let user_js = std::fs::read_to_string(prof.join("user.js"))
+            .expect("resume_session_once kept for rollback relaunch");
+        assert!(user_js.contains("browser.sessionstore.resume_session_once"));
+        assert!(!user_js.contains("remote.prefs.recommended"));
+        assert!(!user_js.contains("dom.successive_dialog_time_limit"));
         let (exe, args, enable_remote) = spawned.expect("expected rollback relaunch");
         assert_eq!(exe, PathBuf::from("/fake/firefox"));
         assert_eq!(args, journal.original_args);
-        assert!(!enable_remote, "rollback relaunch must not enable remote debugging");
+        assert!(
+            !enable_remote,
+            "rollback relaunch must not enable remote debugging"
+        );
     }
 
     #[test]
@@ -3270,7 +3750,9 @@ mod tests {
             agent_window_id: Some(1),
             created_at_ms: 0,
         });
-        state.enhance.install_test_bidi(&browser_id, Arc::clone(&bidi), &[]);
+        state
+            .enhance
+            .install_test_bidi(&browser_id, Arc::clone(&bidi), &[]);
         state
             .enhance
             .install_test_tab_remap(&browser_id, &[(5, 10), (10, 25)]);
@@ -3286,7 +3768,10 @@ mod tests {
             }),
         )
         .await;
-        assert!(matches!(resp, ResponseBody::Ok(_)), "bidi.send failed: {resp:?}");
+        assert!(
+            matches!(resp, ResponseBody::Ok(_)),
+            "bidi.send failed: {resp:?}"
+        );
         assert_eq!(
             seen_context.lock().unwrap().as_deref(),
             Some("ctx-phys-10"),
@@ -3421,7 +3906,9 @@ mod tests {
         assert_eq!(snap.bidi_port, Some(port));
 
         // 2. Reconnected extension must also receive `BrowserEnhanceProgress` event.
-        let frame = rx.try_recv().expect("expected BrowserEnhanceProgress frame");
+        let frame = rx
+            .try_recv()
+            .expect("expected BrowserEnhanceProgress frame");
         match frame {
             Frame::Event(EventFrame::BrowserEnhanceProgress(ev)) => {
                 assert_eq!(ev.browser_instance_id, browser_id.0);
@@ -3518,30 +4005,31 @@ mod tests {
             enhance: Mutex::new(Default::default()),
         });
         let ext_client = Arc::clone(&client);
-        let ext_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if let Frame::Request(req) = frame
-                    && req.method == Method::ToolTabList
-                {
-                    // Session owns tab 55 with a different URL; user's tab is NOT in this session.
-                    let _ = ext_client.pending.lock().unwrap().resolve(
-                        bsk_protocol::ResponseFrame {
-                            id: req.id,
-                            body: ResponseBody::Ok(json!({
-                                "tabs": [
-                                    {
-                                        "tab_id": 55,
-                                        "url": "https://agent-task.example.com/",
-                                        "title": "Agent Task",
-                                        "active": true
-                                    }
-                                ]
-                            })),
-                        },
-                    );
+        let ext_task =
+            tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    if let Frame::Request(req) = frame
+                        && req.method == Method::ToolTabList
+                    {
+                        // Session owns tab 55 with a different URL; user's tab is NOT in this session.
+                        let _ = ext_client.pending.lock().unwrap().resolve(
+                            bsk_protocol::ResponseFrame {
+                                id: req.id,
+                                body: ResponseBody::Ok(json!({
+                                    "tabs": [
+                                        {
+                                            "tab_id": 55,
+                                            "url": "https://agent-task.example.com/",
+                                            "title": "Agent Task",
+                                            "active": true
+                                        }
+                                    ]
+                                })),
+                            },
+                        );
+                    }
                 }
-            }
-        });
+            });
 
         let ctx_map = ContextMap::new();
         // Must NOT blindly bind the sole user context `ctx-user-only` to agent tab 55.
@@ -3554,7 +4042,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert!(resolved.is_none(), "must not bind unrelated single user context");
+        assert!(
+            resolved.is_none(),
+            "must not bind unrelated single user context"
+        );
         assert!(ctx_map.context_for_tab(55).is_none());
 
         // Also must NOT bind a tab_id not owned by the session at all.
@@ -3633,7 +4124,10 @@ mod tests {
                     && req.method == Method::ToolTabList
                 {
                     assert_eq!(
-                        req.params.as_ref().and_then(|p| p.get("scope")).and_then(Value::as_str),
+                        req.params
+                            .as_ref()
+                            .and_then(|p| p.get("scope"))
+                            .and_then(Value::as_str),
                         Some("agent"),
                         "query_session_tabs must request scope=agent"
                     );
@@ -3729,24 +4223,25 @@ mod tests {
             enhance: Mutex::new(Default::default()),
         });
         let ext_client = Arc::clone(&client);
-        let ext_task = tokio::spawn(async move {
-            while let Some(frame) = rx.recv().await {
-                if let Frame::Request(req) = frame
-                    && req.method == Method::ToolTabList
-                {
-                    let _ = ext_client.pending.lock().unwrap().resolve(
-                        bsk_protocol::ResponseFrame {
-                            id: req.id,
-                            body: ResponseBody::Err(bsk_protocol::RpcError {
-                                code: bsk_protocol::ErrorCode::DialogPending,
-                                message: "JavaScript dialog pending".into(),
-                                data: None,
-                            }),
-                        },
-                    );
+        let ext_task =
+            tokio::spawn(async move {
+                while let Some(frame) = rx.recv().await {
+                    if let Frame::Request(req) = frame
+                        && req.method == Method::ToolTabList
+                    {
+                        let _ = ext_client.pending.lock().unwrap().resolve(
+                            bsk_protocol::ResponseFrame {
+                                id: req.id,
+                                body: ResponseBody::Err(bsk_protocol::RpcError {
+                                    code: bsk_protocol::ErrorCode::DialogPending,
+                                    message: "JavaScript dialog pending".into(),
+                                    data: None,
+                                }),
+                            },
+                        );
+                    }
                 }
-            }
-        });
+            });
 
         let ctx_map = ContextMap::new();
         ctx_map.bind(9, "ctx-agent-9".into());
@@ -3796,7 +4291,7 @@ mod tests {
 
     #[tokio::test]
     async fn resolve_browsing_context_disambiguates_single_tab_cross_window_duplicates_via_window_probe()
-    {
+     {
         use crate::daemon::browsers::{BrowserSink, Liveness, Pending, next_browser_generation};
         use futures_util::{SinkExt, StreamExt};
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3832,7 +4327,8 @@ mod tests {
                                 "clientWindow": "cw-agent"
                             }),
                         ];
-                        if let Some((ref probe_ctx, ref probe_url)) = *probe_entry_srv.lock().unwrap()
+                        if let Some((ref probe_ctx, ref probe_url)) =
+                            *probe_entry_srv.lock().unwrap()
                         {
                             list.push(json!({
                                 "context": probe_ctx,
@@ -3924,9 +4420,11 @@ mod tests {
                                 ResponseBody::Ok(json!({ "tab_id": params.tab_id }))
                             }
                         };
-                        let _ = ext_client.pending.lock().unwrap().resolve(
-                            bsk_protocol::ResponseFrame { id: req.id, body },
-                        );
+                        let _ = ext_client
+                            .pending
+                            .lock()
+                            .unwrap()
+                            .resolve(bsk_protocol::ResponseFrame { id: req.id, body });
                     }
                     _ => {}
                 }
@@ -3949,7 +4447,10 @@ mod tests {
         assert_eq!(resolved.context, "ctx-agent-minimal");
         assert_eq!(open_count.load(Ordering::SeqCst), 1);
         assert_eq!(close_count.load(Ordering::SeqCst), 1);
-        assert!(probe_entry.lock().unwrap().is_none(), "probe tab must be closed");
+        assert!(
+            probe_entry.lock().unwrap().is_none(),
+            "probe tab must be closed"
+        );
         assert_eq!(
             ctx_map.client_window_for_session("sess-mobile").as_deref(),
             Some("cw-agent")

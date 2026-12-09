@@ -498,7 +498,9 @@ pub fn reason_info_for_error(
         (_, RpcErrorReason::BrowserRestarted) => info(
             "element reference or cache expired because Firefox restarted",
             Some("run `bsk observe` (or `bsk snapshot`) to obtain fresh refs before retrying"),
-            Some("Firefox restarted and invalidated previous refs; call bsk_observe before retrying"),
+            Some(
+                "Firefox restarted and invalidated previous refs; call bsk_observe before retrying",
+            ),
             base.exit_code,
         ),
         (_, RpcErrorReason::BrowserRestarting) => info(
@@ -519,7 +521,9 @@ pub fn reason_info_for_error(
         ),
         (_, RpcErrorReason::BidiSessionOrphaned) => info(
             "Firefox enhanced mode BiDi session is orphaned and cannot be reclaimed",
-            Some("restart Firefox via `bsk browser restore-normal` or `bsk browser enhance --wait`"),
+            Some(
+                "restart Firefox via `bsk browser restore-normal` or `bsk browser enhance --wait`",
+            ),
             Some(
                 "the previous BiDi session is orphaned; ask the user to restart Firefox via restore-normal or enhance",
             ),

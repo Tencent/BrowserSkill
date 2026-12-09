@@ -408,24 +408,21 @@ async fn dispatch_envelope_rpc(
             Ok(v) => ResponseBody::Ok(v),
             Err(e) => ResponseBody::Err(e),
         },
-        Method::BrowserEnhance => {
-            match serde_json::from_value(params) {
-                Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_enhance(
-                    Arc::clone(&state),
-                    parsed,
-                )
-                .await
+        Method::BrowserEnhance => match serde_json::from_value(params) {
+            Ok(parsed) => {
+                match super::enhance::EnhanceCoordinator::handle_enhance(Arc::clone(&state), parsed)
+                    .await
                 {
                     Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
                     Err(e) => ResponseBody::Err(e),
-                },
-                Err(err) => ResponseBody::Err(RpcError {
-                    code: ErrorCode::InvalidParams,
-                    message: format!("invalid browser.enhance params: {err}"),
-                    data: None,
-                }),
+                }
             }
-        }
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance params: {err}"),
+                data: None,
+            }),
+        },
         Method::BrowserEnhanceAwait => match serde_json::from_value(params) {
             Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_enhance_await(
                 Arc::clone(&state),

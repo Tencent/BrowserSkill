@@ -89,8 +89,8 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     expect(driver.isEnhanced()).toBe(false);
 
     await expect(
-      driver.withRequestContext({ sessionId: "s1", trusted: true }, () =>
-        driver.send(1, "Input.dispatchMouseEvent", { type: "mousePressed", x: 10, y: 20 }),
+      driver.withRequestContext({ sessionId: "s1", trusted: true }, (scoped) =>
+        scoped.send(1, "Input.dispatchMouseEvent", { type: "mousePressed", x: 10, y: 20 }),
       ),
     ).rejects.toMatchObject({
       code: "enhanced_mode_required",
@@ -605,9 +605,15 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
-          onDOMContentLoaded: { addListener: (fn: (d: Record<string, unknown>) => void) => onDom.push(fn) },
-          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
+          onDOMContentLoaded: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onDom.push(fn),
+          },
+          onCompleted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn),
+          },
           onHistoryStateUpdated: { addListener: vi.fn() },
           onReferenceFragmentUpdated: { addListener: vi.fn() },
           onErrorOccurred: { addListener: vi.fn() },
@@ -623,7 +629,12 @@ describe("FirefoxCdpDriver request context & error handling", () => {
         events.push({ tabId, method, params });
       });
       nav.trackTab(7);
-      onCommitted[0]!({ tabId: 7, frameId: 0, url: "https://example.test/spa", transitionType: "typed" });
+      onCommitted[0]!({
+        tabId: 7,
+        frameId: 0,
+        url: "https://example.test/spa",
+        transitionType: "typed",
+      });
       onDom[0]!({ tabId: 7, frameId: 0, url: "https://example.test/spa" });
       onCompleted[0]!({ tabId: 7, frameId: 0, url: "https://example.test/spa" });
       const loaderId = nav.currentLoaderId(7);
@@ -978,11 +989,17 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     let resolveB!: () => void;
     const pA = driver.withRequestContext(
       { sessionId: "sess-old", trusted: false },
-      () => new Promise<void>((r) => { resolveA = r; }),
+      () =>
+        new Promise<void>((r) => {
+          resolveA = r;
+        }),
     );
     const pB = driver.withRequestContext(
       { sessionId: "sess-mid", trusted: false },
-      () => new Promise<void>((r) => { resolveB = r; }),
+      () =>
+        new Promise<void>((r) => {
+          resolveB = r;
+        }),
     );
     // Finish A before B (out-of-order completion used to leave activeContext = sess-old).
     resolveA();
@@ -1015,12 +1032,7 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     });
     driver.trackSessionTab("sess-abort", 77);
     const ac = new AbortController();
-    const pending = driver.send(
-      77,
-      "Runtime.evaluate",
-      { expression: "1+1" },
-      ac.signal,
-    );
+    const pending = driver.send(77, "Runtime.evaluate", { expression: "1+1" }, ac.signal);
     ac.abort(new DOMException("cancelled", "AbortError"));
     await expect(pending).rejects.toThrow(/cancelled|Abort/i);
   });
@@ -1032,22 +1044,41 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     const onDom: Array<(d: Record<string, unknown>) => void> = [];
     const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
     const onHistoryStateUpdated: Array<(d: Record<string, unknown>) => void> = [];
-    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<
+      (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void
+    > = [];
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
-          onDOMContentLoaded: { addListener: (fn: (d: Record<string, unknown>) => void) => onDom.push(fn) },
-          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
-          onHistoryStateUpdated: { addListener: (fn: (d: Record<string, unknown>) => void) => onHistoryStateUpdated.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
+          onDOMContentLoaded: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onDom.push(fn),
+          },
+          onCompleted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn),
+          },
+          onHistoryStateUpdated: {
+            addListener: (fn: (d: Record<string, unknown>) => void) =>
+              onHistoryStateUpdated.push(fn),
+          },
           onReferenceFragmentUpdated: { addListener: vi.fn() },
         },
         tabs: {
           get: vi.fn(async () => ({ id: 9, url: "https://example.test/spa", status: "complete" })),
           goBack: vi.fn(async () => {}),
           goForward: vi.fn(async () => {}),
-          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+          onUpdated: {
+            addListener: (
+              fn: (
+                tabId: number,
+                changeInfo: Record<string, unknown>,
+                tab?: Record<string, unknown>,
+              ) => void,
+            ) => onUpdated.push(fn),
+          },
         },
       },
     });
@@ -1092,21 +1123,35 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     const prevChrome = globalThis.chrome;
     const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
     const onCompleted: Array<(d: Record<string, unknown>) => void> = [];
-    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<
+      (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void
+    > = [];
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
           onDOMContentLoaded: { addListener: vi.fn() },
-          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onCompleted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn),
+          },
           onHistoryStateUpdated: { addListener: vi.fn() },
           onReferenceFragmentUpdated: { addListener: vi.fn() },
         },
         tabs: {
           get: vi.fn(async () => ({ id: 12, url: "https://example.test/a", status: "complete" })),
           goBack: vi.fn(async () => {}),
-          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+          onUpdated: {
+            addListener: (
+              fn: (
+                tabId: number,
+                changeInfo: Record<string, unknown>,
+                tab?: Record<string, unknown>,
+              ) => void,
+            ) => onUpdated.push(fn),
+          },
         },
       },
     });
@@ -1130,8 +1175,21 @@ describe("FirefoxCdpDriver request context & error handling", () => {
 
       const afterLoaderId = nav.currentLoaderId(12);
       expect(afterLoaderId).not.toBe(beforeLoaderId);
-      expect(events.some((e) => e.method === "Page.frameNavigated" && (e.params.frame as { loaderId: string }).loaderId === afterLoaderId)).toBe(true);
-      expect(events.some((e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.loaderId === afterLoaderId)).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.method === "Page.frameNavigated" &&
+            (e.params.frame as { loaderId: string }).loaderId === afterLoaderId,
+        ),
+      ).toBe(true);
+      expect(
+        events.some(
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "load" &&
+            e.params.loaderId === afterLoaderId,
+        ),
+      ).toBe(true);
       expect(events.some((e) => e.method === "Page.loadEventFired")).toBe(true);
     } finally {
       Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
@@ -1149,9 +1207,13 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
           onDOMContentLoaded: { addListener: vi.fn() },
-          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onCompleted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn),
+          },
           onHistoryStateUpdated: { addListener: vi.fn() },
           onReferenceFragmentUpdated: { addListener: vi.fn() },
         },
@@ -1168,9 +1230,23 @@ describe("FirefoxCdpDriver request context & error handling", () => {
         events.push({ tabId, method, params });
       });
       nav.trackTab(27);
-      onCommitted[0]!({ tabId: 27, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1000 });
-      onCompleted[0]!({ tabId: 27, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1100 });
-      currentTab = { id: 27, url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json", status: "complete" };
+      onCommitted[0]!({
+        tabId: 27,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill",
+        timeStamp: 1000,
+      });
+      onCompleted[0]!({
+        tabId: 27,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill",
+        timeStamp: 1100,
+      });
+      currentTab = {
+        id: 27,
+        url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json",
+        status: "complete",
+      };
       onCommitted[0]!({ tabId: 27, frameId: 0, url: currentTab.url, timeStamp: 2000 });
       onCompleted[0]!({ tabId: 27, frameId: 0, url: currentTab.url, timeStamp: 2100 });
       const history = await nav.getNavigationHistory(27);
@@ -1220,9 +1296,13 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
           onDOMContentLoaded: { addListener: vi.fn() },
-          onCompleted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn) },
+          onCompleted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCompleted.push(fn),
+          },
           onHistoryStateUpdated: { addListener: vi.fn() },
           onReferenceFragmentUpdated: { addListener: vi.fn() },
         },
@@ -1239,9 +1319,23 @@ describe("FirefoxCdpDriver request context & error handling", () => {
         events.push({ tabId, method, params });
       });
       nav.trackTab(28);
-      onCommitted[0]!({ tabId: 28, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1000 });
-      onCompleted[0]!({ tabId: 28, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1100 });
-      currentTab = { id: 28, url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json", status: "complete" };
+      onCommitted[0]!({
+        tabId: 28,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill",
+        timeStamp: 1000,
+      });
+      onCompleted[0]!({
+        tabId: 28,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill",
+        timeStamp: 1100,
+      });
+      currentTab = {
+        id: 28,
+        url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json",
+        status: "complete",
+      };
       onCommitted[0]!({ tabId: 28, frameId: 0, url: currentTab.url, timeStamp: 2000 });
       onCompleted[0]!({ tabId: 28, frameId: 0, url: currentTab.url, timeStamp: 2100 });
       const beforeLoaderId = nav.currentLoaderId(28);
@@ -1273,7 +1367,9 @@ describe("FirefoxCdpDriver request context & error handling", () => {
   it("ignores stale about:blank tabs.onUpdated(complete) before navigate commits", async () => {
     const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
     const prevChrome = globalThis.chrome;
-    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<
+      (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void
+    > = [];
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
@@ -1287,7 +1383,15 @@ describe("FirefoxCdpDriver request context & error handling", () => {
         tabs: {
           get: vi.fn(async () => ({ id: 15, url: "about:blank", status: "loading" })),
           update: vi.fn(async () => ({})),
-          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+          onUpdated: {
+            addListener: (
+              fn: (
+                tabId: number,
+                changeInfo: Record<string, unknown>,
+                tab?: Record<string, unknown>,
+              ) => void,
+            ) => onUpdated.push(fn),
+          },
         },
       },
     });
@@ -1355,7 +1459,11 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     try {
       const driver = new FirefoxCdpDriver();
       const ac = new AbortController();
-      const pending = driver.ensureAttachedToUrl(91, "https://github.com/Tencent/BrowserSkill", ac.signal);
+      const pending = driver.ensureAttachedToUrl(
+        91,
+        "https://github.com/Tencent/BrowserSkill",
+        ac.signal,
+      );
       expect(executeScript).toHaveBeenCalledWith(
         expect.objectContaining({
           target: { tabId: 91, allFrames: true },
@@ -1424,14 +1532,18 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
     const prevChrome = globalThis.chrome;
     const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
-    const onUpdated: Array<(tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<
+      (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void
+    > = [];
     let currentTab = { id: 25, url: "about:blank", status: "complete" };
     const tabsUpdate = vi.fn(async () => ({}));
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
           onDOMContentLoaded: { addListener: vi.fn() },
           onCompleted: { addListener: vi.fn() },
           onHistoryStateUpdated: { addListener: vi.fn() },
@@ -1440,7 +1552,15 @@ describe("FirefoxCdpDriver request context & error handling", () => {
         tabs: {
           get: vi.fn(async () => currentTab),
           update: tabsUpdate,
-          onUpdated: { addListener: (fn: (tabId: number, changeInfo: Record<string, unknown>, tab?: Record<string, unknown>) => void) => onUpdated.push(fn) },
+          onUpdated: {
+            addListener: (
+              fn: (
+                tabId: number,
+                changeInfo: Record<string, unknown>,
+                tab?: Record<string, unknown>,
+              ) => void,
+            ) => onUpdated.push(fn),
+          },
         },
       },
     });
@@ -1462,10 +1582,17 @@ describe("FirefoxCdpDriver request context & error handling", () => {
 
       // Real commit must reuse the exact loaderId returned by navigate().
       currentTab = { id: 25, url: "http://127.0.0.1:52102/minimal", status: "loading" };
-      onCommitted[0]!({ tabId: 25, frameId: 0, url: "http://127.0.0.1:52102/minimal", timeStamp: 200 });
+      onCommitted[0]!({
+        tabId: 25,
+        frameId: 0,
+        url: "http://127.0.0.1:52102/minimal",
+        timeStamp: 200,
+      });
       const navEvent = events.find((e) => e.method === "Page.frameNavigated");
       expect((navEvent?.params.frame as { loaderId?: string })?.loaderId).toBe(res.loaderId);
-      const commitEvent = events.find((e) => e.method === "Page.lifecycleEvent" && e.params.name === "commit");
+      const commitEvent = events.find(
+        (e) => e.method === "Page.lifecycleEvent" && e.params.name === "commit",
+      );
       expect(commitEvent?.params.loaderId).toBe(res.loaderId);
 
       // No further retries after commit.
@@ -1578,7 +1705,9 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     });
     const fakeShimSend = vi.fn(async () => ({}));
     vi.spyOn(
-      driver as unknown as { getShim: (tabId: number) => { runner: { send: typeof fakeShimSend } } },
+      driver as unknown as {
+        getShim: (tabId: number) => { runner: { send: typeof fakeShimSend } };
+      },
       "getShim",
     ).mockReturnValue({ runner: { send: fakeShimSend } });
 
@@ -1739,13 +1868,17 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
     const prevChrome = globalThis.chrome;
     const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
-    const onUpdated: Array<(tabId: number, info: Record<string, unknown>, tab?: Record<string, unknown>) => void> = [];
+    const onUpdated: Array<
+      (tabId: number, info: Record<string, unknown>, tab?: Record<string, unknown>) => void
+    > = [];
     let currentTab = { id: 31, url: "https://github.com/Tencent/BrowserSkill", status: "loading" };
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
           onDOMContentLoaded: { addListener: vi.fn() },
           onCompleted: { addListener: vi.fn() },
           onHistoryStateUpdated: { addListener: vi.fn() },
@@ -1755,8 +1888,13 @@ describe("FirefoxCdpDriver request context & error handling", () => {
           get: vi.fn(async () => currentTab),
           goBack: vi.fn(async () => {}),
           onUpdated: {
-            addListener: (fn: (tabId: number, info: Record<string, unknown>, tab?: Record<string, unknown>) => void) =>
-              onUpdated.push(fn),
+            addListener: (
+              fn: (
+                tabId: number,
+                info: Record<string, unknown>,
+                tab?: Record<string, unknown>,
+              ) => void,
+            ) => onUpdated.push(fn),
           },
         },
       },
@@ -1776,22 +1914,34 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       onUpdated[0]!(31, { status: "complete" }, currentTab);
       expect(
         events.some(
-          (e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.loaderId === loader1,
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "load" &&
+            e.params.loaderId === loader1,
         ),
       ).toBe(true);
 
       // Case 2: Slow (>4s) committed load where neither onCompleted nor tabs.onUpdated(complete) fires.
       events.length = 0;
-      currentTab = { id: 31, url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json", status: "loading" };
+      currentTab = {
+        id: 31,
+        url: "https://github.com/Tencent/BrowserSkill/blob/main/package.json",
+        status: "loading",
+      };
       onCommitted[0]!({ tabId: 31, frameId: 0, url: currentTab.url, timeStamp: 2000 });
       const loader2 = nav.currentLoaderId(31);
       await vi.advanceTimersByTimeAsync(4_500);
-      expect(events.some((e) => e.method === "Page.lifecycleEvent" && e.params.name === "load")).toBe(false);
+      expect(
+        events.some((e) => e.method === "Page.lifecycleEvent" && e.params.name === "load"),
+      ).toBe(false);
       currentTab = { id: 31, url: currentTab.url, status: "complete" };
       await vi.advanceTimersByTimeAsync(3_000);
       expect(
         events.some(
-          (e) => e.method === "Page.lifecycleEvent" && e.params.name === "load" && e.params.loaderId === loader2,
+          (e) =>
+            e.method === "Page.lifecycleEvent" &&
+            e.params.name === "load" &&
+            e.params.loaderId === loader2,
         ),
       ).toBe(true);
       nav.forgetTab(31);
@@ -1805,13 +1955,21 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     const { FirefoxNavigationDomain } = await import("../domains/navigation-domain");
     const prevChrome = globalThis.chrome;
     const onCommitted: Array<(d: Record<string, unknown>) => void> = [];
-    const onHistoryStateUpdated: Array<(d: { tabId: number; frameId: number; url: string }) => void> = [];
-    const currentTab = { id: 32, url: "https://github.com/Tencent/BrowserSkill", status: "complete" };
+    const onHistoryStateUpdated: Array<
+      (d: { tabId: number; frameId: number; url: string }) => void
+    > = [];
+    const currentTab = {
+      id: 32,
+      url: "https://github.com/Tencent/BrowserSkill",
+      status: "complete",
+    };
     Object.defineProperty(globalThis, "chrome", {
       configurable: true,
       value: {
         webNavigation: {
-          onCommitted: { addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn) },
+          onCommitted: {
+            addListener: (fn: (d: Record<string, unknown>) => void) => onCommitted.push(fn),
+          },
           onDOMContentLoaded: { addListener: vi.fn() },
           onCompleted: { addListener: vi.fn() },
           onHistoryStateUpdated: {
@@ -1834,7 +1992,12 @@ describe("FirefoxCdpDriver request context & error handling", () => {
       });
       nav.trackTab(32);
       // Initial commit recorded without onCompleted (recordedLifecycles = ["commit"] only).
-      onCommitted[0]!({ tabId: 32, frameId: 0, url: "https://github.com/Tencent/BrowserSkill", timeStamp: 1000 });
+      onCommitted[0]!({
+        tabId: 32,
+        frameId: 0,
+        url: "https://github.com/Tencent/BrowserSkill",
+        timeStamp: 1000,
+      });
       const loaderId = nav.currentLoaderId(32);
       onHistoryStateUpdated[0]!({
         tabId: 32,

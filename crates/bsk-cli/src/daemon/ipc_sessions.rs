@@ -536,8 +536,9 @@ async fn stop_one_session(
         )
         .await
     {
-        Ok(stop) => {
+        Ok(mut stop) => {
             if let Some(browser_id) = owner_browser {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
                 super::enhance::EnhanceCoordinator::on_session_ended(
                     Arc::clone(state),
                     &browser_id,
@@ -550,7 +551,10 @@ async fn stop_one_session(
                 return_failures: stop.return_failures,
             })
         }
-        Err(StopSessionError::ReturnFailures(stop)) => {
+        Err(StopSessionError::ReturnFailures(mut stop)) => {
+            if let Some(browser_id) = owner_browser {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
+            }
             let message = format!(
                 "failed to return borrowed tabs during session stop ({} failure(s)); session left running",
                 stop.return_failures.len()
@@ -567,6 +571,22 @@ async fn stop_one_session(
             })
         }
         Err(err) => Err(map_stop_error(err)),
+    }
+}
+
+fn remap_stop_tabs_to_external(
+    enhance: &super::enhance::EnhanceCoordinator,
+    browser_id: &super::browsers::BrowserId,
+    stop: &mut bsk_protocol::SessionStopResult,
+) {
+    if !enhance.has_tab_id_remap(browser_id) {
+        return;
+    }
+    for tid in &mut stop.returned_tab_ids {
+        *tid = enhance.external_tab_id(browser_id, *tid);
+    }
+    for failure in &mut stop.return_failures {
+        failure.tab_id = enhance.external_tab_id(browser_id, failure.tab_id);
     }
 }
 
@@ -640,13 +660,15 @@ async fn handle_session_stop_all(
             )
             .await
         {
-            Ok(stop) => {
+            Ok(mut stop) => {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
                 stopped.push(id.0);
                 stopped_browsers.insert(browser_id);
                 returned_tab_ids.extend(stop.returned_tab_ids);
                 return_failures.extend(stop.return_failures);
             }
-            Err(StopSessionError::ReturnFailures(stop)) => {
+            Err(StopSessionError::ReturnFailures(mut stop)) => {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
                 debug!(
                     session = %id,
                     failures = stop.return_failures.len(),

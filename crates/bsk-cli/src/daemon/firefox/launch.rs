@@ -33,21 +33,74 @@ impl BiDiServerFile {
     }
 }
 
-/// Filter out any existing `--remote-debugging-port` arguments so we can cleanly
-/// either append `--remote-debugging-port=0` (enhanced) or omit it (normal mode).
+/// Filter out `--remote-debugging-port` and transient/unsafe launch flags
+/// (`-osint`, `-url`, `--new-tab`, `--new-window`, `-private-window`, `-ProfileManager`,
+/// macOS `-psn_*`, and positional URLs) so relaunching Firefox cleanly resumes the
+/// target profile without reopening stale URLs or triggering Windows `-osint` rejection.
 pub fn strip_remote_debugging_args(args: &[String]) -> Vec<String> {
     let mut cleaned = Vec::with_capacity(args.len());
     let mut skip_next = false;
-    for arg in args {
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        i += 1;
         if skip_next {
             skip_next = false;
             continue;
         }
-        if arg == "--remote-debugging-port" || arg == "-remote-debugging-port" {
+        let lower = arg.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "--remote-debugging-port"
+                | "-remote-debugging-port"
+                | "-url"
+                | "--url"
+                | "-new-tab"
+                | "--new-tab"
+                | "-new-window"
+                | "--new-window"
+        ) {
             skip_next = true;
             continue;
         }
-        if arg.starts_with("--remote-debugging-port=") || arg.starts_with("-remote-debugging-port=") {
+        if lower == "-private-window" || lower == "--private-window" {
+            // `-private-window` optionally takes a URL argument.
+            if let Some(next) = args.get(i)
+                && !next.starts_with('-')
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        if lower.starts_with("--remote-debugging-port=")
+            || lower.starts_with("-remote-debugging-port=")
+            || lower.starts_with("--url=")
+            || lower.starts_with("-url=")
+            || lower.starts_with("--new-tab=")
+            || lower.starts_with("-new-tab=")
+            || lower.starts_with("--new-window=")
+            || lower.starts_with("-new-window=")
+            || lower.starts_with("--private-window=")
+            || lower.starts_with("-private-window=")
+            || lower == "-osint"
+            || lower == "--osint"
+            || lower == "-profilemanager"
+            || lower == "--profilemanager"
+            || lower.starts_with("-psn_")
+        {
+            continue;
+        }
+        // Drop bare positional URLs from earlier OS link activations.
+        if !arg.starts_with('-')
+            && (lower.starts_with("http://")
+                || lower.starts_with("https://")
+                || lower.starts_with("file://")
+                || lower.starts_with("about:"))
+        {
+            continue;
+        }
+        // Bare `-P` / `--profile` with no following argument opens the Profile Manager.
+        if (lower == "-p" || lower == "--profile" || lower == "-profile") && i >= args.len() {
             continue;
         }
         cleaned.push(arg.clone());
@@ -55,9 +108,36 @@ pub fn strip_remote_debugging_args(args: &[String]) -> Vec<String> {
     cleaned
 }
 
+fn has_profile_selector(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let lower = args[i].to_ascii_lowercase();
+        if (lower == "-p" || lower == "--profile" || lower == "-profile") && i + 1 < args.len() {
+            return true;
+        }
+        if lower.starts_with("--profile=") || lower.starts_with("-profile=") {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Build the argv for relaunching Firefox with or without `--remote-debugging-port=0`.
-pub fn build_relaunch_args(original_args: &[String], enable_remote_debugging: bool) -> Vec<String> {
+/// When `profile_dir` is provided and `original_args` do not already select a profile,
+/// appends `--profile <profile_dir>` so Firefox does not remote-control another profile.
+pub fn build_relaunch_args(
+    original_args: &[String],
+    profile_dir: Option<&Path>,
+    enable_remote_debugging: bool,
+) -> Vec<String> {
     let mut args = strip_remote_debugging_args(original_args);
+    if let Some(dir) = profile_dir
+        && !has_profile_selector(&args)
+    {
+        args.push("--profile".into());
+        args.push(dir.to_string_lossy().into_owned());
+    }
     if enable_remote_debugging {
         args.push("--remote-debugging-port=0".into());
     }
@@ -69,9 +149,10 @@ pub fn build_relaunch_args(original_args: &[String], enable_remote_debugging: bo
 pub fn spawn_firefox_detached(
     executable: &Path,
     original_args: &[String],
+    profile_dir: Option<&Path>,
     enable_remote_debugging: bool,
 ) -> Result<u32> {
-    let args = build_relaunch_args(original_args, enable_remote_debugging);
+    let args = build_relaunch_args(original_args, profile_dir, enable_remote_debugging);
     let mut cmd = Command::new(executable);
     cmd.args(&args)
         .stdin(Stdio::null())
@@ -92,10 +173,26 @@ pub fn spawn_firefox_detached(
         cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
     }
 
-    let child = cmd
+    let mut child = cmd
         .spawn()
         .with_context(|| format!("spawn detached Firefox {}", executable.display()))?;
-    Ok(child.id())
+    let pid = child.id();
+    // Reap the spawned child in a lightweight background thread on Unix so it never
+    // lingers as a zombie when Firefox later exits (which would otherwise make
+    // `kill(pid, 0)` keep returning Ok(()) during `restore-normal`).
+    #[cfg(unix)]
+    {
+        let _ = std::thread::Builder::new()
+            .name(format!("ff-reap-{pid}"))
+            .spawn(move || {
+                let _ = child.wait();
+            });
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = &mut child;
+    }
+    Ok(pid)
 }
 
 /// Read `WebDriverBiDiServer.json` from `profile_dir` if present.
@@ -119,7 +216,12 @@ pub fn bidi_server_file_path(profile_dir: &Path) -> PathBuf {
 pub async fn probe_bidi_server(profile_dir: &Path) -> Option<BiDiServerFile> {
     let (info, _) = read_bidi_server_file(profile_dir)?;
     let addr = info.socket_addr().ok()?;
-    match tokio::time::timeout(Duration::from_millis(500), tokio::net::TcpStream::connect(addr)).await {
+    match tokio::time::timeout(
+        Duration::from_millis(500),
+        tokio::net::TcpStream::connect(addr),
+    )
+    .await
+    {
         Ok(Ok(_stream)) => Some(info),
         _ => None,
     }
@@ -167,25 +269,31 @@ mod tests {
         let orig = vec![
             "-P".into(),
             "work".into(),
+            "-osint".into(),
+            "-url".into(),
+            "https://stale.example".into(),
             "--remote-debugging-port=9222".into(),
             "-remote-debugging-port".into(),
             "0".into(),
             "--new-tab".into(),
             "https://example.com".into(),
+            "-psn_0_12345".into(),
         ];
         assert_eq!(
-            build_relaunch_args(&orig, false),
-            vec!["-P", "work", "--new-tab", "https://example.com"]
+            build_relaunch_args(&orig, Some(Path::new("/tmp/prof")), false),
+            vec!["-P", "work"]
         );
         assert_eq!(
-            build_relaunch_args(&orig, true),
-            vec![
-                "-P",
-                "work",
-                "--new-tab",
-                "https://example.com",
-                "--remote-debugging-port=0"
-            ]
+            build_relaunch_args(&orig, Some(Path::new("/tmp/prof")), true),
+            vec!["-P", "work", "--remote-debugging-port=0"]
+        );
+        assert_eq!(
+            build_relaunch_args(
+                &["https://opened.example".into()],
+                Some(Path::new("/tmp/prof")),
+                true
+            ),
+            vec!["--profile", "/tmp/prof", "--remote-debugging-port=0"]
         );
     }
 }

@@ -7,6 +7,7 @@ import {
 // D10 (Plan B): Never statically matched on user tabs; injected on demand via
 // `chrome.scripting.executeScript` into BrowserSkill-controlled tabs only.
 export default defineContentScript({
+  include: ["firefox"],
   matches: [],
   registration: "runtime",
   main() {

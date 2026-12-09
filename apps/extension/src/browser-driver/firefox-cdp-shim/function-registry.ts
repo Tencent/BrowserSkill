@@ -8,6 +8,7 @@
  *   3. Safe parameterized adapters for the small fixed set of structured expression templates
  */
 
+import { replayInPage } from "@/debug/network-control";
 import { inspectOverlayHitAtPoint } from "@/tools/interaction";
 import type { PageCodeRegistry } from "./content-script";
 import { DIRECT_PAGE_FUNCTIONS, type DirectPageFn } from "./direct-registry";
@@ -150,7 +151,7 @@ export function matchParameterizedPageCode(source: string, kind: PageCodeKind): 
     }
   }
 
-  // 6. debug/network-control.ts — abort handle by globalThis key
+  // 6. debug/network-control.ts — abort handle by globalThis key & replayInPage
   {
     const abortMatch = source.match(/^globalThis\[("(?:\\.|[^"\\])*")\]\?\.abort\(\)$/);
     if (abortMatch) {
@@ -159,6 +160,18 @@ export function matchParameterizedPageCode(source: string, kind: PageCodeKind): 
         const handle = (globalThis as unknown as Record<string, { abort?: () => void }>)[key];
         handle?.abort?.();
       };
+    }
+    if (source.includes("//# sourceURL=bsk-replay://")) {
+      const body = source.split("\n//# sourceURL=bsk-replay://")[0] ?? "";
+      const sep = body.lastIndexOf("})(");
+      if (sep !== -1 && body.endsWith(")")) {
+        try {
+          const input = JSON.parse(body.slice(sep + 3, -1)) as Parameters<typeof replayInPage>[0];
+          return () => replayInPage(input);
+        } catch {
+          // Fall through.
+        }
+      }
     }
   }
 

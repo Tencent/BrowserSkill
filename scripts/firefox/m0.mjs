@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Firefox 0.5 M0 validation harness (see FIREFOX_V0.5_PLAN.md section 13).
+ * Firefox M0 validation harness (see docs/firefox.md).
  * Every check runs on a throwaway profile under --out; the user's own Firefox profile and any
  * already-running Firefox are never touched (quit is always by pid of the instance we started).
  *

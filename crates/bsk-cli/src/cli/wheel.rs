@@ -98,8 +98,9 @@ pub fn dispatch(
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = crate::cli::interaction::synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "wheel ok tab={} target={target} at=({}, {}) delta=({}, {})",
+                "wheel ok tab={} target={target} at=({}, {}) delta=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y, reply.delta_x, reply.delta_y
             );
             print_dialog_summaries(&reply.dialogs);

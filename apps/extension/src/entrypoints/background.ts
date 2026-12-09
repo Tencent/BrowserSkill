@@ -231,7 +231,10 @@ export default defineBackground(() => {
       })
     : new ChromiumCdp(undefined, cdpHooks);
   if (firefoxBidi) {
-    attachFirefoxEnhanceBridge(transport, sessions);
+    attachFirefoxEnhanceBridge(transport, sessions, {
+      onSessionTabRestored: (sessionId, tabId) => cdp.trackSessionTab?.(sessionId, tabId),
+      onSessionsChanged: onOverlaySessionStateChanged,
+    });
     controller.subscribe((snap) => {
       const hs = snap.handshake as { enhanced?: boolean; bidi_mode?: string } | null;
       const enhanced = hs?.enhanced === true;
@@ -327,9 +330,11 @@ export default defineBackground(() => {
         void video.stopTab(source.tabId, "debugger_detached").catch(() => {});
     });
   }
+  // On Firefox (Plan B / D10), never register `<all_urls>` dynamic content scripts;
+  // controlled tabs receive `cooperation.js` and `record-frame.js` per-tab on demand.
   const runtimeScripts = new RuntimeContentScriptCoordinator({
-    liveSessions: () => sessions.list().length,
-    activeRecordings: () => activeRecordingCount() ?? 0,
+    liveSessions: () => (firefox ? 0 : sessions.list().length),
+    activeRecordings: () => (firefox ? 0 : (activeRecordingCount() ?? 0)),
   });
   subscribeActiveRecordings?.(() => runtimeScripts.sync());
   const popupSnapshotRefreshers = new Set<() => void>();

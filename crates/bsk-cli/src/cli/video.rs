@@ -422,12 +422,17 @@ pub fn dispatch(
     let op_ctx = ctx.with_scope(scope_override.as_deref());
     let sock = super::ensure_daemon::ensure_daemon()?.sock_path;
     let (value, failed) = run_command_with_rpc(cmd.command, |params| {
+        let timeout = if matches!(params, VideoParams::Start { .. }) {
+            std::time::Duration::from_secs(160)
+        } else {
+            TOOL_IPC_TIMEOUT
+        };
         op_ctx.call(
             sock.clone(),
             "video",
             Method::ToolVideo,
             Some(params),
-            TOOL_IPC_TIMEOUT,
+            timeout,
         )
     })?;
     if matches!(format, Format::Json) {

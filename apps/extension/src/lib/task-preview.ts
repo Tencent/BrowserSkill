@@ -3,8 +3,13 @@ import type { CdpRunner } from "@/tools/shared";
 export type TaskPreviewCdp = Pick<CdpRunner, "send" | "getAttachmentId"> & {
   getSessionClaimId(sessionId: string, tabId: number): object | undefined;
   acquireBackgroundExecution(sessionId: string, tabId: number): Promise<void>;
-  releaseSessionTab(sessionId: string, tabId: number, options?: { ifClaim?: object }): Promise<void>;
+  releaseSessionTab(
+    sessionId: string,
+    tabId: number,
+    options?: { ifClaim?: object },
+  ): Promise<void>;
 };
+
 import type { SessionContext } from "@/session-manager/manager";
 import { isAgentControlledTab, type SessionManager } from "@/session-manager/manager";
 import {

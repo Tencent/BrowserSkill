@@ -209,7 +209,7 @@ fn run_restore_normal(
             browser_instance_id: args.browser,
             reason: args.reason,
         },
-        Duration::from_secs(60),
+        Duration::from_secs(160),
     )?;
     match format {
         Format::Json => println!(

@@ -321,9 +321,7 @@ export function claimIdempotentContentScript(
   };
 }
 
-const SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL = Symbol.for(
-  "bsk.cooperation.syntheticAgentInputDepth",
-);
+const SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL = Symbol.for("bsk.cooperation.syntheticAgentInputDepth");
 
 /**
  * Marks synchronous extension-owned synthetic DOM input (e.g. Firefox CDP shim
@@ -336,8 +334,7 @@ const SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL = Symbol.for(
  */
 export function withSyntheticAgentInput<T>(fn: () => T): T {
   const scope = globalThis as Record<symbol, number | undefined>;
-  scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] =
-    (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) + 1;
+  scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) + 1;
   try {
     return fn();
   } finally {

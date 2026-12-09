@@ -142,6 +142,16 @@ function isInBrowserRelativeDir(filename: string, browserRelativeDir: string): b
   return parent.slice(-expected.length).join("/") === browserRelativeDir;
 }
 
+function urlOrigin(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const origin = new URL(url).origin;
+    return origin && origin !== "null" ? origin : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function matchesIntent(item: chrome.downloads.DownloadItem, intent: DownloadIntent): boolean {
   const urlMatches = item.url === intent.url || item.finalUrl === intent.url;
   return urlMatches && safeBasename(item.filename) === safeBasename(intent.suggestedFilename);
@@ -314,6 +324,32 @@ export async function captureBrowserDownload(
   const reroutedOriginalIds = new Set<number>();
   const tempObjectUrls: string[] = [];
   let reroutingInFlight = false;
+  let firefoxTabOrigin: string | undefined;
+  let firefoxTabIncognito: boolean | undefined;
+  const isRootFrameDownload =
+    (!options.handle.frameId || options.handle.frameId === "0") &&
+    (!options.expectedFrameId || options.expectedFrameId === "0");
+
+  const matchesFirefoxDownload = (item: chrome.downloads.DownloadItem): boolean => {
+    if (!dispatched) return false;
+    if (item.byExtensionId) return false;
+    if (
+      firefoxTabIncognito !== undefined &&
+      typeof item.incognito === "boolean" &&
+      item.incognito !== firefoxTabIncognito
+    ) {
+      return false;
+    }
+    if (intent !== undefined) {
+      return matchesIntent(item, intent) || matchesPopupUrl(item, popupUrls);
+    }
+    if (matchesPopupUrl(item, popupUrls)) return true;
+    if (isRootFrameDownload && firefoxTabOrigin) {
+      const refOrigin = urlOrigin(item.referrer);
+      if (refOrigin && refOrigin !== firefoxTabOrigin) return false;
+    }
+    return true;
+  };
 
   const rerouteFirefoxDownload = async (origItem: chrome.downloads.DownloadItem): Promise<void> => {
     const size = knownSize(origItem);
@@ -322,7 +358,10 @@ export async function captureBrowserDownload(
       fail(new Error(`download exceeds transfer limit ${options.maxByteSize}`));
       return;
     }
-    if (origItem.filename && isInBrowserRelativeDir(origItem.filename, options.browserRelativeDir)) {
+    if (
+      origItem.filename &&
+      isInBrowserRelativeDir(origItem.filename, options.browserRelativeDir)
+    ) {
       capturedId = origItem.id;
       if (origItem.state === "interrupted") {
         fail(new Error(origItem.error ?? "download interrupted"));
@@ -332,7 +371,11 @@ export async function captureBrowserDownload(
       return;
     }
     if (typeof options.downloads.download !== "function") {
-      fail(new Error("browser does not support downloads.onDeterminingFilename or downloads.download routing"));
+      fail(
+        new Error(
+          "browser does not support downloads.onDeterminingFilename or downloads.download routing",
+        ),
+      );
       return;
     }
     const rawUrl = origItem.finalUrl || origItem.url;
@@ -443,7 +486,7 @@ export async function captureBrowserDownload(
         capturedId === undefined &&
         !reroutingInFlight &&
         !reroutedOriginalIds.has(item.id) &&
-        (dispatched || (intent !== undefined && matchesIntent(item, intent)) || matchesPopupUrl(item, popupUrls))
+        matchesFirefoxDownload(item)
       ) {
         reroutingInFlight = true;
         reroutedOriginalIds.add(item.id);
@@ -636,6 +679,19 @@ export async function captureBrowserDownload(
 
     if (options.signal?.aborted || options.inputSignal?.aborted)
       throw new DOMException("aborted", "AbortError");
+    if (
+      !hasDeterminingFilename &&
+      typeof chrome !== "undefined" &&
+      typeof chrome.tabs?.get === "function"
+    ) {
+      try {
+        const tab = await chrome.tabs.get(options.handle.tabId);
+        firefoxTabOrigin = urlOrigin(tab?.url);
+        if (typeof tab?.incognito === "boolean") firefoxTabIncognito = tab.incognito;
+      } catch {
+        // Proceed without tab origin narrowing if tabs.get is unavailable.
+      }
+    }
     // A failed completion can stop a pending trigger, while successful file
     // completion still needs a click acknowledgement within the same deadline.
     const captureFailure = completion.then(() => new Promise<never>(() => {}));

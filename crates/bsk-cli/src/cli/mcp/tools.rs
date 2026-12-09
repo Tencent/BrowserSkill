@@ -953,7 +953,15 @@ async fn session(
             only(
                 arguments,
                 "browser_enhance",
-                &["browser", "session", "capability", "reason", "wait", "timeout_ms", "enhance_id"],
+                &[
+                    "browser",
+                    "session",
+                    "capability",
+                    "reason",
+                    "wait",
+                    "timeout_ms",
+                    "enhance_id",
+                ],
             )?;
             let ctx = build_ctx(conn_scope, None, None, None, None, None)?;
             let client = connect(daemon, control).await?;
@@ -1004,6 +1012,13 @@ async fn session(
                     Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(5)),
                 )
                 .await?;
+            if let Ok(parsed) = serde_json::from_value::<
+                bsk_protocol::enhance::BrowserEnhanceAwaitResult,
+            >(awaited.clone())
+                && let Some(err) = parsed.error
+            {
+                return Err(CliError::from_rpc(err));
+            }
             Ok(Reply::json(awaited))
         }
         SessionAction::BrowserEnhanceStatus => {
@@ -1795,6 +1810,8 @@ struct InspectArgs {
     max_text_chars: Option<u32>,
     /// console: include stack frames.
     include_stack: Option<bool>,
+    /// console: include browser-level messages (Firefox enhanced mode).
+    include_browser: Option<bool>,
     /// extract: discover, table, or list. Discover first and use a returned target_id.
     extract_action: Option<ExtractAction>,
     /// extract: root selector, target_id or ref; choose at most one.
@@ -4038,8 +4055,13 @@ async fn run_video(
     let (value, failed) = link
         .blocking(move |rpc| {
             video::run_command_with_rpc(command, |params| {
+                let timeout = if matches!(params, bsk_protocol::tools::VideoParams::Start { .. }) {
+                    Duration::from_secs(160)
+                } else {
+                    TOOL_IPC_TIMEOUT
+                };
                 let value = serde_json::to_value(params).map_err(|e| invalid(e.to_string()))?;
-                rpc(&ctx, Method::ToolVideo, value, TOOL_IPC_TIMEOUT)
+                rpc(&ctx, Method::ToolVideo, value, timeout)
             })
         })
         .await??;

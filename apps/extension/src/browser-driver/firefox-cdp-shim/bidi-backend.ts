@@ -106,25 +106,24 @@ export class FirefoxBidiBackend {
     const x = Math.round(Number(params.x) || 0);
     const y = Math.round(Number(params.y) || 0);
     const button = params.button === "right" ? 2 : params.button === "middle" ? 1 : 0;
+    const modifiers = decodeModifierKeys(params.modifiers);
 
     if (type === "mouseWheel") {
+      const wheelSteps: Array<Record<string, unknown>> = [
+        {
+          type: "scroll",
+          x,
+          y,
+          deltaX: Math.round(Number(params.deltaX) || 0),
+          deltaY: Math.round(Number(params.deltaY) || 0),
+          duration: 0,
+        },
+      ];
       await this.send(sessionId, tabId, "input.performActions", {
-        actions: [
-          {
-            type: "wheel",
-            id: "bsk-wheel",
-            actions: [
-              {
-                type: "scroll",
-                x,
-                y,
-                deltaX: Math.round(Number(params.deltaX) || 0),
-                deltaY: Math.round(Number(params.deltaY) || 0),
-                duration: 0,
-              },
-            ],
-          },
-        ],
+        actions: withModifierSources(
+          { type: "wheel", id: "bsk-wheel", actions: wheelSteps },
+          modifiers,
+        ),
       });
       return;
     }
@@ -142,14 +141,15 @@ export class FirefoxBidiBackend {
     if (pointerActions.length === 0) return;
 
     await this.send(sessionId, tabId, "input.performActions", {
-      actions: [
+      actions: withModifierSources(
         {
           type: "pointer",
           id: "bsk-mouse",
           parameters: { pointerType: "mouse" },
           actions: pointerActions,
         },
-      ],
+        modifiers,
+      ),
     });
   }
 
@@ -161,14 +161,27 @@ export class FirefoxBidiBackend {
     const type = String(params.type ?? "");
     const key = mapCdpKeyToWebDriverKey(String(params.key ?? params.text ?? ""));
     if (!key) return;
+    const modifiers = decodeModifierKeys(params.modifiers).filter((mod) => mod !== key);
 
     const actions: Array<Record<string, unknown>> = [];
     if (type === "keyDown" || type === "rawKeyDown") {
+      for (const mod of modifiers) {
+        actions.push({ type: "keyDown", value: mod });
+      }
       actions.push({ type: "keyDown", value: key });
     } else if (type === "keyUp") {
       actions.push({ type: "keyUp", value: key });
+      for (const mod of [...modifiers].reverse()) {
+        actions.push({ type: "keyUp", value: mod });
+      }
     } else if (type === "char") {
+      for (const mod of modifiers) {
+        actions.push({ type: "keyDown", value: mod });
+      }
       actions.push({ type: "keyDown", value: key }, { type: "keyUp", value: key });
+      for (const mod of [...modifiers].reverse()) {
+        actions.push({ type: "keyUp", value: mod });
+      }
     }
     if (actions.length === 0) return;
 
@@ -177,11 +190,7 @@ export class FirefoxBidiBackend {
     });
   }
 
-  async dispatchTrustedInsertText(
-    sessionId: string,
-    tabId: number,
-    text: string,
-  ): Promise<void> {
+  async dispatchTrustedInsertText(sessionId: string, tabId: number, text: string): Promise<void> {
     const actions: Array<Record<string, unknown>> = [];
     for (const ch of text) {
       actions.push({ type: "keyDown", value: ch }, { type: "keyUp", value: ch });
@@ -212,7 +221,8 @@ export class FirefoxBidiBackend {
         err.rpcError = resp.error;
         waiter.reject(err);
       } else {
-        const result = (resp.result as { result?: Record<string, unknown> } | undefined)?.result ?? {};
+        const result =
+          (resp.result as { result?: Record<string, unknown> } | undefined)?.result ?? {};
         waiter.resolve(result);
       }
       return;
@@ -273,5 +283,42 @@ function mapCdpKeyToWebDriverKey(key: string): string {
     F12: "\uE03C",
     Meta: "\uE03D",
   };
-  return table[key] ?? (key.length === 1 ? key : "");
+  return table[key] ?? ([...key].length === 1 ? key : "");
+}
+
+/** Decode CDP modifier bitmask (1=Alt, 2=Control, 4=Meta, 8=Shift) into WebDriver key codepoints. */
+function decodeModifierKeys(modifiers: unknown): string[] {
+  const bits = Number(modifiers) || 0;
+  const keys: string[] = [];
+  if ((bits & 1) !== 0) keys.push("\uE00A"); // Alt
+  if ((bits & 2) !== 0) keys.push("\uE009"); // Control
+  if ((bits & 4) !== 0) keys.push("\uE03D"); // Meta
+  if ((bits & 8) !== 0) keys.push("\uE008"); // Shift
+  return keys;
+}
+
+/** Synchronize modifier keyDown/keyUp ticks around a pointer or wheel action source. */
+function withModifierSources(
+  source: {
+    type: string;
+    id: string;
+    parameters?: Record<string, unknown>;
+    actions: Array<Record<string, unknown>>;
+  },
+  modifiers: string[],
+): Array<Record<string, unknown>> {
+  if (modifiers.length === 0) return [source];
+  const pause = () => ({ type: "pause", duration: 0 });
+  const leadPauses = modifiers.map(pause);
+  const trailPauses = modifiers.map(pause);
+  const midPauses = source.actions.map(pause);
+  const keyActions: Array<Record<string, unknown>> = [
+    ...modifiers.map((value) => ({ type: "keyDown", value })),
+    ...midPauses,
+    ...[...modifiers].reverse().map((value) => ({ type: "keyUp", value })),
+  ];
+  return [
+    { type: "key", id: "bsk-mod", actions: keyActions },
+    { ...source, actions: [...leadPauses, ...source.actions, ...trailPauses] },
+  ];
 }

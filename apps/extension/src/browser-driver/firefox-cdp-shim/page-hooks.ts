@@ -190,7 +190,9 @@ export function installMainWorldHooksInPage(
   const onRejection = (evt: PromiseRejectionEvent) => {
     const reason = evt.reason;
     const text =
-      reason instanceof Error ? reason.stack || reason.message : `Unhandled rejection: ${String(reason)}`;
+      reason instanceof Error
+        ? reason.stack || reason.message
+        : `Unhandled rejection: ${String(reason)}`;
     emit({
       kind: "console",
       entryKind: "exception",
@@ -243,10 +245,13 @@ export function installIsolatedHookBridgeInPage(
   eventToIsolated: string,
   bridgeMsgType: string,
 ): void {
-  const scope = globalThis as unknown as { __bskFfHookBridgeInstalled?: boolean };
+  const scope = globalThis as unknown as {
+    __bskFfHookBridgeInstalled?: boolean;
+    __bskFfHookBridgeRestore?: () => void;
+  };
   if (scope.__bskFfHookBridgeInstalled) return;
   scope.__bskFfHookBridgeInstalled = true;
-  window.addEventListener(eventToIsolated, (evt) => {
+  const onEvent = (evt: Event) => {
     const detail = (evt as CustomEvent).detail;
     if (!detail) return;
     try {
@@ -254,7 +259,13 @@ export function installIsolatedHookBridgeInPage(
     } catch {
       // Extension context invalidated.
     }
-  });
+  };
+  window.addEventListener(eventToIsolated, onEvent);
+  scope.__bskFfHookBridgeRestore = () => {
+    window.removeEventListener(eventToIsolated, onEvent);
+    delete scope.__bskFfHookBridgeInstalled;
+    delete scope.__bskFfHookBridgeRestore;
+  };
 }
 
 const HOOK_INJECT_TIMEOUT_MS = 3_000;
@@ -318,17 +329,32 @@ export async function injectControlledTabHooks(
 }
 
 export async function restoreControlledTabHooks(tabId: number): Promise<void> {
-  await raceHookTimeout(
-    chrome.scripting.executeScript({
-      target: { tabId, allFrames: true },
-      world: "MAIN",
-      injectImmediately: true,
-      func: (eventFromIsolated: string) => {
-        window.dispatchEvent(new CustomEvent(eventFromIsolated, { detail: { cmd: "restore" } }));
-      },
-      args: [BSK_HOOK_EVENT_FROM_ISOLATED],
-    }),
-    HOOK_RESTORE_TIMEOUT_MS,
-    undefined,
-  );
+  await Promise.all([
+    raceHookTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "MAIN",
+        injectImmediately: true,
+        func: (eventFromIsolated: string) => {
+          window.dispatchEvent(new CustomEvent(eventFromIsolated, { detail: { cmd: "restore" } }));
+        },
+        args: [BSK_HOOK_EVENT_FROM_ISOLATED],
+      }),
+      HOOK_RESTORE_TIMEOUT_MS,
+      undefined,
+    ),
+    raceHookTimeout(
+      chrome.scripting.executeScript({
+        target: { tabId, allFrames: true },
+        world: "ISOLATED",
+        injectImmediately: true,
+        func: () => {
+          const scope = globalThis as unknown as { __bskFfHookBridgeRestore?: () => void };
+          scope.__bskFfHookBridgeRestore?.();
+        },
+      }),
+      HOOK_RESTORE_TIMEOUT_MS,
+      undefined,
+    ),
+  ]);
 }

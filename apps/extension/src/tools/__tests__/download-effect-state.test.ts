@@ -127,7 +127,9 @@ describe("download trigger effect state", () => {
   it("reads page blob: URLs via Page.readBlobUrl when Firefox lacks onDeterminingFilename", async () => {
     const createdListeners = new Set<(item: chrome.downloads.DownloadItem) => void>();
     const items = new Map<number, chrome.downloads.DownloadItem>();
-    const createObjectURL = vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:moz-extension://ext/abc");
+    const createObjectURL = vi
+      .spyOn(URL, "createObjectURL")
+      .mockReturnValue("blob:moz-extension://ext/abc");
     const revokeObjectURL = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
 
     try {
@@ -154,7 +156,9 @@ describe("download trigger effect state", () => {
           items.set(301, routed);
           return 301;
         }),
-        search: vi.fn(async (q) => (q.id !== undefined && items.has(q.id) ? [items.get(q.id)!] : [])),
+        search: vi.fn(async (q) =>
+          q.id !== undefined && items.has(q.id) ? [items.get(q.id)!] : [],
+        ),
         cancel: vi.fn(async () => {}),
         removeFile: vi.fn(async () => {}),
       };

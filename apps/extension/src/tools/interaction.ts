@@ -1025,7 +1025,7 @@ const FILL_EDITABLE_FUNCTION = `function() {
   if (!this || this.nodeType !== 1) return false;
   const tag = this.tagName.toLowerCase();
   const supported = tag === 'input'
-    ? ['text', 'search', 'tel', 'url', 'email', 'password', 'number', 'range', ...${FILL_DATE_LIKE_TYPES}].includes(this.type)
+    ? ['text', 'search', 'tel', 'url', 'email', 'password', 'number', ...${FILL_DATE_LIKE_TYPES}].includes(this.type)
     : tag === 'textarea' || (this.isContentEditable && !this.parentElement?.isContentEditable);
   return this.isConnected && supported && !this.readOnly && !this.matches(':disabled');
 }`;
@@ -1127,16 +1127,13 @@ const FILL_VALUE_FUNCTION = `function() {
 // Read-only validation shared by Step 1 preflight and post-focus revalidation.
 // Note: maxlength truncation is allowed optimistically and surfaced via actual_value + formatted.
 const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
-  if (!(${FILL_EDITABLE_FUNCTION}).call(this)) return { reason: 'target_not_fillable', error: 'fill requires an enabled text input, textarea, date/time control, range slider, or contenteditable editing host; target the editor root rather than an internal paragraph or span' };
+  if (!(${FILL_EDITABLE_FUNCTION}).call(this)) return { reason: 'target_not_fillable', error: 'fill requires an enabled text input, textarea, date/time control, or contenteditable editing host; target the editor root rather than an internal paragraph or span' };
   const tag = this.tagName.toLowerCase();
   const native = tag === 'input' || tag === 'textarea';
   const dateLike = tag === 'input' && ${FILL_DATE_LIKE_TYPES}.includes(this.type);
-  const rangeLike = tag === 'input' && this.type === 'range';
-  const valueOnly = dateLike || rangeLike;
-  // Appending to a date/time or range value only concatenates strings; always replace.
-  if (valueOnly && !clearBefore) return { reason: 'fill_value_invalid', error: rangeLike ? 'fill --no-clear is not supported for range inputs; omit it to replace the value' : 'fill --no-clear is not supported for date/time inputs; omit it to replace the value' };
-  const currentValue = (${FILL_VALUE_FUNCTION}).call(this);
-  const before = clearBefore ? '' : currentValue;
+  // Appending to a date/time value only concatenates strings; always replace.
+  if (dateLike && !clearBefore) return { reason: 'fill_value_invalid', error: 'fill --no-clear is not supported for date/time inputs; omit it to replace the value' };
+  const before = clearBefore ? '' : (${FILL_VALUE_FUNCTION}).call(this);
   let expected = before + value;
   if (native) {
     // Use the browser's own value sanitization (e.g. textarea
@@ -1147,24 +1144,7 @@ const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
       normalizer.multiple = this.multiple;
     }
     // insertText treats line breaks in a single-line input as spaces.
-    if (tag === 'input' && !valueOnly) expected = expected.replace(/\\r\\n|\\r|\\n/g, ' ');
-    if (rangeLike) {
-      const trimmed = expected.trim();
-      const num = Number(trimmed);
-      if (trimmed === '' || !Number.isFinite(num)) {
-        return { reason: 'fill_value_invalid', error: 'fill value is not valid for a range input' };
-      }
-      if (this.min !== '') normalizer.min = this.min;
-      if (this.max !== '') normalizer.max = this.max;
-      if (this.step !== '') normalizer.step = this.step;
-      const minVal = this.min !== '' && Number.isFinite(Number(this.min)) ? Number(this.min) : 0;
-      const maxVal = this.max !== '' && Number.isFinite(Number(this.max)) ? Number(this.max) : 100;
-      if (maxVal >= minVal && (num < minVal || num > maxVal)) {
-        const bounds = ['min ' + minVal, 'max ' + maxVal].join(', ');
-        return { reason: 'fill_value_invalid', error: 'fill value ' + trimmed + ' is outside the allowed range of this range input (' + bounds + ')' };
-      }
-      expected = trimmed;
-    }
+    if (tag === 'input' && !dateLike) expected = expected.replace(/\\r\\n|\\r|\\n/g, ' ');
     normalizer.value = expected;
     if (expected !== '' && normalizer.value === '' && (this.type === 'number' || dateLike)) {
       return { reason: 'fill_value_invalid', error: dateLike
@@ -1185,7 +1165,7 @@ const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
     expected = expected.replace(/\\r\\n?/g, '\\n');
     if (${FILL_COLLAPSES_WHITESPACE}) expected = expected.replace(/\\u00a0/g, ' ');
   }
-  return { before: rangeLike ? currentValue : before, expected, write: valueOnly ? 'value' : 'insert' };
+  return { before, expected, write: dateLike ? 'value' : 'insert' };
 }`;
 
 // Step 1: Merged validation, conditional viewport scroll, focus, and clearing/caret setup.
@@ -1240,8 +1220,7 @@ const FILL_STEP1_FUNCTION = `async function(value, clearBefore, scrollInPage) {
     };
   }
   let cleared = false;
-  const shouldClear = clearBefore && !(tag === 'input' && this.type === 'range');
-  if (shouldClear) {
+  if (clearBefore) {
     if (native) {
       const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
       Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
@@ -1627,7 +1606,7 @@ export async function handleFill(
             if (this.getRootNode().activeElement !== this) return { reason: 'fill_focus_lost', error: 'fill target does not have focus' };
             const tag = this.tagName.toLowerCase();
             const native = tag === 'input' || tag === 'textarea';
-            if (clearBefore && !(tag === 'input' && this.type === 'range')) {
+            if (clearBefore) {
               if (native) {
                 const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
                 Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');

@@ -1032,7 +1032,8 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         tag !== "optgroup" &&
         rect !== null &&
         isZeroVisibleAreaByOverflowClip(el, style, rect, hasLayoutRect, clipChain);
-      const nextFrame = rect !== null ? buildOverflowClipFrame(el, style, rect, hasLayoutRect) : null;
+      const nextFrame =
+        rect !== null ? buildOverflowClipFrame(el, style, rect, hasLayoutRect) : null;
       const nextClipChain = nextFrame ? [...clipChain, nextFrame] : clipChain;
       const ariaHidden = hiddenByAria || el.getAttribute("aria-hidden") === "true";
       const labelForToggle =
@@ -1430,7 +1431,23 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
     const link = target.closest("a[href]");
     if (link instanceof HTMLAnchorElement) {
       const href = link.getAttribute("href");
-      if (href && !href.startsWith("javascript:")) location.assign(link.href);
+      if (href && !href.startsWith("javascript:")) {
+        if (link.hasAttribute("download")) {
+          // Trigger native download without navigating the controlled tab or
+          // dispatching a duplicate click event on page listeners.
+          const trigger = document.createElement("a");
+          trigger.href = link.href;
+          trigger.download = link.download;
+          trigger.rel = "noopener";
+          trigger.click();
+          return;
+        }
+        if (link.target === "_blank") {
+          window.open(link.href, "_blank", "noopener");
+        } else {
+          location.assign(link.href);
+        }
+      }
       return;
     }
     if (event instanceof KeyboardEvent && event.key !== "Enter") return;
@@ -1620,16 +1637,12 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
           if (previous !== target) {
             const left = ancestors(previous).filter((node) => !ancestors(target).includes(node));
             const entered = ancestors(target).filter((node) => !ancestors(previous).includes(node));
-            previous?.dispatchEvent(
-              new MouseEvent("mouseout", { ...init, relatedTarget: target }),
-            );
+            previous?.dispatchEvent(new MouseEvent("mouseout", { ...init, relatedTarget: target }));
             for (const node of left)
               node.dispatchEvent(
                 new MouseEvent("mouseleave", { ...init, bubbles: false, relatedTarget: target }),
               );
-            target.dispatchEvent(
-              new MouseEvent("mouseover", { ...init, relatedTarget: previous }),
-            );
+            target.dispatchEvent(new MouseEvent("mouseover", { ...init, relatedTarget: previous }));
             for (const node of entered.reverse())
               node.dispatchEvent(
                 new MouseEvent("mouseenter", { ...init, bubbles: false, relatedTarget: previous }),
@@ -1708,9 +1721,19 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
             new PointerEvent("pointerup", { ...init, pointerId: 1, pointerType: "mouse" }),
           );
           target.dispatchEvent(new MouseEvent("mouseup", init));
-          const click = new MouseEvent("click", init);
-          target.dispatchEvent(click);
-          defaultActivation(target, click);
+          if (button === 0) {
+            const click = new MouseEvent("click", init);
+            target.dispatchEvent(click);
+            defaultActivation(target, click);
+            if (init.detail === 2) {
+              target.dispatchEvent(new MouseEvent("dblclick", init));
+            }
+          } else if (button === 1) {
+            target.dispatchEvent(new MouseEvent("auxclick", init));
+          } else if (button === 2) {
+            target.dispatchEvent(new MouseEvent("auxclick", init));
+            target.dispatchEvent(new MouseEvent("contextmenu", init));
+          }
           pointerTarget = target;
           return;
         }
@@ -1843,9 +1866,13 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
       const r = el.getBoundingClientRect();
       const cs = getComputedStyle(el);
       const ox =
-        r.left + (Number.parseFloat(cs.borderLeftWidth) || 0) + (Number.parseFloat(cs.paddingLeft) || 0);
+        r.left +
+        (Number.parseFloat(cs.borderLeftWidth) || 0) +
+        (Number.parseFloat(cs.paddingLeft) || 0);
       const oy =
-        r.top + (Number.parseFloat(cs.borderTopWidth) || 0) + (Number.parseFloat(cs.paddingTop) || 0);
+        r.top +
+        (Number.parseFloat(cs.borderTopWidth) || 0) +
+        (Number.parseFloat(cs.paddingTop) || 0);
       return { frameId, x: x - ox, y: y - oy };
     },
     focusedChildFrame() {
@@ -1878,9 +1905,7 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         const fn = compile(source, "function");
         const values = args.map((arg) => (arg.handle ? lookupHandle(arg.handle) : arg.value));
         const blurTarget =
-          self instanceof Element &&
-          source.includes("this.blur()") &&
-          activeElementDeep() === self
+          self instanceof Element && source.includes("this.blur()") && activeElementDeep() === self
             ? self
             : undefined;
         if (!blurTarget) return fn.apply(self, values);

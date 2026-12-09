@@ -494,22 +494,6 @@ pub(super) async fn execute_tool_rpc(
         operation_id: None,
     };
 
-    // D3 AMO Policy 4.2: Chromium (or non-Firefox) falls through to the standard extension dispatch.
-    if method == Method::ToolEvaluate
-        && let Some(sid_str) = params.get("session_id").and_then(Value::as_str)
-        && !sid_str.is_empty()
-        && let Some(body) = super::enhance::EnhanceCoordinator::try_execute_firefox_evaluate(
-            &state,
-            &SessionId(sid_str.to_owned()),
-            &params,
-        )
-        .await
-    {
-        let _ = reconcile_completed_tool_rpc(&state, &reconcile_plan, None, &body).await;
-        audit.finish(&body).await;
-        return (body, IpcResponseMeta::default());
-    }
-
     match method {
         Method::ToolWaitMs => {
             let wait_sid = req_meta
@@ -629,7 +613,8 @@ async fn handle_video(
             return (body, IpcResponseMeta::default());
         }
     };
-    let parsed_video = serde_json::from_value::<bsk_protocol::tools::VideoParams>(params.clone()).ok();
+    let parsed_video =
+        serde_json::from_value::<bsk_protocol::tools::VideoParams>(params.clone()).ok();
 
     // Serve daemon-owned Firefox BiDi screencast recordings directly for
     // recording-scoped actions (`status`, `stop`, `read`, `discard`, `exported`).
@@ -674,7 +659,8 @@ async fn handle_video(
             } if state.bidi_videos.has_recording(recording_id) => Some(
                 state
                     .bidi_videos
-                    .read(&browser.id, recording_id, capability, *offset)
+                    .read_async(&browser.id, recording_id, capability, *offset)
+                    .await
                     .map(|chunk| {
                         let mut val = serde_json::to_value(chunk).unwrap_or(Value::Null);
                         val["browser"] = Value::String(browser.id.0.clone());
@@ -725,17 +711,21 @@ async fn handle_video(
         && browser.is_firefox()
     {
         // D8: Screencast uses BiDi only on Firefox >= 154; on ESR 153 skip enhance and degrade
-        // directly to captureTab polling. On >= 154, trigger consent once per session and
-        // degrade to captureTab polling if declined. Actual recording start (native BiDi or
-        // extension polling) runs inside `handle_dialog_aware_dispatch` -> `handle_tool_dispatch`
-        // so it respects the dialog gate, session interrupt gate, and per-session serial queue.
+        // directly to captureTab polling. On >= 154, check dialog gate first, register inflight
+        // cancellation so client disconnect/Ctrl-C aborts before starting a recording, trigger
+        // consent once per session, and degrade to captureTab polling if declined or unsupported.
+        let has_pending_dialog = opt_sid
+            .as_ref()
+            .and_then(|sid| state.dialog_operations.active_dialog_tab_id(&sid.0))
+            .is_some();
         let major_version = super::bidi_video::parse_major_version(&browser.browser_version);
-        if major_version.is_none_or(|v| v >= 154) {
+        if !has_pending_dialog && major_version.is_none_or(|v| v >= 154) {
             let declined = opt_sid
                 .as_ref()
                 .is_some_and(|sid| state.bidi_videos.is_video_enhance_declined(sid));
-            if !browser.enhance_snapshot().enhanced && !declined {
-                if let Ok(started) = super::enhance::EnhanceCoordinator::handle_enhance(
+            if !browser.enhance_snapshot().enhanced
+                && !declined
+                && let Ok(started) = super::enhance::EnhanceCoordinator::handle_enhance(
                     Arc::clone(state),
                     bsk_protocol::enhance::BrowserEnhanceParams {
                         browser_instance_id: Some(browser.id.0.clone()),
@@ -745,25 +735,55 @@ async fn handle_video(
                     },
                 )
                 .await
-                {
-                    let await_res = super::enhance::EnhanceCoordinator::handle_enhance_await(
-                        Arc::clone(state),
-                        bsk_protocol::enhance::BrowserEnhanceAwaitParams {
-                            enhance_id: started.enhance_id,
-                            timeout_ms: Some(125_000),
-                        },
+            {
+                let pre_inflight = state
+                    .tool_inflight
+                    .register(
+                        rpc_id.clone(),
+                        opt_sid.clone().unwrap_or_else(|| SessionId(String::new())),
                     )
-                    .await;
-                    let user_declined = await_res.as_ref().is_ok_and(|res| {
-                        res.error
-                            .as_ref()
-                            .is_some_and(|e| e.code == ErrorCode::UserAborted)
-                    });
-                    if user_declined
-                        && let Some(sid) = opt_sid.as_ref()
-                    {
-                        state.bidi_videos.mark_video_enhance_declined(sid);
-                    }
+                    .ok();
+                let await_fut = super::enhance::EnhanceCoordinator::handle_enhance_await(
+                    Arc::clone(state),
+                    bsk_protocol::enhance::BrowserEnhanceAwaitParams {
+                        enhance_id: started.enhance_id,
+                        timeout_ms: Some(125_000),
+                    },
+                );
+                let await_res = if let Some(guard) = pre_inflight {
+                    let await_entry = guard.entry();
+                    let cancel_tok = await_entry.cancel_token();
+                    let res = tokio::select! {
+                        _ = cancel_tok.cancelled() => {
+                            let cancel_body = ResponseBody::Err(
+                                await_entry.cancel_error("video start cancelled while awaiting Firefox enhanced mode"),
+                            );
+                            drop(guard);
+                            let _ = reconcile_completed_tool_rpc(state, &reconcile_plan, None, &cancel_body).await;
+                            audit.finish(&cancel_body).await;
+                            return (cancel_body, IpcResponseMeta::default());
+                        }
+                        res = await_fut => res,
+                    };
+                    drop(guard);
+                    res
+                } else {
+                    await_fut.await
+                };
+                let should_mark_declined = await_res.as_ref().is_ok_and(|res| {
+                    res.error.as_ref().is_some_and(|e| {
+                        matches!(
+                            e.code,
+                            ErrorCode::UserAborted
+                                | ErrorCode::EnhanceUnsupported
+                                | ErrorCode::RestartBlocked
+                        )
+                    })
+                });
+                if should_mark_declined
+                    && let Some(sid) = opt_sid.as_ref()
+                {
+                    state.bidi_videos.mark_video_enhance_declined(sid);
                 }
             }
         }
@@ -782,7 +802,10 @@ async fn handle_video(
         .await;
     }
 
-    let is_list = matches!(parsed_video, Some(bsk_protocol::tools::VideoParams::List { .. }));
+    let is_list = matches!(
+        parsed_video,
+        Some(bsk_protocol::tools::VideoParams::List { .. })
+    );
     let is_capabilities = matches!(
         parsed_video,
         Some(bsk_protocol::tools::VideoParams::Capabilities { .. })
@@ -931,8 +954,9 @@ async fn try_run_firefox_bidi_video_start(
             {
                 return Err(RpcError {
                     code: ErrorCode::DialogPending,
-                    message: "A JavaScript dialog is open; resolve it before starting video recording"
-                        .into(),
+                    message:
+                        "A JavaScript dialog is open; resolve it before starting video recording"
+                            .into(),
                     data: Some(serde_json::json!({
                         "reason": "dialog_pending",
                         "tab_id": dialog_tab_id,
@@ -957,8 +981,9 @@ async fn try_run_firefox_bidi_video_start(
             {
                 return Err(RpcError {
                     code: ErrorCode::DialogPending,
-                    message: "A JavaScript dialog is open; resolve it before starting video recording"
-                        .into(),
+                    message:
+                        "A JavaScript dialog is open; resolve it before starting video recording"
+                            .into(),
                     data: Some(serde_json::json!({
                         "reason": "dialog_pending",
                         "dialog": first_dialog,
@@ -1472,6 +1497,12 @@ async fn handle_tool_dispatch(
         .get(&session_id)
         .map(|s| s.browser_id)
         .filter(|bid| state.enhance.has_tab_id_remap(bid));
+    let is_firefox_session = state
+        .sessions
+        .get(&session_id)
+        .and_then(|s| state.browsers.get(&s.browser_id))
+        .is_some_and(|b| b.is_firefox());
+    let mut external_params_for_wal = params.clone();
     if let Some(ref bid) = firefox_remap_browser
         && let Some(obj) = params.as_object_mut()
         && let Some(raw_tid) = obj.get("tab_id").and_then(Value::as_i64)
@@ -1500,7 +1531,7 @@ async fn handle_tool_dispatch(
                     wal_tab_id,
                     correlation.operation_id.as_deref(),
                     &method,
-                    &params,
+                    &external_params_for_wal,
                 )
                 .await
             {
@@ -1544,11 +1575,17 @@ async fn handle_tool_dispatch(
             Err(err) => Err(err),
             Ok(mut slot) => {
                 let preflight = if wal_mutating {
-                    // Re-resolve the target tab and re-check the Intent WAL gate under
-                    // exclusive ownership of the session queue slot. The worker settles
-                    // any prior action's WAL ticket before calling `clear_busy`, so any
-                    // `UNKNOWN` state is guaranteed to be visible here.
-                    wal_tab_id = resolve_wal_tab_id(state, &session_id, &method, &params);
+                    // Always key Intent WAL by the stable external tab_id (never post-restart physical tab_id)
+                    // so explicit `--tab-id`, implicit active tab, and `bsk ledger` stay consistent.
+                    if let Some(ref bid) = firefox_remap_browser {
+                        remap_response_tab_ids_to_external(
+                            &state.enhance,
+                            bid,
+                            &mut external_params_for_wal,
+                        );
+                    }
+                    wal_tab_id =
+                        resolve_wal_tab_id(state, &session_id, &method, &external_params_for_wal);
                     match state.intent_wal.check_gate(&session_id, wal_tab_id) {
                         Err(err) => Err(DispatchError::Rpc(err)),
                         Ok(()) => state
@@ -1558,7 +1595,7 @@ async fn handle_tool_dispatch(
                                 wal_tab_id,
                                 correlation.operation_id.as_deref(),
                                 &method,
-                                &params,
+                                &external_params_for_wal,
                             )
                             .await
                             .map(|ticket| slot.attach_wal_ticket(ticket))
@@ -1568,6 +1605,24 @@ async fn handle_tool_dispatch(
                     Ok(())
                 };
                 match preflight {
+                    Ok(()) if method == Method::ToolEvaluate && is_firefox_session => {
+                        let eval_outcome =
+                            super::enhance::EnhanceCoordinator::execute_firefox_evaluate(
+                                state,
+                                &session_id,
+                                &params,
+                                &entry,
+                            )
+                            .await;
+                        if let Some(wal_ticket) = slot.take_wal_ticket() {
+                            state
+                                .intent_wal
+                                .finish_dispatch_async(wal_ticket, &method, &eval_outcome)
+                                .await;
+                        }
+                        drop(slot);
+                        eval_outcome
+                    }
                     Ok(()) => {
                         state
                             .tool_queues
@@ -1624,7 +1679,11 @@ async fn handle_tool_dispatch(
                 Ok(Ok(size)) => {
                     result.byte_size = size;
                     result.transfer_id = Some(id);
-                    ResponseBody::Ok(serde_json::to_value(result).unwrap_or(Value::Null))
+                    let mut val = serde_json::to_value(result).unwrap_or(Value::Null);
+                    if let Some(ref bid) = firefox_remap_browser {
+                        remap_response_tab_ids_to_external(&state.enhance, bid, &mut val);
+                    }
+                    ResponseBody::Ok(val)
                 }
                 Ok(Err(err)) => {
                     release_transfer_async(state, id).await;
@@ -1685,9 +1744,7 @@ async fn handle_tool_dispatch(
                     .and_then(|d| d.get("enhance_id"))
                     .and_then(Value::as_str)
                     .is_some();
-                if !already_has_id
-                    && let Some(sess) = state.sessions.get(&session_id)
-                {
+                if !already_has_id && let Some(sess) = state.sessions.get(&session_id) {
                     let capability = error
                         .data
                         .as_ref()

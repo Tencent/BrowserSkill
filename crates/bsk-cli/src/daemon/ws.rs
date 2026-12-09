@@ -339,9 +339,8 @@ async fn handle_connection(
             .to_string();
         if !origin_allowed(&origin) {
             warn!(?origin, "rejecting WS upgrade with disallowed origin");
-            let mut err = ErrorResponse::new(Some(
-                "Origin not in extension allow-list".to_string(),
-            ));
+            let mut err =
+                ErrorResponse::new(Some("Origin not in extension allow-list".to_string()));
             *err.status_mut() = StatusCode::FORBIDDEN;
             return Err(err);
         }
@@ -829,10 +828,16 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
                     let beat = Frame::Event(EventFrame::SystemHeartbeat(
                         bsk_protocol::EmptyEventPayload {},
                     ));
-                    if let Ok(json) = serde_json::to_string(&beat)
-                        && writer.send(Message::Text(json)).await.is_err()
-                    {
-                        break;
+                    if let Ok(json) = serde_json::to_string(&beat) {
+                        match tokio::time::timeout(
+                            WS_WRITE_TIMEOUT,
+                            writer.send(Message::Text(json)),
+                        )
+                        .await
+                        {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) | Err(_) => break,
+                        }
                     }
                 }
                 outbound = rx.recv() => {
@@ -1113,8 +1118,7 @@ fn handle_inbound_frame(
                     warn!(browser = %client.id, %err, "dropping audit marker: worker queue full");
                 }
             }
-            other
-            @ (EventFrame::BrowserConnected(_)
+            other @ (EventFrame::BrowserConnected(_)
             | EventFrame::BrowserDisconnected(_)
             | EventFrame::BidiEvent(_)
             | EventFrame::BrowserEnhanceProgress(_)) => {
@@ -1132,9 +1136,7 @@ fn handle_inbound_frame(
                 let params = req.params.unwrap_or_default();
                 tokio::spawn(async move {
                     let body = super::enhance::EnhanceCoordinator::handle_bidi_send(
-                        state,
-                        &client.id,
-                        params,
+                        state, &client.id, params,
                     )
                     .await;
                     let _ = client

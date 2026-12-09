@@ -142,8 +142,14 @@ export class FirefoxCaptureDomain {
     this.screencasts.delete(tabId);
   }
 
-  attachDownloadObserver(resolveTabIdForDownload: (item: chrome.downloads.DownloadItem) => number | undefined): void {
-    if (this.downloadListenerAttached || typeof chrome === "undefined" || !chrome.downloads?.onCreated) {
+  attachDownloadObserver(
+    resolveTabIdForDownload: (item: chrome.downloads.DownloadItem) => number | undefined,
+  ): void {
+    if (
+      this.downloadListenerAttached ||
+      typeof chrome === "undefined" ||
+      !chrome.downloads?.onCreated
+    ) {
       return;
     }
     this.downloadListenerAttached = true;

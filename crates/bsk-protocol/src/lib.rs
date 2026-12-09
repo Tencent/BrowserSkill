@@ -23,9 +23,9 @@ pub use enhance::{
     BrowserRestoreNormalParams, BrowserRestoreNormalResult, EnhanceAffectedSession,
     EnhanceConsentAction, EnhanceConsentRequestParams, EnhanceConsentResult, EnhancePrepareParams,
     EnhancePrepareResult, EnhancePrivacyWarning, EnhanceProbeWindowAction,
-    EnhanceProbeWindowParams, EnhanceProbeWindowResult, EnhanceRecoverParams,
-    EnhanceRecoverResult, EnhanceRecoveredSession, EnhanceState, EnhanceTabIdMapping,
-    EnhanceTabManifest, EnhanceTabRecord, EnhanceWindowRecord,
+    EnhanceProbeWindowParams, EnhanceProbeWindowResult, EnhanceRecoverParams, EnhanceRecoverResult,
+    EnhanceRecoveredSession, EnhanceState, EnhanceTabIdMapping, EnhanceTabManifest,
+    EnhanceTabRecord, EnhanceWindowRecord,
 };
 pub use error::{
     DecodeError, ErrorCode, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,

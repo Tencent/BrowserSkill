@@ -39,9 +39,7 @@ export function startContentScript(
         (value): ShimReply => ({ value: value ?? null }),
         (error): ShimReply => ({
           error:
-            error instanceof Error
-              ? error.message || error.stack || String(error)
-              : String(error),
+            error instanceof Error ? error.message || error.stack || String(error) : String(error),
         }),
       );
   });

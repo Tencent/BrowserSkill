@@ -20,11 +20,57 @@ pub struct PrivacyReport {
     pub warnings: Vec<EnhancePrivacyWarning>,
 }
 
-/// Parse simple boolean `user_pref("key", true/false);` entries from Firefox JS prefs files.
-pub fn parse_bool_prefs(contents: &str) -> HashMap<String, bool> {
-    let mut map = HashMap::new();
+fn strip_line_comments(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let chars: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    let mut in_double = false;
+    let mut in_single = false;
+    while i < chars.len() {
+        let c = chars[i];
+        if (in_double || in_single) && c == '\\' && i + 1 < chars.len() {
+            out.push(c);
+            out.push(chars[i + 1]);
+            i += 2;
+            continue;
+        }
+        if c == '"' && !in_single {
+            in_double = !in_double;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if c == '\'' && !in_double {
+            in_single = !in_single;
+            out.push(c);
+            i += 1;
+            continue;
+        }
+        if !in_double && !in_single && c == '/' && i + 1 < chars.len() {
+            if chars[i + 1] == '/' {
+                break;
+            }
+            if chars[i + 1] == '*' {
+                i += 2;
+                while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+                    i += 1;
+                }
+                i = (i + 2).min(chars.len());
+                continue;
+            }
+        }
+        out.push(c);
+        i += 1;
+    }
+    out
+}
+
+fn parse_pref_entries(contents: &str) -> (HashMap<String, bool>, HashMap<String, i64>) {
+    let mut bools = HashMap::new();
+    let mut ints = HashMap::new();
     for raw in contents.lines() {
-        let line = raw.trim();
+        let cleaned = strip_line_comments(raw);
+        let line = cleaned.trim();
         let Some(rest) = line.strip_prefix("user_pref(") else {
             continue;
         };
@@ -37,24 +83,37 @@ pub fn parse_bool_prefs(contents: &str) -> HashMap<String, bool> {
         let Ok(key) = serde_json::from_str::<String>(key_part.trim()) else {
             continue;
         };
-        match val_part.trim() {
+        let val = val_part.trim();
+        match val {
             "true" => {
-                map.insert(key, true);
+                bools.insert(key, true);
             }
             "false" => {
-                map.insert(key, false);
+                bools.insert(key, false);
             }
-            _ => {}
+            _ => {
+                if let Ok(num) = val.parse::<i64>() {
+                    ints.insert(key, num);
+                }
+            }
         }
     }
-    map
+    (bools, ints)
+}
+
+/// Parse simple boolean `user_pref("key", true/false);` entries from Firefox JS prefs files.
+pub fn parse_bool_prefs(contents: &str) -> HashMap<String, bool> {
+    parse_pref_entries(contents).0
 }
 
 /// Inspect a Firefox profile's `prefs.js` and `user.js` (later entries override earlier ones).
 pub fn inspect_profile_privacy(profile_dir: &Path, private_window_count: u32) -> PrivacyReport {
     let mut prefs = HashMap::new();
+    let mut int_prefs = HashMap::new();
     if let Ok(content) = std::fs::read_to_string(profile_dir.join("prefs.js")) {
-        prefs.extend(parse_bool_prefs(&content));
+        let (b, i) = parse_pref_entries(&content);
+        prefs.extend(b);
+        int_prefs.extend(i);
     }
     let user_js_path = profile_dir.join("user.js");
     let mut has_existing_user_js = false;
@@ -62,21 +121,29 @@ pub fn inspect_profile_privacy(profile_dir: &Path, private_window_count: u32) ->
         if !content.trim().is_empty() {
             has_existing_user_js = true;
         }
-        prefs.extend(parse_bool_prefs(&content));
+        let (b, i) = parse_pref_entries(&content);
+        prefs.extend(b);
+        int_prefs.extend(i);
     }
 
     let get = |k: &str| prefs.get(k).copied().unwrap_or(false);
+    let get_default_true = |k: &str| prefs.get(k).copied().unwrap_or(true);
     let permanent_private_browsing = get("browser.privatebrowsing.autostart");
     let sanitize = get("privacy.sanitize.sanitizeOnShutdown");
 
-    let clears_cookies_on_shutdown = sanitize
-        && (get("privacy.clearOnShutdown_v2.cookiesAndStorage")
-            || get("privacy.clearOnShutdown.cookies")
-            || get("privacy.clearOnShutdown.offlineApps"));
+    let cookie_lifetime_session_only =
+        int_prefs.get("network.cookie.lifetimePolicy").copied() == Some(2);
+    let clears_cookies_on_shutdown = cookie_lifetime_session_only
+        || (sanitize
+            && (get("privacy.clearOnShutdown_v2.cookiesAndStorage")
+                || get("privacy.clearOnShutdown.cookies")
+                || get("privacy.clearOnShutdown.offlineApps")));
 
+    // In Firefox 128+, `privacy.clearOnShutdown_v2.historyFormDataAndDownloads` defaults to `true`
+    // and is omitted from `prefs.js` unless explicitly unchecked by the user.
     let clears_sessions_on_shutdown = sanitize
-        && (get("privacy.clearOnShutdown_v2.browsingHistoryAndDownloads")
-            || get("privacy.clearOnShutdown_v2.historyFormDataAndDownloads")
+        && (get_default_true("privacy.clearOnShutdown_v2.historyFormDataAndDownloads")
+            || get("privacy.clearOnShutdown_v2.browsingHistoryAndDownloads")
             || get("privacy.clearOnShutdown.history")
             || get("privacy.clearOnShutdown.sessions"));
 

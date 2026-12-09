@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import type { EnhanceConsentRequestParams } from "@/transport/types";
 
@@ -8,51 +8,91 @@ function EnhanceConsentPage() {
   const params = new URLSearchParams(window.location.search);
   const requestId = params.get("requestId") ?? "";
   const [payload, setPayload] = useState<EnhanceConsentRequestParams | null>(null);
-  const payloadRef = useRef<EnhanceConsentRequestParams | null>(null);
+  const [loadError, setLoadError] = useState<boolean>(false);
   const [remainingSecs, setRemainingSecs] = useState<number>(120);
+  const decidedRef = useRef<boolean>(false);
+
+  const decide = useCallback(
+    async (approved: boolean, reason?: string) => {
+      if (decidedRef.current) return;
+      decidedRef.current = true;
+      try {
+        await chrome.runtime.sendMessage({
+          kind: "bsk-enhance-consent-decision",
+          requestId,
+          approved,
+          reason,
+        });
+      } finally {
+        window.close();
+      }
+    },
+    [requestId],
+  );
 
   useEffect(() => {
+    if (!requestId) {
+      setLoadError(true);
+      return;
+    }
     const key = `${STORAGE_PREFIX}${requestId}`;
-    void chrome.storage.session
-      ?.get?.(key)
+    const getSession = chrome.storage.session?.get?.(key);
+    if (!getSession) {
+      setLoadError(true);
+      return;
+    }
+    void getSession
       .then((res) => {
         const data = (res as Record<string, EnhanceConsentRequestParams | undefined>)?.[key];
         if (data) {
-          payloadRef.current = data;
           setPayload(data);
           setRemainingSecs(Math.max(1, Math.ceil((data.timeout_ms ?? 120_000) / 1000)));
+        } else {
+          setLoadError(true);
         }
       })
-      .catch(() => {});
+      .catch(() => {
+        setLoadError(true);
+      });
   }, [requestId]);
 
   useEffect(() => {
+    if (!payload) return;
     const timer = setInterval(() => {
-      setRemainingSecs((prev) => {
-        if (prev <= 1) {
-          clearInterval(timer);
-          const autoApprove = payloadRef.current?.action === "degraded_recovery";
-          void decide(autoApprove, autoApprove ? "degraded_default_timeout" : "timeout");
-          return 0;
-        }
-        return prev - 1;
-      });
+      setRemainingSecs((prev) => (prev > 0 ? prev - 1 : 0));
     }, 1000);
     return () => clearInterval(timer);
-  }, []);
+  }, [payload]);
 
-  const decide = async (approved: boolean, reason?: string) => {
-    try {
-      await chrome.runtime.sendMessage({
-        kind: "bsk-enhance-consent-decision",
-        requestId,
-        approved,
-        reason,
-      });
-    } finally {
-      window.close();
-    }
-  };
+  useEffect(() => {
+    if (!payload || remainingSecs > 0) return;
+    const autoApprove = payload.action === "degraded_recovery";
+    void decide(autoApprove, autoApprove ? "degraded_default_timeout" : "confirmation_timeout");
+  }, [payload, remainingSecs, decide]);
+
+  if (loadError) {
+    return (
+      <main style={{ fontFamily: "system-ui, sans-serif", padding: "24px", color: "#111827" }}>
+        <p style={{ fontSize: "14px", margin: "0 0 14px" }}>
+          This confirmation request has expired or is no longer available.
+        </p>
+        <button
+          type="button"
+          onClick={() => window.close()}
+          style={{
+            padding: "8px 14px",
+            borderRadius: "6px",
+            border: "1px solid #d1d5db",
+            background: "#ffffff",
+            cursor: "pointer",
+            fontSize: "13px",
+          }}
+        >
+          Close
+        </button>
+      </main>
+    );
+  }
 
   if (!payload) {
     return (

@@ -121,7 +121,6 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   private readonly navigation: FirefoxNavigationDomain;
   private readonly bidi?: FirefoxBidiBackend;
   private readonly options: FirefoxCdpDriverOptions;
-  private readonly activeContexts: FirefoxRequestContext[] = [];
 
   constructor(options: FirefoxCdpDriverOptions = {}) {
     this.options = options;
@@ -143,6 +142,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
         if (this.controlledTabs.has(tabId)) {
           void injectFirefoxAgentScript(tabId, [frameId]).catch(() => {});
           if (!this.bidi?.isEnhanced()) {
+            this.hookedTabs.add(tabId);
             void injectControlledTabHooks(tabId, [frameId])
               .then((startedAt) => {
                 if (frameId === 0) this.consoleStartedAtByTab.set(tabId, startedAt);
@@ -221,20 +221,8 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       },
     });
     shareScreencasts(this, scoped);
-    this.activeContexts.push(ctx);
-    try {
-      const result = await fn(scoped);
-      return { result, inputFidelity: ctx.usedFidelity };
-    } finally {
-      const idx = this.activeContexts.lastIndexOf(ctx);
-      if (idx >= 0) this.activeContexts.splice(idx, 1);
-    }
-  }
-
-  private currentContext(): FirefoxRequestContext | undefined {
-    return this.activeContexts.length > 0
-      ? this.activeContexts[this.activeContexts.length - 1]
-      : undefined;
+    const result = await fn(scoped);
+    return { result, inputFidelity: ctx.usedFidelity };
   }
 
   isEnhanced(): boolean {
@@ -269,7 +257,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     params?: object,
     signal?: AbortSignal,
   ): Promise<T> {
-    return this.sendWithContext<T>(this.currentContext(), tabId, method, params, signal);
+    return this.sendWithContext<T>(undefined, tabId, method, params, signal);
   }
 
   private async sendWithContext<T = unknown>(
@@ -514,7 +502,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     params?: object,
     guard?: CdpDispatchGuard,
   ): Promise<T> {
-    return this.sendToFrameWithContext<T>(this.currentContext(), handle, method, params, guard);
+    return this.sendToFrameWithContext<T>(undefined, handle, method, params, guard);
   }
 
   private async sendToFrameWithContext<T = unknown>(
@@ -614,6 +602,8 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
 
   async detach(tabId: number): Promise<void> {
     this.shims.delete(tabId);
+    this.network.disableFetch(tabId);
+    this.network.disableBodyCapture(tabId);
     this.capture.stopPollingScreencast(tabId);
   }
 
@@ -705,11 +695,30 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       if (this.hookedTabs.delete(tabId)) {
         await restoreControlledTabHooks(tabId).catch(() => {});
       }
+      this.shims.delete(tabId);
+      this.network.forgetTab(tabId);
+      this.navigation.forgetTab(tabId);
       this.capture.stopPollingScreencast(tabId);
+      this.dialogsByTab.delete(tabId);
+      this.consoleByTab.delete(tabId);
+      this.consoleSeqByTab.delete(tabId);
+      this.consoleStartedAtByTab.delete(tabId);
+      this.pendingDialogContextByTab.delete(tabId);
+      let removedPendingDialog = false;
+      for (const [id, dlg] of this.pendingDialogsById) {
+        if (dlg.tab_id === tabId) {
+          this.pendingDialogsById.delete(id);
+          removedPendingDialog = true;
+        }
+      }
+      if (removedPendingDialog) this.notifyDialogChanged(tabId, null);
     }
   }
 
   forgetClosedTab(tabId: number): void {
+    for (const tabs of this.sessionTabs.values()) {
+      tabs.delete(tabId);
+    }
     this.shims.delete(tabId);
     this.controlledTabs.delete(tabId);
     this.hookedTabs.delete(tabId);
@@ -720,10 +729,16 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     this.consoleByTab.delete(tabId);
     this.consoleSeqByTab.delete(tabId);
     this.consoleStartedAtByTab.delete(tabId);
+    this.pendingDialogContextByTab.delete(tabId);
     this.tabEventHandlers.delete(tabId);
+    let removedPendingDialog = false;
     for (const [id, dlg] of this.pendingDialogsById) {
-      if (dlg.tab_id === tabId) this.pendingDialogsById.delete(id);
+      if (dlg.tab_id === tabId) {
+        this.pendingDialogsById.delete(id);
+        removedPendingDialog = true;
+      }
     }
+    if (removedPendingDialog) this.notifyDialogChanged(tabId, null);
   }
 
   replaceTab(addedTabId: number, removedTabId: number): void {
@@ -840,7 +855,16 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   // --- Console (S-09 & BiDi log.entryAdded) ---
   async ensureConsoleCapture(tabId: number, signal?: AbortSignal): Promise<void> {
     signal?.throwIfAborted();
+    if (this.bidi?.isEnhanced()) {
+      // In Enhanced Mode, BiDi `log.entryAdded` captures both page and browser console logs;
+      // never inject MAIN-world hooks (which would override alert/confirm/prompt and duplicate logs).
+      if (!this.consoleStartedAtByTab.has(tabId)) {
+        this.consoleStartedAtByTab.set(tabId, Date.now());
+      }
+      return;
+    }
     if (!this.consoleStartedAtByTab.has(tabId)) {
+      this.hookedTabs.add(tabId);
       const startedAt = await injectControlledTabHooks(tabId);
       this.consoleStartedAtByTab.set(tabId, startedAt);
     }

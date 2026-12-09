@@ -816,12 +816,11 @@ export function attachCooperationCapture() {
       // observation's sampled value remains plain text.
       if (target instanceof HTMLElement && target.isContentEditable) previous = undefined;
       if (inputSource?.target === target) previous = inputSource.before;
-      const source =
-        syntheticAgent
-          ? true
-          : inputSource?.target === target
-            ? inputSource.agent
-            : (eventAgent ?? pointer?.agent);
+      const source = syntheticAgent
+        ? true
+        : inputSource?.target === target
+          ? inputSource.agent
+          : (eventAgent ?? pointer?.agent);
       const agent = syntheticAgent || (eventAgent !== false && source === true);
       if (target instanceof Element && value !== undefined) {
         const fieldValue =
@@ -1051,12 +1050,11 @@ export function attachCooperationCapture() {
       event.type === "dragstart" ||
       event.type === "submit"
     ) {
-      const agent =
-        syntheticAgent
-          ? true
-          : (event as MouseEvent).detail === 0
-            ? (eventAgent ?? pointer?.agent ?? false)
-            : (pointer?.agent ?? false);
+      const agent = syntheticAgent
+        ? true
+        : (event as MouseEvent).detail === 0
+          ? (eventAgent ?? pointer?.agent ?? false)
+          : (pointer?.agent ?? false);
       if (event.type === "dragstart") dragAgent = agent;
       if (agent) return;
       if (event.type === "dragstart") dragging = true;

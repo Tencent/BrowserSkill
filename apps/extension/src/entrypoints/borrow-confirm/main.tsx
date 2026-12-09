@@ -7,7 +7,9 @@ function BorrowConfirmPage() {
   const allowLabel = params.get("allow") ?? "Allow";
   const denyLabel = params.get("deny") ?? "Deny";
   const heading = params.get("heading") ?? "Agent wants to borrow a tab";
-  const body = params.get("body") ?? `Allow the AI agent to temporarily move "${title}" into the Agent Window?`;
+  const body =
+    params.get("body") ??
+    `Allow the AI agent to temporarily move "${title}" into the Agent Window?`;
 
   const decide = (allowed: boolean) => {
     void chrome.runtime

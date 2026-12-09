@@ -127,7 +127,11 @@ export interface CdpRunner {
   closeAgentTab?(sessionId: string, tabId: number): Promise<boolean>;
   getAttachmentId(tabId: number): string | undefined;
   retainTabAttachment(tabId: number): () => void;
-  ensureAttachedToUrl(tabId: number, expectedUrl: string | undefined, signal?: AbortSignal): Promise<void>;
+  ensureAttachedToUrl(
+    tabId: number,
+    expectedUrl: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void>;
   acquireBackgroundExecution?(sessionId: string, tabId: number): Promise<void>;
   /** Whether this session requests the persistent override, regardless of applied CDP state. */
   ownsBackgroundExecution?(sessionId: string, tabId: number): boolean;

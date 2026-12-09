@@ -56,7 +56,11 @@ export function cdpError(error: unknown): RpcError {
       return {
         code: "unsupported",
         message: error.message,
-        ...(tagged.reason ? { data: { reason: tagged.reason, ...tagged.data } } : tagged.data ? { data: tagged.data } : {}),
+        ...(tagged.reason
+          ? { data: { reason: tagged.reason, ...tagged.data } }
+          : tagged.data
+            ? { data: tagged.data }
+            : {}),
       };
     }
   }

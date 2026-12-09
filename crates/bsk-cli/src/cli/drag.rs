@@ -171,8 +171,9 @@ pub fn dispatch(
             serde_json::to_string_pretty(&reply).map_err(|e| CliError::Local(e.into()))?
         ),
         Format::Human => {
+            let fidelity = crate::cli::interaction::synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "drag input delivered tab={} from=({}, {}) to=({}, {}); observe to verify",
+                "drag input delivered tab={} from=({}, {}) to=({}, {}); observe to verify{fidelity}",
                 reply.tab_id, reply.source.x, reply.source.y, reply.target.x, reply.target.y
             );
             print_dialog_summaries(&reply.dialogs);

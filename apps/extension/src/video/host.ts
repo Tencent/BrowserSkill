@@ -1,9 +1,9 @@
 import { supportsOffscreenDocuments } from "@/lib/browser-runtime";
 import type { RpcError } from "@/transport/types";
 import { VideoError, videoError } from "./errors";
-import type { VideoHost, VideoHostCommand, VideoHostReply } from "./host-protocol";
+import type { VideoHost, VideoHostCommand, VideoHostEvent, VideoHostReply } from "./host-protocol";
 import { VideoArtifactStore } from "./store";
-import { VIDEO_HOST_EVENT, VIDEO_HOST_PORT } from "./types";
+import { VIDEO_HOST_PORT } from "./types";
 
 class HostDisconnectedError extends Error {}
 
@@ -137,9 +137,27 @@ export class BrowserVideoHost implements VideoHost {
 export class EventPageVideoHost implements VideoHost {
   private readonly pending = new Map<string, (reply: VideoHostReply) => void>();
   private readonly urls = new Set<string>();
+  private readonly listeners = new Set<(event: VideoHostEvent) => void>();
   private readonly store = new VideoArtifactStore();
   private worker?: Worker;
   private activeId?: string;
+
+  onEvent(listener: (event: VideoHostEvent) => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  private emitEvent(event: VideoHostEvent): void {
+    for (const listener of this.listeners) {
+      try {
+        listener(event);
+      } catch {
+        // Ignore individual listener errors.
+      }
+    }
+  }
 
   private ensureWorker(): Worker {
     if (this.worker) return this.worker;
@@ -148,9 +166,7 @@ export class EventPageVideoHost implements VideoHost {
       if (next !== this.worker) return;
       if (event.data?.event === "finished") {
         this.activeId = undefined;
-        void chrome.runtime
-          .sendMessage({ kind: VIDEO_HOST_EVENT, recording_id: event.data.recording_id })
-          .catch(() => {});
+        this.emitEvent({ recording_id: event.data.recording_id });
         return;
       }
       const callback = this.pending.get(event.data.id);
@@ -172,15 +188,14 @@ export class EventPageVideoHost implements VideoHost {
     for (const [id, respond] of this.pending) respond({ id, error });
     this.pending.clear();
     if (this.activeId) {
+      const failedId = this.activeId;
+      this.activeId = undefined;
       const recovered = this.ensureWorker();
       recovered.postMessage({
         id: crypto.randomUUID(),
-        command: { action: "recover", recording_id: this.activeId, reason: "encoding_failed" },
+        command: { action: "recover", recording_id: failedId, reason: "encoding_failed" },
       });
-      void chrome.runtime
-        .sendMessage({ kind: VIDEO_HOST_EVENT, recording_id: this.activeId, failed: true })
-        .catch(() => {});
-      this.activeId = undefined;
+      this.emitEvent({ recording_id: failedId, failed: true });
     }
   }
 
@@ -249,6 +264,10 @@ class AdaptiveVideoHost implements VideoHost {
 
   closeWhenIdle(): Promise<void> {
     return this.delegate().closeWhenIdle();
+  }
+
+  onEvent(listener: (event: VideoHostEvent) => void): () => void {
+    return this.firefox.onEvent(listener);
   }
 }
 

@@ -357,10 +357,7 @@ export class RuntimeContentScriptCoordinator {
       const wantCooperation = this.#counts.liveSessions() > 0;
       const wantRecordFrame = this.#counts.activeRecordings() > 0;
       if (!wantCooperation && !wantRecordFrame) {
-        await this.#bounded(
-          scripting.unregisterContentScripts(),
-          "unregisterContentScripts",
-        );
+        await this.#bounded(scripting.unregisterContentScripts(), "unregisterContentScripts");
         return;
       }
       const existing = await this.#bounded(
@@ -389,10 +386,7 @@ export class RuntimeContentScriptCoordinator {
         toRegister.push(RECORD_FRAME_RUNTIME_SCRIPT);
       }
       if (toRegister.length > 0) {
-        await this.#bounded(
-          scripting.registerContentScripts(toRegister),
-          "registerContentScripts",
-        );
+        await this.#bounded(scripting.registerContentScripts(toRegister), "registerContentScripts");
       }
     };
     const next = this.#queue.then(run, run).catch((error) => {

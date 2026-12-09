@@ -55,10 +55,9 @@ impl ContextMap {
         if let Some(old_cw) = g
             .session_to_client_window
             .insert(session_id.to_string(), client_window.clone())
+            && old_cw != client_window
         {
-            if old_cw != client_window {
-                g.client_window_to_session.remove(&old_cw);
-            }
+            g.client_window_to_session.remove(&old_cw);
         }
         if let Some(old_sid) = g
             .client_window_to_session
@@ -173,38 +172,6 @@ impl ContextMap {
         Ok(out)
     }
 
-    /// Best-effort URL-based resolution when a tab is not yet cached.
-    /// When a unique URL match exists, binds and returns it; when multiple tabs
-    /// share the same URL, callers can disambiguate using `activate_probe`.
-    pub async fn resolve_by_url_or_single(
-        &self,
-        client: &BidiClient,
-        tab_id: i64,
-        expected_url: Option<&str>,
-    ) -> Result<Option<String>, BidiCommandError> {
-        if let Some(cached) = self.context_for_tab(tab_id) {
-            return Ok(Some(cached));
-        }
-        let contexts = Self::list_top_level_contexts(client).await?;
-        if let Some(url) = expected_url {
-            let matches: Vec<&BidiContextInfo> = contexts
-                .iter()
-                .filter(|c| c.url == url)
-                .collect();
-            if matches.len() == 1 {
-                let ctx = matches[0].context.clone();
-                self.bind(tab_id, ctx.clone());
-                return Ok(Some(ctx));
-            }
-        }
-        if contexts.len() == 1 {
-            let ctx = contexts[0].context.clone();
-            self.bind(tab_id, ctx.clone());
-            return Ok(Some(ctx));
-        }
-        Ok(None)
-    }
-
     /// Activation probe (7.7 / V9): activate a candidate BiDi context inside the
     /// Agent Window so the extension observes `tabs.onActivated` and confirms ownership.
     pub async fn activate_context(
@@ -246,10 +213,19 @@ mod tests {
         // Session <-> clientWindow bijection.
         map.bind_session_window("sess-1", "cw-1".into());
         map.bind_session_window("sess-2", "cw-2".into());
-        assert_eq!(map.client_window_for_session("sess-1").as_deref(), Some("cw-1"));
-        assert_eq!(map.session_for_client_window("cw-2").as_deref(), Some("sess-2"));
+        assert_eq!(
+            map.client_window_for_session("sess-1").as_deref(),
+            Some("cw-1")
+        );
+        assert_eq!(
+            map.session_for_client_window("cw-2").as_deref(),
+            Some("sess-2")
+        );
         map.bind_session_window("sess-1", "cw-2".into());
-        assert_eq!(map.client_window_for_session("sess-1").as_deref(), Some("cw-2"));
+        assert_eq!(
+            map.client_window_for_session("sess-1").as_deref(),
+            Some("cw-2")
+        );
         assert_eq!(map.client_window_for_session("sess-2"), None);
         assert_eq!(map.session_for_client_window("cw-1"), None);
         map.invalidate_session("sess-1");

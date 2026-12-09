@@ -87,6 +87,7 @@ import { handleSessionStart, handleSessionStop } from "./session";
 import {
   cdpBlockedUrlReason,
   chromeTabsApi,
+  enforceAgentWindow,
   evictSessionCdpRunner,
   lookupSession,
   resolveTargetTab,
@@ -1261,8 +1262,31 @@ export class ToolDispatcher {
     "tool.evaluate": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "evaluate requires CDP" };
       // D3 (AMO Policy 4.2): Firefox extension never evaluates arbitrary agent code.
-      // In enhanced mode, daemon handles `tool.evaluate` directly via BiDi `script.evaluate`.
+      // In enhanced mode, `CooperationController` has already validated ownership, human
+      // intervention, dialogs, and `expect` preconditions before reaching this handler; return
+      // a `daemon_execute` handoff so the daemon runs `script.evaluate` over BiDi.
       if (typeof cdp.isEnhanced === "function") {
+        if (cdp.isEnhanced()) {
+          if (!params || typeof params.expression !== "string" || params.expression.length === 0) {
+            return { code: "invalid_params", message: "evaluate requires a non-empty expression" };
+          }
+          const ctxOrErr = lookupSession(this.sessions, params, "evaluate");
+          if (isRpcError(ctxOrErr)) return ctxOrErr;
+          const target = await resolveTargetTab(
+            this.sessions,
+            ctxOrErr,
+            params.tab_id,
+            chromeTabsApi,
+          );
+          if (isRpcError(target)) return target;
+          const denied = enforceAgentWindow(ctxOrErr, target, "evaluate");
+          if (denied) return denied;
+          return {
+            code: "enhanced_mode_required",
+            message: "tool.evaluate executes in daemon via Firefox BiDi",
+            data: { capability: "evaluate", daemon_execute: true, tab_id: target.tabId },
+          };
+        }
         return {
           code: "enhanced_mode_required",
           message:

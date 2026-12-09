@@ -60,13 +60,19 @@ pub enum BidiCommandError {
 
 type PendingBidiMap = HashMap<u64, oneshot::Sender<Result<Map<String, Value>, BidiCommandError>>>;
 
+enum OutboundMsg {
+    Text(String),
+    Close,
+}
+
 pub struct BidiClient {
     ws_url: String,
     port: u16,
     session_id: String,
     next_id: AtomicU64,
     closed: Arc<AtomicBool>,
-    tx: mpsc::UnboundedSender<String>,
+    shutdown_notify: Arc<tokio::sync::Notify>,
+    tx: mpsc::UnboundedSender<OutboundMsg>,
     pending: Arc<Mutex<PendingBidiMap>>,
     events_tx: broadcast::Sender<BidiIncomingEvent>,
 }
@@ -95,13 +101,15 @@ impl BidiClient {
         .map_err(|err| BidiConnectError::Transport(err.to_string()))?;
 
         let (mut writer, mut reader) = ws_stream.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<OutboundMsg>();
         let pending: Arc<Mutex<PendingBidiMap>> = Arc::new(Mutex::new(HashMap::new()));
         let closed = Arc::new(AtomicBool::new(false));
+        let shutdown_notify = Arc::new(tokio::sync::Notify::new());
         let (events_tx, _) = broadcast::channel(256);
 
         let pending_reader = Arc::clone(&pending);
         let closed_reader = Arc::clone(&closed);
+        let shutdown_reader = Arc::clone(&shutdown_notify);
         let events_reader = events_tx.clone();
 
         tokio::spawn(async move {
@@ -109,12 +117,12 @@ impl BidiClient {
                 tokio::select! {
                     outbound = rx.recv() => {
                         match outbound {
-                            Some(text) => {
+                            Some(OutboundMsg::Text(text)) => {
                                 if writer.send(Message::Text(text)).await.is_err() {
                                     break;
                                 }
                             }
-                            None => {
+                            Some(OutboundMsg::Close) | None => {
                                 let _ = writer.send(Message::Close(None)).await;
                                 break;
                             }
@@ -139,6 +147,7 @@ impl BidiClient {
                 }
             }
             closed_reader.store(true, Ordering::Release);
+            shutdown_reader.notify_waiters();
             let mut guard = pending_reader.lock().unwrap_or_else(|e| e.into_inner());
             for (_, waiter) in guard.drain() {
                 let _ = waiter.send(Err(BidiCommandError::Disconnected));
@@ -151,6 +160,7 @@ impl BidiClient {
             session_id: String::new(),
             next_id: AtomicU64::new(1),
             closed: Arc::clone(&closed),
+            shutdown_notify: Arc::clone(&shutdown_notify),
             tx,
             pending,
             events_tx,
@@ -191,7 +201,8 @@ impl BidiClient {
                     break;
                 }
                 Err(BidiCommandError::Remote { ref error, .. })
-                    if idx < 2 && (error == "invalid argument" || error == "unsupported operation") =>
+                    if idx < 2
+                        && (error == "invalid argument" || error == "unsupported operation") =>
                 {
                     continue;
                 }
@@ -204,6 +215,7 @@ impl BidiClient {
         let new_res = match new_res {
             Some(res) => res,
             None => {
+                let _ = client.tx.send(OutboundMsg::Close);
                 let err = last_err.unwrap_or(BidiCommandError::Disconnected);
                 return Err(match err {
                     BidiCommandError::Remote { error, message }
@@ -223,14 +235,31 @@ impl BidiClient {
             .unwrap_or_default()
             .to_string();
 
-        // Best-effort event subscription; ignore individual events unsupported on older ESR builds.
-        let _ = client
+        // Batch-subscribe first; if an older Firefox/ESR rejects any single event
+        // (e.g. `input.fileDialogOpened` on Firefox < 147), fall back to subscribing
+        // individually so core dialog/log/context events are never lost.
+        if client
             .send_command(
                 "session.subscribe",
                 json!({ "events": DEFAULT_BIDI_EVENTS }),
                 Duration::from_secs(5),
             )
-            .await;
+            .await
+            .is_err()
+        {
+            for event_name in DEFAULT_BIDI_EVENTS {
+                if let Err(err) = client
+                    .send_command(
+                        "session.subscribe",
+                        json!({ "events": [event_name] }),
+                        Duration::from_secs(3),
+                    )
+                    .await
+                {
+                    debug!(event = event_name, %err, "BiDi event unsupported on this Firefox build");
+                }
+            }
+        }
 
         let finalized = Arc::new(Self {
             ws_url: client.ws_url.clone(),
@@ -238,6 +267,7 @@ impl BidiClient {
             session_id,
             next_id: AtomicU64::new(client.next_id.load(Ordering::Relaxed)),
             closed,
+            shutdown_notify,
             tx: client.tx.clone(),
             pending: Arc::clone(&client.pending),
             events_tx: client.events_tx.clone(),
@@ -255,6 +285,10 @@ impl BidiClient {
 
     pub fn is_closed(&self) -> bool {
         self.closed.load(Ordering::Acquire) || self.tx.is_closed()
+    }
+
+    pub fn shutdown_notifier(&self) -> Arc<tokio::sync::Notify> {
+        Arc::clone(&self.shutdown_notify)
     }
 
     pub fn subscribe_events(&self) -> broadcast::Receiver<BidiIncomingEvent> {
@@ -279,9 +313,16 @@ impl BidiClient {
         let (tx, rx) = oneshot::channel();
         {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+            if self.is_closed() {
+                return Err(BidiCommandError::Disconnected);
+            }
             guard.insert(id, tx);
         }
-        if self.tx.send(payload.to_string()).is_err() {
+        if self
+            .tx
+            .send(OutboundMsg::Text(payload.to_string()))
+            .is_err()
+        {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard.remove(&id);
             return Err(BidiCommandError::Disconnected);
@@ -299,7 +340,8 @@ impl BidiClient {
         }
     }
 
-    /// Cleanly release Firefox's single exclusive BiDi session slot via `session.end` (7.13).
+    /// Cleanly release Firefox's single exclusive BiDi session slot via `session.end` (7.13),
+    /// then close the WebSocket so the background reader/forwarder tasks terminate immediately.
     pub async fn shutdown_gracefully(&self) {
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
@@ -312,8 +354,14 @@ impl BidiClient {
             let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
             guard.insert(id, tx);
         }
-        if self.tx.send(frame.to_string()).is_ok() {
+        if self.tx.send(OutboundMsg::Text(frame.to_string())).is_ok() {
             let _ = tokio::time::timeout(Duration::from_secs(3), rx).await;
+        }
+        let _ = self.tx.send(OutboundMsg::Close);
+        self.shutdown_notify.notify_waiters();
+        let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        for (_, waiter) in guard.drain() {
+            let _ = waiter.send(Err(BidiCommandError::Disconnected));
         }
         debug!(session_id = %self.session_id, port = self.port, "BiDi session ended gracefully");
     }
@@ -336,7 +384,10 @@ fn handle_bidi_frame(
                     .and_then(Value::as_object)
                     .cloned()
                     .unwrap_or_default();
-                let waiter = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
                 if let Some(tx) = waiter {
                     let _ = tx.send(Ok(result));
                 }
@@ -354,7 +405,10 @@ fn handle_bidi_frame(
                     .and_then(Value::as_str)
                     .unwrap_or("")
                     .to_string();
-                let waiter = pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&id);
+                let waiter = pending
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .remove(&id);
                 if let Some(tx) = waiter {
                     let _ = tx.send(Err(BidiCommandError::Remote { error, message }));
                 }

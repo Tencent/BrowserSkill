@@ -484,10 +484,7 @@ function isTransientNavigationError(error: unknown, isChildFrame: boolean): bool
     return true;
   }
   if (!isChildFrame) return false;
-  return (
-    msg.includes("Target closed") ||
-    msg.includes("Session with given id not found")
-  );
+  return msg.includes("Target closed") || msg.includes("Session with given id not found");
 }
 
 /**

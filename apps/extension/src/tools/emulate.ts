@@ -127,12 +127,19 @@ export function mergeEmulateOverrides(
  */
 function cdpFailed(err: unknown): RpcError {
   if (typeof err === "object" && err !== null && "code" in err) {
-    const tagged = err as { code?: unknown; message?: unknown; data?: Record<string, unknown> };
+    const tagged = err as {
+      code?: unknown;
+      message?: unknown;
+      reason?: unknown;
+      data?: Record<string, unknown>;
+    };
     if (tagged.code === "enhanced_mode_required" || tagged.code === "unsupported") {
+      const data =
+        typeof tagged.reason === "string" ? { reason: tagged.reason, ...tagged.data } : tagged.data;
       return {
         code: tagged.code,
         message: typeof tagged.message === "string" ? tagged.message : String(err),
-        ...(tagged.data ? { data: tagged.data } : {}),
+        ...(data ? { data } : {}),
       };
     }
   }

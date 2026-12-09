@@ -470,12 +470,16 @@ export async function requestBorrowConfirmation(
       });
     };
 
+    let cleanupFallbackWindow: (() => void) | undefined;
+
     const settle = (allowed: boolean | RpcError) => {
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
       unsubscribe?.();
+      cleanupFallbackWindow?.();
+      cleanupFallbackWindow = undefined;
       dismissPendingOverlay();
       cleanupNotification();
       resolve(
@@ -607,17 +611,33 @@ export async function requestBorrowConfirmation(
       });
       const url = chrome.runtime.getURL(`borrow-confirm.html?${query.toString()}`);
       let popupWindowId: number | undefined;
+      const closedBeforeCreate = new Set<number>();
+      const detachListeners = () => {
+        chrome.runtime.onMessage.removeListener(onDecision);
+        chrome.windows.onRemoved.removeListener(onWindowRemoved);
+      };
       const onDecision = (raw: unknown) => {
         const msg = raw as { kind?: string; requestId?: string; allowed?: boolean } | null;
         if (msg?.kind !== "bsk-borrow-window-decision" || msg.requestId !== requestId) return;
-        chrome.runtime.onMessage.removeListener(onDecision);
+        detachListeners();
         settle(msg.allowed === true);
       };
       const onWindowRemoved = (closedId: number) => {
-        if (popupWindowId !== undefined && closedId === popupWindowId) {
-          chrome.windows.onRemoved.removeListener(onWindowRemoved);
-          chrome.runtime.onMessage.removeListener(onDecision);
+        if (popupWindowId === undefined) {
+          closedBeforeCreate.add(closedId);
+          return;
+        }
+        if (closedId === popupWindowId) {
+          detachListeners();
           if (!settled) settle(false);
+        }
+      };
+      cleanupFallbackWindow = () => {
+        detachListeners();
+        if (popupWindowId !== undefined) {
+          const idToClose = popupWindowId;
+          popupWindowId = undefined;
+          void chrome.windows.remove(idToClose).catch(() => {});
         }
       };
       chrome.runtime.onMessage.addListener(onDecision);
@@ -627,12 +647,17 @@ export async function requestBorrowConfirmation(
         .then((win) => {
           popupWindowId = win?.id;
           if (settled && popupWindowId !== undefined) {
-            void chrome.windows.remove(popupWindowId).catch(() => {});
+            const idToClose = popupWindowId;
+            popupWindowId = undefined;
+            void chrome.windows.remove(idToClose).catch(() => {});
+          } else if (popupWindowId !== undefined && closedBeforeCreate.has(popupWindowId)) {
+            detachListeners();
+            settle(false);
           }
         })
         .catch(() => {
-          chrome.runtime.onMessage.removeListener(onDecision);
-          chrome.windows.onRemoved.removeListener(onWindowRemoved);
+          detachListeners();
+          cleanupFallbackWindow = undefined;
           notificationUnavailable = true;
           overlaysUnavailable = true;
           checkUiUnavailable();

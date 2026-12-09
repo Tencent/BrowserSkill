@@ -5,6 +5,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- **Firefox 支持（普通模式 + WebDriver BiDi 增强模式）**：新增 Firefox MV3 扩展构建目标（`pnpm ext:build:firefox`），内置零 `eval` 编译期预注册 CDP 适配层（`firefox-cdp-shim`，符合 AMO 4.2 审核规范）、仅注入受控标签页的按需脚本机制（`registration: "runtime"`，零静态全局内容脚本）、按标签页隔离的网络捕获/拦截、Firefox 下载改道、借用确认弹窗兜底及事件页视频录制宿主；同步在守护进程、CLI 与 MCP 中支持 Firefox 增强模式（`bsk browser enhance` / `restore-normal`、`bsk video start` 自动触发增强、MCP `bsk_browser` 的 `enhance`/`restore_normal` 以及基于 WebDriver BiDi 的可信输入、`evaluate`、模拟、弹窗、控制台与录屏支持），配套用户确认弹窗、跨重启会话与标签页 ID 恢复、崩溃回滚日志与隐私风险提示（#882）。
+
 ### 修复
 
 - 修复 `bsk hover` 打开仅由 CSS `:hover` 规则显示、不产生任何 DOM 变化的菜单后，`bsk sync` 仍返回 `unchanged` 的问题：此前会回放悬停前的观察结果，菜单项不会出现，也拿不到 ref。现在悬停之后的那次 sync 会重新捕获页面。在目标控制策略下，不带目标的动作需要先完成这次新的 sync 才会被接受，与 `bsk emulate` 之后的现有规则一致；带目标的动作仍可继续使用原有上下文（#856）。

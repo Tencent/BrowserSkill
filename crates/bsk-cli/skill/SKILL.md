@@ -16,8 +16,8 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 1. `bsk open "<url>"` opens/reuses the scoped session and prints VOM (`--scope <name>` isolates runs).
 2. Act on `@eN` (`--expect` guards): `bsk click @e3`, `fill`, `select`, `press`, `read`, `extract`, `plan` ([plan](references/step-and-cache.md)).
-3. `bsk sync` after navigation, human input, or Firefox restart.
-4. Firefox: `--trusted` / `bsk browser enhance --wait` on `enhanced_mode_required`.
+3. `bsk sync` after navigation, human input, or restart.
+4. Firefox: `--trusted` or `bsk browser enhance --wait`.
 5. `bsk close` when done (even on error) unless asked to keep open.
 
 ## MCP

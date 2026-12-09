@@ -9,6 +9,10 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- **Firefox support (Normal Mode + WebDriver BiDi Enhanced Mode)**: Added a Firefox MV3 extension build (`pnpm ext:build:firefox`) with a zero-`eval` precompiled CDP shim (`firefox-cdp-shim`, AMO Policy 4.2 compliant), on-demand controlled-tab script injection (`registration: "runtime"`, zero static content scripts on normal user tabs), tab-scoped network capture/interception, Firefox download rerouting, popup borrow confirmation fallback, and in-page video recording host; added daemon-managed Firefox Enhanced Mode (`bsk browser enhance` / `restore-normal`, `bsk video start` auto-enhance, MCP `bsk_browser` `enhance`/`restore_normal`, and WebDriver BiDi trusted input, `evaluate`, emulation, dialog, console, and screencast video support) with consent UI, cross-restart session/tab recovery, crash rollback journal, and privacy warnings (#882).
+
 ### Fixed
 
 - Fixed `bsk sync` answering `unchanged` after `bsk hover` opened a menu that a CSS `:hover` rule shows without any DOM change: the observation from before the hover was replayed, so the menu's items never appeared and had no refs. The sync that follows a hover now captures the page. Under target control, an untargeted action needs that new sync before it is accepted, as it already does after `bsk emulate`; targeted actions keep working on the same context (#856).

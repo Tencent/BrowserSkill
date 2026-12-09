@@ -46,13 +46,20 @@ function isBlankUrl(url: string | undefined): boolean {
   return trimmed === "" || trimmed === "about:blank" || trimmed === "about:newtab";
 }
 
-function urlsMatchNavigationTarget(observedUrl: string | undefined, requestedUrl: string | undefined): boolean {
+function urlsMatchNavigationTarget(
+  observedUrl: string | undefined,
+  requestedUrl: string | undefined,
+): boolean {
   if (!observedUrl || !requestedUrl || isBlankUrl(observedUrl)) return false;
   if (observedUrl === requestedUrl) return true;
   try {
     const observed = new URL(observedUrl);
     const requested = new URL(requestedUrl);
-    return observed.origin === requested.origin && observed.pathname === requested.pathname;
+    return (
+      observed.origin === requested.origin &&
+      observed.pathname === requested.pathname &&
+      observed.search === requested.search
+    );
   } catch {
     return false;
   }
@@ -465,7 +472,9 @@ export class FirefoxNavigationDomain {
     await chrome.tabs.reload(tabId, { bypassCache: ignoreCache });
   }
 
-  async getNavigationHistory(tabId: number): Promise<{ currentIndex: number; entries: HistoryEntry[] }> {
+  async getNavigationHistory(
+    tabId: number,
+  ): Promise<{ currentIndex: number; entries: HistoryEntry[] }> {
     const history = this.ensureHistory(tabId);
     if (history.entries.length === 0) {
       const tab = await chrome.tabs.get(tabId).catch(() => null);
@@ -741,8 +750,7 @@ export class FirefoxNavigationDomain {
           history.committedLoaderSeq === history.loaderSeq &&
           !history.recordedLifecycles.includes("load") &&
           history.committedUrl !== undefined &&
-          (loadingUrl === undefined ||
-            urlsMatchNavigationTarget(loadingUrl, history.committedUrl));
+          (loadingUrl === undefined || urlsMatchNavigationTarget(loadingUrl, history.committedUrl));
         if (!sameCommittedLoad) {
           history.recordedLifecycles = [];
         }
@@ -752,10 +760,7 @@ export class FirefoxNavigationDomain {
       const wasPendingHistoryNav = history.pendingHistoryNav;
       if (!wasPendingHistoryNav && history.recordedLifecycles.includes("load")) return;
       const targetUrl =
-        changeInfo.url ??
-        tab?.url ??
-        history.entries[history.currentIndex]?.url ??
-        "";
+        changeInfo.url ?? tab?.url ?? history.entries[history.currentIndex]?.url ?? "";
       if (wasPendingHistoryNav) {
         this.synthesizeCompletedNavigation(tabId, history, targetUrl, tab?.title ?? "", true);
         return;
