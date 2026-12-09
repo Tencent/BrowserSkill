@@ -77,11 +77,21 @@ export async function pointBelongsToTarget(
         // CDP may resolve ::before/::after as CSSPseudoElement, not Node.
         // Native input belongs to its originating element, including descendants.
         const origin = hit instanceof Node ? hit : hit?.element;
+        // Walk the composed tree: a shadow root leads to its host, so a hit inside a
+        // component's shadow tree (an icon, an inner button) belongs to its ancestors.
         for (let node = origin; node instanceof Node; ) {
           if (node === this) return true;
           if (this.contains?.(node)) return true;
-          const root = node.getRootNode?.();
-          node = node.parentNode || (root && root !== node ? root.host : null);
+          node = node.parentNode || (node instanceof ShadowRoot ? node.host : null);
+        }
+        // Slotted text is reported as its light-DOM parent, usually the component's
+        // host. It renders through a slot, so it belongs to the target holding that slot.
+        if (origin instanceof Element) {
+          for (const slot of this.querySelectorAll?.('slot') ?? []) {
+            if (slot.assignedNodes({ flatten: true }).some(
+              (node) => node.nodeType === Node.TEXT_NODE && node.parentNode === origin,
+            )) return true;
+          }
         }
         return false;
       }`,
