@@ -217,7 +217,8 @@ export class EventPageVideoHost implements VideoHost {
         return undefined as T;
       }
       if (command.action === "idle" && this.urls.size > 0) return false as T;
-      if (command.action === "start") this.activeId = command.recording.recording_id;
+      const isStart = command.action === "start";
+      if (isStart) this.activeId = command.recording.recording_id;
       const worker = this.ensureWorker();
       const id = crypto.randomUUID();
       return await new Promise<T>((resolve, reject) => {
@@ -228,13 +229,32 @@ export class EventPageVideoHost implements VideoHost {
         }, 29_000);
         this.pending.set(id, (reply) => {
           clearTimeout(timer);
-          if (reply.error) reject(new VideoError(reply.error));
-          else resolve(reply.result as T);
+          if (reply.error) {
+            if (isStart && this.activeId === command.recording.recording_id) {
+              this.activeId = undefined;
+            }
+            reject(new VideoError(reply.error));
+          } else {
+            resolve(reply.result as T);
+          }
         });
-        worker.postMessage({ id, command });
+        try {
+          worker.postMessage({ id, command });
+        } catch (postError) {
+          clearTimeout(timer);
+          this.pending.delete(id);
+          if (isStart && this.activeId === command.recording.recording_id) {
+            this.activeId = undefined;
+          }
+          reject(postError);
+        }
       });
     } catch (error) {
       throw new VideoError(videoError(error));
+    } finally {
+      if (["stop", "recover", "revoke_url"].includes(command.action)) {
+        void this.closeWhenIdle().catch(() => {});
+      }
     }
   }
 

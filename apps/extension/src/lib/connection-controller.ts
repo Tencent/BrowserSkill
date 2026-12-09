@@ -1,6 +1,7 @@
 import {
   EXTENSION_VERSION,
   type HandshakeRejectedError,
+  localMinCompatibleProtocol,
   MIN_COMPATIBLE_PROTOCOL,
   PROTOCOL_VERSION,
   performHandshake,
@@ -293,7 +294,7 @@ export class ConnectionController {
       );
       if (generation !== this.connectionGeneration || signal.aborted) return;
       this.handshake = outcome.result;
-      const verdict = computeConnectedState(outcome.result);
+      const verdict = computeConnectedState(outcome.result, localMinCompatibleProtocol());
       if (verdict.kind === "rejected") {
         this.lastError = `version_too_old: ${verdict.reason}`;
         this.daemonUpgradeRequired = daemonUpgradeFromVersion(
@@ -435,14 +436,15 @@ function daemonUpgradeFromRejection(error: HandshakeRejectedError): DaemonUpgrad
 function daemonUpgradeFromVersion(
   protocol: unknown,
   version: unknown,
+  requiredProtocol: string = localMinCompatibleProtocol(),
 ): DaemonUpgradeRequired | null {
   if (typeof protocol !== "string") return null;
-  const order = compareProtocol(protocol, MIN_COMPATIBLE_PROTOCOL);
+  const order = compareProtocol(protocol, requiredProtocol);
   if (order === null || order >= 0) return null;
   return {
     daemonVersion: typeof version === "string" && version.trim() ? version : null,
     daemonProtocolVersion: protocol,
-    requiredProtocolVersion: MIN_COMPATIBLE_PROTOCOL,
+    requiredProtocolVersion: requiredProtocol,
   };
 }
 

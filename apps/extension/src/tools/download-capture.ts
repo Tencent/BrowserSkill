@@ -32,7 +32,9 @@ export interface DownloadsApi {
   /** Chromium-only filename routing hook; absent in Firefox WebExtensions. */
   onDeterminingFilename?: ListenerEvent<DeterminingFilenameListener>;
   /** Optional download launcher used as Firefox fallback when `onDeterminingFilename` is unavailable. */
-  download?: (options: chrome.downloads.DownloadOptions) => Promise<number>;
+  download?: (
+    options: chrome.downloads.DownloadOptions & { incognito?: boolean },
+  ) => Promise<number>;
   search(query: chrome.downloads.DownloadQuery): Promise<chrome.downloads.DownloadItem[]>;
   cancel(downloadId: number): Promise<void>;
   removeFile(downloadId: number): Promise<void>;
@@ -340,13 +342,13 @@ export async function captureBrowserDownload(
     ) {
       return false;
     }
-    if (intent !== undefined) {
-      return matchesIntent(item, intent) || matchesPopupUrl(item, popupUrls);
-    }
     if (matchesPopupUrl(item, popupUrls)) return true;
     if (isRootFrameDownload && firefoxTabOrigin) {
       const refOrigin = urlOrigin(item.referrer);
       if (refOrigin && refOrigin !== firefoxTabOrigin) return false;
+    }
+    if (intent !== undefined) {
+      return matchesIntent(item, intent);
     }
     return true;
   };
@@ -382,6 +384,18 @@ export async function captureBrowserDownload(
     const base = resolveDownloadBasename(origItem, intent);
     const targetFilename = `${options.browserRelativeDir}/${base}`;
     let downloadUrl = rawUrl;
+    let createdBlobUrl: string | undefined;
+    const revokeBlobIfCreated = () => {
+      if (!createdBlobUrl) return;
+      const idx = tempObjectUrls.indexOf(createdBlobUrl);
+      if (idx !== -1) tempObjectUrls.splice(idx, 1);
+      try {
+        URL.revokeObjectURL(createdBlobUrl);
+      } catch {
+        // Ignore.
+      }
+      createdBlobUrl = undefined;
+    };
     try {
       if (rawUrl.startsWith("blob:")) {
         const blobData = await options.cdp.send<{
@@ -390,6 +404,7 @@ export async function captureBrowserDownload(
           byteLength?: number;
         }>(options.handle.tabId, "Page.readBlobUrl", {
           url: rawUrl,
+          ...(options.handle.frameId ? { frameId: options.handle.frameId } : {}),
           ...(options.maxByteSize !== undefined ? { maxBytes: options.maxByteSize } : {}),
         });
         if (typeof blobData?.bytesBase64 !== "string") {
@@ -403,20 +418,31 @@ export async function captureBrowserDownload(
           type: blobData.mimeType || origItem.mime || "application/octet-stream",
         });
         downloadUrl = URL.createObjectURL(blob);
+        createdBlobUrl = downloadUrl;
         tempObjectUrls.push(downloadUrl);
       }
-      if (settled) return;
+      if (settled) {
+        revokeBlobIfCreated();
+        void cleanupClaimedDownload(options.downloads, origItem.id).catch(() => undefined);
+        return;
+      }
+      const isIncognito = Boolean(firefoxTabIncognito || origItem.incognito);
       const routedId = await options.downloads.download({
         url: downloadUrl,
         filename: targetFilename,
         conflictAction: "overwrite",
         saveAs: false,
+        ...(isIncognito ? { incognito: true } : {}),
       });
       routedDownloadIds.add(routedId);
-      capturedId = routedId;
       // Clean up the original default-directory download so we don't leave duplicates behind.
       void cleanupClaimedDownload(options.downloads, origItem.id).catch(() => undefined);
-      if (settled) return;
+      if (settled) {
+        revokeBlobIfCreated();
+        void cleanupClaimedDownload(options.downloads, routedId).catch(() => undefined);
+        return;
+      }
+      capturedId = routedId;
       const existing = createdItems.get(routedId);
       if (existing?.state === "interrupted") {
         fail(new Error(existing.error ?? "download interrupted"));
@@ -595,9 +621,11 @@ export async function captureBrowserDownload(
     if (method !== "Page.downloadWillBegin") return;
     if (!dispatched) return;
     if (capturedId !== undefined && options.inputSignal?.aborted) return;
-    // In Firefox fallback mode, rerouting triggers a second chrome.downloads.onCreated
-    // which the shim synthesizes as Page.downloadWillBegin; ignore once rerouting starts.
-    if (!hasDeterminingFilename && (reroutingInFlight || capturedId !== undefined)) return;
+    // In Firefox fallback mode, `Page.downloadWillBegin` is synthesized from the same
+    // `chrome.downloads.onCreated` stream without independent frame/tab attribution;
+    // rely on `matchesFirefoxDownload` in `createdListener` so unrelated downloads cannot
+    // poison `intent` or bypass origin/incognito checks.
+    if (!hasDeterminingFilename) return;
     const event = raw as { url?: unknown; suggestedFilename?: unknown; frameId?: unknown };
     if (typeof event.url !== "string" || typeof event.suggestedFilename !== "string") return;
     const eventFrameId =

@@ -26,6 +26,7 @@ pub struct ContextMap {
 struct ContextMapInner {
     tab_to_context: HashMap<i64, String>,
     context_to_tab: HashMap<String, i64>,
+    tab_to_session: HashMap<i64, String>,
     session_to_client_window: HashMap<String, String>,
     client_window_to_session: HashMap<String, String>,
 }
@@ -44,7 +45,30 @@ impl ContextMap {
             && old_tab != tab_id
         {
             g.tab_to_context.remove(&old_tab);
+            g.tab_to_session.remove(&old_tab);
         }
+    }
+
+    pub fn bind_for_session(&self, tab_id: i64, context: String, session_id: &str) {
+        let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(old_ctx) = g.tab_to_context.insert(tab_id, context.clone()) {
+            g.context_to_tab.remove(&old_ctx);
+        }
+        if let Some(old_tab) = g.context_to_tab.insert(context, tab_id)
+            && old_tab != tab_id
+        {
+            g.tab_to_context.remove(&old_tab);
+            g.tab_to_session.remove(&old_tab);
+        }
+        if !session_id.is_empty() {
+            g.tab_to_session.insert(tab_id, session_id.to_string());
+        }
+    }
+
+    pub fn session_for_context(&self, context: &str) -> Option<String> {
+        let g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let tab_id = g.context_to_tab.get(context)?;
+        g.tab_to_session.get(tab_id).cloned()
     }
 
     pub fn bind_session_window(&self, session_id: &str, client_window: String) {
@@ -91,6 +115,17 @@ impl ContextMap {
         if let Some(cw) = g.session_to_client_window.remove(session_id) {
             g.client_window_to_session.remove(&cw);
         }
+        let owned_tabs: Vec<i64> = g
+            .tab_to_session
+            .iter()
+            .filter_map(|(&tab_id, sid)| (sid == session_id).then_some(tab_id))
+            .collect();
+        for tab_id in owned_tabs {
+            g.tab_to_session.remove(&tab_id);
+            if let Some(ctx) = g.tab_to_context.remove(&tab_id) {
+                g.context_to_tab.remove(&ctx);
+            }
+        }
     }
 
     pub fn context_for_tab(&self, tab_id: i64) -> Option<String> {
@@ -116,12 +151,14 @@ impl ContextMap {
         if let Some(ctx) = g.tab_to_context.remove(&tab_id) {
             g.context_to_tab.remove(&ctx);
         }
+        g.tab_to_session.remove(&tab_id);
     }
 
     pub fn invalidate_context(&self, context: &str) {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tab_id) = g.context_to_tab.remove(context) {
             g.tab_to_context.remove(&tab_id);
+            g.tab_to_session.remove(&tab_id);
         }
     }
 
@@ -129,6 +166,7 @@ impl ContextMap {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         g.tab_to_context.clear();
         g.context_to_tab.clear();
+        g.tab_to_session.clear();
         g.session_to_client_window.clear();
         g.client_window_to_session.clear();
     }

@@ -2069,8 +2069,7 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         const deltaX = Number(event.deltaX) || 0;
         const deltaY = Number(event.deltaY) || 0;
         const modifiers = Number(event.modifiers) || 0;
-        const target =
-          (document.elementFromPoint(x, y) as Element | null) ?? document.documentElement;
+        const target = deepElementFromPoint(x, y) ?? document.documentElement;
         const wheelEvt = new WheelEvent("wheel", {
           bubbles: true,
           cancelable: true,
@@ -2140,10 +2139,7 @@ export function installPageRuntime(host: PageRuntimeHost = {}): PageRuntime {
         const type = String(event.type ?? "");
         const x = Number(event.x) || 0;
         const y = Number(event.y) || 0;
-        const target =
-          (document.elementFromPoint(x, y) as Element | null) ??
-          document.body ??
-          document.documentElement;
+        const target = deepElementFromPoint(x, y) ?? document.body ?? document.documentElement;
         const data = event.data as
           | {
               items?: Array<{ mimeType: string; data: string }>;

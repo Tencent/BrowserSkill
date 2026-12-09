@@ -412,7 +412,12 @@ export async function requestBorrowConfirmation(
   const candidates = await listConfirmationCandidates(windowsApi, isAgentWindowId);
   if (signal?.aborted) return { code: "cancelled", message: "tab_borrow aborted" };
   if (options.autoAllow?.get()) return true;
-  if (candidates.length === 0) {
+  const canUsePopupFallback =
+    !supportsNotificationButtons() &&
+    typeof chrome !== "undefined" &&
+    typeof chrome.windows?.create === "function" &&
+    typeof chrome.runtime?.getURL === "function";
+  if (candidates.length === 0 && !canUsePopupFallback) {
     console.warn("[bsk borrow] no injectable user window available — denying borrow", {
       tabId,
     });
@@ -430,7 +435,7 @@ export async function requestBorrowConfirmation(
   // notification's "click → focus that window" affordance lands them on the
   // overlay immediately.
   const notificationAnchor = candidates[0];
-  if (!notificationAnchor) {
+  if (!notificationAnchor && !canUsePopupFallback) {
     return rpcError(
       "unsupported",
       "confirmation_ui_unavailable",
@@ -543,15 +548,17 @@ export async function requestBorrowConfirmation(
     // Bring the user window to the front so the overlay is visible even
     // when the Agent Window has stolen focus. This is fire-and-forget: if
     // it fails the overlay / OS notification still give the user a path.
-    void windowsApi.update(notificationAnchor.windowId, { focused: true }).catch((err) => {
-      console.debug("[bsk borrow] proactive focus of user window failed", err);
-    });
+    if (notificationAnchor) {
+      void windowsApi.update(notificationAnchor.windowId, { focused: true }).catch((err) => {
+        console.debug("[bsk borrow] proactive focus of user window failed", err);
+      });
+    }
 
     // Surface the OS notification *before* messaging any candidate so the
     // user has a parallel signal even if every content script is missing.
     // The Allow / Deny buttons let the user authorize explicitly when the
     // in-page overlay never reached them.
-    if (notificationsApi) {
+    if (notificationsApi && notificationAnchor) {
       pendingBorrowNotifications.set(notificationId, {
         windowId: notificationAnchor.windowId,
         tabId: notificationAnchor.tabId,
@@ -567,10 +574,12 @@ export async function requestBorrowConfirmation(
           title: copy.title,
           message: copy.body(tabTitle),
           priority: 2,
-          requireInteraction: true,
-          silent: false,
           ...(hasButtons
-            ? { buttons: [{ title: copy.allowButton }, { title: copy.denyButton }] }
+            ? {
+                requireInteraction: true,
+                silent: false,
+                buttons: [{ title: copy.allowButton }, { title: copy.denyButton }],
+              }
             : {}),
         })
         .then(() => {

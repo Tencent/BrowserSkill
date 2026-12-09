@@ -556,6 +556,23 @@ impl SessionRegistry {
         }
     }
 
+    /// Update a recovered session's `agent_window_id` after Firefox restarts.
+    pub fn update_agent_window_id(
+        &self,
+        id: &SessionId,
+        browser: &BrowserId,
+        agent_window_id: i64,
+    ) {
+        let mut guard = self.inner.lock().expect("session registry poisoned");
+        if let Some(session) = guard
+            .sessions
+            .get_mut(id)
+            .filter(|s| &s.browser_id == browser)
+        {
+            session.agent_window_id = Some(agent_window_id);
+        }
+    }
+
     pub fn get(&self, id: &SessionId) -> Option<Session> {
         self.inner
             .lock()

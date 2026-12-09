@@ -72,6 +72,11 @@ function ridToString(): string {
   return `hs-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Minimum compatible daemon protocol required by the current browser engine (D11). */
+export function localMinCompatibleProtocol(engine = browserEngine()): string {
+  return engine === "firefox" ? PROTOCOL_VERSION : MIN_COMPATIBLE_PROTOCOL;
+}
+
 /**
  * Send the mandatory first frame on a fresh connection: `system.handshake`.
  */
@@ -88,7 +93,7 @@ export function performHandshake(
   const id = input.rpcId ?? ridToString();
   const engine = input.engine ?? browserEngine();
   // D11: Firefox extension requires daemon >= 0.5 (protocol 2.1); Chromium keeps floor 2.0.
-  const minCompatibleProtocol = engine === "firefox" ? PROTOCOL_VERSION : MIN_COMPATIBLE_PROTOCOL;
+  const minCompatibleProtocol = localMinCompatibleProtocol(engine);
   const params: HandshakeParams = {
     ...(input.auditEnabled !== undefined ? { audit_enabled: input.auditEnabled } : {}),
     ...(engine === "firefox" ? { engine } : {}),

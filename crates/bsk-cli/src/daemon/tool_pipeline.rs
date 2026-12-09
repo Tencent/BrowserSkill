@@ -1234,7 +1234,15 @@ fn resolve_wal_tab_id(
     params: &Value,
 ) -> Option<i64> {
     if *method == Method::ToolDialogAccept {
-        state.dialog_operations.active_dialog_tab_id(&session_id.0)
+        let raw_tid = state
+            .dialog_operations
+            .active_dialog_tab_id(&session_id.0)?;
+        if let Some(browser_id) = state.sessions.get(session_id).map(|s| s.browser_id)
+            && state.enhance.has_tab_id_remap(&browser_id)
+        {
+            return Some(state.enhance.external_tab_id(&browser_id, raw_tid));
+        }
+        Some(raw_tid)
     } else {
         params
             .get("tab_id")
@@ -1502,7 +1510,7 @@ async fn handle_tool_dispatch(
         .get(&session_id)
         .and_then(|s| state.browsers.get(&s.browser_id))
         .is_some_and(|b| b.is_firefox());
-    let mut external_params_for_wal = params.clone();
+    let external_params_for_wal = params.clone();
     if let Some(ref bid) = firefox_remap_browser
         && let Some(obj) = params.as_object_mut()
         && let Some(raw_tid) = obj.get("tab_id").and_then(Value::as_i64)
@@ -1535,7 +1543,10 @@ async fn handle_tool_dispatch(
                 )
                 .await
             {
-                Ok(ticket) => Some(ticket),
+                Ok(ticket) => Some(match firefox_remap_browser.clone() {
+                    Some(bid) => ticket.with_tab_externalizer(Arc::clone(&state.enhance), bid),
+                    None => ticket,
+                }),
                 Err(err) => {
                     drop(inflight_guard);
                     drop(_dialog_decision_guard);
@@ -1575,15 +1586,8 @@ async fn handle_tool_dispatch(
             Err(err) => Err(err),
             Ok(mut slot) => {
                 let preflight = if wal_mutating {
-                    // Always key Intent WAL by the stable external tab_id (never post-restart physical tab_id)
-                    // so explicit `--tab-id`, implicit active tab, and `bsk ledger` stay consistent.
-                    if let Some(ref bid) = firefox_remap_browser {
-                        remap_response_tab_ids_to_external(
-                            &state.enhance,
-                            bid,
-                            &mut external_params_for_wal,
-                        );
-                    }
+                    // `external_params_for_wal` was cloned before mapping `params["tab_id"]`
+                    // to physical, so it already carries the stable external `tab_id` for Intent WAL.
                     wal_tab_id =
                         resolve_wal_tab_id(state, &session_id, &method, &external_params_for_wal);
                     match state.intent_wal.check_gate(&session_id, wal_tab_id) {
@@ -1598,7 +1602,14 @@ async fn handle_tool_dispatch(
                                 &external_params_for_wal,
                             )
                             .await
-                            .map(|ticket| slot.attach_wal_ticket(ticket))
+                            .map(|ticket| {
+                                let ticket = match firefox_remap_browser.clone() {
+                                    Some(bid) => ticket
+                                        .with_tab_externalizer(Arc::clone(&state.enhance), bid),
+                                    None => ticket,
+                                };
+                                slot.attach_wal_ticket(ticket);
+                            })
                             .map_err(DispatchError::Rpc),
                     }
                 } else {
@@ -1611,6 +1622,7 @@ async fn handle_tool_dispatch(
                                 state,
                                 &session_id,
                                 &params,
+                                correlation.operation_id.as_deref(),
                                 &entry,
                             )
                             .await;

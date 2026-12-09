@@ -7,7 +7,6 @@
 //!   existence alone never proves BiDi is active — we must probe TCP connectivity
 //!   (and check modification time after launch).
 
-use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
@@ -23,13 +22,20 @@ pub struct BiDiServerFile {
 
 impl BiDiServerFile {
     pub fn ws_url(&self) -> String {
-        format!("ws://{}:{}/session", self.ws_host, self.ws_port)
+        let host = if self.ws_host.contains(':') && !self.ws_host.starts_with('[') {
+            format!("[{}]", self.ws_host)
+        } else {
+            self.ws_host.clone()
+        };
+        format!("ws://{host}:{}/session", self.ws_port)
     }
 
-    pub fn socket_addr(&self) -> Result<SocketAddr> {
-        format!("{}:{}", self.ws_host, self.ws_port)
-            .parse()
-            .with_context(|| format!("parse BiDi address {}:{}", self.ws_host, self.ws_port))
+    /// Host string with any surrounding IPv6 `[...]` brackets removed for `TcpStream::connect`.
+    fn connect_host(&self) -> &str {
+        self.ws_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(&self.ws_host)
     }
 }
 
@@ -215,10 +221,9 @@ pub fn bidi_server_file_path(profile_dir: &Path) -> PathBuf {
 /// Actively probe TCP reachability on the port reported in `WebDriverBiDiServer.json`.
 pub async fn probe_bidi_server(profile_dir: &Path) -> Option<BiDiServerFile> {
     let (info, _) = read_bidi_server_file(profile_dir)?;
-    let addr = info.socket_addr().ok()?;
     match tokio::time::timeout(
         Duration::from_millis(500),
-        tokio::net::TcpStream::connect(addr),
+        tokio::net::TcpStream::connect((info.connect_host(), info.ws_port)),
     )
     .await
     {
@@ -240,10 +245,9 @@ pub async fn wait_for_bidi_server(
                 .map(|m| m + Duration::from_secs(1) >= launched_at)
                 .unwrap_or(true);
             if is_fresh
-                && let Ok(addr) = info.socket_addr()
                 && tokio::time::timeout(
                     Duration::from_millis(400),
-                    tokio::net::TcpStream::connect(addr),
+                    tokio::net::TcpStream::connect((info.connect_host(), info.ws_port)),
                 )
                 .await
                 .is_ok_and(|res| res.is_ok())

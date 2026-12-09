@@ -25,6 +25,7 @@ export class FirefoxBidiBackend {
     { resolve: (value: Record<string, unknown>) => void; reject: (error: Error) => void }
   >();
   private readonly eventListeners = new Set<(event: BidiEventMessage) => void>();
+  private readonly pressedKeysByTab = new Map<string, Set<string>>();
   private transportSub: { dispose(): void } | null = null;
 
   constructor(private readonly transport: Transport) {
@@ -162,19 +163,34 @@ export class FirefoxBidiBackend {
     const key = mapCdpKeyToWebDriverKey(String(params.key ?? params.text ?? ""));
     if (!key) return;
     const modifiers = decodeModifierKeys(params.modifiers).filter((mod) => mod !== key);
+    const bucketKey = `${sessionId}:${tabId}`;
+    let pressed = this.pressedKeysByTab.get(bucketKey);
 
     const actions: Array<Record<string, unknown>> = [];
     if (type === "keyDown" || type === "rawKeyDown") {
+      if (!pressed) {
+        pressed = new Set<string>();
+        this.pressedKeysByTab.set(bucketKey, pressed);
+      }
+      pressed.add(key);
       for (const mod of modifiers) {
         actions.push({ type: "keyDown", value: mod });
       }
       actions.push({ type: "keyDown", value: key });
     } else if (type === "keyUp") {
+      if (pressed) {
+        pressed.delete(key);
+        if (pressed.size === 0) this.pressedKeysByTab.delete(bucketKey);
+      }
       actions.push({ type: "keyUp", value: key });
       for (const mod of [...modifiers].reverse()) {
         actions.push({ type: "keyUp", value: mod });
       }
     } else if (type === "char") {
+      // WebDriver BiDi `keyDown` already inserts printable characters and activates
+      // Space/Tab; skip the CDP follow-up `char` step when `rawKeyDown` already fired
+      // for this key so we never double-type.
+      if (pressed?.has(key)) return;
       for (const mod of modifiers) {
         actions.push({ type: "keyDown", value: mod });
       }
@@ -204,6 +220,7 @@ export class FirefoxBidiBackend {
   dispose(): void {
     this.transportSub?.dispose();
     this.transportSub = null;
+    this.pressedKeysByTab.clear();
     for (const entry of this.pending.values()) {
       entry.reject(new Error("BiDi backend disposed"));
     }

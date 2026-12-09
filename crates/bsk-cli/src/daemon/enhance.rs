@@ -230,6 +230,35 @@ impl EnhanceCoordinator {
         }
     }
 
+    /// Drop any cached BiDi context binding for a closed physical tab.
+    pub fn invalidate_physical_tab(&self, browser_id: &BrowserId, physical_tab_id: i64) {
+        let guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.get(browser_id) {
+            rec.context_map.invalidate_tab(physical_tab_id);
+        }
+    }
+
+    /// Drop any cached BiDi context AND stale `tab_id_remap` entry pointing to a
+    /// replaced physical tab ID so future references to the new tab are not misrouted.
+    pub fn forget_replaced_physical_tab(&self, browser_id: &BrowserId, removed_physical: i64) {
+        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.get_mut(browser_id) {
+            rec.context_map.invalidate_tab(removed_physical);
+            rec.tab_id_remap
+                .retain(|_, &mut phys| phys != removed_physical);
+        }
+    }
+
+    /// Clear post-restart tab ID remappings and cached BiDi context mappings when a
+    /// browser disconnects outside restart grace and its sessions are purged.
+    pub fn clear_tab_id_remap(&self, browser_id: &BrowserId) {
+        let mut guard = self.records.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(rec) = guard.get_mut(browser_id) {
+            rec.tab_id_remap.clear();
+            rec.context_map.clear();
+        }
+    }
+
     /// Cleanly end all active BiDi sessions (`session.end`) before daemon exit (7.13).
     pub async fn shutdown_all_bidi(&self) {
         let clients: Vec<Arc<BidiClient>> = {
@@ -853,6 +882,67 @@ impl EnhanceCoordinator {
             });
         }
         let enhance_id = format!("restore-{}", uuid::Uuid::new_v4());
+        // Reject concurrent enhance/restore-normal prompts or in-progress restarts before
+        // opening a consent dialog, and guard `restore_prompt_active` via RAII.
+        let already_normal_candidate = {
+            let mut guard = state
+                .enhance
+                .records
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let rec = guard.entry(client.id.clone()).or_default();
+            if rec.state.is_in_progress() || rec.restore_prompt_active {
+                return Err(RpcError {
+                    code: ErrorCode::EnhanceFailed,
+                    message: format!(
+                        "browser '{}' already has an enhance or restore-normal workflow in progress ({:?})",
+                        client.id, rec.state
+                    ),
+                    data: None,
+                });
+            }
+            let normal_candidate = rec.state == EnhanceState::Unavailable
+                && rec.bidi.as_ref().is_none_or(|b| b.is_closed());
+            rec.restore_prompt_active = true;
+            normal_candidate
+        };
+        struct RestorePromptGuard {
+            state: Arc<DaemonState>,
+            browser_id: BrowserId,
+        }
+        impl Drop for RestorePromptGuard {
+            fn drop(&mut self) {
+                let mut guard = self
+                    .state
+                    .enhance
+                    .records
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if let Some(rec) = guard.get_mut(&self.browser_id) {
+                    rec.restore_prompt_active = false;
+                }
+            }
+        }
+        let _prompt_guard = RestorePromptGuard {
+            state: Arc::clone(&state),
+            browser_id: client.id.clone(),
+        };
+
+        if already_normal_candidate {
+            let origin = client.origin.clone();
+            if let Ok(Ok(inst)) =
+                tokio::task::spawn_blocking(move || locate_firefox_for_origin(&origin)).await
+                && !inst.has_remote_debugging_arg
+            {
+                return Ok(BrowserRestoreNormalResult {
+                    enhance_id,
+                    browser_instance_id: client.id.0.clone(),
+                    state: EnhanceState::Unavailable,
+                    restored: true,
+                });
+            }
+        }
+
         let affected_sessions: Vec<EnhanceAffectedSession> = state
             .sessions
             .snapshot()
@@ -964,6 +1054,7 @@ impl EnhanceCoordinator {
             .browsers
             .get(&client.id)
             .map_or(client.generation, |c| c.generation);
+        let pre_quit_sessions = state.sessions.ids_for_browser(&client.id);
         set_state(&state, &client.id, EnhanceState::Quitting, None);
         persist_journal(
             &state,
@@ -1023,6 +1114,10 @@ impl EnhanceCoordinator {
         if let Err(err) = launch_res {
             let _ = remove_marker_block(&inst.profile_dir);
             clear_persisted_journal(&state);
+            for sid in &pre_quit_sessions {
+                state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+            }
+            state.enhance.clear_tab_id_remap(&client.id);
             reset_restore_normal_after_failure(
                 &state,
                 &client.id,
@@ -1048,10 +1143,10 @@ impl EnhanceCoordinator {
         let _ = remove_marker_block(&inst.profile_dir);
         clear_persisted_journal(&state);
 
-        // Tear down any pre-restart sessions on this browser because restore-normal restarts
-        // Firefox cleanly without reclaiming old sessions in the extension's SessionManager.
-        for sid in state.sessions.ids_for_browser(&client.id) {
-            state.teardown_session(&sid, RpcErrorReason::BrowserRestarted.as_str());
+        // Tear down only pre-restart sessions so a brand-new session started right after
+        // reconnect is never killed by restore-normal cleanup.
+        for sid in &pre_quit_sessions {
+            state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
         }
 
         {
@@ -1394,6 +1489,7 @@ impl EnhanceCoordinator {
         state: &Arc<DaemonState>,
         session_id: &SessionId,
         raw_params: &Value,
+        operation_id: Option<&str>,
         inflight: &Arc<super::inflight::ToolInflightEntry>,
     ) -> Result<Value, super::queue::DispatchError> {
         use super::queue::DispatchError;
@@ -1609,7 +1705,15 @@ impl EnhanceCoordinator {
 
         let await_promise = params.await_promise.unwrap_or(true);
         let timeout = Duration::from_millis(params.timeout_ms.unwrap_or(30_000) as u64);
-        let eval_fut = bidi.send_command(
+        // Bind `(session_id, physical_tab_id) -> operation_id` while `script.evaluate` is
+        // running so JS dialogs (`alert`/`confirm`/`prompt`) suspend the operation cleanly
+        // into `DialogPending` instead of hanging until the 30s BiDi timeout.
+        let _daemon_dialog_guard = operation_id.map(|op_id| {
+            state
+                .dialog_operations
+                .bind_daemon_operation(&session_id.0, physical_tab_id, op_id)
+        });
+        let eval_fut = bidi.send_command_with_deadline(
             "script.evaluate",
             json!({
                 "expression": params.expression,
@@ -1617,7 +1721,7 @@ impl EnhanceCoordinator {
                 "awaitPromise": await_promise,
                 "resultOwnership": "none",
             }),
-            timeout,
+            super::queue::dialog_deadline(timeout, Some(inflight.dialog_pending.subscribe())),
         );
         let cancel_tok = inflight.cancel_token();
         let eval_res = tokio::select! {
@@ -1935,6 +2039,7 @@ async fn run_enhance_workflow(
         .browsers
         .get(&browser_id)
         .map_or(client.generation, |c| c.generation);
+    let pre_quit_sessions = state.sessions.ids_for_browser(&browser_id);
 
     // --- Step 3: Graceful Quit (7.3) ---
     set_state(&state, &browser_id, EnhanceState::Quitting, None);
@@ -1999,6 +2104,10 @@ async fn run_enhance_workflow(
             "firefox.enhance_rollback",
             json!({ "enhance_id": enhance_id, "stage": "relaunching" }),
         );
+        for sid in &pre_quit_sessions {
+            state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+        }
+        state.enhance.clear_tab_id_remap(&browser_id);
         finish(
             &state,
             EnhanceState::Unavailable,
@@ -2024,6 +2133,10 @@ async fn run_enhance_workflow(
             let _ = drop_resume_once_keep_recommended(&inst.profile_dir);
             clear_persisted_journal(&state);
             set_pending_degraded_prompt(&state, &browser_id, true);
+            for sid in &pre_quit_sessions {
+                state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+            }
+            state.enhance.clear_tab_id_remap(&browser_id);
             finish(
                 &state,
                 EnhanceState::Degraded,
@@ -2061,6 +2174,10 @@ async fn run_enhance_workflow(
             let _ = drop_resume_once_keep_recommended(&inst.profile_dir);
             clear_persisted_journal(&state);
             set_pending_degraded_prompt(&state, &browser_id, true);
+            for sid in &pre_quit_sessions {
+                state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+            }
+            state.enhance.clear_tab_id_remap(&browser_id);
             finish(
                 &state,
                 EnhanceState::Degraded,
@@ -2085,6 +2202,10 @@ async fn run_enhance_workflow(
             let _ = drop_resume_once_keep_recommended(&inst.profile_dir);
             clear_persisted_journal(&state);
             set_pending_degraded_prompt(&state, &browser_id, true);
+            for sid in &pre_quit_sessions {
+                state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+            }
+            state.enhance.clear_tab_id_remap(&browser_id);
             finish(
                 &state,
                 EnhanceState::Degraded,
@@ -2141,25 +2262,35 @@ async fn run_enhance_workflow(
     if let Some(new_client) = reconnected {
         match request_extension_recover(&new_client, &enhance_id, manifest).await {
             Ok(recovered) => {
-                let mut guard = state
-                    .enhance
-                    .records
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if let Some(rec) = guard.get_mut(&browser_id) {
-                    rec.tab_id_remap.clear();
-                    // Only remap session-owned tabs so user tabs never collide with newly opened
-                    // post-restart session tabs.
-                    if !recovered.recovered_sessions.is_empty() {
-                        for sess in recovered.recovered_sessions {
-                            for m in sess.tab_mappings {
+                let mut recovered_ids: HashSet<String> = HashSet::new();
+                {
+                    let mut guard = state
+                        .enhance
+                        .records
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if let Some(rec) = guard.get_mut(&browser_id) {
+                        rec.tab_id_remap.clear();
+                        // Only remap recovered session-owned tabs so user tabs never collide with
+                        // newly opened post-restart session tabs.
+                        for sess in &recovered.recovered_sessions {
+                            recovered_ids.insert(sess.session_id.clone());
+                            state.sessions.update_agent_window_id(
+                                &SessionId(sess.session_id.clone()),
+                                &browser_id,
+                                sess.agent_window_id,
+                            );
+                            for m in &sess.tab_mappings {
                                 rec.tab_id_remap.insert(m.old_tab_id, m.new_tab_id);
                             }
                         }
-                    } else {
-                        for m in recovered.tab_mappings {
-                            rec.tab_id_remap.insert(m.old_tab_id, m.new_tab_id);
-                        }
+                    }
+                }
+                // Tear down only pre-restart sessions that the extension could not reclaim
+                // (never kill newly created post-restart sessions).
+                for sid in &pre_quit_sessions {
+                    if !recovered_ids.contains(&sid.0) {
+                        state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
                     }
                 }
             }
@@ -2168,8 +2299,12 @@ async fn run_enhance_workflow(
                     browser = %browser_id,
                     enhance_id = %enhance_id,
                     %err,
-                    "enhance.recover failed after Firefox reconnect; pre-restart session tab mappings unavailable"
+                    "enhance.recover failed after Firefox reconnect; tearing down unrecovered pre-restart sessions"
                 );
+                for sid in &pre_quit_sessions {
+                    state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+                }
+                state.enhance.clear_tab_id_remap(&browser_id);
             }
         }
         record_enhance_audit(
@@ -2187,6 +2322,10 @@ async fn run_enhance_workflow(
             None,
         );
     } else {
+        for sid in &pre_quit_sessions {
+            state.teardown_session(sid, RpcErrorReason::BrowserRestarted.as_str());
+        }
+        state.enhance.clear_tab_id_remap(&browser_id);
         record_enhance_audit(
             &state,
             &browser_id,
@@ -2217,9 +2356,12 @@ fn spawn_bidi_event_forwarder(
     let mut rx = bidi.subscribe_events();
     let shutdown = bidi.shutdown_notifier();
     tokio::spawn(async move {
-        // Negative cache for non-agent browsing contexts (user's personal tabs) so
-        // `log.entryAdded` storms from normal browsing never trigger repeated `getTree`/`tab_list`.
-        let mut non_agent_contexts: HashSet<String> = HashSet::new();
+        // Short-TTL negative cache for non-agent browsing contexts (user's personal tabs) so
+        // `log.entryAdded` storms from normal browsing never trigger repeated `getTree`/`tab_list`,
+        // while newly borrowed tabs or critical dialog events are never permanently dropped.
+        const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(5);
+        let mut non_agent_contexts: HashMap<String, Instant> = HashMap::new();
+        let mut last_sessions: Vec<SessionId> = Vec::new();
         loop {
             let ev = tokio::select! {
                 _ = shutdown.notified() => break,
@@ -2241,9 +2383,11 @@ fn spawn_bidi_event_forwarder(
                 .or_else(|| ev.params.get("source").and_then(|s| s.get("context")))
                 .and_then(Value::as_str)
                 .map(ToString::to_string);
-            let cached_tab_before_destroy = ctx_id
-                .as_deref()
-                .and_then(|c| context_map.tab_for_context(c));
+            let cached_before_destroy = ctx_id.as_deref().and_then(|c| {
+                let tid = context_map.tab_for_context(c)?;
+                let sid = context_map.session_for_context(c).map(SessionId);
+                Some((sid, tid))
+            });
             if ev.method == "browsingContext.contextDestroyed"
                 && let Some(ref c) = ctx_id
             {
@@ -2256,43 +2400,64 @@ fn spawn_bidi_event_forwarder(
             let sessions = state.sessions.ids_for_browser(&browser_id);
             if sessions.is_empty() {
                 non_agent_contexts.clear();
+                last_sessions.clear();
                 continue;
             }
-            let resolved: Option<(Option<SessionId>, i64)> = if let Some(tid) =
-                cached_tab_before_destroy
+            if sessions != last_sessions {
+                non_agent_contexts.clear();
+                last_sessions = sessions.clone();
+            }
+            let is_high_priority_event = matches!(
+                ev.method.as_str(),
+                "browsingContext.userPromptOpened"
+                    | "browsingContext.userPromptClosed"
+                    | "input.fileDialogOpened"
+            );
+            let resolved: Option<(SessionId, i64)> = if let Some((cached_sid, tid)) =
+                cached_before_destroy
             {
-                let owner_sid = if sessions.len() == 1 {
-                    Some(sessions[0].clone())
-                } else {
-                    None
+                let owner_sid = match cached_sid {
+                    Some(sid) if sessions.contains(&sid) => Some(sid),
+                    Some(_) => None,
+                    None if sessions.len() == 1 => Some(sessions[0].clone()),
+                    None => None,
                 };
-                Some((owner_sid, tid))
+                owner_sid.map(|sid| (sid, tid))
             } else if let Some(ref cid) = ctx_id
                 && ev.method != "browsingContext.contextDestroyed"
             {
-                if non_agent_contexts.contains(cid) {
+                let now = Instant::now();
+                if !is_high_priority_event
+                    && non_agent_contexts.get(cid).is_some_and(|exp| now < *exp)
+                {
                     continue;
                 }
                 match resolve_tab_id_for_bidi_context(&client, &sessions, &bidi, &context_map, cid)
                     .await
                 {
-                    Some((sid, tid)) => Some((Some(sid), tid)),
-                    None => {
+                    BidiContextEventMatch::Matched(sid, tid) => {
+                        non_agent_contexts.remove(cid);
+                        Some((sid, tid))
+                    }
+                    BidiContextEventMatch::DefinitelyForeign => {
                         if non_agent_contexts.len() >= 512 {
-                            non_agent_contexts.clear();
+                            non_agent_contexts.retain(|_, exp| now < *exp);
+                            if non_agent_contexts.len() >= 512 {
+                                non_agent_contexts.clear();
+                            }
                         }
-                        non_agent_contexts.insert(cid.clone());
+                        non_agent_contexts.insert(cid.clone(), now + NEGATIVE_CACHE_TTL);
                         continue;
                     }
+                    BidiContextEventMatch::Indeterminate => continue,
                 }
             } else {
                 None
             };
-            let Some((owner_sid, tab_id)) = resolved else {
+            let Some((target_sid, tab_id)) = resolved else {
                 // Never forward unowned / personal-tab BiDi events to agent sessions.
                 continue;
             };
-            let target_sid = owner_sid.unwrap_or_else(|| sessions[0].clone());
             let payload = BidiEventPayload {
                 session_id: target_sid.0,
                 tab_id: Some(tab_id),
@@ -2306,8 +2471,16 @@ fn spawn_bidi_event_forwarder(
     });
 }
 
+enum BidiContextEventMatch {
+    Matched(SessionId, i64),
+    /// Every active session already has a proven `clientWindow` and none match this context.
+    DefinitelyForeign,
+    /// Ownership could not yet be determined (do not negative-cache).
+    Indeterminate,
+}
+
 /// Resolve an uncached BiDi `browsingContext` id back to an agent-owned Firefox `(session_id, tab_id)`
-/// strictly within a session's known `clientWindow` so user personal tabs on the same URL can never
+/// strictly within a session's proven `clientWindow` so user personal tabs on the same URL can never
 /// hijack `context_map` or leak events into agent sessions.
 async fn resolve_tab_id_for_bidi_context(
     client: &BrowserClient,
@@ -2315,20 +2488,66 @@ async fn resolve_tab_id_for_bidi_context(
     bidi: &BidiClient,
     context_map: &ContextMap,
     ctx_id: &str,
-) -> Option<(SessionId, i64)> {
-    let contexts = ContextMap::list_top_level_contexts(bidi).await.ok()?;
-    let target_ctx = contexts.iter().find(|c| c.context == ctx_id)?;
-    let target_cw = target_ctx.client_window.as_deref()?;
+) -> BidiContextEventMatch {
+    let Ok(mut contexts) = ContextMap::list_top_level_contexts(bidi).await else {
+        return BidiContextEventMatch::Indeterminate;
+    };
+    let Some(target_ctx) = contexts.iter().find(|c| c.context == ctx_id).cloned() else {
+        return BidiContextEventMatch::Indeterminate;
+    };
+    let Some(target_cw) = target_ctx.client_window.as_deref() else {
+        return BidiContextEventMatch::Indeterminate;
+    };
 
-    // Require proven `clientWindow` ownership before binding or forwarding any event.
-    let owner_sid = context_map
+    // Lazily bind `clientWindow` once for any active session that has not yet executed
+    // a `bidi.send` (e.g. freshly opened via `bsk open`), so Agent Window console/dialog
+    // events work immediately and are never falsely poisoned as foreign.
+    let mut all_sessions_bound = true;
+    if context_map
         .session_for_client_window(target_cw)
         .map(SessionId)
-        .filter(|sid| sessions.contains(sid))?;
+        .filter(|sid| sessions.contains(sid))
+        .is_none()
+    {
+        for sid in sessions {
+            if context_map.client_window_for_session(&sid.0).is_some() {
+                continue;
+            }
+            if let Some((cw, fresh)) = discover_session_client_window(client, &sid.0, bidi).await {
+                context_map.bind_session_window(&sid.0, cw);
+                contexts = fresh;
+            } else {
+                all_sessions_bound = false;
+            }
+        }
+    }
 
-    let tabs = query_session_tabs(client, &owner_sid.0).await?;
+    let target_ctx = contexts
+        .iter()
+        .find(|c| c.context == ctx_id)
+        .unwrap_or(&target_ctx);
+    let Some(target_cw) = target_ctx.client_window.as_deref() else {
+        return BidiContextEventMatch::Indeterminate;
+    };
+
+    // Require proven `clientWindow` ownership before binding or forwarding any event.
+    let Some(owner_sid) = context_map
+        .session_for_client_window(target_cw)
+        .map(SessionId)
+        .filter(|sid| sessions.contains(sid))
+    else {
+        return if all_sessions_bound {
+            BidiContextEventMatch::DefinitelyForeign
+        } else {
+            BidiContextEventMatch::Indeterminate
+        };
+    };
+
+    let Some(tabs) = query_session_tabs(client, &owner_sid.0).await else {
+        return BidiContextEventMatch::Indeterminate;
+    };
     if tabs.is_empty() {
-        return None;
+        return BidiContextEventMatch::Indeterminate;
     }
     let exact: Vec<&ExtensionTabSummary> = tabs
         .iter()
@@ -2345,15 +2564,18 @@ async fn resolve_tab_id_for_bidi_context(
             Some(compat[0].tab_id)
         } else if compat.len() > 1 {
             compat.iter().find(|t| t.active).map(|t| t.tab_id)
+        } else if tabs.len() == 1 {
+            // Single tab inside the proven Agent Window (e.g. URL drifted during navigation).
+            Some(tabs[0].tab_id)
         } else {
             None
         }
     };
     if let Some(tid) = matched {
-        context_map.bind(tid, ctx_id.to_string());
-        return Some((owner_sid, tid));
+        context_map.bind_for_session(tid, ctx_id.to_string(), &owner_sid.0);
+        return BidiContextEventMatch::Matched(owner_sid, tid);
     }
-    None
+    BidiContextEventMatch::Indeterminate
 }
 
 async fn request_extension_consent(
@@ -2900,7 +3122,7 @@ fn bind_resolved_context(
     tab_id: i64,
     info: &super::bidi::context_map::BidiContextInfo,
 ) {
-    context_map.bind(tab_id, info.context.clone());
+    context_map.bind_for_session(tab_id, info.context.clone(), session_id);
     if let Some(ref cw) = info.client_window {
         context_map.bind_session_window(session_id, cw.clone());
     }

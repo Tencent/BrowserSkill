@@ -1689,7 +1689,7 @@ enum WaitOutcome {
 
 /// A dialog adds one bounded 60s decision budget to the original RPC deadline.
 /// Ordinary requests retain their original timeout; repeated dialogs cannot reset it forever.
-async fn dialog_deadline(
+pub(super) async fn dialog_deadline(
     timeout: Duration,
     mut changes: Option<tokio::sync::watch::Receiver<bool>>,
 ) {

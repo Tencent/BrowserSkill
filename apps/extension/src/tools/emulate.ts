@@ -275,9 +275,10 @@ export async function handleEmulate(
   const merged = mergeEmulateOverrides(current ? stored.overrides : undefined, overrides);
   const warnings: string[] = [];
   const hasNonTouchOverride =
-    (merged.width !== undefined && merged.height !== undefined) ||
-    merged.user_agent !== undefined ||
-    merged.accept_language !== undefined;
+    (overrides.width !== undefined && overrides.height !== undefined) ||
+    overrides.user_agent !== undefined ||
+    overrides.accept_language !== undefined;
+  let touchUnsupported = false;
   try {
     if (deps.signal?.aborted) return { code: "cancelled", message: "emulate aborted" };
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
@@ -321,6 +322,7 @@ export async function handleEmulate(
         // on Firefox, while explicit touch-only requests still fail with `unsupported`.
         if (reason === "touch_unsupported" && hasNonTouchOverride) {
           warnings.push("touch_unsupported");
+          touchUnsupported = true;
         } else {
           throw touchErr;
         }
@@ -329,17 +331,25 @@ export async function handleEmulate(
   } catch (err) {
     return cdpFailed(err);
   }
-  // Record the merged state only once it was fully applied.
+  const applied: EmulateOverrides = touchUnsupported
+    ? (() => {
+        const next = { ...merged };
+        delete next.touch;
+        delete next.max_touch_points;
+        return next;
+      })()
+    : merged;
+  // Record the applied state only once it was fully applied.
   states.set(target.tabId, {
     cdp: deps.cdp,
     attachmentId: deps.cdp.getAttachmentId?.(target.tabId),
-    overrides: merged,
+    overrides: applied,
   });
   sessionEmulationStates.set(ctx, states);
   return {
     tab_id: target.tabId,
     cleared: false,
-    applied: merged,
+    applied,
     note: EMULATE_SCOPE_NOTE,
     ...(warnings.length > 0 ? { warnings } : {}),
   };

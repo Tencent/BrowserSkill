@@ -628,6 +628,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     // Firefox browser is inside its enhanced-mode restart grace period (7.4),
     // where live sessions are intentionally preserved across the restart.
     if !state.enhance.is_in_restart_grace(&browser_id) {
+        state.enhance.clear_tab_id_remap(&browser_id);
         state.purge_sessions_of_browser(
             &browser_id,
             bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
@@ -998,6 +999,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
                 );
             } else {
                 info!(id = %browser_id, generation, "browser disconnected");
+                state.enhance.clear_tab_id_remap(&browser_id);
                 state.purge_sessions_of_browser(
                     &browser_id,
                     bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
@@ -1027,6 +1029,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
                     id = %browser_id,
                     generation, "browser disconnected after prior eviction; purging leftover sessions"
                 );
+                state.enhance.clear_tab_id_remap(&browser_id);
                 state.purge_sessions_of_browser(
                     &browser_id,
                     bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
@@ -1065,8 +1068,9 @@ fn handle_inbound_frame(
                     .get(&super::sessions::SessionId(dlg.session_id.clone()))
                     .is_some_and(|s| s.browser_id == client.id)
                 {
-                    state.dialog_operations.dialog_changed(&dlg);
-                    if let Some(id) = dlg.operation_id.as_deref()
+                    let matched_op_id = state.dialog_operations.dialog_changed(&dlg);
+                    let op_id = dlg.operation_id.as_deref().or(matched_op_id.as_deref());
+                    if let Some(id) = op_id
                         && let Some(operation) = state.dialog_operations.get(&dlg.session_id, id)
                         && let Some(inflight) = state.tool_inflight.get(&operation.cli_rpc_id)
                     {
@@ -1329,9 +1333,16 @@ fn handle_session_tab_closed(
         );
         return;
     }
-    state.scopes.record_tab_closed(&sid, closed.tab_id);
-    state.run_logs.record_tab_closed(&sid.0, closed.tab_id);
-    debug!(session = %sid, tab_id = closed.tab_id, "evicted daemon tab cache after tab closure");
+    let external_tab_id = state.enhance.external_tab_id(sender, closed.tab_id);
+    state.enhance.invalidate_physical_tab(sender, closed.tab_id);
+    state.scopes.record_tab_closed(&sid, external_tab_id);
+    state.run_logs.record_tab_closed(&sid.0, external_tab_id);
+    debug!(
+        session = %sid,
+        physical_tab_id = closed.tab_id,
+        tab_id = external_tab_id,
+        "evicted daemon tab cache after tab closure"
+    );
 }
 
 fn handle_session_tab_replaced(
@@ -1369,20 +1380,29 @@ fn handle_session_tab_replaced(
     // Migrate IntentWal BEFORE exposing `added_tab_id` in scopes/run_logs so a
     // concurrent omitted-tab mutation resolving `active_tab_id` hits the freeze
     // whether it reads `removed_tab_id` (redirected) or `added_tab_id`.
+    let removed_external = state
+        .enhance
+        .external_tab_id(sender, replaced.removed_tab_id);
+    let added_external = state.enhance.external_tab_id(sender, replaced.added_tab_id);
     state
-        .intent_wal
-        .replace_tab(&sid, replaced.removed_tab_id, replaced.added_tab_id);
-    state
-        .scopes
-        .record_tab_replaced(&sid, replaced.removed_tab_id, replaced.added_tab_id);
-    state
-        .run_logs
-        .record_tab_replaced(&sid.0, replaced.removed_tab_id, replaced.added_tab_id);
+        .enhance
+        .forget_replaced_physical_tab(sender, replaced.removed_tab_id);
+    if removed_external != added_external {
+        state
+            .intent_wal
+            .replace_tab(&sid, removed_external, added_external);
+        state
+            .scopes
+            .record_tab_replaced(&sid, removed_external, added_external);
+        state
+            .run_logs
+            .record_tab_replaced(&sid.0, removed_external, added_external);
+    }
     debug!(
         session = %sid,
-        removed_tab_id = replaced.removed_tab_id,
-        added_tab_id = replaced.added_tab_id,
-        "migrated daemon tab state after Chrome tab replacement"
+        removed_tab_id = removed_external,
+        added_tab_id = added_external,
+        "migrated daemon tab state after tab replacement"
     );
 }
 

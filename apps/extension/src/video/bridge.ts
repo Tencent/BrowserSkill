@@ -52,9 +52,17 @@ export function attachVideoBridge(
         const current = await chrome.webNavigation.getFrame(
           frame as chrome.webNavigation.GetFrameDetails,
         );
+        // Firefox does not populate Chromium's `frameType` or `documentLifecycle` fields.
+        const isOutermost =
+          current?.frameType !== undefined
+            ? current.frameType === "outermost_frame"
+            : current?.parentFrameId === -1;
+        const isActive =
+          current?.documentLifecycle === undefined || current.documentLifecycle === "active";
         if (
-          current?.frameType !== "outermost_frame" ||
-          current.documentLifecycle !== "active" ||
+          !current ||
+          !isOutermost ||
+          !isActive ||
           (sender.documentId && current.documentId !== sender.documentId)
         )
           throw new Error("Video overlay document changed");

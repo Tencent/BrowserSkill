@@ -458,7 +458,19 @@ export class FirefoxNetworkDomain {
         const override = this.pendingRequestHeaders.get(details.requestId);
         if (!override) return undefined;
         this.pendingRequestHeaders.delete(details.requestId);
-        return { requestHeaders: override };
+        // Merge overrides case-insensitively onto existing browser-supplied headers
+        // so Cookie, Authorization, Content-Type, Referer, User-Agent, etc. are preserved.
+        const merged = (details.requestHeaders ?? []).map((h) => ({ ...h }));
+        for (const next of override) {
+          const lower = next.name.toLowerCase();
+          const idx = merged.findIndex((h) => h.name.toLowerCase() === lower);
+          if (idx >= 0) {
+            merged[idx] = { name: next.name, value: next.value };
+          } else {
+            merged.push({ name: next.name, value: next.value });
+          }
+        }
+        return { requestHeaders: merged };
       };
       this.beforeSendHeadersListenersByTab.set(tabId, headerListener);
       chrome.webRequest.onBeforeSendHeaders.addListener(

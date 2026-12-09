@@ -46,7 +46,7 @@ use crate::cli::{
 use crate::ipc_client::IpcClient;
 
 const SESSION_START_TIMEOUT: Duration =
-    crate::daemon::browsers::EXTENSION_CONNECT_WAIT.saturating_add(Duration::from_secs(10));
+    crate::daemon::browsers::EXTENSION_CONNECT_WAIT.saturating_add(Duration::from_secs(35));
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const LEDGER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -1051,7 +1051,7 @@ async fn session(
                     &ctx,
                     Method::BrowserRestoreNormal,
                     serde_json::to_value(&params).unwrap_or(Value::Null),
-                    Duration::from_secs(150),
+                    Duration::from_secs(160),
                 )
                 .await?;
             Ok(Reply::json(value))

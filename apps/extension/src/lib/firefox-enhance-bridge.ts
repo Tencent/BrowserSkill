@@ -310,7 +310,20 @@ async function handlePrepare(
 
   for (const win of allWindows) {
     if (typeof win.id !== "number") continue;
-    if (win.incognito) privateWindowCount += 1;
+    if (win.incognito) {
+      privateWindowCount += 1;
+      // Never persist Private Browsing tab URLs to storage.local or tag them for
+      // recovery: Firefox intentionally drops private windows on restart, and
+      // reopening them in a normal window would violate privacy guarantees.
+      windows.push({
+        window_id: win.id,
+        incognito: true,
+        focused: Boolean(win.focused),
+        ...(typeof win.width === "number" ? { width: win.width } : {}),
+        ...(typeof win.height === "number" ? { height: win.height } : {}),
+      });
+      continue;
+    }
     const session = sessions.findByWindowId(win.id);
     if (ffSessions?.setWindowValue) {
       await ffSessions.setWindowValue(win.id, SESSION_OLD_WINDOW_KEY, win.id).catch(() => {});
@@ -322,7 +335,7 @@ async function handlePrepare(
     }
     windows.push({
       window_id: win.id,
-      incognito: Boolean(win.incognito),
+      incognito: false,
       ...(session ? { session_id: session.sessionId } : {}),
       focused: Boolean(win.focused),
       ...(typeof win.width === "number" ? { width: win.width } : {}),
@@ -490,24 +503,45 @@ async function handleRecover(
   let reopenedTabCount = 0;
   const reopenedBySession = new Map<string, string[]>();
   const manifest = params.manifest;
+  const privateWindowIds = new Set(
+    (manifest.windows ?? []).filter((w) => w.incognito).map((w) => w.window_id),
+  );
   for (const expected of manifest.tabs ?? []) {
     if (restoredOldTabIds.has(expected.tab_id)) continue;
+    if (privateWindowIds.has(expected.window_id)) continue;
     if (!expected.url || expected.url.startsWith("about:")) continue;
-    const targetWindow = expected.session_id
-      ? sessionWindowMap.get(expected.session_id)
-      : undefined;
+    let targetWindow = expected.session_id ? sessionWindowMap.get(expected.session_id) : undefined;
     try {
-      const created = await chrome.tabs.create({
-        url: expected.url,
-        pinned: expected.pinned,
-        active: expected.active,
-        ...(targetWindow !== undefined ? { windowId: targetWindow.windowId } : {}),
-      });
-      reopenedTabCount += 1;
-      if (typeof created.id === "number" && expected.session_id) {
+      let createdTabId: number | undefined;
+      if (expected.session_id && targetWindow === undefined) {
+        // Recreate a dedicated Agent Window rather than dropping Agent tabs into a user window.
+        const createdWin = await chrome.windows.create({
+          url: expected.url,
+          focused: false,
+        });
+        if (typeof createdWin?.id === "number") {
+          targetWindow = { windowId: createdWin.id, incognito: false };
+          sessionWindowMap.set(expected.session_id, targetWindow);
+          createdTabId = createdWin.tabs?.[0]?.id;
+          if (createdTabId !== undefined && expected.pinned) {
+            await chrome.tabs.update(createdTabId, { pinned: true }).catch(() => {});
+          }
+          reopenedTabCount += 1;
+        }
+      } else {
+        const created = await chrome.tabs.create({
+          url: expected.url,
+          pinned: expected.pinned,
+          active: expected.active,
+          ...(targetWindow !== undefined ? { windowId: targetWindow.windowId } : {}),
+        });
+        createdTabId = created.id;
+        reopenedTabCount += 1;
+      }
+      if (typeof createdTabId === "number" && expected.session_id) {
         const mapping: EnhanceTabIdMapping = {
           old_tab_id: expected.tab_id,
-          new_tab_id: created.id,
+          new_tab_id: createdTabId,
         };
         tabMappings.push(mapping);
         const list = sessionTabMappings.get(expected.session_id) ?? [];
@@ -516,7 +550,7 @@ async function handleRecover(
         if (expected.controlled) {
           recordSessionTab(
             expected.session_id,
-            created.id,
+            createdTabId,
             Boolean(expected.borrowed),
             expected.origin_window_id,
           );

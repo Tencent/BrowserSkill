@@ -102,6 +102,16 @@ const FRAME_ROUTED_METHODS = new Set([
   "Runtime.evaluate",
 ]);
 
+interface PendingBidiDialogEntry {
+  dialog: PendingJavaScriptDialog;
+  bidiContext?: string;
+  bidiSessionId?: string;
+  resolving: boolean;
+  timer?: ReturnType<typeof setTimeout>;
+}
+
+const DIALOG_DECISION_TIMEOUT_MS = 30_000;
+
 export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdpRunner {
   private readonly shims = new Map<number, ReturnType<typeof createFirefoxCdpShim>>();
   private readonly sessionTabs = new Map<string, Set<number>>();
@@ -109,13 +119,14 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   private readonly dialogListeners = new Set<DialogChangedHandler>();
   private readonly dialogsByTab = new Map<number, JavaScriptDialogInfo[]>();
   private readonly dialogSeqByTab = new Map<number, number>();
-  private readonly pendingDialogsById = new Map<string, PendingJavaScriptDialog>();
-  private readonly pendingDialogContextByTab = new Map<number, string>();
+  private readonly dialogCloseGenByTab = new Map<number, number>();
+  private readonly pendingDialogsById = new Map<string, PendingBidiDialogEntry>();
   private readonly consoleByTab = new Map<number, ConsoleEntry[]>();
   private readonly consoleSeqByTab = new Map<number, number>();
   private readonly consoleStartedAtByTab = new Map<number, number>();
   private readonly controlledTabs = new Set<number>();
   private readonly hookedTabs = new Set<number>();
+  private readonly localeOverrideTabs = new Set<number>();
   private readonly network: FirefoxNetworkDomain;
   private readonly capture: FirefoxCaptureDomain;
   private readonly navigation: FirefoxNavigationDomain;
@@ -143,11 +154,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
           void injectFirefoxAgentScript(tabId, [frameId]).catch(() => {});
           if (!this.bidi?.isEnhanced()) {
             this.hookedTabs.add(tabId);
-            void injectControlledTabHooks(tabId, [frameId])
-              .then((startedAt) => {
-                if (frameId === 0) this.consoleStartedAtByTab.set(tabId, startedAt);
-              })
-              .catch(() => {});
+            void this.injectControlledTabHooksChecked(tabId, [frameId], frameId === 0);
           }
         }
       },
@@ -227,6 +234,42 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
 
   isEnhanced(): boolean {
     return this.bidi?.isEnhanced() ?? false;
+  }
+
+  /**
+   * Remove Normal-Mode MAIN-world dialog/console hooks whenever Enhanced Mode
+   * activates (including tabs tracked during `enhance.recover` before
+   * `browser.enhance_progress` flips `isEnhanced()` to true), so BiDi handles
+   * native dialogs and console events without hijacking or duplication.
+   */
+  async onEnhancedModeActivated(): Promise<void> {
+    if (this.hookedTabs.size === 0) return;
+    const tabs = [...this.hookedTabs];
+    this.hookedTabs.clear();
+    await Promise.allSettled(tabs.map((tabId) => restoreControlledTabHooks(tabId)));
+  }
+
+  /**
+   * Inject Normal-Mode MAIN-world hooks and immediately restore them if Enhanced Mode
+   * activated or the tab left session scope while the `executeScript` calls were in flight.
+   */
+  private async injectControlledTabHooksChecked(
+    tabId: number,
+    frameIds?: number[],
+    recordStartedAt = true,
+  ): Promise<void> {
+    try {
+      const startedAt = await injectControlledTabHooks(tabId, frameIds);
+      if (this.bidi?.isEnhanced() || !this.hookedTabs.has(tabId)) {
+        await restoreControlledTabHooks(tabId).catch(() => {});
+        return;
+      }
+      if (recordStartedAt) {
+        this.consoleStartedAtByTab.set(tabId, startedAt);
+      }
+    } catch {
+      // Ignore restricted or closing tabs.
+    }
   }
 
   consoleCaptureStartedAt(tabId: number): number | undefined {
@@ -462,15 +505,25 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       case "Page.handleJavaScriptDialog": {
         const accept = Boolean(p.accept);
         const promptText = typeof p.promptText === "string" ? p.promptText : undefined;
-        const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
+        const oldest = [...this.pendingDialogsById.entries()].find(
+          ([, entry]) => entry.dialog.tab_id === tabId,
+        );
+        const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId) ?? oldest?.[1].bidiSessionId;
         if (this.bidi?.isEnhanced() && sessionId) {
-          const context = this.pendingDialogContextByTab.get(tabId);
+          const context = oldest?.[1].bidiContext;
           await this.bidi.send(sessionId, tabId, "browsingContext.handleUserPrompt", {
             ...(context ? { context } : {}),
             accept,
             ...(promptText !== undefined ? { userText: promptText } : {}),
           });
-          this.pendingDialogContextByTab.delete(tabId);
+          this.bumpDialogCloseGen(tabId);
+          if (oldest) {
+            clearTimeout(oldest[1].timer);
+            this.pendingDialogsById.delete(oldest[0]);
+            if (this.pendingDialogs(tabId).length === 0) {
+              this.notifyDialogChanged(tabId, null);
+            }
+          }
         }
         return {} as T;
       }
@@ -674,11 +727,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     if (!wasControlled && !this.bidi?.isEnhanced()) {
       // D10 (Plan B): Inject dialog/console hooks immediately when tab enters session scope.
       this.hookedTabs.add(tabId);
-      void injectControlledTabHooks(tabId)
-        .then((startedAt) => {
-          this.consoleStartedAtByTab.set(tabId, startedAt);
-        })
-        .catch(() => {});
+      void this.injectControlledTabHooksChecked(tabId);
     }
   }
 
@@ -703,10 +752,12 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
       this.consoleByTab.delete(tabId);
       this.consoleSeqByTab.delete(tabId);
       this.consoleStartedAtByTab.delete(tabId);
-      this.pendingDialogContextByTab.delete(tabId);
+      this.localeOverrideTabs.delete(tabId);
+      this.bumpDialogCloseGen(tabId);
       let removedPendingDialog = false;
-      for (const [id, dlg] of this.pendingDialogsById) {
-        if (dlg.tab_id === tabId) {
+      for (const [id, entry] of this.pendingDialogsById) {
+        if (entry.dialog.tab_id === tabId) {
+          clearTimeout(entry.timer);
           this.pendingDialogsById.delete(id);
           removedPendingDialog = true;
         }
@@ -722,6 +773,8 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     this.shims.delete(tabId);
     this.controlledTabs.delete(tabId);
     this.hookedTabs.delete(tabId);
+    this.localeOverrideTabs.delete(tabId);
+    this.bumpDialogCloseGen(tabId);
     this.network.forgetTab(tabId);
     this.capture.forgetTab(tabId);
     this.navigation.forgetTab(tabId);
@@ -729,11 +782,11 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     this.consoleByTab.delete(tabId);
     this.consoleSeqByTab.delete(tabId);
     this.consoleStartedAtByTab.delete(tabId);
-    this.pendingDialogContextByTab.delete(tabId);
     this.tabEventHandlers.delete(tabId);
     let removedPendingDialog = false;
-    for (const [id, dlg] of this.pendingDialogsById) {
-      if (dlg.tab_id === tabId) {
+    for (const [id, entry] of this.pendingDialogsById) {
+      if (entry.dialog.tab_id === tabId) {
+        clearTimeout(entry.timer);
         this.pendingDialogsById.delete(id);
         removedPendingDialog = true;
       }
@@ -800,7 +853,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
   }
 
   pendingDialogs(tabId?: number): PendingJavaScriptDialog[] {
-    const all = [...this.pendingDialogsById.values()];
+    const all = [...this.pendingDialogsById.values()].map((entry) => entry.dialog);
     return tabId === undefined ? all : all.filter((d) => d.tab_id === tabId);
   }
 
@@ -811,21 +864,46 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     guard?: Pick<CdpDispatchGuard, "signal" | "onDispatch">,
   ): Promise<JavaScriptDialogInfo> {
     guard?.signal?.throwIfAborted();
-    const pending = this.pendingDialogsById.get(id);
-    if (!pending) {
+    const entry = this.pendingDialogsById.get(id);
+    if (!entry) {
       throw new Error(`No pending JavaScript dialog with id ${id}`);
     }
-    guard?.onDispatch?.();
-    const sessionId = this.sessionForTab(pending.tab_id);
-    if (this.bidi?.isEnhanced() && sessionId) {
-      const context = this.pendingDialogContextByTab.get(pending.tab_id);
-      await this.bidi.send(sessionId, pending.tab_id, "browsingContext.handleUserPrompt", {
-        ...(context ? { context } : {}),
-        accept,
-        ...(text !== undefined ? { userText: text } : {}),
-      });
-      this.pendingDialogContextByTab.delete(pending.tab_id);
+    if (entry.resolving) {
+      throw new Error("Dialog decision is already in progress");
     }
+    const pending = entry.dialog;
+    if (this.options.canControlDialog && !(await this.options.canControlDialog(pending.tab_id))) {
+      throw new Error("Tab is no longer agent controlled");
+    }
+    if (this.pendingDialogsById.get(id) !== entry) {
+      throw new Error(`Dialog ${id} is no longer pending`);
+    }
+    if (entry.resolving) {
+      throw new Error("Dialog decision is already in progress");
+    }
+    guard?.signal?.throwIfAborted();
+    entry.resolving = true;
+    try {
+      guard?.onDispatch?.();
+      const sessionId = this.sessionForTab(pending.tab_id) ?? entry.bidiSessionId;
+      if (this.bidi?.isEnhanced() && sessionId) {
+        await this.bidi.send(sessionId, pending.tab_id, "browsingContext.handleUserPrompt", {
+          ...(entry.bidiContext ? { context: entry.bidiContext } : {}),
+          accept,
+          ...(text !== undefined ? { userText: text } : {}),
+        });
+      }
+    } catch (err) {
+      if (this.pendingDialogsById.get(id) === entry) {
+        entry.resolving = false;
+        if (Date.now() >= pending.decision_deadline) {
+          this.armDialogDecisionTimer(id, entry, 0);
+        }
+      }
+      throw err;
+    }
+    clearTimeout(entry.timer);
+    entry.timer = undefined;
     this.pendingDialogsById.delete(id);
     const info: JavaScriptDialogInfo = {
       type: pending.type,
@@ -839,7 +917,11 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     const history = this.dialogsByTab.get(pending.tab_id) ?? [];
     history.push(info);
     this.dialogsByTab.set(pending.tab_id, history);
-    this.notifyDialogChanged(pending.tab_id, null);
+    // Only clear the tab's pending dialog if a chained second dialog did not already
+    // open while awaiting `browsingContext.handleUserPrompt`.
+    if (this.pendingDialogs(pending.tab_id).length === 0) {
+      this.notifyDialogChanged(pending.tab_id, null);
+    }
     return info;
   }
 
@@ -865,8 +947,7 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     }
     if (!this.consoleStartedAtByTab.has(tabId)) {
       this.hookedTabs.add(tabId);
-      const startedAt = await injectControlledTabHooks(tabId);
-      this.consoleStartedAtByTab.set(tabId, startedAt);
+      await this.injectControlledTabHooksChecked(tabId);
     }
   }
 
@@ -961,18 +1042,25 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     tabId: number,
     override: UserAgentOverride,
   ): Promise<void> {
+    const isClear = !override.userAgent && !override.acceptLanguage;
     const sessionId = ctx?.sessionId ?? this.sessionForTab(tabId);
     if (!this.bidi?.isEnhanced() || !sessionId) {
+      if (isClear) return;
       throw createEnhancedModeRequiredError("emulate");
     }
     await this.bidi.send(sessionId, tabId, "emulation.setUserAgentOverride", {
       userAgent: override.userAgent || null,
     });
     if (override.acceptLanguage) {
+      this.localeOverrideTabs.add(tabId);
       await this.bidi
         .send(sessionId, tabId, "emulation.setLocaleOverride", {
           locale: override.acceptLanguage.split(",")[0]?.trim() || null,
         })
+        .catch(() => {});
+    } else if (this.localeOverrideTabs.delete(tabId)) {
+      await this.bidi
+        .send(sessionId, tabId, "emulation.setLocaleOverride", { locale: null })
         .catch(() => {});
     }
   }
@@ -1080,63 +1168,132 @@ export class FirefoxCdpDriver implements CdpRunner, NetworkCdpRunner, EmulateCdp
     });
   }
 
+  private bumpDialogCloseGen(tabId: number): void {
+    this.dialogCloseGenByTab.set(tabId, (this.dialogCloseGenByTab.get(tabId) ?? 0) + 1);
+  }
+
+  private armDialogDecisionTimer(
+    dialogId: string,
+    entry: PendingBidiDialogEntry,
+    delayMs: number,
+  ): void {
+    clearTimeout(entry.timer);
+    entry.timer = setTimeout(() => {
+      if (this.pendingDialogsById.get(dialogId) !== entry || entry.resolving) return;
+      entry.resolving = true;
+      this.pendingDialogsById.delete(dialogId);
+      const tabId = entry.dialog.tab_id;
+      const sessionId = this.sessionForTab(tabId) ?? entry.bidiSessionId;
+      if (this.bidi?.isEnhanced() && sessionId) {
+        void this.bidi
+          .send(sessionId, tabId, "browsingContext.handleUserPrompt", {
+            ...(entry.bidiContext ? { context: entry.bidiContext } : {}),
+            accept: false,
+          })
+          .catch(() => {});
+      }
+      this.notifyDialogChanged(tabId, entry.dialog, "decision_timeout");
+      if (this.pendingDialogs(tabId).length === 0) {
+        this.notifyDialogChanged(tabId, null);
+      }
+    }, delayMs);
+  }
+
+  private recordBidiUserPromptOpened(
+    tabId: number,
+    params: Record<string, unknown>,
+    bidiSessionId?: string,
+  ): void {
+    const rawType = String(params.type ?? "alert");
+    const type =
+      rawType === "confirm" || rawType === "prompt" || rawType === "beforeunload"
+        ? rawType
+        : "alert";
+    const message = String(params.message ?? "");
+    const bidiContext =
+      typeof params.context === "string" && params.context.length > 0 ? params.context : undefined;
+    const alreadyPending = [...this.pendingDialogsById.values()].some(
+      (entry) =>
+        !entry.resolving &&
+        entry.dialog.tab_id === tabId &&
+        entry.dialog.type === type &&
+        entry.dialog.message === message,
+    );
+    if (alreadyPending) return;
+    const seq = (this.dialogSeqByTab.get(tabId) ?? 0) + 1;
+    this.dialogSeqByTab.set(tabId, seq);
+    const dialogId = `bidi-dlg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    const pending: PendingJavaScriptDialog = {
+      id: dialogId,
+      tab_id: tabId,
+      sequence: seq,
+      decision_deadline: Date.now() + DIALOG_DECISION_TIMEOUT_MS,
+      type,
+      message,
+      ...(typeof params.defaultValue === "string" ? { default_prompt: params.defaultValue } : {}),
+    };
+    const entry: PendingBidiDialogEntry = {
+      dialog: pending,
+      bidiContext,
+      bidiSessionId,
+      resolving: false,
+    };
+    this.armDialogDecisionTimer(dialogId, entry, DIALOG_DECISION_TIMEOUT_MS);
+    this.pendingDialogsById.set(dialogId, entry);
+    this.emitTabEvent(tabId, "Page.javascriptDialogOpening", {
+      type,
+      message,
+      url: pending.url ?? "",
+      ...(pending.default_prompt !== undefined ? { defaultPrompt: pending.default_prompt } : {}),
+    });
+    this.notifyDialogChanged(tabId, pending);
+  }
+
   private attachBidiEventListener(): void {
     this.bidi?.onEvent((event) => {
       const tabId = event.tab_id;
       if (typeof tabId !== "number") return;
       if (event.method === "browsingContext.userPromptOpened") {
-        const rawType = String(event.params.type ?? "alert");
-        const type =
-          rawType === "confirm" || rawType === "prompt" || rawType === "beforeunload"
-            ? rawType
-            : "alert";
-        const message = String(event.params.message ?? "");
-        const bidiContext =
+        const bidiSessionId =
+          typeof event.session_id === "string" && event.session_id.length > 0
+            ? event.session_id
+            : undefined;
+        if (this.options.canControlDialog) {
+          const closeGen = this.dialogCloseGenByTab.get(tabId) ?? 0;
+          void this.options
+            .canControlDialog(tabId)
+            .then((allowed) => {
+              if (!allowed) return;
+              if ((this.dialogCloseGenByTab.get(tabId) ?? 0) !== closeGen) return;
+              this.recordBidiUserPromptOpened(tabId, event.params, bidiSessionId);
+            })
+            .catch(() => {});
+        } else {
+          this.recordBidiUserPromptOpened(tabId, event.params, bidiSessionId);
+        }
+      } else if (event.method === "browsingContext.userPromptClosed") {
+        this.bumpDialogCloseGen(tabId);
+        const closedContext =
           typeof event.params.context === "string" && event.params.context.length > 0
             ? event.params.context
             : undefined;
-        if (bidiContext) {
-          this.pendingDialogContextByTab.set(tabId, bidiContext);
-        }
-        const alreadyPending = [...this.pendingDialogsById.values()].some(
-          (d) => d.tab_id === tabId && d.type === type && d.message === message,
-        );
-        if (alreadyPending) return;
-        const seq = (this.dialogSeqByTab.get(tabId) ?? 0) + 1;
-        this.dialogSeqByTab.set(tabId, seq);
-        const dialogId = `bidi-dlg-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-        const pending: PendingJavaScriptDialog = {
-          id: dialogId,
-          tab_id: tabId,
-          sequence: seq,
-          decision_deadline: Date.now() + 30_000,
-          type,
-          message,
-          ...(typeof event.params.defaultValue === "string"
-            ? { default_prompt: event.params.defaultValue }
-            : {}),
-        };
-        this.pendingDialogsById.set(dialogId, pending);
-        this.emitTabEvent(tabId, "Page.javascriptDialogOpening", {
-          type,
-          message,
-          url: pending.url ?? "",
-          ...(pending.default_prompt !== undefined
-            ? { defaultPrompt: pending.default_prompt }
-            : {}),
-        });
-        this.notifyDialogChanged(tabId, pending);
-      } else if (event.method === "browsingContext.userPromptClosed") {
-        this.pendingDialogContextByTab.delete(tabId);
         this.emitTabEvent(tabId, "Page.javascriptDialogClosed", {
           result: Boolean(event.params.accepted),
           userInput: typeof event.params.userText === "string" ? event.params.userText : "",
         });
-        for (const [id, dlg] of this.pendingDialogsById) {
-          if (dlg.tab_id === tabId) {
-            this.pendingDialogsById.delete(id);
-            this.notifyDialogChanged(tabId, null);
-          }
+        let removedAny = false;
+        for (const [id, entry] of this.pendingDialogsById) {
+          if (entry.dialog.tab_id !== tabId) continue;
+          if (closedContext && entry.bidiContext && entry.bidiContext !== closedContext) continue;
+          clearTimeout(entry.timer);
+          this.pendingDialogsById.delete(id);
+          removedAny = true;
+          // Close only the oldest matching dialog on this tab so a synchronously chained
+          // dialog stays registered.
+          break;
+        }
+        if (removedAny && this.pendingDialogs(tabId).length === 0) {
+          this.notifyDialogChanged(tabId, null);
         }
       } else if (event.method === "log.entryAdded") {
         const level = String(event.params.level ?? "info");

@@ -1284,7 +1284,12 @@ export class ToolDispatcher {
           return {
             code: "enhanced_mode_required",
             message: "tool.evaluate executes in daemon via Firefox BiDi",
-            data: { capability: "evaluate", daemon_execute: true, tab_id: target.tabId },
+            data: {
+              capability: "evaluate",
+              daemon_execute: true,
+              effect_state: "unknown",
+              tab_id: target.tabId,
+            },
           };
         }
         return {

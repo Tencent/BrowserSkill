@@ -231,21 +231,40 @@ export default defineBackground(() => {
       })
     : new ChromiumCdp(undefined, cdpHooks);
   if (firefoxBidi) {
+    const firefoxCdp = cdp as FirefoxCdpDriver;
+    const applyEnhancedState = (enhanced: boolean, bidiMode: string | null) => {
+      const wasEnhanced = firefoxBidi.isEnhanced();
+      firefoxBidi.setEnhancedState(enhanced, bidiMode);
+      if (enhanced && !wasEnhanced) {
+        void firefoxCdp.onEnhancedModeActivated().catch(() => {});
+      }
+    };
     attachFirefoxEnhanceBridge(transport, sessions, {
       onSessionTabRestored: (sessionId, tabId) => cdp.trackSessionTab?.(sessionId, tabId),
       onSessionsChanged: onOverlaySessionStateChanged,
     });
+    // Sync enhanced state from `snap.handshake` only when a new handshake arrives or
+    // the connection drops so unrelated `ConnectionController` updates never clobber
+    // a live `browser.enhance_progress` transition with an older `Recovering` handshake.
+    let lastHandshake: unknown = undefined;
     controller.subscribe((snap) => {
+      const connected = snap.state === "connected" || snap.state === "version_skew";
+      if (!connected) {
+        lastHandshake = null;
+        applyEnhancedState(false, null);
+        return;
+      }
+      if (snap.handshake === lastHandshake) return;
+      lastHandshake = snap.handshake;
       const hs = snap.handshake as { enhanced?: boolean; bidi_mode?: string } | null;
-      const enhanced = hs?.enhanced === true;
-      firefoxBidi.setEnhancedState(enhanced, hs?.bidi_mode ?? null);
+      applyEnhancedState(hs?.enhanced === true, hs?.bidi_mode ?? null);
     });
     transport.onMessage((frame) => {
       if (isEventFrame(frame) && frame.event === "browser.enhance_progress") {
         const payload = frame.payload as { state?: string; detail?: string | null } | undefined;
         const isEnhanced =
           payload?.state === "enhanced" || payload?.state === "unexpected_enhanced";
-        firefoxBidi.setEnhancedState(
+        applyEnhancedState(
           isEnhanced,
           isEnhanced ? (payload?.detail ?? "restart_remote_agent") : null,
         );

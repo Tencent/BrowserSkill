@@ -301,6 +301,16 @@ impl BidiClient {
         params: Value,
         timeout: Duration,
     ) -> Result<Map<String, Value>, BidiCommandError> {
+        self.send_command_with_deadline(method, params, tokio::time::sleep(timeout))
+            .await
+    }
+
+    pub async fn send_command_with_deadline(
+        &self,
+        method: &str,
+        params: Value,
+        deadline: impl std::future::Future<Output = ()>,
+    ) -> Result<Map<String, Value>, BidiCommandError> {
         if self.is_closed() {
             return Err(BidiCommandError::Disconnected);
         }
@@ -327,10 +337,13 @@ impl BidiClient {
             guard.remove(&id);
             return Err(BidiCommandError::Disconnected);
         }
-        match tokio::time::timeout(timeout, rx).await {
-            Ok(Ok(result)) => result,
-            Ok(Err(_)) => Err(BidiCommandError::Disconnected),
-            Err(_) => {
+        tokio::pin!(deadline);
+        tokio::select! {
+            res = rx => match res {
+                Ok(result) => result,
+                Err(_) => Err(BidiCommandError::Disconnected),
+            },
+            _ = &mut deadline => {
                 let mut guard = self.pending.lock().unwrap_or_else(|e| e.into_inner());
                 guard.remove(&id);
                 Err(BidiCommandError::Timeout {
