@@ -3,7 +3,7 @@
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { type FrameDocumentInfo, toFrameDocumentHandle } from "@/browser-driver/frame-handles";
 import { SessionManager } from "@/session-manager/manager";
-import { handleFill } from "../interaction";
+import { handleFill, handlePress } from "../interaction";
 import { handleObserve } from "../observation";
 import { type CdpRunner, createStubCdpRunner } from "../shared";
 
@@ -65,6 +65,7 @@ async function withFillBrowser(
       selector?: string,
       ref?: string,
     ) => ReturnType<typeof handleFill>;
+    press: (key: string, selector: string) => ReturnType<typeof handlePress>;
     afterCommand: (hook: (method: string, params?: object) => void | Promise<void>) => void;
     activate: () => Promise<void>;
     calls: string[];
@@ -189,6 +190,7 @@ async function withFillBrowser(
           },
           { ...deps, signal },
         ),
+      press: (key, selector) => handlePress(manager, { session_id: "aa11", selector, key }, deps),
     });
   } finally {
     await send("Target.closeTarget", { targetId });
@@ -1292,6 +1294,46 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill native event deduplication",
         expect(await h.fill(value, clearBefore)).toMatchObject({ value_length: value.length });
         expect(await h.evaluate("window.fillInputs")).toEqual(expected);
       });
+    },
+    30_000,
+  );
+});
+
+describe.skipIf(!process.env.BSK_TEST_CHROME)("press with Shift", () => {
+  it.each([
+    ["Shift+a", "A"],
+    ["Shift+1", "!"],
+    ["Shift+;", ":"],
+    ["Shift+A", "A"],
+    ["a", "a"],
+    ["A", "A"],
+  ])(
+    "types the shifted character for %s",
+    async (key, typed) => {
+      await withFillBrowser(
+        { background: false, markup: '<textarea id="target"></textarea>' },
+        async (h) => {
+          await h.evaluate(`window.pressKeys = [];
+          document.querySelector('#target').addEventListener('keydown', (event) => {
+            window.pressKeys.push([event.key, event.code, event.shiftKey]);
+          });`);
+          const shift = key.startsWith("Shift+");
+          expect(await h.press(key, "#target")).toMatchObject({
+            key: typed,
+            modifiers: shift ? ["shift"] : [],
+          });
+          expect(await h.evaluate("document.querySelector('#target').value")).toBe(typed);
+          const [[eventKey, code, shiftKey]] = (await h.evaluate("window.pressKeys")) as [
+            string,
+            string,
+            boolean,
+          ][];
+          expect([eventKey, shiftKey]).toEqual([typed, shift]);
+          expect(code).toBe(
+            key.includes("1") ? "Digit1" : key.includes(";") ? "Semicolon" : "KeyA",
+          );
+        },
+      );
     },
     30_000,
   );
