@@ -52,6 +52,7 @@ import {
   chromeTabsApi,
   isRpcError,
   lookupSession,
+  relativeUrlError,
   resolveTargetTab,
   sessionCdpRunner,
 } from "./shared";
@@ -891,6 +892,8 @@ export async function handleRecordStart(
   params: RecordStartParams,
   deps: RecordDeps = getDefaultDeps(),
 ): Promise<RecordStartResult | RpcError> {
+  const relative = relativeUrlError("record_start", params.url);
+  if (relative) return relative;
   if (!deps.cdp) {
     return {
       code: "protocol_error",

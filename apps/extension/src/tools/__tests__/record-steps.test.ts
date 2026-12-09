@@ -1283,6 +1283,17 @@ describe("recorded user steps reach the exported trace", () => {
     expect(trace.steps.map((step) => step.op)).toEqual(["hover", "click"]);
   });
 
+  it("rejects a start URL without a scheme", async () => {
+    const sendToTab = vi.fn();
+    const result = await handleRecordStart(
+      fakeManager(),
+      { session_id: "abcd", url: "example.com" },
+      { tabsApi: makeTabsApi(), sendToTab, cdp: makeFakeCdp() },
+    );
+    expect(result).toMatchObject({ code: "invalid_params", message: /absolute/ });
+    expect(sendToTab).not.toHaveBeenCalled();
+  });
+
   it("does not record an unclaimed user tab inside a remote Agent Window", async () => {
     const chromeApi = installChrome();
     const manager = fakeManager();
