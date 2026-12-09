@@ -13,6 +13,37 @@ export function sensitiveAutocomplete(value: string | null | undefined): boolean
     .some((token) => token.startsWith("cc-") || SECRET_FIELDS.has(token));
 }
 
+const PASSWORD_LIKE_TOKENS = ["password", "passwd", "passcode", "pwd"];
+
+/** True for a text input named or id'd like a password: a "show password" toggle
+ * switches `type="password"` to `type="text"`, so the type alone stops hiding it.
+ * Fill withholds the same fields; only text inputs count, so an email or search
+ * field that mentions a password keeps its value. */
+export function revealedPasswordInput(
+  tag: string,
+  attrs: Readonly<Record<string, string | undefined>>,
+): boolean {
+  if (tag.toLowerCase() !== "input") return false;
+  const type = (attrs.type ?? "").trim().toLowerCase();
+  if (type !== "" && type !== "text") return false;
+  const naming = `${attrs.name ?? ""} ${attrs.id ?? ""}`.toLowerCase();
+  return PASSWORD_LIKE_TOKENS.some((token) => naming.includes(token));
+}
+
+/** The same match as CSS, for probes that run in the page and cannot import this module. */
+export const REVEALED_PASSWORD_SELECTOR = [
+  "input:not([type])",
+  'input[type=""]',
+  'input[type="text" i]',
+]
+  .flatMap((input) =>
+    PASSWORD_LIKE_TOKENS.flatMap((token) => [
+      `${input}[name*="${token}" i]`,
+      `${input}[id*="${token}" i]`,
+    ]),
+  )
+  .join(",");
+
 /** The same match as CSS, for probes that run in the page and cannot import this module. */
 export const SENSITIVE_AUTOCOMPLETE_SELECTOR = [
   ...[...SECRET_FIELDS].map((token) => `[autocomplete~="${token}" i]`),

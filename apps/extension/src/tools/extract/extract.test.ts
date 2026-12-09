@@ -463,6 +463,7 @@ describe("structured extraction facts", () => {
       <tr><td>验证码</td><td><input type="text" autocomplete="one-time-code" value="482913">ok</td></tr>
       <tr><td>卡号</td><td><input type="text" autocomplete="billing cc-number" value="4111111111111111"></td></tr>
       <tr><td>密码</td><td><input type="text" data-bsk-record-password="" value="BSK_SYNTHETIC_PASSWORD"></td></tr>
+      <tr><td>显示的密码</td><td><input type="text" name="password" value="BSK_REVEALED_PASSWORD"></td></tr>
     </table>
     <ul id="items">
       <li><input class="secret" type="text" autocomplete="section-login current-password" value="hunter2"><span class="name">Alice</span></li>
@@ -472,9 +473,10 @@ describe("structured extraction facts", () => {
       { c1: "验证码", c2: "ok" },
       { c1: "卡号", c2: "" },
       { c1: "密码", c2: "" },
+      { c1: "显示的密码", c2: "" },
     ]);
     expect(JSON.stringify(tableResult)).not.toMatch(
-      /482913|4111111111111111|BSK_SYNTHETIC_PASSWORD/,
+      /482913|4111111111111111|BSK_SYNTHETIC_PASSWORD|BSK_REVEALED_PASSWORD/,
     );
 
     const listResult = extract("#items", {

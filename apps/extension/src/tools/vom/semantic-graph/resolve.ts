@@ -2,6 +2,7 @@ import { VOM_DERIVED_NAME_CAP, type VomNode, type VomSelectOption } from "@brows
 import {
   INTERACTIVE_ARIA_ROLES,
   RECORD_PASSWORD_ATTRIBUTE,
+  revealedPasswordInput,
   sensitiveAutocomplete,
 } from "@/lib/dom-predicates";
 import type { NodeFacts } from "../facts";
@@ -164,7 +165,8 @@ function sensitive(node: SemanticGraphNode, axProps: ExtractedAxProps | undefine
     if (
       type === "password" ||
       Object.prototype.hasOwnProperty.call(attrs, RECORD_PASSWORD_ATTRIBUTE) ||
-      sensitiveAutocomplete(attrs.autocomplete)
+      sensitiveAutocomplete(attrs.autocomplete) ||
+      revealedPasswordInput(node.dom?.tag ?? "", attrs)
     ) {
       return true;
     }

@@ -1,5 +1,7 @@
 import {
   RECORD_PASSWORD_ATTRIBUTE,
+  REVEALED_PASSWORD_SELECTOR,
+  revealedPasswordInput,
   SENSITIVE_AUTOCOMPLETE_SELECTOR,
   sensitiveAutocomplete,
 } from "@/lib/sensitive-autocomplete";
@@ -33,7 +35,7 @@ function formStateBatchExpression(maxControls: number): string {
     const maxControls = ${JSON.stringify(maxControls)};
     let remaining = maxControls;
     const controlSelector = "input,textarea,select";
-    const sensitiveSelector = ${JSON.stringify(`input[type="password"],[${RECORD_PASSWORD_ATTRIBUTE}],${SENSITIVE_AUTOCOMPLETE_SELECTOR}`)};
+    const sensitiveSelector = ${JSON.stringify(`input[type="password"],[${RECORD_PASSWORD_ATTRIBUTE}],${SENSITIVE_AUTOCOMPLETE_SELECTOR},${REVEALED_PASSWORD_SELECTOR}`)};
     const isDefaultSelected = (opt) =>
       Boolean(opt.defaultSelected) ||
       (typeof opt.hasAttribute === "function" && opt.hasAttribute("selected"));
@@ -195,7 +197,8 @@ function applyFormStates(nodes: CapturedNode[], states: Map<number, CapturedForm
       (node.tag === "input" &&
         ((node.attrs.type ?? "").toLowerCase() === "password" ||
           Object.prototype.hasOwnProperty.call(node.attrs, RECORD_PASSWORD_ATTRIBUTE))) ||
-      sensitiveAutocomplete(node.attrs.autocomplete);
+      sensitiveAutocomplete(node.attrs.autocomplete) ||
+      revealedPasswordInput(node.tag, node.attrs);
     node.inForm = state.inForm;
     if (typeof state.checked === "boolean") node.checked = state.checked;
     node.formState = sensitive && state.state === "default" ? "filled" : state.state;
