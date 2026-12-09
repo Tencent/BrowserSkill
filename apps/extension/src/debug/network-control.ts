@@ -48,6 +48,48 @@ function base64(text: string): string {
     binary += String.fromCharCode(...bytes.subarray(offset, offset + 8192));
   return btoa(binary);
 }
+function headerValue(headers: Record<string, string>, name: string): string | undefined {
+  const key = Object.keys(headers).find((item) => item.toLowerCase() === name);
+  return key === undefined ? undefined : headers[key];
+}
+/** The method a CORS preflight asks to send, or undefined for any other request. */
+function preflightMethod(request: LiveRequest): string | undefined {
+  if (request.method !== "OPTIONS") return undefined;
+  return headerValue(request.headers, "access-control-request-method")?.toUpperCase();
+}
+/**
+ * Headers that let the page read a mocked cross-origin response, as the real endpoint
+ * would have to send. Empty for a same-origin request or when the rule sets its own origin.
+ */
+function mockCorsHeaders(
+  request: LiveRequest,
+  headers: Record<string, string>,
+): Record<string, string> {
+  const origin = headerValue(request.headers, "origin");
+  if (!origin || "access-control-allow-origin" in headers) return {};
+  try {
+    if (new URL(request.url).origin === origin) return {};
+  } catch {
+    return {};
+  }
+  const exposed = Object.keys(headers).filter((name) => !name.startsWith("access-control-"));
+  return {
+    "access-control-allow-origin": origin,
+    "access-control-allow-credentials": "true",
+    ...(exposed.length ? { "access-control-expose-headers": exposed.join(", ") } : {}),
+  };
+}
+function preflightHeaders(request: LiveRequest, method: string): { name: string; value: string }[] {
+  const requested = headerValue(request.headers, "access-control-request-headers");
+  return [
+    { name: "access-control-allow-origin", value: headerValue(request.headers, "origin") ?? "*" },
+    { name: "access-control-allow-credentials", value: "true" },
+    { name: "access-control-allow-methods", value: method },
+    ...(requested ? [{ name: "access-control-allow-headers", value: requested }] : []),
+    // A cached approval would let the request skip the real endpoint's check after the rule ends.
+    { name: "access-control-max-age", value: "0" },
+  ];
+}
 function wait(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const cancel = () => {
@@ -338,16 +380,34 @@ export class DebugNetworkControl {
       ).catch(() => {});
       return;
     }
-    const rule = [...this.rules.values()].find(
-      ({ spec, public: meta, matcher }) =>
-        spec &&
-        meta.state === "enabled" &&
-        matcher.test(event.request.url) &&
-        (!spec.match.method || spec.match.method === event.request.method) &&
-        (spec.match.resource_type
-          ? spec.match.resource_type === event.resourceType
-          : ["Fetch", "XHR"].includes(event.resourceType)),
-    );
+    // A CORS preflight is the browser's question before a cross-origin request, not a rule
+    // hit. Mock and block rules never let the request reach the endpoint, so they answer it
+    // here; for a modify rule the endpoint receives the request and answers its preflight.
+    const preflight = preflightMethod(event.request);
+    const asked = preflight
+      ? this.enabledRule(event.request.url, preflight, event.resourceType)
+      : undefined;
+    if (preflight && asked?.spec && asked.spec.effect.type !== "modify") {
+      void bounded(
+        this.cdp.sendToEventSource(source, "Fetch.fulfillRequest", {
+          requestId: event.requestId,
+          responseCode: 204,
+          responseHeaders: preflightHeaders(event.request, preflight),
+          body: "",
+        }),
+      ).catch(() =>
+        bounded(
+          this.cdp.sendToEventSource(source, "Fetch.failRequest", {
+            requestId: event.requestId,
+            errorReason: "Aborted",
+          }),
+        ).catch(() => {}),
+      );
+      return;
+    }
+    const rule = asked
+      ? undefined
+      : this.enabledRule(event.request.url, event.request.method, event.resourceType);
     if (!rule?.spec) {
       void bounded(
         this.cdp.sendToEventSource(source, "Fetch.continueRequest", { requestId: event.requestId }),
@@ -376,6 +436,18 @@ export class DebugNetworkControl {
     });
     this.pending.set(key, { target: source, id: event.requestId, rule, abort, done });
     if (this.pending.size > 32) abort.abort();
+  }
+  private enabledRule(url: string, method: string, resourceType: string): Rule | undefined {
+    return [...this.rules.values()].find(
+      ({ spec, public: meta, matcher }) =>
+        spec &&
+        meta.state === "enabled" &&
+        matcher.test(url) &&
+        (!spec.match.method || spec.match.method === method) &&
+        (spec.match.resource_type
+          ? spec.match.resource_type === resourceType
+          : ["Fetch", "XHR"].includes(resourceType)),
+    );
   }
   private async apply(
     target: Target,
@@ -441,11 +513,12 @@ export class DebugNetworkControl {
       } else {
         if (effect.delay_ms) await wait(effect.delay_ms, signal);
         if (signal.aborted || !this.alive || !this.allowed()) throw new Error("cancelled");
-        const headers = Object.fromEntries(
+        const ruleHeaders = Object.fromEntries(
           Object.entries(effect.headers ?? { "content-type": "application/json" }).map(
             ([key, value]) => [key.toLowerCase(), value],
           ),
         );
+        const headers = { ...mockCorsHeaders(event.request, ruleHeaders), ...ruleHeaders };
         const responseBody = event.request.method === "HEAD" ? "" : effect.body;
         annotate({ mock: { status: effect.status, headers, body: responseBody } });
         await bounded(
