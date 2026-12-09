@@ -5,6 +5,7 @@ import {
   PROTOCOL_VERSION,
   performHandshake,
 } from "../transport/handshake";
+import type { LocalAuthStatus } from "../transport/local-auth";
 import type { Transport } from "../transport/transport";
 import type { ConnectionState, HandshakeResult } from "../transport/types";
 import { getLabel, getOrCreateInstanceId } from "./instance-id";
@@ -27,6 +28,7 @@ export interface SnapshotInfo {
   lastError: string | null;
   daemonUpgradeRequired?: DaemonUpgradeRequired | null;
   connectionEnabled: boolean;
+  localAuth?: LocalAuthStatus | null;
 }
 
 type Listener = (s: SnapshotInfo) => void;
@@ -57,6 +59,16 @@ export class ConnectionController {
   }
   private lastError: string | null = null;
   private daemonUpgradeRequired: DaemonUpgradeRequired | null = null;
+  private localAuth: LocalAuthStatus | null = null;
+
+  setLocalAuth(status: LocalAuthStatus | null): void {
+    this.localAuth = status;
+    this.fire();
+  }
+
+  async retryConnection(): Promise<void> {
+    if (this.ready && this.connectionEnabled) await this.teardown(false);
+  }
   private connectionEnabled = true;
   private listeners = new Set<Listener>();
   private lifecycleHooks: ConnectionLifecycleHooks = {};
@@ -96,6 +108,7 @@ export class ConnectionController {
       lastError: this.lastError,
       daemonUpgradeRequired: this.daemonUpgradeRequired,
       connectionEnabled: this.connectionEnabled,
+      localAuth: this.localAuth,
     };
   }
 
@@ -130,7 +143,20 @@ export class ConnectionController {
         }
         return;
       }
-      if (!this.connectionEnabled || this.transition) return;
+      if (!this.connectionEnabled) return;
+      if (this.transition) {
+        // The socket reached OPEN while teardown was still running. teardown
+        // ends on "disconnected" and its requestConnect() then short-circuits
+        // on the live transport, leaving a connection nobody handshakes.
+        if (state === "connected") {
+          void Promise.resolve()
+            .then(() => {
+              if (this.transition) return this.disconnectTransport();
+            })
+            .catch((err) => this.reportError(err));
+        }
+        return;
+      }
       if (state === "connected") {
         this.hasConnected = true;
         this.startHandshake(browser);
@@ -166,12 +192,14 @@ export class ConnectionController {
       // Credentials may rotate while the same device is still waiting for
       // startup or cleanup. Apply the latest snapshot without another teardown.
       if (this.pendingConfiguration) this.pendingConfiguration = apply;
+      this.transport?.resetAuthenticationBackoff?.();
       return this.transition ?? Promise.resolve();
     }
     this.daemonUpgradeRequired = null;
     this.lastError = null;
     this.configurationKey = key;
     this.pendingConfiguration = apply;
+    this.transport?.resetAuthenticationBackoff?.();
     this.fire();
     if (!this.ready) return Promise.resolve();
     return this.teardown(false);
@@ -184,8 +212,19 @@ export class ConnectionController {
       void this.teardown(false);
       return;
     }
-    if (this.handshakeRetryTimer || !this.transport || this.transport.state !== "disconnected")
+    if (!this.transport || this.handshakeRetryTimer) return;
+    if (
+      this.transport.state === "connected" &&
+      this.currentState === "disconnected" &&
+      !this.handshakeAbort &&
+      !this.daemonUpgradeRequired
+    ) {
+      // Physical/controller split brain: the socket is open but no handshake
+      // owns it, and the transport refuses to connect again until it closes.
+      void this.teardown(false);
       return;
+    }
+    if (this.transport.state !== "disconnected") return;
     const generation = this.connectionGeneration;
     // Never hold the lifecycle operation open while an unreachable endpoint is
     // retrying: disabling or changing its configuration must remain possible.
@@ -246,6 +285,8 @@ export class ConnectionController {
             // failures retain an earlier daemon-upgrade requirement.
             this.daemonUpgradeRequired = daemonUpgradeFromRejection(error);
             this.lastError = error.message;
+            if (error.code === "pairing_required" && this.localAuth)
+              this.localAuth = { state: "pairing_required" };
             this.fire();
           },
         },
@@ -327,7 +368,9 @@ export class ConnectionController {
   }
 
   private applyPendingConfiguration(): void {
-    this.pendingConfiguration?.();
+    if (!this.pendingConfiguration) return;
+    this.transport?.resetAuthenticationBackoff?.();
+    this.pendingConfiguration();
     this.pendingConfiguration = null;
   }
 
