@@ -18,7 +18,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 Rust 侧 VOM 解析器（`recipe::vom` 与 `daemon::run_log`）无法解析 `[field: "..."]` 绑定标签以及无引号名称控件（因缺少前导空格导致 `[filled] ="•••"` 漏判）的问题，恢复无标签输入框的 Recipe 唯一匹配与密码掩码 `="•••"` 敏感标记记录；同步修复 `run_log` 在无正文补丁的 `delta` 回执下未更新 `tab.context` 的问题，并将 v0.5/v0.6 VOM 语法全量补入跨语言契约夹具 `vom_contract.json`。
 - 修复 `scripts/release.mjs` 仅更新并暂存 `CHANGELOG.md` 而遗漏 `CHANGELOG.zh-CN.md` 的问题，统一 `scripts/check-crate-skill.mjs` 的 `SKILL.md` 2,000 字节上限校验，新增根目录 `AGENTS.md` 工程护栏，并清理文档与 Rust 测试中过期的协议/CLI 说明及假 VOM 语法。
 - 修复 `bsk click`、`bsk hover` 以及以同样方式解析 `--selector` 的其他命令（`fill`、`press`、`select`、`scroll-to`、`wheel`、`wait-for-element`）在选择器无法被 Chrome 解析时（例如 Playwright 写法的 `button:has-text("Go")` 或 `text=Go`）报 `cdp_failed` 并附带原始内容 `{"code":-32000,"message":"DOM Error while querying"}` 的问题：现在返回 `invalid_params` 和 `Invalid CSS selector: …`，与 `bsk read`、`bsk extract` 原有的行为一致（#848）。
-- 修复 `click`、悬停和拖拽在没有任何遮挡时，以 `target_covered` 拒绝 Web 组件控件的问题：受影响的有 Shoelace、Ionic、Material Web 的按钮，以及中心显示图标组件的普通按钮。此前指针检查不会从 shadow root 跨到其宿主元素，因此命中组件内部的点永远不算命中目标；投射进组件的标签文字也不算命中组件内部的按钮，每次重试都会同样失败。现在命中 shadow 树内部或投射文字的点会算作其所属控件，而真正遮挡控件的组件仍会阻止点击。
+- 修复 `click`、悬停和拖拽在没有任何遮挡时，以被遮挡为由拒绝部分 Web 组件控件的问题，例如 Shoelace 的 `sl-button`，以及中心显示图标组件（如 `sl-icon`）的普通按钮。此前指针检查不会从 shadow root 跨到其宿主元素，因此命中图标组件 shadow 树内部的点不算命中外层按钮；投射进组件的标签文字也不算命中组件内部的按钮，每次重试都会同样失败。现在命中 shadow 树内部或投射文字的点会算作其所属控件，而真正遮挡控件的组件仍会阻止点击。
 
 ## [0.6.0] - 2026-11-30
 
