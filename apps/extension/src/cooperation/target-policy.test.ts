@@ -11,6 +11,7 @@ import {
   actionError,
   checkActionTarget,
   checkExpectations,
+  checkTargetRow,
 } from "./action-checks";
 import { CooperationController, type CooperationDeps } from "./controller";
 import type { FrameState } from "./types";
@@ -27,6 +28,7 @@ vi.mock("./action-checks", async (original) => ({
   ...(await original<typeof import("./action-checks")>()),
   checkActionTarget: vi.fn(async () => undefined),
   checkExpectations: vi.fn(async () => undefined),
+  checkTargetRow: vi.fn(async () => undefined),
 }));
 
 async function fixture(policy: "strict" | "target" = "target") {
@@ -146,6 +148,25 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("recycled virtual rows", () => {
+  it("checks the target's row again before the pointer input it scrolled for", async () => {
+    const f = await fixture();
+    // The decision check passed; the target's scroll into view then re-bound its slot.
+    vi.mocked(checkTargetRow).mockResolvedValueOnce({
+      code: "permission_denied",
+      message: "row",
+      data: { reason: "virtual_row_recycled", effect_state: "none" },
+    });
+    expect(await f.run()).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled", effect_state: "none" },
+    });
+    expect(checkActionTarget).toHaveBeenCalled();
+    expect(checkTargetRow).toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
 });
 
 describe("action cancellation diagnostics", () => {

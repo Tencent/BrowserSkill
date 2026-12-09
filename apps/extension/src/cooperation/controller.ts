@@ -35,6 +35,7 @@ import {
   actionError,
   checkActionTarget,
   checkExpectations,
+  checkTargetRow,
   parseExpectations,
 } from "./action-checks";
 import { guardedRunner, isInternalActionStep } from "./action-guard";
@@ -2513,6 +2514,16 @@ export class CooperationController implements ControlAuthority {
       if (error) throw new ActionCheckError((checkFailure = error));
       assert();
     };
+    // A target's own scroll into view can make a virtual list re-bind its row slot
+    // to another record after verifyDecision passed. Check its row again before input.
+    const verifyRows = async () => {
+      if (!targeted || script) return;
+      for (const node of [actionTarget, destinationTarget]) {
+        if (!node) continue;
+        const error = await checkTargetRow(cdp, node);
+        if (error) throw new ActionCheckError((checkFailure = error));
+      }
+    };
     const verifyExpectations = async () => {
       if (!expectations.length) return;
       const error = await checkExpectations(cdp, session, target, expectations);
@@ -2820,8 +2831,9 @@ export class CooperationController implements ControlAuthority {
                 await verifyDecision(false);
               } else if (req.method === "tool.press" && input?.type === "keydown") {
                 await verifyDecision(true);
-              } else if (expectations.length > 0) {
-                await verifyExpectations();
+              } else {
+                await verifyRows();
+                if (expectations.length > 0) await verifyExpectations();
               }
             }
           },
