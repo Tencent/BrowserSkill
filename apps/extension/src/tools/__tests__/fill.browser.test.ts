@@ -498,6 +498,35 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill lifecycle and discoverabilit
     );
   }, 30_000);
 
+  // TinyMCE, CKEditor 4 and similar editors make an iframe's <body> the editing host.
+  it.each([
+    ["while another field has focus", "document.querySelector('#guard').focus()"],
+    ["while nothing has focus", "document.activeElement.blur()"],
+  ])(
+    "fills an iframe body editor %s",
+    async (_name, focus) => {
+      await withFillBrowser({ background: false, markup: guard }, async (h) => {
+        const body = "document.querySelector('iframe').contentDocument.body";
+        await h.evaluate(`(() => {
+        const frame = document.createElement('iframe');
+        document.body.append(frame);
+        const doc = frame.contentDocument;
+        doc.open();
+        doc.write('<body contenteditable="true"><p>Existing draft</p></body>');
+        doc.close();
+      })()`);
+        await h.evaluate(focus);
+        await h.ref(body);
+        expect(await h.fill("Body text")).toMatchObject({ value_length: 9 });
+        expect(await h.evaluate(`${body}.textContent`)).toBe("Body text");
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        expect(await h.fill(" more", false)).toMatchObject({ value_length: 14 });
+        expect(await h.evaluate(`${body}.textContent`)).toBe("Body text more");
+      });
+    },
+    30_000,
+  );
+
   it.each([
     ["DOM.resolveNode", "old"],
     ["cleared", ""],
