@@ -16,8 +16,9 @@ produces partial video even when the task action has succeeded. A failed start i
 reported before continuing without video. Recording is opt-in; choosing a save
 location does not block start.
 
-CLI agents manage this sequence with `bsk video` (MCP agents can invoke `bsk video`
-over shell when needed; `bsk mcp` does not expose a video tool). The extension's Features → Video
+CLI agents manage this sequence with `bsk video`, and MCP agents use the
+first-class `bsk_video` tool (`action`: `start`, `status`, `stop`, `save`,
+`list`, `discard`). The extension's Features → Video
 recording offers a harness-neutral prompt even with no running task. Its duration
 and quality settings are included in the copied instructions. Manual recording is
 in a secondary section: choose a running task and an authorized tab (a sole choice

@@ -196,7 +196,7 @@ function baseDecision(
   redundant: ReadonlySet<SemanticNodeId>,
   blockedFallbacks: ReadonlySet<SemanticNodeId>,
 ): StructureDecision {
-  if (node.excluded) return { kind: "excluded", reason: "excluded" };
+  if (node.excluded || node.dom?.clippedOut) return { kind: "excluded", reason: "excluded" };
   if (redundant.has(node.id)) return { kind: "excluded", reason: "redundant-source" };
   // Live AX semantics remain authoritative, including modal dialogs escaping inert ancestors.
   if (!hasUsableAxSemantics(node) && !isRenderedDomFallback(node, blockedFallbacks)) {
@@ -454,13 +454,26 @@ export function normalizeSemanticStructure(graph: ResolvedSemanticGraph): Struct
     [...graph.frames.values()].flatMap((frame) => frame.ownerNodeId ?? []),
   );
   const domChildren = buildChildren(nodes, "domParentId");
+  const axChildren = buildChildren(nodes, "axParentId");
+  const clippedAxOnlyIds = new Set<SemanticNodeId>();
+  const clippedQueue = nodes.filter((node) => node.dom?.clippedOut).map((node) => node.id);
+  for (let index = 0; index < clippedQueue.length; index += 1) {
+    for (const childId of axChildren.get(clippedQueue[index]) ?? []) {
+      const child = graph.nodes.get(childId);
+      if (!child || child.dom !== undefined || clippedAxOnlyIds.has(childId)) continue;
+      clippedAxOnlyIds.add(childId);
+      clippedQueue.push(childId);
+    }
+  }
   const blockedFallbacks = blockedDomFallbacks(nodes, domChildren);
   const decisions = new Map<SemanticNodeId, StructureDecision>();
   for (let i = 0; i < nodes.length; i++) {
     const node = nodes[i];
     decisions.set(
       node.id,
-      baseDecision(graph, node, recoveredList[i], frameOwnerIds, redundant, blockedFallbacks),
+      clippedAxOnlyIds.has(node.id)
+        ? { kind: "excluded", reason: "excluded" }
+        : baseDecision(graph, node, recoveredList[i], frameOwnerIds, redundant, blockedFallbacks),
     );
   }
 

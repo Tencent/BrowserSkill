@@ -199,8 +199,9 @@ bsk_inspect({ action: "extract", session: "<id>", extract_action: "list", select
 Targets accept at most one of `target_id`, `selector`, or `ref`. List extraction
 uses optional `item_selector` and `fields`. Budgets are `max_rows`, `max_columns`,
 `max_bytes`, and `timeout_ms`. Rows returned inline enter the model context, so
-`max_bytes` defaults to 262144; CSV encoding and `--output` / `--csv-safe` file
-exports are provided by the CLI (`bsk extract`).
+`max_bytes` defaults to 262144. `bsk_inspect` also supports `format: "json" | "csv"`,
+`out`, `overwrite`, and `csv_safe` for local file exports with the same semantics as
+`bsk extract`.
 
 ## Implementation
 

@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "376971af7e1737f3a3d86eb96b2238c5e27f3538474e09709e7f2b42bf07dca8",
+  "fingerprint": "0e25c74db8cb8b39ee6371413acfa68f6cbb6e914315363d651716eacd19d8df",
   "protocol_version": "2.0",
   "min_compatible_protocol": "2.0",
   "events": [
@@ -12,6 +12,8 @@
     "session.ended",
     "session.user_interrupt",
     "session.interaction_changed",
+    "session.tab_closed",
+    "session.tab_replaced",
     "browser.disconnected",
     "browser.connected"
   ],
@@ -319,6 +321,8 @@
     "SessionStatusEntry",
     "SessionStopOutcome",
     "SessionStopParams",
+    "SessionTabClosedEvent",
+    "SessionTabReplacedEvent",
     "SessionUserInterruptEvent",
     "SessionWindowClosedEvent",
     "SessionWindowClosedReason",

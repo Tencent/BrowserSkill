@@ -694,7 +694,7 @@ async fn connect(daemon: &Daemon, control: &Arc<CallControl>) -> Result<Link, Cl
         return Err(CliError::from_rpc(RpcError {
             code: ErrorCode::Unsupported,
             message: format!(
-                "daemon protocol {protocol} is incompatible with MCP server (requires >= {}, current {}); update bsk and restart its daemon",
+                "daemon protocol {protocol} is incompatible with MCP server (requires >= {}, current {}); restart the daemon (`bsk daemon restart`) or update bsk so both match",
                 bsk_protocol::MIN_COMPATIBLE_PROTOCOL,
                 bsk_protocol::PROTOCOL_VERSION,
             ),
@@ -879,10 +879,13 @@ struct SessionArgs {
     /// sync: recover transient read-only refusals by waiting and syncing again, at most 3
     /// attempts. Never repeats an action.
     settle: Option<bool>,
-    /// open, sync: wait until the rendered VOM contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_for: Option<String>,
-    /// open, sync: wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_not: Option<String>,
+    /// open: lifecycle phase to wait for during navigation (load, domcontentloaded, networkidle,
+    /// commit). Defaults to load.
+    wait_until: Option<WaitUntil>,
     /// sync: filter VOM lines to snippets containing any of these literal substrings.
     match_text: Option<Vec<String>>,
     /// sync: context lines around each match_text hit (default 12).
@@ -898,6 +901,25 @@ struct SessionArgs {
     expect: Option<Vec<ActionExpectation>>,
     /// open: strict-policy dependency targets (requires context).
     depends_on: Option<Vec<String>>,
+}
+
+fn session_open_navigate_params(
+    session_id: String,
+    url: String,
+    wait_until: Option<WaitUntil>,
+    nav_timeout_ms: u32,
+) -> NavigateParams {
+    NavigateParams {
+        session_id,
+        url,
+        tab_id: None,
+        wait_until: Some(wait_until.unwrap_or(WaitUntil::Load)),
+        timeout_ms: Some(nav_timeout_ms),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+    }
 }
 
 async fn session(
@@ -1028,6 +1050,7 @@ async fn session(
                     "height",
                     "wait_for",
                     "wait_not",
+                    "wait_until",
                     "timeout_ms",
                     "max_tokens",
                     "context",
@@ -1133,27 +1156,37 @@ async fn session(
                     .to_owned()
             };
 
-            let nav_timeout_ms = timeout_ms.map_or(30_000, |ms| ms.max(30_000));
+            let nav_timeout_ms = timeout_ms.unwrap_or(30_000);
             let nav_reply = link
                 .rpc(
                     &ctx,
                     Method::ToolNavigate,
-                    serde_json::to_value(NavigateParams {
-                        session_id: session_id.clone(),
-                        url,
-                        tab_id: None,
-                        wait_until: Some(WaitUntil::Load),
-                        timeout_ms: Some(nav_timeout_ms),
-                        context_id: None,
-                        observation_id: None,
-                        depends_on: None,
-                        expect: None,
-                    })
+                    serde_json::to_value(session_open_navigate_params(
+                        session_id.clone(),
+                        url.clone(),
+                        args.wait_until,
+                        nav_timeout_ms,
+                    ))
                     .unwrap(),
                     ipc_timeout(nav_timeout_ms),
                 )
                 .await?;
             let nav_tab_id = nav_reply["tab_id"].as_i64();
+            if nav_reply["reached"].as_str() == Some("timeout") {
+                let target_url = nav_reply["final_url"]
+                    .as_str()
+                    .or_else(|| nav_reply["url"].as_str())
+                    .unwrap_or(url.as_str());
+                return Err(CliError::from_rpc(
+                    orchestration::open_navigation_timeout_error(
+                        &session_id,
+                        nav_tab_id,
+                        target_url,
+                        nav_reply["error_text"].as_str(),
+                        nav_timeout_ms,
+                    ),
+                ));
+            }
             let wait_budget_ms = timeout_ms.unwrap_or(5_000);
             let sid_for_wait = session_id.clone();
             let max_tokens = args.max_tokens;
@@ -5198,5 +5231,97 @@ pub(crate) mod tests {
             serde_json::from_str(reply["content"][0]["text"].as_str().unwrap()).unwrap();
         assert_eq!(body["code"], "invalid_params", "{body}");
         assert_eq!(body["data"]["reason"], "local_file_error", "{body}");
+    }
+
+    #[tokio::test]
+    async fn session_open_accepts_and_forwards_wait_until() {
+        let defs = base_definitions();
+        let session_def = defs.iter().find(|v| v["name"] == "bsk_session").unwrap();
+        assert!(
+            session_def["inputSchema"]["properties"]["wait_until"].is_object(),
+            "bsk_session schema must expose wait_until"
+        );
+
+        let default_args: SessionArgs =
+            parse(&json!({"action": "open", "url": "https://example.com"}))
+                .expect("bsk_session open without wait_until should parse");
+        assert_eq!(default_args.wait_until, None);
+        let default_params = session_open_navigate_params(
+            "s-open".into(),
+            "https://example.com".into(),
+            default_args.wait_until,
+            30_000,
+        );
+        assert_eq!(default_params.wait_until, Some(WaitUntil::Load));
+        assert_eq!(default_params.timeout_ms, Some(30_000));
+
+        for (value, expected) in [
+            ("load", WaitUntil::Load),
+            ("domcontentloaded", WaitUntil::DomContentLoaded),
+            ("networkidle", WaitUntil::NetworkIdle),
+            ("commit", WaitUntil::Commit),
+        ] {
+            let parsed: SessionArgs = parse(&json!({
+                "action": "open",
+                "url": "https://example.com",
+                "wait_until": value,
+            }))
+            .expect("bsk_session open with valid wait_until should parse");
+            assert_eq!(parsed.wait_until, Some(expected));
+            let params = session_open_navigate_params(
+                "s-open".into(),
+                "https://example.com".into(),
+                parsed.wait_until,
+                15_000,
+            );
+            assert_eq!(params.wait_until, Some(expected));
+            assert_eq!(params.timeout_ms, Some(15_000));
+        }
+
+        assert!(
+            parse::<SessionArgs>(&json!({
+                "action": "open",
+                "url": "https://example.com",
+                "wait_until": "invalid-phase",
+            }))
+            .is_err()
+        );
+
+        let control = Arc::new(CallControl::default());
+        let daemon = Daemon::Fixed {
+            sock: PathBuf::from("/nonexistent/bsk-mcp-open-wait-until.sock"),
+            protocol: bsk_protocol::PROTOCOL_VERSION.into(),
+        };
+        let empty_url = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({"action": "open", "url": "", "wait_until": "domcontentloaded"}),
+        )
+        .await;
+        assert_eq!(empty_url["isError"], true);
+        assert!(
+            empty_url["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("open requires a non-empty url")
+        );
+
+        let wrong_action = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({"action": "sync", "session": "s1", "wait_until": "domcontentloaded"}),
+        )
+        .await;
+        assert_eq!(wrong_action["isError"], true);
+        assert!(
+            wrong_action["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("wait_until does not apply to sync")
+        );
     }
 }

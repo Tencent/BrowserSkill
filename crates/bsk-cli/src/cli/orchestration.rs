@@ -138,6 +138,39 @@ pub fn validate_open_timeout_ms(timeout_ms: u64) -> Result<u32, String> {
     Ok(timeout_ms as u32)
 }
 
+/// Build a consistent timeout [`RpcError`] when `open`'s initial `tool.navigate`
+/// reports `reached: "timeout"`, preserving the opened `session_id` and `tab_id`
+/// so CLI and MCP callers fail closed (exit 4 / `isError: true`) instead of
+/// silently returning success on a half-loaded page.
+pub fn open_navigation_timeout_error(
+    session_id: &str,
+    tab_id: Option<i64>,
+    url: &str,
+    error_text: Option<&str>,
+    timeout_ms: u32,
+) -> RpcError {
+    let message = error_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("navigation to {url} timed out after {timeout_ms}ms"));
+    let tab_hint = tab_id.map_or_else(String::new, |tid| format!(" --tab-id {tid}"));
+    RpcError {
+        code: ErrorCode::Timeout,
+        message,
+        data: Some(json!({
+            "session_id": session_id,
+            "tab_id": tab_id,
+            "url": url,
+            "reached": "timeout",
+            "timeout_ms": timeout_ms,
+            "recovery": format!(
+                "navigation timed out while session {session_id} stayed open; inspect the page via `bsk sync --session {session_id}{tab_hint}` (or bsk_session action='sync'), or retry `open` with wait_until='domcontentloaded' or a larger timeout_ms"
+            ),
+        })),
+    }
+}
+
 /// Validate `sync` `timeout_ms`:
 /// - With `wait_for` or `wait_not`: `1..=120_000`
 /// - Without wait conditions: `0..=25_000` when `allow_zero_without_wait` is true
@@ -426,7 +459,7 @@ mod tests {
             tab_id: Some(7),
             short_ctx: Some("c1".into()),
             short_obs: Some("o1".into()),
-            cached_vom: Some("@vom 1\nbutton Save [ref=@e1]".into()),
+            cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
             cached_vom_truncated: true,
             cached_vom_next_cursor: Some("cur-2".into()),
             cached_url: Some("https://example.test/app".into()),
@@ -436,7 +469,7 @@ mod tests {
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
         assert_eq!(
             reply["observation"]["text"],
-            "@vom 1\nbutton Save [ref=@e1]"
+            "@vom 1\n  @e1 button \"Save\""
         );
         assert_eq!(reply["observation"]["truncated"], true);
         assert_eq!(reply["observation"]["next_cursor"], "cur-2");

@@ -537,6 +537,25 @@ describe("negotiated target control", () => {
     expect(await f.run()).toEqual({});
   });
 
+  it("keeps the control context after a hover but not the observation it predates", async () => {
+    const f = await fixture();
+    expect(
+      await f.run({ ref: "e1" }, "tool.hover", (runner) =>
+        runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 }),
+      ),
+    ).toEqual({});
+    // A targeted action carries its own checks, so the same context still serves it.
+    expect(await f.run()).toEqual({});
+    // An untargeted one relies on the whole page as observed, which the hover may have restyled.
+    expect(
+      await f.run(
+        { key: "Enter", observation_id: f.first.observation_id },
+        "tool.press",
+        (runner) => runner.send(7, "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" }),
+      ),
+    ).toMatchObject({ code: "permission_denied", data: { effect_state: "none" } });
+  });
+
   it("publishes main-document control when a carousel frame navigates during sync", async () => {
     const f = await fixture();
     const { frames } = await f.readFrames.mock.results.at(-1)!.value;

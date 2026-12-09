@@ -23,8 +23,9 @@ pub use error::{
 pub use frame::{
     AuditContextEvent, DialogChangedEvent, EmptyEventPayload, EventFrame, EventKind, Frame,
     RequestFrame, ResponseBody, ResponseFrame, RpcId, SessionActivityEvent, SessionEndedEvent,
-    SessionEndedReason, SessionInteractionChangedEvent, SessionUserInterruptEvent,
-    SessionWindowClosedEvent, SessionWindowClosedReason, WsCorrelation,
+    SessionEndedReason, SessionInteractionChangedEvent, SessionTabClosedEvent,
+    SessionTabReplacedEvent, SessionUserInterruptEvent, SessionWindowClosedEvent,
+    SessionWindowClosedReason, WsCorrelation,
 };
 pub use local_auth::{
     LOCAL_AUTH_KDF_DOMAIN, LocalAuthDevicesParams, LocalAuthDevicesResult, LocalAuthMode,

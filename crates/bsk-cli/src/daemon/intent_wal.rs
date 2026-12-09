@@ -32,7 +32,7 @@ use std::sync::{Arc, Mutex};
 pub use bsk_protocol::system::{IntentState, LedgerEntry, LedgerResolveReply, LedgerStatusReply};
 use bsk_protocol::{ErrorCode, Method, RpcError};
 use serde_json::{Value, json};
-use tracing::warn;
+use tracing::{error, warn};
 
 use super::queue::DispatchError;
 use super::sessions::SessionId;
@@ -57,6 +57,9 @@ enum WalDiskOp {
 #[derive(Debug, Default)]
 struct WalState {
     has_disk: bool,
+    /// True when an existing ledger file failed to open/read on startup; blocks
+    /// all writes so we never overwrite or drop unreadable prior intents.
+    load_failed: bool,
     approx_bytes: u64,
     next_seq: u64,
     flushed_seq: u64,
@@ -69,6 +72,9 @@ struct WalState {
     recent: VecDeque<LedgerEntry>,
     /// Bounded ring of torn-down `session_id`s so late in-flight settlements do not freeze dead sessions.
     ended_sessions: VecDeque<String>,
+    /// Per-session `removed_tab_id -> added_tab_id` redirects observed via `session.tab_replaced`
+    /// so in-flight settlements or late references to the old tab ID resolve to the live tab.
+    replaced_tabs: HashMap<(SessionId, i64), i64>,
 }
 
 #[derive(Debug, Default)]
@@ -103,6 +109,67 @@ impl Drop for IntentTicket {
     }
 }
 
+impl IntentTicket {
+    pub(crate) fn wal(&self) -> IntentWal {
+        self.wal.clone()
+    }
+
+    pub(crate) fn operation_id(&self) -> &str {
+        &self.operation_id
+    }
+
+    /// Finalise this ticket from a worker's `Result<Value, RpcError>` without
+    /// cloning the response payload.
+    pub async fn finish_rpc_result_async(
+        self,
+        method: &Method,
+        result: &Result<Value, RpcError>,
+    ) -> IntentState {
+        let wal = self.wal.clone();
+        let (next_state, seq) =
+            wal.record_finish_parts(self, method, result.as_ref().map_err(DispatchErrorRef::Rpc));
+        if let Err(err) = wal.flush_up_to_async(seq).await {
+            error!(error = %err, "failed to flush intent WAL settlement");
+        }
+        next_state
+    }
+
+    /// Finalise this ticket from a queue-level [`DispatchError`] before clearing `busy`.
+    pub async fn finish_dispatch_error_async(
+        self,
+        method: &Method,
+        error: &DispatchError,
+    ) -> IntentState {
+        let wal = self.wal.clone();
+        let (next_state, seq) =
+            wal.record_finish_parts(self, method, Err(DispatchErrorRef::Dispatch(error)));
+        if let Err(err) = wal.flush_up_to_async(seq).await {
+            error!(error = %err, "failed to flush intent WAL settlement");
+        }
+        next_state
+    }
+}
+
+#[derive(Clone, Copy)]
+enum DispatchErrorRef<'a> {
+    Dispatch(&'a DispatchError),
+    Rpc(&'a RpcError),
+}
+
+fn wal_write_failed_error(err: &std::io::Error) -> RpcError {
+    RpcError {
+        code: ErrorCode::ProtocolError,
+        message: format!(
+            "refused to dispatch mutating tool call: failed to persist intent WAL ({err})"
+        ),
+        data: Some(json!({
+            "reason": "intent_wal_write_failed",
+            "effect_state": "none",
+            "dispatched": false,
+        })),
+    }
+}
+
 impl IntentWal {
     /// Initialise the WAL backed by `ledger_path` (or purely in-memory when `None`).
     /// Leftover `DISPATCHED` records from a prior daemon run are automatically
@@ -122,7 +189,9 @@ impl IntentWal {
             state: Arc::new(Mutex::new(state)),
             disk: Arc::new(Mutex::new(disk)),
         };
-        wal.flush_up_to(init_seq);
+        if let Err(err) = wal.flush_up_to(init_seq) {
+            error!(error = %err, "failed to flush intent WAL startup recovery");
+        }
         wal
     }
 
@@ -240,7 +309,9 @@ impl IntentWal {
         effective_tab_id: Option<i64>,
     ) -> Result<(), RpcError> {
         let guard = self.state.lock().expect("intent_wal state poisoned");
-        let Some(prior) = guard.find_blocking_unknown(session_id, effective_tab_id) else {
+        let resolved_tab_id =
+            effective_tab_id.map(|tid| guard.resolve_replaced_tab(session_id, tid));
+        let Some(prior) = guard.find_blocking_unknown(session_id, resolved_tab_id) else {
             return Ok(());
         };
         Err(RpcError {
@@ -295,6 +366,10 @@ impl IntentWal {
         };
         let seq = {
             let mut guard = self.state.lock().expect("intent_wal state poisoned");
+            let mut entry = entry;
+            if let Some(tid) = entry.tab_id {
+                entry.tab_id = Some(guard.resolve_replaced_tab(session_id, tid));
+            }
             guard.upsert_recent(entry.clone());
             guard.dispatched.insert(op_id.clone(), entry.clone());
             guard.enqueue_entry(&entry)
@@ -310,6 +385,8 @@ impl IntentWal {
     }
 
     /// Record `DISPATCHED` immediately before forwarding a mutating RPC to the extension.
+    /// Fails closed when the disk-backed WAL cannot be persisted, rolling back
+    /// the in-memory `DISPATCHED` entry without poisoning `UNKNOWN`.
     pub fn begin_dispatch(
         &self,
         session_id: &SessionId,
@@ -317,11 +394,19 @@ impl IntentWal {
         operation_id: Option<&str>,
         method: &Method,
         params: &Value,
-    ) -> IntentTicket {
-        let (ticket, seq) =
+    ) -> Result<IntentTicket, RpcError> {
+        let (mut ticket, seq) =
             self.record_begin(session_id, effective_tab_id, operation_id, method, params);
-        self.flush_up_to(seq);
-        ticket
+        if let Err(err) = self.flush_up_to_or_rollback(seq, Some(&ticket.operation_id)) {
+            ticket.finished = true;
+            error!(
+                operation_id = %ticket.operation_id,
+                error = %err,
+                "failed to persist intent WAL DISPATCHED entry; refusing dispatch"
+            );
+            return Err(wal_write_failed_error(&err));
+        }
+        Ok(ticket)
     }
 
     /// Async-friendly variant of [`Self::begin_dispatch`] that flushes queued WAL bytes
@@ -333,40 +418,72 @@ impl IntentWal {
         operation_id: Option<&str>,
         method: &Method,
         params: &Value,
-    ) -> IntentTicket {
-        let (ticket, seq) =
+    ) -> Result<IntentTicket, RpcError> {
+        let (mut ticket, seq) =
             self.record_begin(session_id, effective_tab_id, operation_id, method, params);
-        self.flush_up_to_async(seq).await;
-        ticket
+        let op_id = ticket.operation_id.clone();
+        if let Err(err) = self.flush_up_to_async_or_rollback(seq, Some(op_id)).await {
+            self.rollback_begin_if_present(&ticket.operation_id);
+            ticket.finished = true;
+            error!(
+                operation_id = %ticket.operation_id,
+                error = %err,
+                "failed to persist intent WAL DISPATCHED entry; refusing dispatch"
+            );
+            return Err(wal_write_failed_error(&err));
+        }
+        Ok(ticket)
+    }
+
+    fn rollback_begin_if_present(&self, operation_id: &str) {
+        let mut guard = self.state.lock().expect("intent_wal state poisoned");
+        guard.remove_operation(operation_id);
     }
 
     fn record_finish(
         &self,
-        mut ticket: IntentTicket,
+        ticket: IntentTicket,
         method: &Method,
         outcome: &Result<Value, DispatchError>,
     ) -> (IntentState, u64) {
+        self.record_finish_parts(
+            ticket,
+            method,
+            outcome.as_ref().map_err(DispatchErrorRef::Dispatch),
+        )
+    }
+
+    fn record_finish_parts(
+        &self,
+        mut ticket: IntentTicket,
+        method: &Method,
+        outcome: Result<&Value, DispatchErrorRef<'_>>,
+    ) -> (IntentState, u64) {
         ticket.finished = true;
-        let next_state = classify_dispatch_outcome(method, outcome);
+        let next_state = classify_dispatch_outcome_parts(method, outcome);
         let resolved_tab_id = match outcome {
             Ok(val) => val
                 .get("tab_id")
                 .and_then(Value::as_i64)
                 .or_else(|| val.pointer("/dialog/tab_id").and_then(Value::as_i64)),
-            Err(DispatchError::Rpc(err)) => err.data.as_ref().and_then(|d| {
+            Err(DispatchErrorRef::Dispatch(DispatchError::Rpc(err)))
+            | Err(DispatchErrorRef::Rpc(err)) => err.data.as_ref().and_then(|d| {
                 d.get("tab_id")
                     .and_then(Value::as_i64)
                     .or_else(|| d.pointer("/dialog/tab_id").and_then(Value::as_i64))
             }),
-            Err(_) => None,
+            Err(DispatchErrorRef::Dispatch(_)) => None,
         };
 
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
         let Some(mut entry) = guard.dispatched.remove(&ticket.operation_id) else {
             return (next_state, 0);
         };
+        let sid = SessionId(entry.session_id.clone());
         if let Some(tab_id) = resolved_tab_id {
-            entry.tab_id = Some(tab_id);
+            entry.tab_id = Some(guard.resolve_replaced_tab(&sid, tab_id));
+        } else if let Some(tab_id) = entry.tab_id {
+            entry.tab_id = Some(guard.resolve_replaced_tab(&sid, tab_id));
         }
         if next_state == IntentState::Unknown && guard.is_session_ended(&entry.session_id) {
             entry.state = IntentState::Reconciled;
@@ -393,7 +510,9 @@ impl IntentWal {
         outcome: &Result<Value, DispatchError>,
     ) -> IntentState {
         let (next_state, seq) = self.record_finish(ticket, method, outcome);
-        self.flush_up_to(seq);
+        if let Err(err) = self.flush_up_to(seq) {
+            error!(error = %err, "failed to flush intent WAL settlement");
+        }
         next_state
     }
 
@@ -406,7 +525,9 @@ impl IntentWal {
         outcome: &Result<Value, DispatchError>,
     ) -> IntentState {
         let (next_state, seq) = self.record_finish(ticket, method, outcome);
-        self.flush_up_to_async(seq).await;
+        if let Err(err) = self.flush_up_to_async(seq).await {
+            error!(error = %err, "failed to flush intent WAL settlement");
+        }
         next_state
     }
 
@@ -433,9 +554,13 @@ impl IntentWal {
         if seq > 0 {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let wal = self.clone();
-                drop(handle.spawn_blocking(move || wal.flush_up_to(seq)));
-            } else {
-                self.flush_up_to(seq);
+                drop(handle.spawn_blocking(move || {
+                    if let Err(err) = wal.flush_up_to(seq) {
+                        error!(error = %err, "failed to flush abandoned intent WAL entry");
+                    }
+                }));
+            } else if let Err(err) = self.flush_up_to(seq) {
+                error!(error = %err, "failed to flush abandoned intent WAL entry");
             }
         }
     }
@@ -446,6 +571,10 @@ impl IntentWal {
         synced_tab_id: Option<i64>,
         reconciled_by: &str,
     ) -> (usize, u64) {
+        // Deliberately do NOT redirect `synced_tab_id` through `replaced_tabs`:
+        // a late pre-replacement `cooperate_sync` reporting `removed_tab_id`
+        // captured the old document and must NOT clear the replacement tab's
+        // `UNKNOWN` freeze.
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
         let matching_keys: Vec<(SessionId, Option<i64>)> = guard
             .unknown
@@ -487,7 +616,9 @@ impl IntentWal {
         reconciled_by: &str,
     ) -> usize {
         let (count, seq) = self.record_reconcile_tab(session_id, synced_tab_id, reconciled_by);
-        self.flush_up_to(seq);
+        if let Err(err) = self.flush_up_to(seq) {
+            error!(error = %err, "failed to flush intent WAL reconciliation");
+        }
         count
     }
 
@@ -498,7 +629,9 @@ impl IntentWal {
         reconciled_by: &str,
     ) -> usize {
         let (count, seq) = self.record_reconcile_tab(session_id, synced_tab_id, reconciled_by);
-        self.flush_up_to_async(seq).await;
+        if let Err(err) = self.flush_up_to_async(seq).await {
+            error!(error = %err, "failed to flush intent WAL reconciliation");
+        }
         count
     }
 
@@ -509,6 +642,7 @@ impl IntentWal {
         operation_id: Option<&str>,
     ) -> (LedgerResolveReply, u64) {
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
+        let tab_id = tab_id.map(|tid| guard.resolve_replaced_tab(session_id, tid));
         let op_filter = operation_id.map(str::trim).filter(|s| !s.is_empty());
         let now = now_rfc3339();
         let mut resolved = Vec::new();
@@ -563,7 +697,9 @@ impl IntentWal {
         operation_id: Option<&str>,
     ) -> LedgerResolveReply {
         let (reply, seq) = self.record_resolve(session_id, tab_id, operation_id);
-        self.flush_up_to(seq);
+        if let Err(err) = self.flush_up_to(seq) {
+            error!(error = %err, "failed to flush intent WAL manual resolve");
+        }
         reply
     }
 
@@ -574,7 +710,9 @@ impl IntentWal {
         operation_id: Option<&str>,
     ) -> LedgerResolveReply {
         let (reply, seq) = self.record_resolve(session_id, tab_id, operation_id);
-        self.flush_up_to_async(seq).await;
+        if let Err(err) = self.flush_up_to_async(seq).await {
+            error!(error = %err, "failed to flush intent WAL manual resolve");
+        }
         reply
     }
 
@@ -636,6 +774,7 @@ impl IntentWal {
     pub(super) fn record_session_ended(&self, session_id: &SessionId) -> u64 {
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
         guard.mark_session_ended(&session_id.0);
+        guard.replaced_tabs.retain(|(sid, _), _| sid != session_id);
         let matching_keys: Vec<(SessionId, Option<i64>)> = guard
             .unknown
             .keys()
@@ -661,6 +800,69 @@ impl IntentWal {
         seq
     }
 
+    /// Atomically migrate any in-flight `DISPATCHED` or unresolved `UNKNOWN`
+    /// intents from `removed_tab_id` to `added_tab_id` when Chrome replaces a
+    /// session tab (`session.tab_replaced`), persisting updated entries to disk.
+    pub fn replace_tab(&self, session_id: &SessionId, removed_tab_id: i64, added_tab_id: i64) {
+        if removed_tab_id == added_tab_id {
+            return;
+        }
+        let seq = {
+            let mut guard = self.state.lock().expect("intent_wal state poisoned");
+            guard
+                .replaced_tabs
+                .insert((session_id.clone(), removed_tab_id), added_tab_id);
+            let now = now_rfc3339();
+            let mut seq = 0u64;
+
+            let mut migrated_dispatched = Vec::new();
+            for entry in guard.dispatched.values_mut() {
+                if entry.session_id == session_id.0 && entry.tab_id == Some(removed_tab_id) {
+                    entry.tab_id = Some(added_tab_id);
+                    entry.updated_at = now.clone();
+                    migrated_dispatched.push(entry.clone());
+                }
+            }
+            for entry in migrated_dispatched {
+                guard.upsert_recent(entry.clone());
+                seq = guard.enqueue_entry(&entry);
+            }
+
+            if let Some(mut entries) = guard
+                .unknown
+                .remove(&(session_id.clone(), Some(removed_tab_id)))
+            {
+                for entry in &mut entries {
+                    entry.tab_id = Some(added_tab_id);
+                    entry.updated_at = now.clone();
+                }
+                let updated = entries.clone();
+                guard
+                    .unknown
+                    .entry((session_id.clone(), Some(added_tab_id)))
+                    .or_default()
+                    .extend(entries);
+                for entry in updated {
+                    guard.upsert_recent(entry.clone());
+                    seq = guard.enqueue_entry(&entry);
+                }
+            }
+            seq
+        };
+        if seq > 0 {
+            if let Ok(handle) = tokio::runtime::Handle::try_current() {
+                let wal = self.clone();
+                drop(handle.spawn_blocking(move || {
+                    if let Err(err) = wal.flush_up_to(seq) {
+                        error!(error = %err, "failed to flush intent WAL tab replacement");
+                    }
+                }));
+            } else if let Err(err) = self.flush_up_to(seq) {
+                error!(error = %err, "failed to flush intent WAL tab replacement");
+            }
+        }
+    }
+
     /// Clear in-memory `UNKNOWN` freeze entries when a session ends so closed
     /// sessions do not accumulate unbounded state in memory or resurrect on restart.
     pub fn on_session_ended(&self, session_id: &SessionId) {
@@ -668,35 +870,151 @@ impl IntentWal {
         if seq > 0 {
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 let wal = self.clone();
-                drop(handle.spawn_blocking(move || wal.flush_up_to(seq)));
-            } else {
-                self.flush_up_to(seq);
+                drop(handle.spawn_blocking(move || {
+                    if let Err(err) = wal.flush_up_to(seq) {
+                        error!(error = %err, "failed to flush intent WAL session end");
+                    }
+                }));
+            } else if let Err(err) = self.flush_up_to(seq) {
+                error!(error = %err, "failed to flush intent WAL session end");
             }
         }
     }
 
-    pub(super) fn flush_up_to(&self, target_seq: u64) {
+    /// Promote an already-settled operation to `UNKNOWN` when the worker's
+    /// reply channel closed before delivering an `Ok` result to the caller
+    /// (for instance when the caller's deadline expired mid-WAL-flush).
+    pub(crate) async fn mark_undelivered_ok_unknown_async(&self, operation_id: &str) {
+        let seq = {
+            let mut guard = self.state.lock().expect("intent_wal state poisoned");
+            let Some(mut entry) = guard
+                .recent
+                .iter()
+                .find(|existing| existing.operation_id == operation_id)
+                .cloned()
+            else {
+                return;
+            };
+            if entry.state != IntentState::Settled {
+                return;
+            }
+            let sid = SessionId(entry.session_id.clone());
+            if let Some(tid) = entry.tab_id {
+                entry.tab_id = Some(guard.resolve_replaced_tab(&sid, tid));
+            }
+            if guard.is_session_ended(&entry.session_id) {
+                entry.state = IntentState::Reconciled;
+                entry.reconciled_by = Some("session_ended".to_owned());
+            } else {
+                entry.state = IntentState::Unknown;
+            }
+            entry.updated_at = now_rfc3339();
+            guard.upsert_recent(entry.clone());
+            if entry.state == IntentState::Unknown {
+                let key = (SessionId(entry.session_id.clone()), entry.tab_id);
+                guard.unknown.entry(key).or_default().push(entry.clone());
+            }
+            guard.enqueue_entry(&entry)
+        };
+        if let Err(err) = self.flush_up_to_async(seq).await {
+            error!(
+                operation_id,
+                error = %err,
+                "failed to flush undelivered-ok UNKNOWN promotion"
+            );
+        }
+    }
+
+    pub(super) fn flush_up_to(&self, target_seq: u64) -> std::io::Result<()> {
+        self.flush_up_to_or_rollback(target_seq, None)
+    }
+
+    fn flush_up_to_or_rollback(
+        &self,
+        target_seq: u64,
+        rollback_op_id: Option<&str>,
+    ) -> std::io::Result<()> {
         if target_seq == 0 {
-            return;
+            return Ok(());
         }
         {
-            let guard = self.state.lock().expect("intent_wal state poisoned");
+            let mut guard = self.state.lock().expect("intent_wal state poisoned");
+            if guard.load_failed {
+                guard.pending_ops.clear();
+                if let Some(op_id) = rollback_op_id {
+                    guard.remove_operation(op_id);
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "existing intent_ledger.jsonl could not be loaded on startup",
+                ));
+            }
             if !guard.has_disk || guard.flushed_seq >= target_seq {
-                return;
+                return Ok(());
             }
         }
         let mut disk = self.disk.lock().expect("intent_wal disk poisoned");
         loop {
-            let batch: Vec<(u64, WalDiskOp)> = {
+            let mut batch = {
                 let mut guard = self.state.lock().expect("intent_wal state poisoned");
+                if guard.load_failed {
+                    guard.pending_ops.clear();
+                    if let Some(op_id) = rollback_op_id {
+                        guard.remove_operation(op_id);
+                    }
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "existing intent_ledger.jsonl could not be loaded on startup",
+                    ));
+                }
                 if guard.flushed_seq >= target_seq || guard.pending_ops.is_empty() {
                     break;
                 }
-                std::mem::take(&mut guard.pending_ops).into()
+                std::mem::take(&mut guard.pending_ops)
             };
             let mut max_seq = 0u64;
-            for (seq, op) in batch {
-                disk.apply(op);
+            while let Some((seq, op)) = batch.pop_front() {
+                if let Err(err) = disk.apply(&op) {
+                    let mut guard = self.state.lock().expect("intent_wal state poisoned");
+                    if max_seq > 0 {
+                        guard.flushed_seq = guard.flushed_seq.max(max_seq);
+                    }
+                    let caller_succeeded = guard.flushed_seq >= target_seq;
+                    let mut requeue = VecDeque::with_capacity(batch.len() + 1);
+                    let drop_this =
+                        !caller_succeeded && rollback_op_id.is_some() && seq == target_seq;
+                    if !drop_this {
+                        requeue.push_back((seq, op));
+                    }
+                    for (rem_seq, rem_op) in batch {
+                        if !caller_succeeded && rollback_op_id.is_some() && rem_seq == target_seq {
+                            continue;
+                        }
+                        requeue.push_back((rem_seq, rem_op));
+                    }
+                    while let Some(item) = requeue.pop_back() {
+                        guard.pending_ops.push_front(item);
+                    }
+                    if caller_succeeded {
+                        return Ok(());
+                    }
+                    if let Some(op_id) = rollback_op_id {
+                        guard.remove_operation(op_id);
+                        if guard
+                            .pending_ops
+                            .iter()
+                            .any(|(_, queued)| matches!(queued, WalDiskOp::Compact(_)))
+                        {
+                            let refreshed = guard.serialize_compacted_snapshot();
+                            for (_, queued) in &mut guard.pending_ops {
+                                if let WalDiskOp::Compact(snap) = queued {
+                                    *snap = refreshed.clone();
+                                }
+                            }
+                        }
+                    }
+                    return Err(err);
+                }
                 max_seq = max_seq.max(seq);
             }
             if max_seq > 0 {
@@ -704,21 +1022,36 @@ impl IntentWal {
                 guard.flushed_seq = guard.flushed_seq.max(max_seq);
             }
         }
+        Ok(())
     }
 
-    pub(super) async fn flush_up_to_async(&self, target_seq: u64) {
+    pub(super) async fn flush_up_to_async(&self, target_seq: u64) -> std::io::Result<()> {
+        self.flush_up_to_async_or_rollback(target_seq, None).await
+    }
+
+    async fn flush_up_to_async_or_rollback(
+        &self,
+        target_seq: u64,
+        rollback_op_id: Option<String>,
+    ) -> std::io::Result<()> {
         if target_seq == 0 {
-            return;
+            return Ok(());
         }
         let needs_flush = {
             let guard = self.state.lock().expect("intent_wal state poisoned");
-            guard.has_disk && guard.flushed_seq < target_seq
+            guard.has_disk && (guard.load_failed || guard.flushed_seq < target_seq)
         };
         if !needs_flush {
-            return;
+            return Ok(());
         }
         let wal = self.clone();
-        let _ = tokio::task::spawn_blocking(move || wal.flush_up_to(target_seq)).await;
+        tokio::task::spawn_blocking(move || {
+            wal.flush_up_to_or_rollback(target_seq, rollback_op_id.as_deref())
+        })
+        .await
+        .map_err(|join_err| {
+            std::io::Error::other(format!("intent WAL flush task failed: {join_err}"))
+        })?
     }
 }
 
@@ -735,6 +1068,19 @@ impl WalState {
 
     fn is_session_ended(&self, session_id: &str) -> bool {
         self.ended_sessions.iter().any(|s| s == session_id)
+    }
+
+    fn resolve_replaced_tab(&self, session_id: &SessionId, mut tab_id: i64) -> i64 {
+        for _ in 0..8 {
+            let Some(&next) = self.replaced_tabs.get(&(session_id.clone(), tab_id)) else {
+                break;
+            };
+            if next == tab_id {
+                break;
+            }
+            tab_id = next;
+        }
+        tab_id
     }
 
     fn find_blocking_unknown(
@@ -779,6 +1125,17 @@ impl WalState {
         self.recent.push_back(entry);
         while self.recent.len() > RECENT_ENTRY_CAP {
             self.recent.pop_front();
+        }
+    }
+
+    fn remove_operation(&mut self, operation_id: &str) {
+        self.dispatched.remove(operation_id);
+        if let Some(pos) = self
+            .recent
+            .iter()
+            .position(|existing| existing.operation_id == operation_id)
+        {
+            self.recent.remove(pos);
         }
     }
 
@@ -845,17 +1202,28 @@ fn load_from_disk(state: &mut WalState, disk: &mut WalDisk) {
     let Some(path) = disk.ledger_path.clone() else {
         return;
     };
-    if !path.exists() {
+    let meta = match fs::metadata(&path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            error!(path = %path.display(), error = %err, "failed to stat intent_ledger.jsonl");
+            state.load_failed = true;
+            return;
+        }
+    };
+    if meta.is_dir() {
+        warn!(path = %path.display(), "intent_ledger.jsonl path is a directory");
         return;
     }
     let file = match File::open(&path) {
         Ok(f) => f,
         Err(err) => {
-            warn!(path = %path.display(), error = %err, "failed to open intent_ledger.jsonl");
+            error!(path = %path.display(), error = %err, "failed to open existing intent_ledger.jsonl");
+            state.load_failed = true;
             return;
         }
     };
-    let initial_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let initial_bytes = meta.len();
     disk.bytes_written = initial_bytes;
     state.approx_bytes = initial_bytes;
 
@@ -864,8 +1232,13 @@ fn load_from_disk(state: &mut WalState, disk: &mut WalDisk) {
     let mut latest_by_op: HashMap<String, LedgerEntry> = HashMap::new();
 
     for line in reader.lines() {
-        let Ok(raw) = line else {
-            break;
+        let raw = match line {
+            Ok(raw) => raw,
+            Err(err) => {
+                error!(path = %path.display(), error = %err, "failed to read intent_ledger.jsonl");
+                state.load_failed = true;
+                return;
+            }
         };
         let trimmed = raw.trim();
         if trimmed.is_empty() {
@@ -905,52 +1278,57 @@ fn load_from_disk(state: &mut WalState, disk: &mut WalDisk) {
 }
 
 impl WalDisk {
-    fn ensure_writer(&mut self) -> Option<&mut File> {
-        let path = self.ledger_path.as_ref()?;
+    fn ensure_writer(&mut self) -> std::io::Result<Option<&mut File>> {
+        let Some(path) = self.ledger_path.as_ref() else {
+            return Ok(None);
+        };
         if self.writer.is_none() {
             if let Some(parent) = path.parent() {
-                let _ = fs::create_dir_all(parent);
+                fs::create_dir_all(parent)?;
                 #[cfg(unix)]
                 {
                     use std::os::unix::fs::PermissionsExt;
                     let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
                 }
             }
-            let file = match open_private_append(path) {
-                Ok(f) => f,
-                Err(err) => {
-                    warn!(path = %path.display(), error = %err, "failed to open intent_ledger.jsonl for append");
-                    return None;
-                }
-            };
+            let file = open_private_append(path)?;
             self.bytes_written = file.metadata().map(|m| m.len()).unwrap_or(0);
             self.writer = Some(file);
         }
-        self.writer.as_mut()
+        Ok(self.writer.as_mut())
     }
 
-    fn apply(&mut self, op: WalDiskOp) {
+    fn apply(&mut self, op: &WalDiskOp) -> std::io::Result<()> {
         match op {
             WalDiskOp::Append(line) => {
                 let line_len = line.len() as u64;
-                if let Some(writer) = self.ensure_writer() {
-                    if let Err(err) = writer.write_all(&line) {
-                        warn!(error = %err, "failed to append to intent_ledger.jsonl");
-                        self.writer = None;
-                    } else {
-                        self.bytes_written = self.bytes_written.saturating_add(line_len);
-                    }
+                let Some(writer) = self.ensure_writer()? else {
+                    return Ok(());
+                };
+                if let Err(err) = writer.write_all(line) {
+                    self.writer = None;
+                    return Err(err);
                 }
+                self.bytes_written = self.bytes_written.saturating_add(line_len);
+                Ok(())
             }
             WalDiskOp::Compact(snapshot) => {
                 let Some(path) = self.ledger_path.clone() else {
-                    return;
+                    return Ok(());
                 };
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+                    }
+                }
                 self.writer = None;
                 let tmp_path = path.with_extension("jsonl.tmp");
-                if write_private_atomic(&tmp_path, &path, &snapshot).is_ok() {
-                    self.bytes_written = snapshot.len() as u64;
-                }
+                write_private_atomic(&tmp_path, &path, snapshot)?;
+                self.bytes_written = snapshot.len() as u64;
+                Ok(())
             }
         }
     }
@@ -994,9 +1372,9 @@ fn write_private_atomic(tmp_path: &Path, dst_path: &Path, bytes: &[u8]) -> std::
     fs::rename(tmp_path, dst_path)
 }
 
-fn classify_dispatch_outcome(
+fn classify_dispatch_outcome_parts(
     method: &Method,
-    outcome: &Result<Value, DispatchError>,
+    outcome: Result<&Value, DispatchErrorRef<'_>>,
 ) -> IntentState {
     match outcome {
         Ok(val) => {
@@ -1010,14 +1388,17 @@ fn classify_dispatch_outcome(
             }
             IntentState::Settled
         }
-        Err(
+        Err(DispatchErrorRef::Dispatch(
             DispatchError::SessionNotFound { .. }
             | DispatchError::SessionStopping
             | DispatchError::SessionBusy
             | DispatchError::QueueFull,
-        ) => IntentState::Settled,
-        Err(DispatchError::QueueClosed | DispatchError::Timeout) => IntentState::Unknown,
-        Err(DispatchError::Rpc(err)) => classify_rpc_error(method, err),
+        )) => IntentState::Settled,
+        Err(DispatchErrorRef::Dispatch(DispatchError::QueueClosed | DispatchError::Timeout)) => {
+            IntentState::Unknown
+        }
+        Err(DispatchErrorRef::Dispatch(DispatchError::Rpc(err)))
+        | Err(DispatchErrorRef::Rpc(err)) => classify_rpc_error(method, err),
     }
 }
 
@@ -1208,13 +1589,15 @@ mod tests {
         let session = sid("sess-pay");
 
         // 1. `--ref e5` Timeout -> blocks subsequent mutating call on tab 7.
-        let ticket = wal.begin_dispatch(
-            &session,
-            Some(7),
-            Some("op-ref-timeout"),
-            &Method::ToolClick,
-            &json!({ "session_id": "sess-pay", "tab_id": 7, "ref": "e5" }),
-        );
+        let ticket = wal
+            .begin_dispatch(
+                &session,
+                Some(7),
+                Some("op-ref-timeout"),
+                &Method::ToolClick,
+                &json!({ "session_id": "sess-pay", "tab_id": 7, "ref": "e5" }),
+            )
+            .unwrap();
         let state = wal.finish_dispatch(ticket, &Method::ToolClick, &Err(DispatchError::Timeout));
         assert_eq!(state, IntentState::Unknown);
 
@@ -1241,13 +1624,15 @@ mod tests {
 
         // 2. Bare CSS `--selector "#pay-btn"` (`exp04` red-team regression!) with `Cancelled`
         // and `effect_state == "unknown"` MUST also freeze the tab!
-        let ticket = wal.begin_dispatch(
-            &session,
-            Some(7),
-            Some("op-css-pay"),
-            &Method::ToolClick,
-            &json!({ "session_id": "sess-pay", "tab_id": 7, "selector": "#pay-btn" }),
-        );
+        let ticket = wal
+            .begin_dispatch(
+                &session,
+                Some(7),
+                Some("op-css-pay"),
+                &Method::ToolClick,
+                &json!({ "session_id": "sess-pay", "tab_id": 7, "selector": "#pay-btn" }),
+            )
+            .unwrap();
         let st = wal.finish_dispatch(
             ticket,
             &Method::ToolClick,
@@ -1279,13 +1664,15 @@ mod tests {
         let session = sid("sess-unsent");
         let settle = |method: Method, data: Value| {
             let wal = IntentWal::memory();
-            let ticket = wal.begin_dispatch(
-                &session,
-                Some(1),
-                Some("op"),
-                &method,
-                &json!({ "ref": "e2" }),
-            );
+            let ticket = wal
+                .begin_dispatch(
+                    &session,
+                    Some(1),
+                    Some("op"),
+                    &method,
+                    &json!({ "ref": "e2" }),
+                )
+                .unwrap();
             let state = wal.finish_dispatch(
                 ticket,
                 &method,
@@ -1360,13 +1747,15 @@ mod tests {
         let session = sid("sess-clean");
 
         // `effect_state == "none"` (e.g. `virtual_row_recycled` or `target_hidden`) -> SETTLED.
-        let t1 = wal.begin_dispatch(
-            &session,
-            Some(1),
-            Some("op-1"),
-            &Method::ToolClick,
-            &json!({ "ref": "e2" }),
-        );
+        let t1 = wal
+            .begin_dispatch(
+                &session,
+                Some(1),
+                Some("op-1"),
+                &Method::ToolClick,
+                &json!({ "ref": "e2" }),
+            )
+            .unwrap();
         let s1 = wal.finish_dispatch(
             t1,
             &Method::ToolClick,
@@ -1383,13 +1772,15 @@ mod tests {
         assert!(wal.check_gate(&session, Some(1)).is_ok());
 
         // `tool.click` with `press_sent == false` -> SETTLED.
-        let t2 = wal.begin_dispatch(
-            &session,
-            Some(1),
-            Some("op-2"),
-            &Method::ToolClick,
-            &json!({ "selector": "#submit" }),
-        );
+        let t2 = wal
+            .begin_dispatch(
+                &session,
+                Some(1),
+                Some("op-2"),
+                &Method::ToolClick,
+                &json!({ "selector": "#submit" }),
+            )
+            .unwrap();
         let s2 = wal.finish_dispatch(
             t2,
             &Method::ToolClick,
@@ -1413,34 +1804,38 @@ mod tests {
         let secret_js =
             "fetch('/transfer', { headers: { Authorization: 'Bearer sk-live-99999' } })";
 
-        let t_fill = wal.begin_dispatch(
-            &session,
-            Some(3),
-            Some("op-fill-pw"),
-            &Method::ToolFill,
-            &json!({
-                "session_id": "sess-secret",
-                "tab_id": 3,
-                "ref": "e9",
-                "value": top_secret,
-            }),
-        );
+        let t_fill = wal
+            .begin_dispatch(
+                &session,
+                Some(3),
+                Some("op-fill-pw"),
+                &Method::ToolFill,
+                &json!({
+                    "session_id": "sess-secret",
+                    "tab_id": 3,
+                    "ref": "e9",
+                    "value": top_secret,
+                }),
+            )
+            .unwrap();
         assert_eq!(
             wal.finish_dispatch(t_fill, &Method::ToolFill, &Ok(json!({ "tab_id": 3 }))),
             IntentState::Settled
         );
 
-        let t_eval = wal.begin_dispatch(
-            &session,
-            Some(3),
-            Some("op-eval"),
-            &Method::ToolEvaluate,
-            &json!({
-                "session_id": "sess-secret",
-                "tab_id": 3,
-                "expression": secret_js,
-            }),
-        );
+        let t_eval = wal
+            .begin_dispatch(
+                &session,
+                Some(3),
+                Some("op-eval"),
+                &Method::ToolEvaluate,
+                &json!({
+                    "session_id": "sess-secret",
+                    "tab_id": 3,
+                    "expression": secret_js,
+                }),
+            )
+            .unwrap();
         assert_eq!(
             wal.finish_dispatch(t_eval, &Method::ToolEvaluate, &Err(DispatchError::Timeout)),
             IntentState::Unknown
@@ -1477,13 +1872,15 @@ mod tests {
 
         {
             let wal = IntentWal::new(Some(ledger_path.clone()));
-            let mut ticket = wal.begin_dispatch(
-                &session,
-                Some(11),
-                Some("op-inflight-crash"),
-                &Method::ToolClick,
-                &json!({ "image_x": 320, "image_y": 480 }),
-            );
+            let mut ticket = wal
+                .begin_dispatch(
+                    &session,
+                    Some(11),
+                    Some("op-inflight-crash"),
+                    &Method::ToolClick,
+                    &json!({ "image_x": 320, "image_y": 480 }),
+                )
+                .unwrap();
             // Simulate hard process kill (`SIGKILL`) before `finish_dispatch` or `Drop` runs.
             ticket.finished = true;
         }
@@ -1509,7 +1906,9 @@ mod tests {
         let params = json!({ "ref": "e3", "value": "hello world" });
 
         // Warm up file descriptor once, then measure steady-state hot-path latency.
-        let warm = wal.begin_dispatch(&session, Some(1), Some("warm"), &Method::ToolFill, &params);
+        let warm = wal
+            .begin_dispatch(&session, Some(1), Some("warm"), &Method::ToolFill, &params)
+            .unwrap();
         wal.finish_dispatch(warm, &Method::ToolFill, &Ok(json!({ "tab_id": 1 })));
 
         let start = Instant::now();
@@ -1517,8 +1916,9 @@ mod tests {
         for i in 0..iterations {
             wal.check_gate(&session, Some(1)).unwrap();
             let op_id = format!("op-perf-{i}");
-            let ticket =
-                wal.begin_dispatch(&session, Some(1), Some(&op_id), &Method::ToolFill, &params);
+            let ticket = wal
+                .begin_dispatch(&session, Some(1), Some(&op_id), &Method::ToolFill, &params)
+                .unwrap();
             wal.finish_dispatch(ticket, &Method::ToolFill, &Ok(json!({ "tab_id": 1 })));
         }
         let avg_us = start.elapsed().as_micros() / u128::from(iterations);
@@ -1615,7 +2015,7 @@ mod tests {
                                     "context_id": "11111111-2222-3333-4444-555555555555",
                                     "control_policy": "target",
                                     "kind": "full",
-                                    "vom": "@vom 1\n[e1] button \"Pay\"",
+                                    "vom": "@vom 1\n  @e1 button \"Pay\"",
                                 })),
                                 Method::ToolSessionStop => ResponseBody::Ok(json!({
                                     "returned_tab_ids": [],
@@ -1794,7 +2194,7 @@ mod tests {
             locked_tx.send(()).unwrap();
             release_rx.recv().unwrap();
             for (seq, op) in drained {
-                disk_guard.apply(op);
+                disk_guard.apply(&op).unwrap();
                 let mut st = wal_writer.state.lock().unwrap();
                 st.flushed_seq = st.flushed_seq.max(seq);
             }
@@ -1803,7 +2203,7 @@ mod tests {
 
         let wal_waiter = wal.clone();
         let mut flush_task = tokio::spawn(async move {
-            wal_waiter.flush_up_to_async(seq_b).await;
+            wal_waiter.flush_up_to_async(seq_b).await.unwrap();
         });
 
         // Must NOT return early just because `pending_ops` is empty!
@@ -1834,16 +2234,17 @@ mod tests {
                 &Method::ToolClick,
                 &json!({ "ref": "@e4" }),
             )
-            .await;
+            .await
+            .unwrap();
         assert_eq!(
             wal.finish_dispatch_async(ticket_a, &Method::ToolClick, &Err(DispatchError::Timeout))
                 .await,
             IntentState::Unknown
         );
         let seq_end_a = wal.record_session_ended(&s_a);
-        wal.flush_up_to_async(seq_end_a).await;
+        wal.flush_up_to_async(seq_end_a).await.unwrap();
         let seq_end_b = wal.record_session_ended(&s_b);
-        wal.flush_up_to_async(seq_end_b).await;
+        wal.flush_up_to_async(seq_end_b).await.unwrap();
 
         // `ticket_b` finishes with Timeout AFTER `s_b` ended -> transitions directly to `Reconciled("session_ended")`.
         assert_eq!(
@@ -1880,13 +2281,15 @@ mod tests {
         let session = SessionId("s-debug-replay".into());
 
         // `complete` replay settles cleanly without freezing the tab.
-        let t_ok = wal.begin_dispatch(
-            &session,
-            Some(7),
-            Some("op-replay-ok"),
-            &Method::ToolDebug,
-            &json!({"action": "replay", "tab_id": 7}),
-        );
+        let t_ok = wal
+            .begin_dispatch(
+                &session,
+                Some(7),
+                Some("op-replay-ok"),
+                &Method::ToolDebug,
+                &json!({"action": "replay", "tab_id": 7}),
+            )
+            .unwrap();
         assert_eq!(
             wal.finish_dispatch(
                 t_ok,
@@ -1900,13 +2303,15 @@ mod tests {
         // `interrupted` and `failed` replays return Ok payloads with uncertain
         // network side effects and must freeze the tab in `intent_wal`.
         for (idx, state) in [(8i64, "interrupted"), (9i64, "failed")] {
-            let ticket = wal.begin_dispatch(
-                &session,
-                Some(idx),
-                Some(&format!("op-replay-{state}")),
-                &Method::ToolDebug,
-                &json!({"action": "replay", "tab_id": idx}),
-            );
+            let ticket = wal
+                .begin_dispatch(
+                    &session,
+                    Some(idx),
+                    Some(&format!("op-replay-{state}")),
+                    &Method::ToolDebug,
+                    &json!({"action": "replay", "tab_id": idx}),
+                )
+                .unwrap();
             assert_eq!(
                 wal.finish_dispatch(
                     ticket,
@@ -1921,5 +2326,59 @@ mod tests {
                 "replay state `{state}` must freeze tab {idx}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unreadable_startup_ledger_fails_closed_without_overwriting_existing_history() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let ledger_path = dir.path().join("intent_ledger.jsonl");
+        let session = sid("sess-unreadable");
+        {
+            let wal = IntentWal::new(Some(ledger_path.clone()));
+            let ticket = wal
+                .begin_dispatch(
+                    &session,
+                    Some(5),
+                    Some("op-must-survive"),
+                    &Method::ToolClick,
+                    &json!({ "ref": "@e5" }),
+                )
+                .unwrap();
+            assert_eq!(
+                wal.finish_dispatch(ticket, &Method::ToolClick, &Err(DispatchError::Timeout)),
+                IntentState::Unknown
+            );
+        }
+
+        fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o000)).unwrap();
+        // Skip only if running as root where mode 000 remains readable.
+        if File::open(&ledger_path).is_ok() {
+            fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600)).unwrap();
+            return;
+        }
+
+        let wal = IntentWal::new(Some(ledger_path.clone()));
+        for attempt in ["op-try-1", "op-try-2"] {
+            let err = wal
+                .begin_dispatch(
+                    &session,
+                    Some(5),
+                    Some(attempt),
+                    &Method::ToolClick,
+                    &json!({ "ref": "@e5" }),
+                )
+                .expect_err("unreadable startup ledger must refuse every dispatch");
+            assert_eq!(err.code, ErrorCode::ProtocolError);
+            assert_eq!(err.data.unwrap()["reason"], "intent_wal_write_failed");
+        }
+
+        // Restore permissions and verify prior UNKNOWN record was never overwritten.
+        fs::set_permissions(&ledger_path, fs::Permissions::from_mode(0o600)).unwrap();
+        let recovered = IntentWal::new(Some(ledger_path));
+        let gate_err = recovered.check_gate(&session, Some(5)).unwrap_err();
+        assert_eq!(gate_err.data.unwrap()["operation_id"], "op-must-survive");
     }
 }

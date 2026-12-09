@@ -350,6 +350,14 @@ export type EventFrame =
       payload: SessionInteractionChangedEvent;
     }
   | {
+      event: "session.tab_closed";
+      payload: SessionTabClosedEvent;
+    }
+  | {
+      event: "session.tab_replaced";
+      payload: SessionTabReplacedEvent;
+    }
+  | {
       event: "browser.disconnected";
       payload: EmptyEventPayload;
     }
@@ -383,7 +391,9 @@ export type EventKind =
       | "browser.connected"
     )
   | "system.heartbeat"
-  | "session.ended";
+  | "session.ended"
+  | "session.tab_closed"
+  | "session.tab_replaced";
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "ExpectedValue".
@@ -1294,6 +1304,8 @@ export interface ProtocolTypes {
   SessionStatusEntry: SessionStatusEntry;
   SessionStopOutcome: SessionStopOutcome;
   SessionStopParams: SessionStopParams;
+  SessionTabClosedEvent: SessionTabClosedEvent;
+  SessionTabReplacedEvent: SessionTabReplacedEvent;
   SessionUserInterruptEvent: SessionUserInterruptEvent;
   SessionWindowClosedEvent: SessionWindowClosedEvent;
   SessionWindowClosedReason: SessionWindowClosedReason;
@@ -3137,6 +3149,23 @@ export interface SessionUserInterruptEvent {
  */
 export interface SessionInteractionChangedEvent {
   interaction: InteractionPolicy;
+  session_id: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "SessionTabClosedEvent".
+ */
+export interface SessionTabClosedEvent {
+  session_id: string;
+  tab_id: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "SessionTabReplacedEvent".
+ */
+export interface SessionTabReplacedEvent {
+  added_tab_id: number;
+  removed_tab_id: number;
   session_id: string;
 }
 /**

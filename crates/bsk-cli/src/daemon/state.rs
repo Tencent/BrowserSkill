@@ -147,7 +147,9 @@ impl DaemonState {
                         .finish_session_end(pending.live_id, pending.status);
                 }
                 TransferRegistry::remove_dirs(transfer_dirs);
-                wal.flush_up_to(wal_seq);
+                if let Err(err) = wal.flush_up_to(wal_seq) {
+                    tracing::error!(error = %err, "failed to flush intent WAL teardown");
+                }
             };
             if let Ok(handle) = tokio::runtime::Handle::try_current() {
                 drop(handle.spawn_blocking(cleanup));
@@ -193,7 +195,9 @@ impl DaemonState {
                         .finish_session_end(pending.live_id, pending.status);
                 }
                 TransferRegistry::remove_dirs(transfer_dirs);
-                wal.flush_up_to(wal_seq);
+                if let Err(err) = wal.flush_up_to(wal_seq) {
+                    tracing::error!(error = %err, "failed to flush intent WAL stop reconciliation");
+                }
             })
             .await;
         }
