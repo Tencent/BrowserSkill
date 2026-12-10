@@ -964,7 +964,10 @@ function makeBorrowNotificationCopy(): BorrowNotificationCopy {
     title: i18n.t("borrowConfirmation.notificationTitle", { ns: "extension" }),
     body: (tabTitle: string) =>
       i18n.t("borrowConfirmation.notificationBody", { ns: "extension", tabTitle }),
-    iconUrl: "icon/logo.png",
+    iconUrl:
+      typeof chrome.runtime?.getURL === "function"
+        ? chrome.runtime.getURL("icon/logo.png")
+        : "icon/logo.png",
     allowButton: i18n.t("borrowConfirmation.allow", { ns: "extension" }),
     denyButton: i18n.t("borrowConfirmation.deny", { ns: "extension" }),
   };

@@ -31,7 +31,7 @@ const RECORD_FRAME_RUNTIME_SCRIPT: chrome.scripting.RegisteredContentScript = {
   persistAcrossSessions: false,
 };
 
-const inflightOverlayInjections = new Map<string, Promise<void>>();
+const inflightOverlayInjections = new Map<string, Promise<boolean>>();
 const injectedOverlayDocuments = new Set<string>();
 
 function rememberOverlayDocument(docKey: string): void {
@@ -59,14 +59,15 @@ export function resetOverlayInjectionCacheForTests(): void {
 /**
  * Idempotently injects Tier A (`content-scripts/content.js`) into `tabId`'s
  * outermost document (or a specific `documentId`, such as a prerendered page).
- * Never throws on restricted URLs (`about:blank`, `chrome://`, Web Store, etc.).
+ * Returns `true` when the script is ready (or `chrome.scripting` is absent in
+ * unit tests) and `false` when injection fails or times out.
  */
 export async function ensureOverlayInjected(
   tabId: number,
-  options?: { documentId?: string },
-): Promise<void> {
+  options?: { documentId?: string; force?: boolean },
+): Promise<boolean> {
   if (typeof chrome === "undefined" || typeof chrome.scripting?.executeScript !== "function") {
-    return;
+    return true;
   }
   let documentId = options?.documentId;
   if (!documentId && typeof chrome.webNavigation?.getFrame === "function") {
@@ -80,13 +81,14 @@ export async function ensureOverlayInjected(
     }
   }
   const key = documentId ? `doc:${tabId}:${documentId}` : `tab:${tabId}`;
-  if (documentId && injectedOverlayDocuments.has(key)) {
-    return;
+  if (options?.force) {
+    injectedOverlayDocuments.delete(key);
+  } else if (documentId && injectedOverlayDocuments.has(key)) {
+    return true;
   }
   const existing = inflightOverlayInjections.get(key);
   if (existing) {
-    await existing;
-    return;
+    return existing;
   }
   const run = (async () => {
     try {
@@ -94,16 +96,23 @@ export async function ensureOverlayInjected(
         target: documentId ? { tabId, documentIds: [documentId] } : { tabId },
         files: [OVERLAY_CONTENT_SCRIPT_FILE],
       });
-      if (outcome && documentId) rememberOverlayDocument(key);
+      if (outcome) {
+        if (documentId) rememberOverlayDocument(key);
+        return true;
+      }
+      injectedOverlayDocuments.delete(key);
+      return false;
     } catch {
       // Restricted pages (`about:blank`, `chrome://`, Web Store) or closing tabs
       // reject `executeScript`; callers handle unreachable receivers naturally.
+      injectedOverlayDocuments.delete(key);
+      return false;
     } finally {
       inflightOverlayInjections.delete(key);
     }
   })();
   inflightOverlayInjections.set(key, run);
-  await run;
+  return run;
 }
 
 const ARM_INJECT_TIMEOUT_MS = 3_000;
