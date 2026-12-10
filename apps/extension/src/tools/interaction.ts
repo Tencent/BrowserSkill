@@ -2035,11 +2035,44 @@ const PUNCTUATION_KEYMAP: Record<string, { code: string; windowsVirtualKeyCode: 
 };
 
 /**
+ * The character each US-layout key produces while Shift is held. Letters are
+ * handled by `toUpperCase`.
+ */
+const SHIFTED_CHARACTER: Record<string, string> = {
+  "1": "!",
+  "2": "@",
+  "3": "#",
+  "4": "$",
+  "5": "%",
+  "6": "^",
+  "7": "&",
+  "8": "*",
+  "9": "(",
+  "0": ")",
+  "`": "~",
+  "-": "_",
+  "=": "+",
+  "[": "{",
+  "]": "}",
+  "\\": "|",
+  ";": ":",
+  "'": '"',
+  ",": "<",
+  ".": ">",
+  "/": "?",
+};
+
+/**
  * Translate a logical key name (`Enter`, `a`, `3`, `F5`, `ArrowDown`)
  * into the CDP `Input.dispatchKeyEvent` descriptor. Returns `null`
  * for keys we don't recognise (caller surfaces `invalid_params`).
+ *
+ * With `shift`, a character key carries the character that Shift produces
+ * (`a` -> `A`, `1` -> `!`). Chromium inserts `text` as given and reports
+ * `key` as given; it does not apply the modifier itself, so `Shift+a` would
+ * otherwise type a lower-case "a".
  */
-export function resolveKeyDescriptor(key: string): KeyDescriptor | null {
+export function resolveKeyDescriptor(key: string, shift = false): KeyDescriptor | null {
   if (key.length === 0) return null;
   if (SPECIAL_KEYMAP[key]) return SPECIAL_KEYMAP[key];
   if (key.length > 1) {
@@ -2053,23 +2086,25 @@ export function resolveKeyDescriptor(key: string): KeyDescriptor | null {
     const ch = key;
     const upper = ch.toUpperCase();
     if (upper >= "A" && upper <= "Z") {
+      const typed = shift ? upper : ch;
       return {
-        key: ch,
+        key: typed,
         code: `Key${upper}`,
-        text: ch,
+        text: typed,
         windowsVirtualKeyCode: upper.charCodeAt(0),
       };
     }
+    const typed = shift ? (SHIFTED_CHARACTER[ch] ?? ch) : ch;
     if (ch >= "0" && ch <= "9") {
       return {
-        key: ch,
+        key: typed,
         code: `Digit${ch}`,
-        text: ch,
+        text: typed,
         windowsVirtualKeyCode: ch.charCodeAt(0),
       };
     }
     const punctuation = PUNCTUATION_KEYMAP[ch];
-    if (punctuation) return { key: ch, text: ch, ...punctuation };
+    if (punctuation) return { key: typed, text: typed, ...punctuation };
     // Anything else (non-ASCII, characters with no known physical key) still
     // goes out as text only; a caller that needs `code` semantics should
     // pass a key from the tables above.
@@ -2125,7 +2160,7 @@ export async function handlePress(
   for (const m of params.modifiers ?? []) {
     if (KEY_MODIFIER_SET.has(m) && !mods.includes(m)) mods.push(m);
   }
-  const descriptor = resolveKeyDescriptor(parsed.key);
+  const descriptor = resolveKeyDescriptor(parsed.key, mods.includes("shift"));
   if (!descriptor) {
     return {
       code: "invalid_params",
