@@ -5,6 +5,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- VOM 快照现在会显示开关按钮和“当前项”的状态：带 `aria-pressed` 的按钮标为 `[pressed]`、`[unpressed]` 或 `[pressed:mixed]`，带 `aria-current` 的元素标为 `[current]`，或 `[current:page]`（`step`、`location`、`date`、`time` 同理）。此前静音、字幕这类按钮无论开还是关，在快照里都一样，导航栏里当前所在的页签也无法和其他页签区分（#844）。
+
 ### 修复
 
 - 修复 `x86_64-unknown-linux-musl` CLI 官方发布包在不支持 AVX2/BMI2 的老款 x86-64 CPU（如 Intel Xeon E5-2609）上启动即 `SIGILL` 崩溃的问题：GitHub Actions 的 `ubuntu-latest` 升级至默认开启 `amd64v3` APT 变体的 `ubuntu-26.04` 后，GCC 15 默认以 `-march=x86-64-v3` 编译 C 依赖（`aws-lc-sys`、`ring`，含 `.init_array` 启动构造函数 `OPENSSL_cpuid_setup`）。现将 `.github/workflows/release-cli.yml` 中 Linux x86-64 构建固定为 `ubuntu-24.04`，在 `.cargo/config.toml` 与发版工作流中显式锁定 `-march=x86-64 -mtune=generic` 与 `-C target-cpu=x86-64`，并新增 `scripts/check-x86-64-baseline.py` 在构建前后分别校验 C 工具链与最终 ELF 二进制的基线指令集兼容性。
