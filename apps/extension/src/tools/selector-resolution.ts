@@ -1,6 +1,6 @@
 import type { FrameDocumentInfo, FrameNodeHandle } from "@/browser-driver/frame-handles";
 import type { RpcError } from "@/transport/types";
-import { rpcError } from "./errors";
+import { cdpError, rpcError } from "./errors";
 import { type CdpRunner, lookupPinnedSelectorTarget } from "./shared";
 import { isAbortError } from "./vom/capture-abort";
 
@@ -477,7 +477,7 @@ export async function resolveMainDocumentSelector(
     if (message.includes("DOM Error while querying")) {
       return { code: "invalid_params", message: `Invalid CSS selector: ${selector}` };
     }
-    return { code: "cdp_failed", message };
+    return cdpError(err);
   }
 }
 
