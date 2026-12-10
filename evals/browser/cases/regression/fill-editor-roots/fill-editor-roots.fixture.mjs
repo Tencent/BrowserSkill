@@ -82,10 +82,12 @@ export const acceptedTargets = [
   ...["", "true", "plaintext-only"].map((attribute) => ({
     name: `editable=${JSON.stringify(attribute)}`,
     markup: `<div id="target" contenteditable="${attribute}" style="white-space: pre-wrap"><p>old</p><p>second</p></div>`,
+    // Replacing the text keeps the first paragraph, as selecting all and
+    // typing does, so the appended line breaks start paragraphs.
     steps: [
       ["你好🙂", true, "你好🙂"],
-      ["\nnext\n", false, "你好🙂\nnext\n"],
-      ["", false, "你好🙂\nnext\n"],
+      ["\nnext\n", false, "你好🙂\n\nnext\n\n\n", "你好🙂next"],
+      ["", false, "你好🙂\n\nnext\n\n\n", "你好🙂next"],
       ["", true, ""],
       ["again", false, "again"],
     ],
@@ -176,9 +178,11 @@ export default {
       title: "Fill editor roots",
       body: `<section class="card"><h1>Fill editor roots</h1>${editorMarkup}<button id="check">Check values</button><p id="result"></p></section>`,
       script: `document.querySelector('#check').addEventListener('click', () => {
+        const editor = document.querySelector('#editor');
         const data = {
           notes: document.querySelector('#notes').value,
-          editor: document.querySelector('#editor').innerText,
+          // Clearing keeps an empty paragraph, <p><br></p>, which renders a line break.
+          editor: editor.textContent === '' ? '' : editor.innerText,
           guard: document.querySelector('#guard').value,
           outside: document.querySelector('#outside').textContent,
         };
