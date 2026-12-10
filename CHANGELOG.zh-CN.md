@@ -5,6 +5,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
+
 ### 修复
 
 - 修复 `x86_64-unknown-linux-musl` CLI 官方发布包在不支持 AVX2/BMI2 的老款 x86-64 CPU（如 Intel Xeon E5-2609）上启动即 `SIGILL` 崩溃的问题：GitHub Actions 的 `ubuntu-latest` 升级至默认开启 `amd64v3` APT 变体的 `ubuntu-26.04` 后，GCC 15 默认以 `-march=x86-64-v3` 编译 C 依赖（`aws-lc-sys`、`ring`，含 `.init_array` 启动构造函数 `OPENSSL_cpuid_setup`）。现将 `.github/workflows/release-cli.yml` 中 Linux x86-64 构建固定为 `ubuntu-24.04`，在 `.cargo/config.toml` 与发版工作流中显式锁定 `-march=x86-64 -mtune=generic` 与 `-C target-cpu=x86-64`，并新增 `scripts/check-x86-64-baseline.py` 在构建前后分别校验 C 工具链与最终 ELF 二进制的基线指令集兼容性。
