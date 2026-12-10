@@ -500,7 +500,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill lifecycle and discoverabilit
 
   it.each([
     ["DOM.resolveNode", "old"],
-    ["cleared", ""],
+    ["selected", "old"],
     ["Input.insertText", "hello"],
     ["finalized", "hello"],
   ])(
@@ -512,11 +512,16 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill lifecycle and discoverabilit
           await h.ref("document.querySelector('#target')");
           const controller = new AbortController();
           h.afterCommand((method, params) => {
-            const declaration =
-              (params as { functionDeclaration?: string })?.functionDeclaration ?? "";
+            const script = params as {
+              functionDeclaration?: string;
+              arguments?: { value: unknown }[];
+            };
+            const declaration = script?.functionDeclaration ?? "";
             const matched =
               method === phase ||
-              (phase === "cleared" && declaration.includes("this.textContent = ''")) ||
+              (phase === "selected" &&
+                declaration.startsWith("function(before, placeCaret") &&
+                script.arguments?.[1].value === true) ||
               (phase === "finalized" && declaration.includes("new Event('change'"));
             if (matched) controller.abort();
           });
@@ -550,7 +555,8 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill lifecycle and discoverabilit
           "replacement",
         );
         expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
-        if (event !== "change") expect(h.calls).not.toContain("Input.insertText");
+        // The editor's first input and change events come from the write itself.
+        if (event === "focus") expect(h.calls).not.toContain("Input.insertText");
       },
     );
   }, 30_000);
@@ -1256,6 +1262,146 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill caret validation", () => {
       },
     );
   }, 30_000);
+
+  it.each([
+    ["onto its text", "editor.firstChild.firstChild, 0, editor.lastChild.firstChild, 6", true],
+    ["to the last line", "editor.lastChild.firstChild, 0, editor.lastChild.firstChild, 6", false],
+    ["to a caret", "editor, 0, editor, 0", false],
+  ] as const)(
+    "checks an editor selection moved %s before replacing its text",
+    async (_name, extent, replaced) => {
+      await withFillBrowser(
+        {
+          background: false,
+          markup: guard + '<div id="target" contenteditable="true"><p>old</p><p>second</p></div>',
+        },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          const before = await h.evaluate("document.querySelector('#target').innerHTML");
+          h.afterCommand(async (method, params) => {
+            const script = params as {
+              functionDeclaration?: string;
+              arguments?: { value: unknown }[];
+            };
+            if (
+              method === "Runtime.callFunctionOn" &&
+              script.functionDeclaration?.startsWith("function(before, placeCaret") &&
+              script.arguments?.[1].value === true
+            ) {
+              await h.evaluate(`(() => {
+              const editor = document.querySelector('#target');
+              document.getSelection().setBaseAndExtent(${extent});
+            })()`);
+            }
+          });
+          if (replaced) {
+            expect(await h.fill("hello")).toMatchObject({ value_length: 5, actual_value: "hello" });
+            expect(await h.evaluate("document.querySelector('#target').innerText")).toBe("hello");
+          } else {
+            expect(await h.fill("hello")).toMatchObject({ data: { reason: "fill_focus_lost" } });
+            expect(await h.evaluate("document.querySelector('#target').innerHTML")).toBe(before);
+            expect(h.calls).not.toContain("Input.insertText");
+          }
+          expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        },
+      );
+    },
+    30_000,
+  );
+});
+
+// Like Draft.js (X's post box), the editor keeps its text in a model and renders
+// it into nodes it owns, and keeps rendering into them after a page removes them.
+// It maps the DOM selection into the model, applies typed text from textInput
+// (React's onBeforeInput), and on input only reconciles the leaf at the caret.
+const draftEditor = (initial: string) => `(() => {
+  const editor = document.querySelector('#target');
+  const draft = window.draft = { text: ${JSON.stringify(initial)}, start: 0, end: 0, errors: [] };
+  editor.innerHTML = '<div data-contents="true"><div data-block="true" data-offset-key="a-0-0">' +
+    '<div data-offset-key="a-0-0"><span data-offset-key="a-0-0"></span></div></div></div>';
+  const leaf = editor.querySelector('span');
+  const render = () => {
+    const node = document.createElement(draft.text ? 'span' : 'br');
+    node.dataset.text = 'true';
+    if (draft.text) node.textContent = draft.text;
+    leaf.replaceChildren(node);
+  };
+  render();
+  const point = (node, offset) => {
+    if (node === editor) {
+      if (!editor.firstElementChild?.matches('[data-contents]')) return null;
+      return offset === 0 ? 0 : draft.text.length;
+    }
+    const element = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    if (!editor.contains(element?.closest('[data-offset-key]'))) return null;
+    return node.nodeType === Node.TEXT_NODE ? offset : offset === 0 ? 0 : draft.text.length;
+  };
+  document.addEventListener('selectionchange', () => {
+    const selection = document.getSelection();
+    if (document.activeElement !== editor || !selection.rangeCount) return;
+    const anchor = point(selection.anchorNode, selection.anchorOffset);
+    const focus = point(selection.focusNode, selection.focusOffset);
+    if (anchor === null || focus === null) return void draft.errors.push('selectionchange');
+    draft.start = Math.min(anchor, focus);
+    draft.end = Math.max(anchor, focus);
+  });
+  let pending;
+  editor.addEventListener('textInput', (event) => {
+    const text = draft.text.slice(0, draft.start) + event.data + draft.text.slice(draft.end);
+    const caret = draft.start + event.data.length;
+    if (draft.start === draft.end && draft.start > 0) {
+      pending = { text, start: caret, end: caret };
+      return;
+    }
+    // A replacement, or text at the start of a leaf, is rendered by the editor.
+    event.preventDefault();
+    Object.assign(draft, { text, start: caret, end: caret });
+    render();
+    if (editor.contains(leaf)) document.getSelection().collapse(leaf.firstChild.firstChild, caret);
+  });
+  editor.addEventListener('input', () => {
+    if (pending) Object.assign(draft, pending);
+    pending = undefined;
+    const anchor = document.getSelection().anchorNode;
+    const element = anchor?.nodeType === Node.TEXT_NODE ? anchor.parentElement : anchor;
+    const owner = element?.closest('[data-offset-key]');
+    if (!editor.contains(owner)) return void draft.errors.push('input');
+    draft.text = owner.textContent;
+  });
+})()`;
+
+describe.skipIf(!process.env.BSK_TEST_CHROME)("fill editors that keep their own model", () => {
+  it.each([
+    "old draft",
+    "",
+  ])("replaces the text of a Draft.js-style editor that starts with %j", async (initial) => {
+    await withFillBrowser(
+      {
+        background: false,
+        markup: `${guard}<div id="target" contenteditable="true" style="white-space:pre-wrap"></div>`,
+      },
+      async (h) => {
+        await h.evaluate(draftEditor(initial));
+        await h.ref("document.querySelector('#target')");
+        for (const [value, clearBefore, expected] of [
+          ["hello", true, "hello"],
+          ["bye", true, "bye"],
+          ["!", false, "bye!"],
+        ] as const) {
+          const result = await h.fill(value, clearBefore);
+          const editor = await h.evaluate(
+            "({ model: draft.text, dom: document.querySelector('#target').innerText, errors: draft.errors })",
+          );
+          expect({ result, editor }).toMatchObject({
+            result: { value_length: expected.length, actual_value: expected },
+            editor: { model: expected, dom: expected, errors: [] },
+          });
+          expect(result).not.toHaveProperty("formatted");
+        }
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+      },
+    );
+  }, 30_000);
 });
 
 describe.skipIf(!process.env.BSK_TEST_CHROME)("fill native event deduplication", () => {
@@ -1272,13 +1418,22 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("fill native event deduplication",
       false,
       ["hello"],
     ],
+    // The inserted text replaces the selected text in one edit.
     [
       "contenteditable clear",
       '<div id="target" contenteditable="true">old</div>',
       "textContent",
       "hello",
       true,
-      ["", "hello"],
+      ["hello"],
+    ],
+    [
+      "contenteditable clear to empty",
+      '<div id="target" contenteditable="true">old</div>',
+      "textContent",
+      "",
+      true,
+      [""],
     ],
   ] as const)(
     "does not duplicate the native input for %s",
