@@ -446,6 +446,125 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
     result.omitted_rows!.push(ariaIndex(element, attribute, fallback).value);
     result.warnings.push("hidden_rows_omitted");
   };
+  const isPresentational = (element: Element) =>
+    ["presentation", "none"].includes(element.getAttribute("role") ?? "");
+  // Element Plus, Element UI and antd with a fixed header render one table as
+  // two native tables: a header-only table, then a body-only table that
+  // scrolls under it. Read such a pair as one table when nothing rendered
+  // separates them and their columns line up. A header-only table on its own
+  // stays a valid zero-row table.
+  type SplitTable = { head: HTMLTableElement; body: HTMLTableElement; gutters: Set<Element> };
+  const splitTables = new WeakMap<Element, SplitTable | null>();
+  const after = (node: Node): Node | null => {
+    for (let current: Node | null = node; current; current = current.parentNode)
+      if (current.nextSibling) return current.nextSibling;
+    return null;
+  };
+  const pairSplitBody = (head: Element): SplitTable | null => {
+    if (!(head instanceof HTMLTableElement) || isPresentational(head) || !head.rows.length)
+      return null;
+    for (const row of head.rows) {
+      tick();
+      if (row.parentElement?.tagName !== "THEAD") return null;
+    }
+    // The body is the next table, reached through nothing but empty or
+    // hidden wrappers.
+    let body: Element | undefined;
+    for (let node = after(head), visits = 0; node && !body; visits++) {
+      tick();
+      if (visits === 64) return null;
+      if (node instanceof Element) {
+        if (node.matches(tableSelector)) body = node;
+        else if (isSubtreeHidden(node) || node.matches("script,style,template,noscript"))
+          node = after(node);
+        else if (
+          node.matches("input,select,textarea,button,img,svg,canvas,video,iframe,object,embed")
+        )
+          return null;
+        else node = node.firstChild ?? after(node);
+        continue;
+      }
+      const parent = node.parentElement;
+      if (
+        node.nodeType === Node.TEXT_NODE &&
+        /\S/.test(node.nodeValue ?? "") &&
+        parent &&
+        !isSubtreeHidden(parent) &&
+        !isVisibilityHidden(parent)
+      )
+        return null;
+      node = after(node);
+    }
+    if (
+      !(body instanceof HTMLTableElement) ||
+      isPresentational(body) ||
+      body.tHead ||
+      body.caption ||
+      isHidden(head) ||
+      isHidden(body)
+    )
+      return null;
+    const first = body.rows[0];
+    if (!first?.cells.length) return null;
+    let width = 0;
+    for (const cell of first.cells) {
+      tick();
+      if (cell.tagName === "TH") return null;
+      width += cell.colSpan;
+    }
+    // Lay out the header grid. Past the body's columns it may hold one empty
+    // column only, which reserves room for the body's scrollbar.
+    const gutters = new Set<Element>();
+    const covered: number[] = [];
+    for (const row of head.rows) {
+      let column = 0;
+      for (const cell of row.cells) {
+        while ((covered[column] ?? 0) > 0) column++;
+        const end = column + cell.colSpan;
+        if (end > width + 1) return null;
+        if (end > width) {
+          if (column < width || /\S/.test(cell.textContent ?? "")) return null;
+          gutters.add(cell);
+        }
+        for (; column < end; column++) {
+          tick();
+          covered[column] = cell.rowSpan || Number.POSITIVE_INFINITY;
+        }
+      }
+      for (let index = 0; index < covered.length; index++) covered[index]--;
+    }
+    return covered.length < width ? null : { head, body, gutters };
+  };
+  const splitBodyOf = (head: Element): SplitTable | null => {
+    let split = splitTables.get(head);
+    if (split === undefined) {
+      splitTables.set(head, null);
+      split = pairSplitBody(head);
+      splitTables.set(head, split);
+    }
+    return split;
+  };
+  // Also find the pair from its body table, through the nearest table before it.
+  const splitTableOf = (table: Element): SplitTable | null => {
+    const split = splitBodyOf(table);
+    if (split || !(table instanceof HTMLTableElement) || table.tHead) return split;
+    let node: Node | null = table;
+    for (let visits = 0; node && visits < 64; visits++) {
+      tick();
+      if (node.previousSibling) {
+        node = node.previousSibling;
+        while (node.lastChild && !(node instanceof Element && node.matches(tableSelector))) {
+          tick();
+          node = node.lastChild;
+        }
+      } else node = node.parentNode;
+      if (node instanceof Element && node.matches(tableSelector)) {
+        const pair = splitBodyOf(node);
+        return pair?.body === table ? pair : null;
+      }
+    }
+    return null;
+  };
   try {
     if (options.anchored && (!this.isConnected || this.ownerDocument !== document))
       fail("extract_target_stale", "The extraction target no longer belongs to this document");
@@ -462,6 +581,8 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       const stack: Element[] = [root];
       const tables: RawTarget[] = [];
       const lists: RawTarget[] = [];
+      // Body tables already listed through their split header table.
+      const merged = new Set<Element>();
       let found = 0;
       try {
         while (stack.length) {
@@ -470,19 +591,28 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
           if (isHidden(element)) continue;
           if (
             element.matches(`${tableSelector},${listSelector}`) &&
-            !["presentation", "none"].includes(element.getAttribute("role") ?? "")
+            !isPresentational(element) &&
+            !merged.has(element)
           ) {
             found++;
-            const candidates = element.matches(tableSelector) ? tables : lists;
+            const table = element.matches(tableSelector);
+            const candidates = table ? tables : lists;
             if (tables.length === 32) {
               stop("target_limit");
               break;
             }
+            const split = table ? splitBodyOf(element) : null;
+            if (split) merged.add(split.body);
             if (candidates.length < 32) {
               const columns: string[] = [];
               for (const header of select(element, 'th,[role="columnheader"]')) {
                 if (columns.length >= 8) break;
-                if (header.closest(tableSelector) !== element || isHidden(header)) continue;
+                if (
+                  header.closest(tableSelector) !== element ||
+                  isHidden(header) ||
+                  split?.gutters.has(header)
+                )
+                  continue;
                 const role = header.getAttribute("role");
                 const scope = header.getAttribute("scope") ?? "";
                 const row = header.closest('tr,[role="row"]');
@@ -502,7 +632,7 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
                 element.id ||
                 element.tagName.toLowerCase();
               candidates.push({
-                kind: element.matches(tableSelector) ? "table" : "list",
+                kind: table ? "table" : "list",
                 name: label.slice(0, 500),
                 columns,
                 node: element as unknown as { backendNodeId: number },
@@ -521,23 +651,41 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       if (!result.truncated && found > 32) stop("target_limit");
       return result;
     }
-    if (!options.anchored && !options.selector) {
+    // A table named through a wrapper, such as a table component's root
+    // element, resolves to the one table inside it.
+    const scoped = options.anchored || options.selector !== undefined;
+    if (!scoped || (options.action === "table" && !root.matches(tableSelector))) {
+      if (scoped && isHidden(root))
+        fail("extract_target_hidden", "The extraction container is hidden");
       const matches = selectAcrossOpenShadowRoots(
         root,
         options.action === "table" ? tableSelector : listSelector,
       );
+      const merged = new Set<Element>();
       let selected: Element | undefined;
       for (const node of matches) {
         tick();
-        if (isHidden(node) || ["presentation", "none"].includes(node.getAttribute("role") ?? ""))
-          continue;
+        if (merged.has(node) || isHidden(node) || isPresentational(node)) continue;
         if (selected)
-          fail("extract_target_ambiguous", "Multiple containers found; use discover or a selector");
+          fail(
+            "extract_target_ambiguous",
+            scoped
+              ? "The target contains multiple tables; use discover or a narrower selector"
+              : "Multiple containers found; use discover or a selector",
+          );
+        const split = options.action === "table" ? splitBodyOf(node) : null;
+        if (split) merged.add(split.body);
         selected = node;
       }
-      if (!selected) fail("selector_not_found", "No extractable container found");
+      if (!selected) {
+        if (scoped) fail("extract_structure_invalid", "Target is not an HTML or ARIA table/grid");
+        fail("selector_not_found", "No extractable container found");
+      }
       root = selected!;
     }
+    // Read a split pair from its header table, whichever of the two was named.
+    const split = options.action === "table" ? splitTableOf(root) : null;
+    if (split) root = split.head;
     if (isHidden(root)) fail("extract_target_hidden", "The extraction container is hidden");
     for (const [attribute, field] of [
       ["aria-rowcount", "declared_rows"],
@@ -664,7 +812,11 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       fail("extract_structure_invalid", "Target is not an HTML or ARIA table/grid");
     const native = root instanceof HTMLTableElement;
     result.aria_rows = !native;
-    const rows = native ? (root as HTMLTableElement).rows : select(root, '[role="row"]');
+    const rows = split
+      ? [...split.head.rows, ...split.body.rows]
+      : native
+        ? (root as HTMLTableElement).rows
+        : select(root, '[role="row"]');
     const groups = new Map<Element | null, number>();
     let dataRows = 0;
     const dataPositions = new Set<number>();
@@ -674,7 +826,8 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       try {
         tick();
         const element = rows[index];
-        if (element.closest(tableSelector) !== root) continue;
+        const owner = element.closest(tableSelector);
+        if (owner !== root && owner !== split?.body) continue;
         ownedRows++;
         if (isHidden(element)) {
           omit(element, ownedRows, "aria-rowindex");
@@ -711,7 +864,8 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
         for (let cellIndex = 0; cellIndex < rowCells.length; cellIndex++) {
           tick();
           const cell = rowCells[cellIndex];
-          if (cell.closest(native ? "tr" : '[role="row"]') !== element) continue;
+          if (cell.closest(native ? "tr" : '[role="row"]') !== element || split?.gutters.has(cell))
+            continue;
           if (cells.length === options.max_columns) fail("extract_limit", "Column budget exceeded");
           const scope = cell.getAttribute("scope") ?? "";
           if (

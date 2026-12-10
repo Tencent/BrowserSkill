@@ -54,6 +54,65 @@ const pinnedGrid = (rows: number, left: (row: number) => string, centre: (row: n
   </div>`;
 const cells = (body: string) =>
   `<table id="t"><thead><tr>${"<th>H</th>".repeat(8)}</tr></thead><tbody><tr>${body}</tr></tbody></table>`;
+// Table components that render the header and the body as two native tables.
+const bodyRows = (rows: string[][], cell: (value: string) => string) =>
+  rows.map((row) => `<tr>${row.map(cell).join("")}</tr>`).join("");
+const elementPlusRows = [
+  ["2016-05-03", "Tom", "No. 189, Grove St"],
+  ["2016-05-02", "Jerry", "No. 190, Grove St"],
+];
+// Element Plus el-table markup, without colgroups and scoped-style attributes.
+const elementPlusTable = (rows: string[][]) => `<div class="el-table">
+  <div class="el-table__inner-wrapper">
+    <div class="hidden-columns" style="visibility: hidden; position: absolute"><div></div><div></div><div></div></div>
+    <div class="el-table__header-wrapper"><table class="el-table__header" border="0" cellpadding="0" cellspacing="0"><thead><tr>${[
+      "Date",
+      "Name",
+      "Address",
+    ]
+      .map(
+        (name) =>
+          `<th class="el-table__cell is-leaf" colspan="1" rowspan="1"><div class="cell">${name}</div></th>`,
+      )
+      .join("")}</tr></thead></table></div>
+    <div class="el-table__body-wrapper"><div class="el-scrollbar"><div class="el-scrollbar__wrap"><div class="el-scrollbar__view" style="display: inline-block"><table class="el-table__body" border="0" cellpadding="0" cellspacing="0" style="table-layout: fixed"><tbody tabindex="-1">${bodyRows(
+      rows,
+      (value) =>
+        `<td class="el-table__cell" rowspan="1" colspan="1"><div class="cell">${value}</div></td>`,
+    )}</tbody></table></div></div><div class="el-scrollbar__bar is-horizontal" style="display: none"><div class="el-scrollbar__thumb"></div></div><div class="el-scrollbar__bar is-vertical" style="display: none"><div class="el-scrollbar__thumb"></div></div></div></div>
+    <div class="el-table__border-left-patch"></div>
+  </div>
+  <div class="el-table__column-resize-proxy" style="display: none"></div>
+</div>`;
+const groupedRows = [
+  ["John Brown", "Lake Park", "New York"],
+  ["Jim Green", "Hyde Park", "London"],
+];
+// antd with scroll.y: the header reserves a rowspanning empty cell for the
+// body's scrollbar.
+const antdTable = `<div class="ant-table-wrapper"><div class="ant-spin-nested-loading"><div class="ant-spin-container"><div class="ant-table ant-table-fixed-header"><div class="ant-table-container">
+  <div class="ant-table-header ant-table-hide-scrollbar" style="overflow: hidden"><table style="table-layout: fixed"><thead class="ant-table-thead">
+    <tr><th class="ant-table-cell" scope="col" rowspan="2">Name</th><th class="ant-table-cell" scope="colgroup" colspan="2">Address</th><th class="ant-table-cell ant-table-cell-scrollbar" rowspan="2"></th></tr>
+    <tr><th class="ant-table-cell" scope="col">Street</th><th class="ant-table-cell" scope="col">City</th></tr>
+  </thead></table></div>
+  <div class="ant-table-body" style="overflow-y: scroll; max-height: 240px"><table style="table-layout: fixed"><tbody class="ant-table-tbody">${bodyRows(
+    groupedRows,
+    (value) => `<td class="ant-table-cell">${value}</td>`,
+  )}</tbody></table></div>
+</div></div></div></div></div>`;
+// Element UI 2.x: every header row ends with an empty scrollbar gutter cell.
+const elementUiTable = `<div class="el-table el-table--group">
+  <div class="hidden-columns"><div></div><div></div><div></div></div>
+  <div class="el-table__header-wrapper"><table cellspacing="0" cellpadding="0" border="0" class="el-table__header"><thead class="is-group has-gutter">
+    <tr><th colspan="1" rowspan="2" class="is-leaf"><div class="cell">Name</div></th><th colspan="2" rowspan="1"><div class="cell">Address</div></th><th class="el-table__cell gutter"></th></tr>
+    <tr><th colspan="1" rowspan="1" class="is-leaf"><div class="cell">Street</div></th><th colspan="1" rowspan="1" class="is-leaf"><div class="cell">City</div></th><th class="el-table__cell gutter"></th></tr>
+  </thead></table></div>
+  <div class="el-table__body-wrapper is-scrolling-none" style="height: 200px; overflow-y: auto"><table cellspacing="0" cellpadding="0" border="0" class="el-table__body"><tbody>${bodyRows(
+    groupedRows,
+    (value) => `<td rowspan="1" colspan="1"><div class="cell">${value}</div></td>`,
+  )}</tbody></table></div>
+  <div class="el-table__column-resize-proxy" style="display: none"></div>
+</div>`;
 const values = (outcome: Outcome) =>
   outcome.result!.rows.map((row) => outcome.result!.columns.map((column) => row[column.key]));
 
@@ -203,6 +262,17 @@ const fixtures: Record<string, string> = {
     )}<table aria-label="Scores"><thead><tr><th>Team</th><th>Pts</th></tr></thead><tbody><tr><th scope="row">Lions</th><td>3</td></tr><tr><th>Tigers</th><td>1</td></tr></tbody></table>`,
   layout:
     '<table role="presentation"><tr><td>layout</td></tr></table><table><tr><th>A</th></tr><tr><td>1</td></tr></table>',
+  elementPlusSplit: elementPlusTable(elementPlusRows),
+  elementPlusEmpty: elementPlusTable([]),
+  antdSplit: antdTable,
+  elementUiSplit: elementUiTable,
+  // Separate tables that a split pair must not absorb: rendered text between
+  // them, a header wider than the body, and a header table that has rows.
+  unrelatedTables: `<h3>Pending</h3><table id="pending"><thead><tr><th>Order</th><th>Amount</th></tr></thead></table>
+    <h3>Shipped</h3><table id="shipped"><tbody><tr><td>A-1</td><td>9.00</td></tr></tbody></table>
+    <div><table id="archive"><thead><tr><th>Order</th><th>Amount</th><th>Note</th></tr></thead></table></div>
+    <div><table id="archived"><tbody><tr><td>A-0</td><td>1.00</td></tr></tbody></table></div>
+    <table id="orders"><thead><tr><th>Order</th><th>Amount</th></tr></thead><tbody><tr><td>B-1</td><td>2.00</td></tr></tbody></table><table id="totals"><tbody><tr><td>Total</td><td>2.00</td></tr></tbody></table>`,
 };
 
 describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser structured extraction", () => {
@@ -689,5 +759,104 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser structured extractio
     });
     expect(result!.coverage.stop_reason).toBe("target_limit");
     expect(values(await extract("layout", { action: "table" }))).toEqual([["1"]]);
+  });
+
+  it("reads an Element Plus table whose header and body are separate tables", async () => {
+    const discovery = await extract("elementPlusSplit", { action: "discover" });
+    expect(
+      discovery.result!.targets!.map(({ kind, name, columns }) => [kind, name, columns]),
+    ).toEqual([["table", "table", ["Date", "Name", "Address"]]]);
+    const outcomes: Outcome[] = [
+      { result: await extractByTargetId("elementPlusSplit", "table", { action: "table" }) },
+    ];
+    for (const selector of [undefined, ".el-table", ".el-table__body"])
+      outcomes.push(
+        await extract("elementPlusSplit", { action: "table", ...(selector ? { selector } : {}) }),
+      );
+    for (const outcome of outcomes) {
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.result!.columns.map((column) => column.name)).toEqual([
+        "Date",
+        "Name",
+        "Address",
+      ]);
+      expect(values(outcome)).toEqual(elementPlusRows);
+      expect(outcome.result!.row_sources.map((source) => source.source_row)).toEqual([2, 3]);
+      expect(outcome.result!.warnings).toEqual([]);
+    }
+    expect(
+      (
+        await extract("elementPlusSplit", {
+          action: "table",
+          selector: ".el-table__border-left-patch",
+        })
+      ).error,
+    ).toMatch(/^extract_structure_invalid:/);
+  });
+
+  it.each([
+    { fixture: "antdSplit", container: ".ant-table" },
+    { fixture: "elementUiSplit", container: ".el-table" },
+  ])("reads a split table with grouped headers and a scrollbar gutter ($fixture)", async ({
+    fixture,
+    container,
+  }) => {
+    const discovery = await extract(fixture, { action: "discover" });
+    expect(discovery.result!.targets!.map(({ kind, columns }) => [kind, columns])).toEqual([
+      ["table", ["Name", "Address", "Street", "City"]],
+    ]);
+    for (const selector of [undefined, container]) {
+      const outcome = await extract(fixture, {
+        action: "table",
+        ...(selector ? { selector } : {}),
+      });
+      expect(outcome.error).toBeUndefined();
+      expect(outcome.result!.columns.map((column) => column.name)).toEqual([
+        "Name",
+        "Address / Street",
+        "Address / City",
+      ]);
+      expect(values(outcome)).toEqual(groupedRows);
+      expect(outcome.result!.warnings).toEqual([]);
+    }
+  });
+
+  it("keeps unrelated tables apart and a lone header table a valid empty table", async () => {
+    const discovery = await extract("unrelatedTables", { action: "discover" });
+    expect(discovery.result!.targets!.map(({ name, columns }) => [name, columns])).toEqual([
+      ["pending", ["Order", "Amount"]],
+      ["shipped", []],
+      ["archive", ["Order", "Amount", "Note"]],
+      ["archived", []],
+      ["orders", ["Order", "Amount"]],
+      ["totals", []],
+    ]);
+    for (const selector of [undefined, "body"])
+      expect(
+        (await extract("unrelatedTables", { action: "table", ...(selector ? { selector } : {}) }))
+          .error,
+      ).toMatch(/^extract_target_ambiguous:/);
+    for (const { fixture, selector, names } of [
+      { fixture: "unrelatedTables", selector: "#pending", names: ["Order", "Amount"] },
+      {
+        fixture: "elementPlusEmpty",
+        selector: ".el-table__header",
+        names: ["Date", "Name", "Address"],
+      },
+    ]) {
+      const empty = await extract(fixture, { action: "table", selector });
+      expect(empty.error).toBeUndefined();
+      expect(empty.result!.columns.map((column) => column.name)).toEqual(names);
+      expect(empty.result!.rows).toEqual([]);
+    }
+    for (const [selector, row] of [
+      ["#shipped", ["A-1", "9.00"]],
+      ["#archived", ["A-0", "1.00"]],
+      ["#totals", ["Total", "2.00"]],
+    ] as const) {
+      const outcome = await extract("unrelatedTables", { action: "table", selector });
+      expect(values(outcome)).toEqual([row]);
+      expect(outcome.result!.warnings).toContain("generated_column_names");
+    }
   });
 });
