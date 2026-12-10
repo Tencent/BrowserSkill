@@ -46,6 +46,7 @@ const GUARDED_READS = new Set([
   "Page.createIsolatedWorld",
   "DOM.getDocument",
   "DOM.querySelector",
+  "DOM.querySelectorAll",
   "DOM.describeNode",
   "DOM.resolveNode",
   "DOM.getBoxModel",
