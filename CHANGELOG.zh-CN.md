@@ -20,6 +20,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 `bsk click`、`bsk hover` 以及以同样方式解析 `--selector` 的其他命令（`fill`、`press`、`select`、`scroll-to`、`wheel`、`wait-for-element`）在选择器无法被 Chrome 解析时（例如 Playwright 写法的 `button:has-text("Go")` 或 `text=Go`）报 `cdp_failed` 并附带原始内容 `{"code":-32000,"message":"DOM Error while querying"}` 的问题：现在返回 `invalid_params` 和 `Invalid CSS selector: …`，与 `bsk read`、`bsk extract` 原有的行为一致（#848）。
 - 修复 `bsk fill` 在自行维护文本模型的富文本编辑器（例如 Draft.js）上的问题：清空时直接移除了编辑器渲染的节点，编辑器并不知情，导致再次填写时页面显示新值、编辑器内部却仍是旧草稿后接新文本，首次填写则可能使编辑器显示为空（`actual_value: ""`、`formatted: true`）。现在 `fill` 先选中编辑器内容，再插入新值将其覆盖，与全选后输入一致；空值以同样方式删除，编辑器因此会收到 `beforeinput` 与 `input`（`insertText`、`deleteContentBackward`）；已经为空的编辑器不再清空。与在选区上输入一样，替换段落文本时会保留第一个段落。
 - 修复 `bsk debug` 的 mock 规则在跨域请求上失败、却仍报告 mock 已生效的问题。此前模拟响应不带 CORS 头，页面会收到 `TypeError: Failed to fetch`；浏览器的 CORS 预检请求要么在规则指定了方法时发到真实服务器，要么被规则当成唯一一次命中消耗掉。现在跨域请求的 mock 会允许页面的来源（除非规则自己设置了 `access-control-allow-origin`），mock 和 block 规则会自行应答预检请求，且不计为命中。
+- 修复 `bsk extract` 读错由 UI 组件库拆成两个原生表格（仅含表头的表格后紧跟仅含表体的表格）渲染的表格的问题（例如 Element Plus 的表格）：此前 `discover` 会列出两个目标，带列名的那个提取出来是空表且没有任何警告，另一个返回的行使用 `Column 1`、`Column 2` 等生成列名；不带选择器的 `extract table` 报 `extract_target_ambiguous`；`--selector '.el-table'` 报 `extract_structure_invalid`。现在这样的一对表格按一张表读取：`discover` 只列出一个带表头列名的目标，提取该目标、其中任一张表或组件根元素，都会以真实表头名称返回表体各行。选择器或 ref 指向非表格元素时，现在会提取其中唯一的表格。中间有可见内容或列数不同的表格仍各自独立，没有表体行的表头表格仍是有效的空表。
 
 ## [0.6.0] - 2026-11-30
 
