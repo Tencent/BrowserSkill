@@ -948,15 +948,24 @@ type FillFailureReason =
   | "fill_failed";
 
 type FillFallbackPreparation =
-  | { before: string; expected: string; write: "insert" | "value"; focused: boolean }
+  | {
+      before: string;
+      expected: string;
+      write: "insert" | "value";
+      replace: boolean;
+      focused: boolean;
+    }
   | { reason: FillFailureReason; error: string };
 
 type FillStep1Result =
   | { reason: FillFailureReason; error: string }
   | {
+      /** The value the target holds when the text is inserted. */
       before: string;
       expected: string;
       write: "insert" | "value";
+      /** An editor's text stays selected so the inserted text replaces it. */
+      replace: boolean;
       native: boolean;
       supportsSelection: boolean;
       isSensitive: boolean;
@@ -1133,8 +1142,11 @@ const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
   const dateLike = tag === 'input' && ${FILL_DATE_LIKE_TYPES}.includes(this.type);
   // Appending to a date/time value only concatenates strings; always replace.
   if (dateLike && !clearBefore) return { reason: 'fill_value_invalid', error: 'fill --no-clear is not supported for date/time inputs; omit it to replace the value' };
-  const before = clearBefore ? '' : (${FILL_VALUE_FUNCTION}).call(this);
-  let expected = before + value;
+  const current = native && clearBefore ? '' : (${FILL_VALUE_FUNCTION}).call(this);
+  // An editor's text is replaced by selecting it before inserting the value.
+  const replace = !native && clearBefore && value !== '' && current !== '';
+  const before = clearBefore && !replace ? '' : current;
+  let expected = (replace ? '' : before) + value;
   if (native) {
     // Use the browser's own value sanitization (e.g. textarea
     // line endings) without changing the live control.
@@ -1165,7 +1177,27 @@ const FILL_PREPARATION_FUNCTION = `function(value, clearBefore) {
     expected = expected.replace(/\\r\\n?/g, '\\n');
     if (${FILL_COLLAPSES_WHITESPACE}) expected = expected.replace(/\\u00a0/g, ' ');
   }
-  return { before, expected, write: dateLike ? 'value' : 'insert' };
+  return { before, expected, write: dateLike ? 'value' : 'insert', replace };
+}`;
+
+// Editors such as Draft.js keep their text in a model and render it into nodes
+// they own; removing those nodes leaves the model behind. Change an editor the
+// way a user does instead: the inserted value replaces the selected text, and
+// an empty value deletes it, both through beforeinput and input.
+const FILL_CLEAR_FUNCTION = `function(replace) {
+  const tag = this.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {
+    const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
+    Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
+    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+  } else if (!replace && (${FILL_VALUE_FUNCTION}).call(this) !== '') {
+    const selection = this.ownerDocument.getSelection();
+    const range = this.ownerDocument.createRange();
+    range.selectNodeContents(this);
+    selection.removeAllRanges();
+    selection.addRange(range);
+    this.ownerDocument.execCommand('delete');
+  }
 }`;
 
 // Step 1: Merged validation, conditional viewport scroll, focus, and clearing/caret setup.
@@ -1184,7 +1216,11 @@ const FILL_STEP1_FUNCTION = `async function(value, clearBefore, scrollInPage) {
     }
   }
   const root = this.getRootNode();
-  if (root.activeElement !== this && typeof this.focus === 'function') {
+  // A document without focus still reports its body as active. A body that is the
+  // editing host (the classic iframe rich-text editor) must be focused, or typing
+  // goes to whatever has focus in another frame.
+  const idleBody = this === this.ownerDocument?.body && !this.ownerDocument.hasFocus();
+  if ((root.activeElement !== this || idleBody) && typeof this.focus === 'function') {
     this.focus({ preventScroll: true });
     await Promise.resolve();
     await Promise.resolve();
@@ -1221,17 +1257,11 @@ const FILL_STEP1_FUNCTION = `async function(value, clearBefore, scrollInPage) {
   }
   let cleared = false;
   if (clearBefore) {
-    if (native) {
-      const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-      Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
-    } else {
-      this.textContent = '';
-    }
-    this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+    (${FILL_CLEAR_FUNCTION}).call(this, plan.replace);
     await Promise.resolve();
     await Promise.resolve();
     cleared = true;
-    if (!(${FILL_EDITABLE_FUNCTION}).call(this) || (${FILL_VALUE_FUNCTION}).call(this) !== '') {
+    if (!(${FILL_EDITABLE_FUNCTION}).call(this) || (${FILL_VALUE_FUNCTION}).call(this) !== plan.before) {
       return { reason: 'fill_target_changed', error: 'fill target changed while clearing' };
     }
     if (root.activeElement !== this) {
@@ -1389,11 +1419,25 @@ export async function handleFill(
           "Runtime.callFunctionOn",
           {
             objectId,
-            functionDeclaration: `function(before, placeCaret, verifyCaret) {
+            functionDeclaration: `function(before, placeCaret, verifyCaret, replace) {
             if (!(${FILL_EDITABLE_FUNCTION}).call(this) ||
                 (${FILL_VALUE_FUNCTION}).call(this) !== before) return 'fill_target_changed';
             if (this.getRootNode().activeElement !== this) return 'fill_focus_lost';
-            if (verifyCaret) {
+            if (verifyCaret && replace) {
+              // Editors may move the selection onto their first and last text
+              // positions; text left outside it would survive the insert.
+              const selection = this.ownerDocument.getSelection();
+              if (!selection?.rangeCount || selection.isCollapsed) return 'fill_focus_lost';
+              const range = selection.getRangeAt(0);
+              if (!this.contains(range.startContainer) || !this.contains(range.endContainer)) return 'fill_focus_lost';
+              const outside = this.ownerDocument.createRange();
+              outside.selectNodeContents(this);
+              outside.setEnd(range.startContainer, range.startOffset);
+              const head = outside.toString();
+              outside.selectNodeContents(this);
+              outside.setStart(range.endContainer, range.endOffset);
+              if (/\\S/.test(head + outside.toString())) return 'fill_focus_lost';
+            } else if (verifyCaret) {
               const selection = this.ownerDocument.getSelection();
               if (!selection?.isCollapsed || !this.contains(selection.anchorNode)) return 'fill_focus_lost';
               let node = selection.anchorNode;
@@ -1424,13 +1468,18 @@ export async function handleFill(
               const selection = this.ownerDocument.getSelection();
               const range = this.ownerDocument.createRange();
               range.selectNodeContents(this);
-              range.collapse(false);
+              if (!replace) range.collapse(false);
               selection.removeAllRanges();
               selection.addRange(range);
             }
             return this.ownerDocument.hasFocus() ? 'ready' : 'background';
           }`,
-            arguments: [{ value: step1.before }, { value: placeCaret }, { value: verifyCaret }],
+            arguments: [
+              { value: step1.before },
+              { value: placeCaret },
+              { value: verifyCaret },
+              { value: step1.replace },
+            ],
             returnByValue: true,
           },
         );
@@ -1607,16 +1656,10 @@ export async function handleFill(
             const tag = this.tagName.toLowerCase();
             const native = tag === 'input' || tag === 'textarea';
             if (clearBefore) {
-              if (native) {
-                const proto = tag === 'textarea' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
-                Object.getOwnPropertyDescriptor(proto, 'value').set.call(this, '');
-              } else {
-                this.textContent = '';
-              }
-              this.dispatchEvent(new Event('input', { bubbles: true, composed: true }));
+              (${FILL_CLEAR_FUNCTION}).call(this, preparation.replace);
               await Promise.resolve();
               await Promise.resolve();
-              if (!(${FILL_EDITABLE_FUNCTION}).call(this) || (${FILL_VALUE_FUNCTION}).call(this) !== '') {
+              if (!(${FILL_EDITABLE_FUNCTION}).call(this) || (${FILL_VALUE_FUNCTION}).call(this) !== preparation.before) {
                 return { reason: 'fill_target_changed', error: 'fill target changed while clearing' };
               }
             } else if (preparation.write === 'insert' && value !== '' && native && typeof this.selectionStart === 'number') {
@@ -1645,8 +1688,8 @@ export async function handleFill(
       if (!step1.focused) {
         usedCdpFocus = true;
         if (cleared) {
-          // Clearing lost focus once; verify focus and empty value after restoring focus once.
-          const restoreErr = await verifyRestoredFocus("");
+          // Clearing lost focus once; verify focus and the cleared value after restoring focus once.
+          const restoreErr = await verifyRestoredFocus(step1.before);
           if (restoreErr) return restoreErr;
         } else {
           const focusErr = await focusViaCdp();
@@ -1680,6 +1723,7 @@ export async function handleFill(
           if ("error" in prepVal) return fillError(prepVal.reason, prepVal.error);
           step1.before = prepVal.before;
           step1.expected = prepVal.expected;
+          step1.replace = prepVal.replace;
           cleared = clearBefore;
 
           if (!prepVal.focused) {
@@ -1991,11 +2035,44 @@ const PUNCTUATION_KEYMAP: Record<string, { code: string; windowsVirtualKeyCode: 
 };
 
 /**
+ * The character each US-layout key produces while Shift is held. Letters are
+ * handled by `toUpperCase`.
+ */
+const SHIFTED_CHARACTER: Record<string, string> = {
+  "1": "!",
+  "2": "@",
+  "3": "#",
+  "4": "$",
+  "5": "%",
+  "6": "^",
+  "7": "&",
+  "8": "*",
+  "9": "(",
+  "0": ")",
+  "`": "~",
+  "-": "_",
+  "=": "+",
+  "[": "{",
+  "]": "}",
+  "\\": "|",
+  ";": ":",
+  "'": '"',
+  ",": "<",
+  ".": ">",
+  "/": "?",
+};
+
+/**
  * Translate a logical key name (`Enter`, `a`, `3`, `F5`, `ArrowDown`)
  * into the CDP `Input.dispatchKeyEvent` descriptor. Returns `null`
  * for keys we don't recognise (caller surfaces `invalid_params`).
+ *
+ * With `shift`, a character key carries the character that Shift produces
+ * (`a` -> `A`, `1` -> `!`). Chromium inserts `text` as given and reports
+ * `key` as given; it does not apply the modifier itself, so `Shift+a` would
+ * otherwise type a lower-case "a".
  */
-export function resolveKeyDescriptor(key: string): KeyDescriptor | null {
+export function resolveKeyDescriptor(key: string, shift = false): KeyDescriptor | null {
   if (key.length === 0) return null;
   if (SPECIAL_KEYMAP[key]) return SPECIAL_KEYMAP[key];
   if (key.length > 1) {
@@ -2009,23 +2086,25 @@ export function resolveKeyDescriptor(key: string): KeyDescriptor | null {
     const ch = key;
     const upper = ch.toUpperCase();
     if (upper >= "A" && upper <= "Z") {
+      const typed = shift ? upper : ch;
       return {
-        key: ch,
+        key: typed,
         code: `Key${upper}`,
-        text: ch,
+        text: typed,
         windowsVirtualKeyCode: upper.charCodeAt(0),
       };
     }
+    const typed = shift ? (SHIFTED_CHARACTER[ch] ?? ch) : ch;
     if (ch >= "0" && ch <= "9") {
       return {
-        key: ch,
+        key: typed,
         code: `Digit${ch}`,
-        text: ch,
+        text: typed,
         windowsVirtualKeyCode: ch.charCodeAt(0),
       };
     }
     const punctuation = PUNCTUATION_KEYMAP[ch];
-    if (punctuation) return { key: ch, text: ch, ...punctuation };
+    if (punctuation) return { key: typed, text: typed, ...punctuation };
     // Anything else (non-ASCII, characters with no known physical key) still
     // goes out as text only; a caller that needs `code` semantics should
     // pass a key from the tables above.
@@ -2081,7 +2160,7 @@ export async function handlePress(
   for (const m of params.modifiers ?? []) {
     if (KEY_MODIFIER_SET.has(m) && !mods.includes(m)) mods.push(m);
   }
-  const descriptor = resolveKeyDescriptor(parsed.key);
+  const descriptor = resolveKeyDescriptor(parsed.key, mods.includes("shift"));
   if (!descriptor) {
     return {
       code: "invalid_params",
