@@ -1216,7 +1216,11 @@ const FILL_STEP1_FUNCTION = `async function(value, clearBefore, scrollInPage) {
     }
   }
   const root = this.getRootNode();
-  if (root.activeElement !== this && typeof this.focus === 'function') {
+  // A document without focus still reports its body as active. A body that is the
+  // editing host (the classic iframe rich-text editor) must be focused, or typing
+  // goes to whatever has focus in another frame.
+  const idleBody = this === this.ownerDocument?.body && !this.ownerDocument.hasFocus();
+  if ((root.activeElement !== this || idleBody) && typeof this.focus === 'function') {
     this.focus({ preventScroll: true });
     await Promise.resolve();
     await Promise.resolve();
