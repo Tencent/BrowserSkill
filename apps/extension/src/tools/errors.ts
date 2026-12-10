@@ -2,6 +2,7 @@
 // rendering. Extension handlers attach reasons here; human-facing copy
 // lives in bsk-cli `render_error.rs`.
 
+import { readTimeoutDetails } from "@/browser-driver/command-deadline";
 import { isStaleFrameHandleError } from "@/browser-driver/frame-handles";
 import type {
   ErrorCode,
@@ -42,6 +43,7 @@ export function cdpError(error: unknown): RpcError {
   return classifyCdpError({
     code: "cdp_failed",
     message: error instanceof Error ? error.message : String(error),
+    ...readTimeoutDetails(error),
   });
 }
 

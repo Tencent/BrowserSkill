@@ -288,3 +288,35 @@ it("refuses the Accessibility cleanup only behind its own session's pending read
   await gate.run({ tabId: 4 }, "Accessibility.disable", send);
   expect(send).toHaveBeenCalledTimes(1);
 });
+
+it("gates DOM.querySelectorAll behind pending reads and trips the gate on abort", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(console, "warn").mockImplementation(() => {});
+  vi.spyOn(console, "debug").mockImplementation(() => {});
+  const gate = new CdpReadGate();
+  let finishFirst!: (value: object) => void;
+  const controller = new AbortController();
+  const stuck = gate.run(
+    { tabId: 7 },
+    "DOM.querySelectorAll",
+    () =>
+      new Promise((resolve) => {
+        finishFirst = resolve;
+      }),
+    undefined,
+    controller.signal,
+  );
+  controller.abort();
+  await expect(stuck).rejects.toMatchObject({ name: "AbortError" });
+  const send = vi.fn(async () => ({ nodeIds: [] }));
+  await expect(gate.run({ tabId: 7 }, "DOM.querySelectorAll", send)).rejects.toMatchObject({
+    name: "CdpReadTimeoutError",
+    phase: "blocked",
+    method: "DOM.querySelectorAll",
+  });
+  expect(send).not.toHaveBeenCalled();
+  finishFirst({ nodeIds: [] });
+  await vi.advanceTimersByTimeAsync(0);
+  await gate.run({ tabId: 7 }, "DOM.querySelectorAll", send);
+  expect(send).toHaveBeenCalledTimes(1);
+});
