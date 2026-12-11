@@ -235,10 +235,13 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
 );
 
 const componentPage = `<!doctype html><style>body{margin:0;font:16px sans-serif}.b{display:block;margin:10px}
-  #shade{position:absolute;left:0;top:0;width:200px;height:400px}</style>
+  #shade{position:absolute;left:0;top:0;width:200px;height:700px}</style>
 <button class="b" id="icon" aria-label="Close" style="width:60px;height:40px;padding:0;border:0"><x-icon></x-icon></button>
 <button class="b" id="closed" aria-label="Dismiss" style="width:60px;height:40px;padding:0;border:0"><x-closed-icon></x-closed-icon></button>
 <x-button class="b" id="slotted">Save changes</x-button>
+<x-button class="b" id="label"><span>Save draft</span></x-button>
+<x-button class="b" id="glyph"><svg width="24" height="24" style="display:block"><rect width="24" height="24"/></svg></x-button>
+<x-button class="b" id="nested"><x-icon></x-icon></x-button>
 <x-tab class="b" id="tab" role="tab" tabindex="0" style="width:220px">Billing</x-tab>
 <button class="b" id="covered" style="width:60px;height:40px">Covered</button>
 <script>
@@ -247,11 +250,11 @@ customElements.define('x-icon', class extends HTMLElement { constructor() { supe
 customElements.define('x-closed-icon', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'closed'}).innerHTML = svg; } });
 customElements.define('x-button', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<button style="padding:8px 16px;font:16px sans-serif"><slot></slot></button>'; } });
 customElements.define('x-tab', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<div style="padding:10px"><slot></slot></div>'; } });
-customElements.define('x-shade', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<div style="width:200px;height:400px"></div>'; } });
+customElements.define('x-shade', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<div style="width:200px;height:700px"></div>'; } });
 window.clicks = {};
 const count = (id) => () => { clicks[id] = (clicks[id] || 0) + 1; };
 for (const id of ['icon', 'closed', 'tab', 'covered']) document.getElementById(id).addEventListener('click', count(id));
-document.getElementById('slotted').shadowRoot.querySelector('button').addEventListener('click', count('slotted'));
+for (const id of ['slotted', 'label', 'glyph', 'nested']) document.getElementById(id).shadowRoot.querySelector('button').addEventListener('click', count(id));
 </script>`;
 
 it.skipIf(!process.env.BSK_TEST_CHROME)(
@@ -349,16 +352,30 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
             );
           };
 
-          // Icon components, a closed root, slotted text over an inner button, and a host role.
+          const inner = (id: string) =>
+            `document.getElementById('${id}').shadowRoot.querySelector('button')`;
+          // Icon components, a closed root and a host role; then an inner button under
+          // slotted text, a slotted element, a slotted graphic and a slotted component.
           for (const [ref, expression] of [
             ["icon", "document.getElementById('icon')"],
             ["closed", "document.getElementById('closed')"],
-            ["slotted", "document.getElementById('slotted').shadowRoot.querySelector('button')"],
             ["tab", "document.getElementById('tab')"],
+            ["slotted", inner("slotted")],
+            ["label", inner("label")],
+            ["glyph", inner("glyph")],
+            ["nested", inner("nested")],
           ]) {
             expect(await click(ref, expression)).toMatchObject({ used_ref: ref });
           }
-          expect(await evaluate("clicks")).toEqual({ icon: 1, closed: 1, slotted: 1, tab: 1 });
+          expect(await evaluate("clicks")).toEqual({
+            icon: 1,
+            closed: 1,
+            tab: 1,
+            slotted: 1,
+            label: 1,
+            glyph: 1,
+            nested: 1,
+          });
 
           // A component that covers a control still blocks it.
           await evaluate(

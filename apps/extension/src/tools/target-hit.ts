@@ -79,18 +79,27 @@ export async function pointBelongsToTarget(
         const origin = hit instanceof Node ? hit : hit?.element;
         // Walk the composed tree: a shadow root leads to its host, so a hit inside a
         // component's shadow tree (an icon, an inner button) belongs to its ancestors.
-        for (let node = origin; node instanceof Node; ) {
-          if (node === this) return true;
-          if (this.contains?.(node)) return true;
-          node = node.parentNode || (node instanceof ShadowRoot ? node.host : null);
+        const reaches = (belongs) => {
+          for (let node = origin; node instanceof Node; ) {
+            if (belongs(node)) return true;
+            node = node.parentNode || (node instanceof ShadowRoot ? node.host : null);
+          }
+          return false;
+        };
+        if (reaches((node) => node === this || this.contains?.(node))) return true;
+        // Content slotted into the target renders inside it, though its DOM parent is
+        // the component's host. Read from the slots: assignedSlot is hidden for a
+        // closed root.
+        const slotted = new Set();
+        for (const slot of this.querySelectorAll?.('slot') ?? []) {
+          for (const node of slot.assignedNodes({ flatten: true })) slotted.add(node);
         }
-        // Slotted text is reported as its light-DOM parent, usually the component's
-        // host. It renders through a slot, so it belongs to the target holding that slot.
+        if (slotted.size === 0) return false;
+        if (reaches((node) => slotted.has(node))) return true;
+        // Slotted text is reported as its light-DOM parent, usually the host.
         if (origin instanceof Element) {
-          for (const slot of this.querySelectorAll?.('slot') ?? []) {
-            if (slot.assignedNodes({ flatten: true }).some(
-              (node) => node.nodeType === Node.TEXT_NODE && node.parentNode === origin,
-            )) return true;
+          for (const node of slotted) {
+            if (node.nodeType === Node.TEXT_NODE && node.parentNode === origin) return true;
           }
         }
         return false;
