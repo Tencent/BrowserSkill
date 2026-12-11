@@ -349,6 +349,9 @@ describe("form state identity", () => {
   it.each<Record<string, string>>([
     { autocomplete: "billing cc-number" },
     { "data-bsk-record-password": "" },
+    // A password shown as text: only its name or id still says what it is.
+    { name: "user_password" },
+    { id: "login-pwd" },
   ])("redacts %j controls in snapshot decoding and live form enrichment", async (extraAttrs) => {
     const { cdp, nodes } = await fakeCdp(
       [[{ id: 11, value: "secret", type: "text", attrs: { value: "secret", ...extraAttrs } }]],
@@ -397,6 +400,41 @@ describe("form state identity", () => {
     expect(send).not.toHaveBeenCalledWith(7, "DOM.resolveNode", expect.anything());
     expect(send).not.toHaveBeenCalledWith(7, "Runtime.callFunctionOn", expect.anything());
   });
+});
+
+it("marks a password shown as text sensitive in the page probe and returns no value for it", async () => {
+  const doc = document.implementation.createHTMLDocument("login");
+  doc.body.innerHTML =
+    '<input id="11" name="email" value="a@b.c">' +
+    '<input id="12" name="password" type="text" value="BSK_SYNTHETIC_SHOWN">' +
+    '<input id="login-pwd" data-node="13" value="BSK_SYNTHETIC_SHOWN">' +
+    '<input id="14" name="password_reset_email" type="email" value="c@d.e">';
+  const probed: Record<string, Record<string, unknown>> = {};
+  const { cdp, nodes } = await fakeCdp(
+    [[11, 12, 13, 14].map((id) => ({ id, value: "snapshot" }))],
+    (params) => {
+      const entries = new Function("document", `return ${params.expression}`)(doc) as [
+        HTMLInputElement,
+        string,
+      ][];
+      return reply(
+        entries.map(([element, json]) => {
+          const id = Number(element.dataset.node ?? element.id);
+          probed[id] = JSON.parse(json);
+          return [id, probed[id]];
+        }),
+      );
+    },
+  );
+  await enrichFormControlStates(cdp, 7, nodes);
+  expect(probed[11]).toMatchObject({ sensitive: false, value: "a@b.c" });
+  expect(probed[14]).toMatchObject({ sensitive: false, value: "c@d.e" });
+  for (const id of [12, 13]) {
+    expect(probed[id]).toMatchObject({ sensitive: true, state: "filled" });
+    expect(probed[id]).not.toHaveProperty("value");
+    expect(nodes[0].find((n) => n.backendNodeId === id)?.formValue).toBeUndefined();
+  }
+  expect(JSON.stringify(probed)).not.toContain("BSK_SYNTHETIC_SHOWN");
 });
 
 it("captures actual native form membership independently of the form's accessibility role", async () => {

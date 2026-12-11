@@ -822,6 +822,27 @@ it("keeps a password field shown as text and newly marked secret fields out of f
   expect(JSON.stringify(state)).not.toMatch(/BSK_SYNTHETIC_PASSWORD|482913/);
 });
 
+it("keeps a password shown as text out of field state when its type never changed in view", () => {
+  // Shown before capture started, so no type change was ever observed.
+  document.body.innerHTML =
+    '<input name="password" type="text" aria-label="Password" value="BSK_SYNTHETIC_SHOWN">' +
+    '<span id="slot"><input type="password" name="confirm_password" aria-label="Confirm"></span>' +
+    '<input aria-label="City" value="Shanghai">';
+  const read = collector();
+  expect(read()?.fields).toEqual([expect.objectContaining({ label: "City", value: "Shanghai" })]);
+
+  // A framework toggle that swaps the node instead of changing its type.
+  document.querySelector("#slot")!.innerHTML =
+    '<input type="text" name="confirm_password" aria-label="Confirm">';
+  const swapped = document.querySelector<HTMLInputElement>('[name="confirm_password"]')!;
+  swapped.value = "BSK_SYNTHETIC_SWAPPED";
+  swapped.dispatchEvent(new Event("input", { bubbles: true }));
+
+  const state = read()!;
+  expect(state.fields).toEqual([expect.objectContaining({ label: "City", value: "Shanghai" })]);
+  expect(JSON.stringify(state)).not.toMatch(/BSK_SYNTHETIC/);
+});
+
 it("does not describe ambiguous or truncated field values as complete incremental evidence", () => {
   document.body.innerHTML =
     '<input aria-label="City"><input aria-label="City"><textarea aria-label="Notes"></textarea>';

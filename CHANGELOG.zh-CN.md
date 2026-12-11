@@ -23,7 +23,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 `bsk extract` 读错由 UI 组件库拆成两个原生表格（仅含表头的表格后紧跟仅含表体的表格）渲染的表格的问题（例如 Element Plus 的表格）：此前 `discover` 会列出两个目标，带列名的那个提取出来是空表且没有任何警告，另一个返回的行使用 `Column 1`、`Column 2` 等生成列名；不带选择器的 `extract table` 报 `extract_target_ambiguous`；`--selector '.el-table'` 报 `extract_structure_invalid`。现在这样的一对表格按一张表读取：`discover` 只列出一个带表头列名的目标，提取该目标、其中任一张表或组件根元素，都会以真实表头名称返回表体各行。选择器或 ref 指向非表格元素时，现在会提取其中唯一的表格。中间有可见内容或列数不同的表格仍各自独立，没有表体行的表头表格仍是有效的空表。
 - 修复 `fill` 处理以 `<body>` 作为编辑宿主的 iframe 富文本编辑器（例如默认 iframe 模式下的 TinyMCE）时的问题：此前它会删除编辑器原有内容，把文字输入到页面上其他获得焦点的字段中，却仍报告成功。原因是未获得焦点的文档仍会把 body 报告为活动元素，`fill` 因此从未让编辑器获得焦点。现在会先让这种 body 获得焦点，再清空和输入。
 - 修复 `bsk press` 在 `Shift` 加字符键时输入未上档字符的问题：此前 `Shift+a` 输入 `a`，`Shift+1` 输入 `1`，页面按键事件报告 `key: "a"` 且 `shiftKey: true`，而回复仍报告成功。原因是 Chromium 按给定的文本插入，不会自行应用修饰键。现在 `press` 会按美式键盘布局发送 Shift 产生的字符（`A`、`!`、`:`），物理键位不变，回复中的 `key` 也报告该字符。
-- 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致；email、search 等其他类型的输入框不受影响。
+- 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。
 
 ## [0.6.0] - 2026-11-30
 
