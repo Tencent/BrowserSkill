@@ -150,6 +150,10 @@ pub struct ClickArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_click(
@@ -185,6 +189,7 @@ pub fn dispatch_click(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     crate::cli::orchestration::validate_click_params(&params)
         .map_err(|msg| CliError::invalid_params(anyhow::anyhow!(msg)))?;
@@ -208,8 +213,9 @@ pub fn dispatch_click(
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "click ok tab={} target={target} at=({}, {})",
+                "click ok tab={} target={target} at=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y
             );
             print_dialog_summaries(&reply.dialogs);
@@ -254,6 +260,10 @@ pub struct HoverArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_hover(
@@ -286,6 +296,7 @@ pub fn dispatch_hover(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: HoverResult = call(
         info.sock_path,
@@ -306,8 +317,9 @@ pub fn dispatch_hover(
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "hover ok tab={} target={target} at=({}, {})",
+                "hover ok tab={} target={target} at=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y
             );
             print_dialog_summaries(&reply.dialogs);
@@ -495,6 +507,10 @@ pub struct FillArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_fill(
@@ -521,6 +537,7 @@ pub fn dispatch_fill(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: FillResult = call(
         info.sock_path,
@@ -539,7 +556,8 @@ pub fn dispatch_fill(
             );
         }
         Format::Human => {
-            println!("{}", fill_summary(&reply));
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
+            println!("{}{fidelity}", fill_summary(&reply));
             print_dialog_summaries(&reply.dialogs);
         }
     }
@@ -582,6 +600,10 @@ pub struct PressArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch_press(
@@ -610,6 +632,7 @@ pub fn dispatch_press(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: PressResult = call(
         info.sock_path,
@@ -641,8 +664,9 @@ pub fn dispatch_press(
                         .join(",")
                 )
             };
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "press ok tab={} key={} code={}{mods}",
+                "press ok tab={} key={} code={}{mods}{fidelity}",
                 reply.tab_id, reply.key, reply.code
             );
             print_dialog_summaries(&reply.dialogs);
@@ -739,6 +763,16 @@ pub fn dispatch_select(
     Ok(())
 }
 
+pub(crate) fn synthetic_fidelity_suffix(
+    input_fidelity: Option<bsk_protocol::InputFidelity>,
+) -> &'static str {
+    if matches!(input_fidelity, Some(bsk_protocol::InputFidelity::Synthetic)) {
+        " input_fidelity=synthetic (pass --trusted for browser-trusted input)"
+    } else {
+        ""
+    }
+}
+
 /// Human fill receipt. A sensitive control reports `formatted` without its value.
 fn fill_summary(reply: &FillResult) -> String {
     let target = format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
@@ -800,6 +834,7 @@ mod tests {
             actual_value: actual_value.map(Into::into),
             formatted,
             dialogs: Vec::new(),
+            input_fidelity: None,
         };
         assert_eq!(
             fill_summary(&reply(None, None)),

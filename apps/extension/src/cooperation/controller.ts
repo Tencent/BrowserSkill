@@ -1158,7 +1158,7 @@ export class CooperationController implements ControlAuthority {
       if (state.held || state.working || this.humanActive(state))
         return failure("The user is still operating this tab; wait for hand-back");
       if (!cdpBlockedUrlReason(target.url))
-        await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
+        await cdp.ensureAttachedToUrl?.(state.tabId, target.url, signal);
       if (state.stopped) return stopped();
       const previousRefs = session.refStore;
       const previousRefRevision = previousRefs.revision;
@@ -2632,7 +2632,7 @@ export class CooperationController implements ControlAuthority {
         context.epoch === state.epoch &&
         !cdpBlockedUrlReason(target.url)
       ) {
-        await cdp.ensureAttachedToUrl?.(state.tabId, target.url);
+        await cdp.ensureAttachedToUrl?.(state.tabId, target.url, signal);
         assert();
       }
       if (
@@ -2750,9 +2750,22 @@ export class CooperationController implements ControlAuthority {
             checkFailure = { ...error.rpcError, code: "timeout" };
             throw new ActionCheckError(checkFailure);
           }
-          await new Promise((resolve) =>
-            setTimeout(resolve, Math.max(0, Math.min(50, readinessDeadline - Date.now()))),
-          );
+          const waitMs = Math.max(0, Math.min(50, readinessDeadline - Date.now()));
+          await new Promise<void>((resolve, reject) => {
+            if (operationSignal?.aborted) {
+              reject(operationSignal.reason ?? new DOMException("Aborted", "AbortError"));
+              return;
+            }
+            const onAbort = () => {
+              clearTimeout(timer);
+              reject(operationSignal?.reason ?? new DOMException("Aborted", "AbortError"));
+            };
+            const timer = setTimeout(() => {
+              operationSignal?.removeEventListener("abort", onAbort);
+              resolve();
+            }, waitMs);
+            operationSignal?.addEventListener("abort", onAbort, { once: true });
+          });
           // Push events revoke control while waiting. The dispatch guard still
           // refreshes every frame before any effect, including missed events.
           checkFailure = undefined;
@@ -2760,7 +2773,10 @@ export class CooperationController implements ControlAuthority {
         }
       }
       if (targeted && params.timeout_ms !== undefined)
-        req.params = { ...(req.params as object), timeout_ms: Math.max(1, deadline - Date.now()) };
+        req.params = {
+          ...(req.params as object),
+          timeout_ms: Math.max(1, deadline - Date.now()),
+        };
       if (!targetPolicy) state.context = undefined;
       else if (!targeted && !context.consumed) {
         context.consumed = true;
@@ -3016,6 +3032,12 @@ export class CooperationController implements ControlAuthority {
                 : "Inspect the reported target or parameter before choosing another action."),
           },
         };
+      }
+      if (req.method === "tool.hover") {
+        // CSS `:hover` pseudo-classes can reveal popups/menus without triggering
+        // DOM mutations; drop the cached baseline so the next cooperate sync
+        // re-captures VOM with the newly visible hover surface.
+        state.baseline = undefined;
       }
       return withUsedSelector(result);
     } catch (error) {

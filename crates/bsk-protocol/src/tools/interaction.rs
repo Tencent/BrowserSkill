@@ -24,6 +24,14 @@ pub enum KeyModifier {
     Shift,
 }
 
+/// Fidelity of input delivery on Firefox (`synthetic` JS events vs `trusted` BiDi input).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum InputFidelity {
+    Synthetic,
+    Trusted,
+}
+
 /// Mouse button selector for `tool.click`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -97,6 +105,9 @@ pub struct ClickParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
     pub expect: Option<Vec<ActionExpectation>>,
+    /// Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -113,6 +124,9 @@ pub struct ClickResult {
     /// Native JS dialogs observed and auto-handled during this call.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<JavaScriptDialogInfo>,
+    /// Reported on Firefox to indicate whether synthetic events or trusted BiDi input was used.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<InputFidelity>,
 }
 
 // ---------------------------------------------------------------------------
@@ -168,6 +182,9 @@ pub struct HoverParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
     pub expect: Option<Vec<ActionExpectation>>,
+    /// Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -182,6 +199,8 @@ pub struct HoverResult {
     pub y: f64,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<JavaScriptDialogInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<InputFidelity>,
 }
 
 // ---------------------------------------------------------------------------
@@ -355,6 +374,9 @@ pub struct FillParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
     pub expect: Option<Vec<ActionExpectation>>,
+    /// Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -378,6 +400,8 @@ pub struct FillResult {
     pub formatted: Option<bool>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<JavaScriptDialogInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<InputFidelity>,
 }
 
 // ---------------------------------------------------------------------------
@@ -436,6 +460,9 @@ pub struct PressParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
     pub expect: Option<Vec<ActionExpectation>>,
+    /// Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -447,6 +474,8 @@ pub struct PressResult {
     pub modifiers: Vec<KeyModifier>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<JavaScriptDialogInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<InputFidelity>,
 }
 
 // ---------------------------------------------------------------------------
@@ -548,6 +577,7 @@ mod tests {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v.get("ref").and_then(|v| v.as_str()), Some("@e3"));
@@ -581,6 +611,7 @@ mod tests {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v.get("ref").and_then(|v| v.as_str()), Some("@e3"));
@@ -640,6 +671,7 @@ mod tests {
             code: "KeyA".into(),
             modifiers: vec![KeyModifier::Ctrl, KeyModifier::Shift],
             dialogs: vec![],
+            input_fidelity: None,
         };
         let v = serde_json::to_value(&r).unwrap();
         let round: PressResult = serde_json::from_value(v).unwrap();
@@ -660,6 +692,7 @@ mod tests {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert!(v.get("clear_before").is_none());

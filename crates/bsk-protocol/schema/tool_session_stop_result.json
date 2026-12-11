@@ -27,6 +27,26 @@
           "const": "dialog_pending",
           "description": "The original operation is still running and needs an agent dialog decision.",
           "type": "string"
+        },
+        {
+          "const": "enhanced_mode_required",
+          "description": "Requested capability requires Firefox enhanced mode (WebDriver BiDi).",
+          "type": "string"
+        },
+        {
+          "const": "restart_blocked",
+          "description": "Graceful Firefox quit was blocked by an open prompt or timed out.",
+          "type": "string"
+        },
+        {
+          "const": "enhance_unsupported",
+          "description": "Host environment does not support Firefox enhanced mode (e.g. permanent private browsing, Snap/Flatpak).",
+          "type": "string"
+        },
+        {
+          "const": "enhance_failed",
+          "description": "Firefox restart or BiDi connection failed and was rolled back.",
+          "type": "string"
         }
       ]
     },

@@ -338,6 +338,7 @@ mod tests {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         }
     }
 
@@ -424,6 +425,10 @@ mod tests {
             version_skew: false,
             extension_protocol_version: "2.0".into(),
             unresponsive: false,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         }];
         assert!(
             check_explicit_session_browser_conflict("s1", "b-chrome", "b-chrome", &browsers)

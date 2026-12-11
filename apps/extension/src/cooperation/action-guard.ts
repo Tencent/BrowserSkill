@@ -185,6 +185,7 @@ export function guardedRunner<T extends CdpRunner>(cdp: T, options: ActionGuard 
       if (input && input.type !== "beforeinput") {
         timing = await cdp.prepareInputTimestamp();
         input.timestamp = timing?.timestamp ?? Date.now();
+        if (timing?.deliveryWindowMs) input.deliveryWindowMs = timing.deliveryWindowMs;
         params = { ...params, timestamp: timing?.nativeTimestamp ?? input.timestamp / 1000 };
       }
       // Geometry must be sampled after a browsing gesture has settled, too.

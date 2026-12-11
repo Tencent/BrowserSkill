@@ -951,6 +951,56 @@ describe("negotiated target control", () => {
     expect(f.readFrames).toHaveBeenCalledTimes(2);
   });
 
+  it("caps pre-action target readiness waiting at 5s for default 30s and long transfer timeouts", async () => {
+    const f = await fixture();
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const disabled = {
+        code: "permission_denied" as const,
+        message: "Target is disabled",
+        data: { reason: "target_disabled" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return disabled;
+        })
+        .mockImplementationOnce(async () => {
+          // Past the capped 5s readiness budget (far below the 120s download timeout).
+          now += 100;
+          return disabled;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 120_000 }, "tool.download")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_disabled", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+
+      const readonly = {
+        code: "permission_denied" as const,
+        message: "The fill target is read-only",
+        data: { reason: "target_readonly" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return readonly;
+        })
+        .mockImplementationOnce(async () => {
+          now += 100;
+          return readonly;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 30_000 }, "tool.fill")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_readonly", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it("blocks entry preconditions before running any scroll fallback", async () => {
     const f = await fixture();
     f.send.mockResolvedValue({ object: { objectId: "button" } });

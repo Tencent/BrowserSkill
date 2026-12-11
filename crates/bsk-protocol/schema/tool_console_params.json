@@ -9,6 +9,13 @@
         "null"
       ]
     },
+    "include_browser": {
+      "description": "Include browser-level console entries (requires Firefox enhanced mode).",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "include_stack": {
       "description": "Include structured stack frames. Defaults to false.",
       "type": [

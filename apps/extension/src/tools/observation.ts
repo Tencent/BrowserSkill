@@ -251,7 +251,7 @@ async function captureFullTabPng(
     try {
       if (signal?.aborted) return cancelled("screenshot");
       cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-      await cdp.ensureAttachedToUrl?.(target.tabId, target.url);
+      await cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
       if (signal?.aborted) return cancelled("screenshot");
       const shot = await withAuraCompositorKeepalive(cdp, target.tabId, true, signal, async () => {
         let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
@@ -321,7 +321,7 @@ export async function handleScreenshot(
     if (entry?.kind === "visual-region") {
       clearVisualCapture(ctx.refStore, ref);
       deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-      await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url);
+      await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
       if (signal?.aborted) return cancelled("screenshot");
       const verifiedEntry = lookupRefTarget(ctx, ref, target.tabId);
       if (verifiedEntry !== entry) {
@@ -370,7 +370,7 @@ export async function handleScreenshot(
     if (isRpcError(initialNode)) return initialNode;
     if (signal?.aborted) return cancelled("screenshot");
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-    await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url);
+    await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
     if (signal?.aborted) return cancelled("screenshot");
     const node = resolveSnapshotRef(ctx, ref, target.tabId);
     if (isRpcError(node)) return node;
@@ -1112,7 +1112,7 @@ export async function handleGetHtml(
   try {
     throwIfAborted(signal, "get_html");
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-    await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url);
+    await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
     throwIfAborted(signal, "get_html");
     let html: string;
     if (params.ref) {
@@ -1246,7 +1246,7 @@ export async function captureVomObservation(
   options: CaptureVomObservationOptions = {},
 ): Promise<CaptureVomObservationResult & { visualOutput?: ObservationOutput }> {
   throwIfAborted(options.signal, "observation");
-  await cdp.ensureAttachedToUrl?.(tabId, url);
+  await cdp.ensureAttachedToUrl?.(tabId, url, options.signal);
   throwIfAborted(options.signal, "observation");
   return withObservationFacts(
     cdp,
@@ -1570,7 +1570,7 @@ async function handleVomObservation(
           code: "invalid_params",
           message: "cursor cannot change depth or request hover/debug probes",
         };
-      await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url);
+      await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
       throwIfAborted(signal, toolName);
       const page = await publishObservationPage(
         refStore,
@@ -1590,7 +1590,7 @@ async function handleVomObservation(
       return attachDialogs(deps.cdp, target.tabId, dialogCursor, page);
     }
     clearObservationContinuation(refStore);
-    await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url);
+    await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
     throwIfAborted(signal, toolName);
     const documentRevision = sessionRefs.documentRevision(target.tabId);
     const observation = await captureVomObservation(deps.cdp, target.tabId, target.url, {

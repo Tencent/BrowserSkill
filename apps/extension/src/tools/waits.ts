@@ -471,17 +471,20 @@ export async function handleWaitForElement(
   }
 }
 
-function isTransientChildFrameNavigation(error: unknown, isChildFrame: boolean): boolean {
-  if (!isChildFrame) return false;
+function isTransientNavigationError(error: unknown, isChildFrame: boolean): boolean {
   if (isStaleFrameHandleError(error)) return true;
   const msg = error instanceof Error ? error.message : String(error);
-  return (
+  if (
     msg.includes("Cannot find context with specified id") ||
     msg.includes("Execution context was destroyed") ||
     msg.includes("Inspected target navigated or closed") ||
-    msg.includes("Target closed") ||
-    msg.includes("Session with given id not found")
-  );
+    msg.includes("Could not find object with given id") ||
+    msg.includes("changed or is no longer available")
+  ) {
+    return true;
+  }
+  if (!isChildFrame) return false;
+  return msg.includes("Target closed") || msg.includes("Session with given id not found");
 }
 
 /**
@@ -518,10 +521,17 @@ async function probeState(
     if (node.code === "not_found" && node.data?.reason === "selector_not_found") {
       return { attached: false, visible: false };
     }
-    // A selector's frontend node id can expire between querySelector and
-    // describeNode. Re-query on the next poll: a replacement may already match,
-    // so this failed lookup is not an observation of absence.
-    if (params.selector && node.code === "cdp_failed" && isMissingNode(node.message)) return null;
+    // A selector's frontend node id or execution context can expire across
+    // DOM churn or main/child-frame navigation. Re-query on the next poll:
+    // a replacement may already match, so this failed lookup is not an
+    // observation of absence.
+    if (
+      params.selector &&
+      node.code === "cdp_failed" &&
+      (isMissingNode(node.message) || isTransientNavigationError(node.message, false))
+    ) {
+      return null;
+    }
     return node;
   }
 
@@ -547,7 +557,7 @@ async function probeState(
       objectHandles.set(`${docHandle.tabId}:${docHandle.frameId}:${docHandle.loaderId}`, docHandle);
     }
   } catch (error) {
-    if (params.selector && isTransientChildFrameNavigation(error, isChildFrame)) return null;
+    if (params.selector && isTransientNavigationError(error, isChildFrame)) return null;
     // A missing ref identifies a removed node. A selector may already match
     // its replacement, so only a fresh lookup can establish its absence.
     if (!isMissingNode(error)) throw error;
@@ -566,7 +576,7 @@ async function probeState(
       returnByValue: true,
     });
   } catch (error) {
-    if (params.selector && isTransientChildFrameNavigation(error, isChildFrame)) return null;
+    if (params.selector && isTransientNavigationError(error, isChildFrame)) return null;
     throw error;
   }
   const value = reply.result?.value;
@@ -617,7 +627,7 @@ async function probeState(
         visible = ancestorsVisible;
       }
     } catch (error) {
-      if (params.selector && isTransientChildFrameNavigation(error, true)) return null;
+      if (params.selector && isTransientNavigationError(error, true)) return null;
       throw error;
     }
   }

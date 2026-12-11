@@ -56,6 +56,59 @@ export type JavaScriptDialogType = "alert" | "confirm" | "prompt" | "beforeunloa
  */
 export type BorrowConfirmationPolicy = "always" | "never";
 /**
+ * Browser engine family reported during handshake and status snapshots.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEngine".
+ */
+export type BrowserEngine = "chromium" | "firefox";
+/**
+ * Stable daemon/extension error codes (§4.5).
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "ErrorCode".
+ */
+export type ErrorCode =
+  | (
+      | "unknown_method"
+      | "unsupported"
+      | "invalid_params"
+      | "not_found"
+      | "permission_denied"
+      | "timeout"
+      | "cdp_failed"
+      | "protocol_error"
+      | "cancelled"
+      | "user_aborted"
+      | "version_too_old"
+      | "multiple_browsers_online"
+      | "no_browser_connected"
+      | "pairing_required"
+    )
+  | "dialog_pending"
+  | "enhanced_mode_required"
+  | "restart_blocked"
+  | "enhance_unsupported"
+  | "enhance_failed";
+/**
+ * Lifecycle state of the per-browser Firefox enhanced-mode state machine.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceState".
+ */
+export type EnhanceState =
+  | "unavailable"
+  | "awaiting_consent"
+  | "preflight"
+  | "preparing"
+  | "quitting"
+  | "relaunching"
+  | "connecting"
+  | "recovering"
+  | "enhanced"
+  | "degraded"
+  | "unexpected_enhanced";
+/**
  * Mouse button selector for `tool.click`.
  *
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -71,6 +124,13 @@ export type MouseButton = "left" | "middle" | "right";
  * via the `definition` "KeyModifier".
  */
 export type KeyModifier = "alt" | "ctrl" | "meta" | "shift";
+/**
+ * Fidelity of input delivery on Firefox (`synthetic` JS events vs `trusted` BiDi input).
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "InputFidelity".
+ */
+export type InputFidelity = "synthetic" | "trusted";
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "ConsoleEntryKind".
@@ -188,30 +248,6 @@ export type CooperateSyncResult =
  */
 export type RequestHelpPolicy = "enabled" | "disabled";
 /**
- * Stable daemon/extension error codes (§4.5).
- *
- * This interface was referenced by `ProtocolTypes`'s JSON-Schema
- * via the `definition` "ErrorCode".
- */
-export type ErrorCode =
-  | (
-      | "unknown_method"
-      | "unsupported"
-      | "invalid_params"
-      | "not_found"
-      | "permission_denied"
-      | "timeout"
-      | "cdp_failed"
-      | "protocol_error"
-      | "cancelled"
-      | "user_aborted"
-      | "version_too_old"
-      | "multiple_browsers_online"
-      | "no_browser_connected"
-      | "pairing_required"
-    )
-  | "dialog_pending";
-/**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "DebugAction".
  */
@@ -313,6 +349,19 @@ export type DragMode = "press-move-release" | "click-move-click";
  */
 export type ElementState = "visible" | "hidden" | "attached" | "detached";
 /**
+ * Kind of user-facing consent dialog requested by the daemon.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceConsentAction".
+ */
+export type EnhanceConsentAction =
+  "enhance" | "restore_normal" | "degraded_recovery" | "unexpected_enhanced";
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceProbeWindowAction".
+ */
+export type EnhanceProbeWindowAction = "open" | "close";
+/**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "EventFrame".
  */
@@ -364,6 +413,14 @@ export type EventFrame =
   | {
       event: "browser.connected";
       payload: EmptyEventPayload;
+    }
+  | {
+      event: "bidi.event";
+      payload: BidiEventPayload;
+    }
+  | {
+      event: "browser.enhance_progress";
+      payload: BrowserEnhanceProgressEvent;
     };
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -389,6 +446,8 @@ export type EventKind =
       | "session.interaction_changed"
       | "browser.disconnected"
       | "browser.connected"
+      | "bidi.event"
+      | "browser.enhance_progress"
     )
   | "system.heartbeat"
   | "session.ended"
@@ -565,6 +624,15 @@ export type Method =
   | "session.list"
   | "session.run_log"
   | "browser.list"
+  | "browser.enhance"
+  | "browser.enhance_await"
+  | "browser.enhance_status"
+  | "browser.restore_normal"
+  | "bidi.send"
+  | "enhance.consent"
+  | "enhance.prepare"
+  | "enhance.recover"
+  | "enhance.probe_window"
   | "tool.session_start"
   | "tool.session_stop"
   | "tool.window_resize"
@@ -902,7 +970,13 @@ export type RpcErrorReason =
   | "cancelled_before_dispatch"
   | "cancelled"
   | "cli_parse_error"
-  | "dialog_pending";
+  | "dialog_pending"
+  | "enhance_declined"
+  | "browser_restarted"
+  | "browser_restarting"
+  | "dialog_before_hook"
+  | "bidi_session_orphaned"
+  | "touch_unsupported";
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "ScreenshotScope".
@@ -1060,12 +1134,25 @@ export interface ProtocolTypes {
   AuditRequestParams: AuditRequestParams;
   AuditRequestResult: AuditRequestResult;
   AuditRun: AuditRun;
+  BidiEventPayload: BidiEventPayload;
+  BidiSendParams: BidiSendParams;
+  BidiSendResult: BidiSendResult;
   BlurParams: BlurParams;
   BlurResult: BlurResult;
   BorrowConfirmationPolicy: BorrowConfirmationPolicy;
+  BrowserEngine: BrowserEngine;
+  BrowserEnhanceAwaitParams: BrowserEnhanceAwaitParams;
+  BrowserEnhanceAwaitResult: BrowserEnhanceAwaitResult;
+  BrowserEnhanceParams: BrowserEnhanceParams;
+  BrowserEnhanceProgressEvent: BrowserEnhanceProgressEvent;
+  BrowserEnhanceResult: BrowserEnhanceResult;
+  BrowserEnhanceStatusParams: BrowserEnhanceStatusParams;
+  BrowserEnhanceStatusResult: BrowserEnhanceStatusResult;
   BrowserListParams: BrowserListParams;
   BrowserListResult: BrowserListResult;
   BrowserPeerInfo: BrowserPeerInfo;
+  BrowserRestoreNormalParams: BrowserRestoreNormalParams;
+  BrowserRestoreNormalResult: BrowserRestoreNormalResult;
   BrowserStatusEntry: BrowserStatusEntry;
   CancelParams: CancelParams;
   CancelResult: CancelResult;
@@ -1162,6 +1249,24 @@ export interface ProtocolTypes {
   EmulateOverrides: EmulateOverrides;
   EmulateParams: EmulateParams;
   EmulateResult: EmulateResult;
+  EnhanceAffectedSession: EnhanceAffectedSession;
+  EnhanceConsentAction: EnhanceConsentAction;
+  EnhanceConsentRequestParams: EnhanceConsentRequestParams;
+  EnhanceConsentResult: EnhanceConsentResult;
+  EnhancePrepareParams: EnhancePrepareParams;
+  EnhancePrepareResult: EnhancePrepareResult;
+  EnhancePrivacyWarning: EnhancePrivacyWarning;
+  EnhanceProbeWindowAction: EnhanceProbeWindowAction;
+  EnhanceProbeWindowParams: EnhanceProbeWindowParams;
+  EnhanceProbeWindowResult: EnhanceProbeWindowResult;
+  EnhanceRecoverParams: EnhanceRecoverParams;
+  EnhanceRecoverResult: EnhanceRecoverResult;
+  EnhanceRecoveredSession: EnhanceRecoveredSession;
+  EnhanceState: EnhanceState;
+  EnhanceTabIdMapping: EnhanceTabIdMapping;
+  EnhanceTabManifest: EnhanceTabManifest;
+  EnhanceTabRecord: EnhanceTabRecord;
+  EnhanceWindowRecord: EnhanceWindowRecord;
   ErrorCode: ErrorCode;
   EvaluateError: EvaluateError;
   EvaluateParams: EvaluateParams;
@@ -1203,6 +1308,7 @@ export interface ProtocolTypes {
   HoverParams: HoverParams;
   HoverProbeReport: HoverProbeReport;
   HoverResult: HoverResult;
+  InputFidelity: InputFidelity;
   IntentState: IntentState;
   InteractionPolicy: InteractionPolicy;
   JavaScriptDialogHandledAction: JavaScriptDialogHandledAction;
@@ -1487,6 +1593,39 @@ export interface AuditRun {
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BidiEventPayload".
+ */
+export interface BidiEventPayload {
+  method: string;
+  params: {
+    [k: string]: unknown;
+  };
+  session_id: string;
+  tab_id?: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BidiSendParams".
+ */
+export interface BidiSendParams {
+  method: string;
+  params: {
+    [k: string]: unknown;
+  };
+  session_id: string;
+  tab_id: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BidiSendResult".
+ */
+export interface BidiSendResult {
+  result: {
+    [k: string]: unknown;
+  };
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "BlurParams".
  */
 export interface BlurParams {
@@ -1568,6 +1707,94 @@ export interface JavaScriptDialogInfo {
   url?: string;
 }
 /**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceAwaitParams".
+ */
+export interface BrowserEnhanceAwaitParams {
+  enhance_id: string;
+  /**
+   * Maximum wait duration in milliseconds (capped at 180000 ms).
+   */
+  timeout_ms?: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceAwaitResult".
+ */
+export interface BrowserEnhanceAwaitResult {
+  affected_sessions: string[];
+  bidi_port?: number;
+  browser_instance_id: string;
+  enhance_id: string;
+  enhanced: boolean;
+  error?: RpcError;
+  state: EnhanceState;
+}
+/**
+ * Wire-format JSON-RPC error object carried inside [`crate::frame::ResponseFrame`].
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "RpcError".
+ */
+export interface RpcError {
+  code: ErrorCode;
+  data?: unknown;
+  message: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceParams".
+ */
+export interface BrowserEnhanceParams {
+  browser_instance_id?: string;
+  capability?: string;
+  reason?: string;
+  session_id?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceProgressEvent".
+ */
+export interface BrowserEnhanceProgressEvent {
+  browser_instance_id: string;
+  detail?: string;
+  enhance_id: string;
+  state: EnhanceState;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceResult".
+ */
+export interface BrowserEnhanceResult {
+  affected_sessions: string[];
+  already_enhanced: boolean;
+  browser_instance_id: string;
+  enhance_id: string;
+  state: EnhanceState;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceStatusParams".
+ */
+export interface BrowserEnhanceStatusParams {
+  browser_instance_id?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserEnhanceStatusResult".
+ */
+export interface BrowserEnhanceStatusResult {
+  affected_sessions: string[];
+  bidi_port?: number;
+  browser_instance_id: string;
+  degraded_reason?: string;
+  engine: BrowserEngine;
+  enhance_id?: string;
+  enhanced: boolean;
+  enhanced_since_ms?: number;
+  state: EnhanceState;
+}
+/**
  * `browser.list` request payload.
  *
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -1597,6 +1824,10 @@ export interface BrowserListResult {
  * via the `definition` "BrowserStatusEntry".
  */
 export interface BrowserStatusEntry {
+  /**
+   * Active BiDi mode descriptor when enhanced.
+   */
+  bidi_mode?: string;
   browser_name: string;
   browser_version: string;
   /**
@@ -1606,6 +1837,18 @@ export interface BrowserStatusEntry {
    * rough "online since" hint, not a strong identity.
    */
   connected_at_ms: number;
+  /**
+   * Browser engine family (`chromium` or `firefox`).
+   */
+  engine?: BrowserEngine;
+  /**
+   * Current enhanced-mode state machine phase for Firefox instances.
+   */
+  enhance_state?: EnhanceState;
+  /**
+   * True when this browser has an active Firefox enhanced-mode BiDi session.
+   */
+  enhanced?: boolean;
   /**
    * Protocol version the extension advertised at handshake.
    */
@@ -1636,6 +1879,24 @@ export interface BrowserStatusEntry {
 export interface BrowserPeerInfo {
   name: string;
   version: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserRestoreNormalParams".
+ */
+export interface BrowserRestoreNormalParams {
+  browser_instance_id?: string;
+  reason?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "BrowserRestoreNormalResult".
+ */
+export interface BrowserRestoreNormalResult {
+  browser_instance_id: string;
+  enhance_id: string;
+  restored: boolean;
+  state: EnhanceState;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -1708,6 +1969,10 @@ export interface ClickParams {
    */
   tab_id?: number;
   timeout_ms?: number;
+  /**
+   * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+   */
+  trusted?: boolean;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -1718,6 +1983,10 @@ export interface ClickResult {
    * Native JS dialogs observed and auto-handled during this call.
    */
   dialogs?: JavaScriptDialogInfo[];
+  /**
+   * Reported on Firefox to indicate whether synthetic events or trusted BiDi input was used.
+   */
+  input_fidelity?: InputFidelity;
   tab_id: number;
   used_ref?: string;
   used_selector?: string;
@@ -1764,6 +2033,10 @@ export interface ConsoleParams {
    */
   context_id?: string;
   /**
+   * Include browser-level console entries (requires Firefox enhanced mode).
+   */
+  include_browser?: boolean;
+  /**
    * Include structured stack frames. Defaults to false.
    */
   include_stack?: boolean;
@@ -1790,6 +2063,14 @@ export interface ConsoleParams {
  * via the `definition` "ConsoleResult".
  */
 export interface ConsoleResult {
+  /**
+   * Unix epoch ms when Firefox page-level hook began capturing (logs before this may be missed).
+   */
+  capture_started_at?: number;
+  /**
+   * True when browser-level logs were requested but only page-level logs are available.
+   */
+  degraded?: boolean;
   entries: ConsoleEntry[];
   next_since: number;
   tab_id: number;
@@ -2828,6 +3109,10 @@ export interface DragParams {
    */
   target?: DragTarget;
   timeout_ms?: number;
+  /**
+   * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+   */
+  trusted?: boolean;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -2858,6 +3143,7 @@ export interface DragResult {
    * Input delivery completed; application acceptance must be observed separately.
    */
   dialogs?: JavaScriptDialogInfo[];
+  input_fidelity?: InputFidelity;
   source: DragPoint;
   tab_id: number;
   target: DragPoint;
@@ -3011,6 +3297,158 @@ export interface EmulateResult {
    */
   note?: string;
   tab_id: number;
+  /**
+   * Non-fatal capability warnings (e.g. `["touch_unsupported"]` on Firefox).
+   */
+  warnings?: string[];
+}
+/**
+ * Summary of an active BrowserSkill session affected by a Firefox restart.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceAffectedSession".
+ */
+export interface EnhanceAffectedSession {
+  agent?: string;
+  session_id: string;
+  task_name?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceConsentRequestParams".
+ */
+export interface EnhanceConsentRequestParams {
+  action: EnhanceConsentAction;
+  affected_sessions: EnhanceAffectedSession[];
+  capability?: string;
+  enhance_id: string;
+  privacy_warnings: EnhancePrivacyWarning[];
+  reason?: string;
+  timeout_ms: number;
+}
+/**
+ * Privacy / profile warning surfaced in the consent window before restarting Firefox.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhancePrivacyWarning".
+ */
+export interface EnhancePrivacyWarning {
+  code: string;
+  message: string;
+  severity: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceConsentResult".
+ */
+export interface EnhanceConsentResult {
+  approved: boolean;
+  choice?: string;
+  reason?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhancePrepareParams".
+ */
+export interface EnhancePrepareParams {
+  enhance_id: string;
+  session_ids: string[];
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhancePrepareResult".
+ */
+export interface EnhancePrepareResult {
+  manifest: EnhanceTabManifest;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceTabManifest".
+ */
+export interface EnhanceTabManifest {
+  private_window_count: number;
+  tabs: EnhanceTabRecord[];
+  windows: EnhanceWindowRecord[];
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceTabRecord".
+ */
+export interface EnhanceTabRecord {
+  active: boolean;
+  borrowed: boolean;
+  controlled: boolean;
+  group_id?: number;
+  origin_window_id?: number;
+  pinned: boolean;
+  session_id?: string;
+  tab_id: number;
+  url: string;
+  window_id: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceWindowRecord".
+ */
+export interface EnhanceWindowRecord {
+  focused: boolean;
+  height?: number;
+  incognito: boolean;
+  session_id?: string;
+  width?: number;
+  window_id: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceProbeWindowParams".
+ */
+export interface EnhanceProbeWindowParams {
+  action: EnhanceProbeWindowAction;
+  session_id: string;
+  tab_id?: number;
+  url?: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceProbeWindowResult".
+ */
+export interface EnhanceProbeWindowResult {
+  tab_id?: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceRecoverParams".
+ */
+export interface EnhanceRecoverParams {
+  enhance_id: string;
+  manifest: EnhanceTabManifest;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceRecoverResult".
+ */
+export interface EnhanceRecoverResult {
+  recovered_sessions: EnhanceRecoveredSession[];
+  reopened_tab_count: number;
+  tab_mappings: EnhanceTabIdMapping[];
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceRecoveredSession".
+ */
+export interface EnhanceRecoveredSession {
+  agent_window_id: number;
+  reopened_urls: string[];
+  session_id: string;
+  tab_mappings: EnhanceTabIdMapping[];
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "EnhanceTabIdMapping".
+ */
+export interface EnhanceTabIdMapping {
+  new_tab_id: number;
+  old_tab_id: number;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -3333,6 +3771,10 @@ export interface FillParams {
   session_id: string;
   tab_id?: number;
   timeout_ms?: number;
+  /**
+   * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+   */
+  trusted?: boolean;
   value: string;
 }
 /**
@@ -3352,6 +3794,7 @@ export interface FillResult {
    * for sensitive controls, whose `actual_value` stays omitted.
    */
   formatted?: boolean;
+  input_fidelity?: InputFidelity;
   tab_id: number;
   used_ref?: string;
   used_selector?: string;
@@ -3480,8 +3923,20 @@ export interface GetHtmlResult {
  */
 export interface HandshakeRequest {
   audit_enabled?: boolean;
+  /**
+   * Optional BiDi mode descriptor (e.g. `"none"`, `"restart_remote_agent"`).
+   */
+  bidi_mode?: string;
   browser: BrowserPeerInfo;
   client: string;
+  /**
+   * Browser engine family (`chromium` or `firefox`). Legacy extensions omit it (treated as `chromium`).
+   */
+  engine?: BrowserEngine;
+  /**
+   * Whether this browser is currently in Firefox enhanced mode (WebDriver BiDi).
+   */
+  enhanced?: boolean;
   instance_id: string;
   label: string;
   /**
@@ -3506,6 +3961,14 @@ export interface HandshakeRequest {
 export interface HandshakeResponse {
   audit_ready?: boolean;
   audit_version?: number;
+  /**
+   * Active BiDi mode on the daemon side, if any.
+   */
+  bidi_mode?: string;
+  /**
+   * Whether the daemon has an active enhanced-mode BiDi session for this browser.
+   */
+  enhanced?: boolean;
   /**
    * **Deprecated** — legacy app-semver floor. New peers should use
    * `min_compatible_protocol`; this field is optional and ignored.
@@ -3612,6 +4075,10 @@ export interface HoverParams {
    */
   tab_id?: number;
   timeout_ms?: number;
+  /**
+   * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+   */
+  trusted?: boolean;
 }
 /**
  * Reports what active hover probing did during an observation, so the agent
@@ -3637,6 +4104,7 @@ export interface HoverProbeReport {
  */
 export interface HoverResult {
   dialogs?: JavaScriptDialogInfo[];
+  input_fidelity?: InputFidelity;
   tab_id: number;
   used_ref?: string;
   used_selector?: string;
@@ -4150,17 +4618,6 @@ export interface ObserveResult {
   truncated: boolean;
 }
 /**
- * Wire-format JSON-RPC error object carried inside [`crate::frame::ResponseFrame`].
- *
- * This interface was referenced by `ProtocolTypes`'s JSON-Schema
- * via the `definition` "RpcError".
- */
-export interface RpcError {
-  code: ErrorCode;
-  data?: unknown;
-  message: string;
-}
-/**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "OperationParams".
  */
@@ -4238,6 +4695,10 @@ export interface PressParams {
   session_id: string;
   tab_id?: number;
   timeout_ms?: number;
+  /**
+   * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+   */
+  trusted?: boolean;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -4246,6 +4707,7 @@ export interface PressParams {
 export interface PressResult {
   code: string;
   dialogs?: JavaScriptDialogInfo[];
+  input_fidelity?: InputFidelity;
   key: string;
   modifiers: KeyModifier[];
   tab_id: number;
@@ -5381,6 +5843,12 @@ export interface TransferReleaseResult {
  * via the `definition` "UploadFile".
  */
 export interface UploadFile {
+  /**
+   * Inline base64 payload injected by the daemon only for Firefox extensions
+   * (which cannot read local filesystem paths directly via CDP).
+   */
+  bytes_base64?: string;
+  mime_type?: string;
   name: string;
   staged_path?: string;
   transfer_id: string;
@@ -5451,11 +5919,19 @@ export interface VideoRecording {
   byte_size: number;
   completeness?: VideoCompleteness;
   created_at: number;
+  /**
+   * True when recorded via degraded screenshot polling (e.g. Firefox < 154 or user declined enhance).
+   */
+  degraded?: boolean;
   dropped_frames: number;
   duration_ms: number;
   error?: string;
   expires_at: number;
   exported: boolean;
+  /**
+   * Container format when it differs from the default `"mp4"` (e.g. `"webm"` for Firefox BiDi screencast).
+   */
+  format?: string;
   frames: number;
   height: number;
   max_duration_ms: number;
@@ -5651,6 +6127,10 @@ export interface WheelParams {
    */
   tab_id?: number;
   timeout_ms?: number;
+  /**
+   * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+   */
+  trusted?: boolean;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -5663,6 +6143,7 @@ export interface WheelResult {
   delta_x: number;
   delta_y: number;
   dialogs?: JavaScriptDialogInfo[];
+  input_fidelity?: InputFidelity;
   tab_id: number;
   used_ref?: string;
   used_selector?: string;

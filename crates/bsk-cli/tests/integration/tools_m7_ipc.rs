@@ -385,6 +385,7 @@ async fn click_round_trips_ref_and_modifiers() {
                 x: 12.5,
                 y: 34.0,
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -410,6 +411,7 @@ async fn click_round_trips_ref_and_modifiers() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -583,6 +585,7 @@ async fn fill_round_trips_clear_before_default() {
                 actual_value: Some("hello world".into()),
                 formatted: None,
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -604,6 +607,7 @@ async fn fill_round_trips_clear_before_default() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -630,6 +634,7 @@ async fn press_round_trips_compound_key() {
                 code: "KeyA".into(),
                 modifiers: vec![KeyModifier::Ctrl],
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -652,6 +657,7 @@ async fn press_round_trips_compound_key() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -827,6 +833,7 @@ async fn m7_tools_propagate_extension_errors() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -848,6 +855,7 @@ async fn m7_tools_propagate_extension_errors() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -870,6 +878,7 @@ async fn m7_tools_propagate_extension_errors() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -921,6 +930,7 @@ async fn wheel_round_trips_native_deltas_and_point() {
                 delta_x: 10.0,
                 delta_y: 600.0,
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -943,6 +953,7 @@ async fn wheel_round_trips_native_deltas_and_point() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await

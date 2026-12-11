@@ -9,6 +9,10 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- **Firefox support (Normal Mode + WebDriver BiDi Enhanced Mode)**: Added a Firefox MV3 extension build (`pnpm ext:build:firefox`) with a zero-`eval` precompiled CDP shim (`firefox-cdp-shim`, AMO Policy 4.2 compliant), on-demand controlled-tab script injection (`registration: "runtime"`, zero static content scripts on normal user tabs), tab-scoped network capture/interception, Firefox download rerouting, popup borrow confirmation fallback, and in-page video recording host; added daemon-managed Firefox Enhanced Mode (`bsk browser enhance` / `restore-normal`, `bsk video start` auto-enhance, MCP `bsk_browser` `enhance`/`restore_normal`, and WebDriver BiDi trusted input, `evaluate`, emulation, dialog, console, and screencast video support) with consent UI, cross-restart session/tab recovery, crash rollback journal, and privacy warnings (#882).
+
 ### Fixed
 
 - Fixed `x86_64-unknown-linux-musl` CLI release binaries crashing with `SIGILL` on pre-Haswell x86-64 CPUs lacking AVX2/BMI2 (such as Intel Xeon E5-2609): GitHub Actions' `ubuntu-latest` moved to `ubuntu-26.04` with the `amd64v3` APT variant enabled, causing GCC 15 to compile C dependencies (`aws-lc-sys`, `ring`, including `.init_array` startup constructor `OPENSSL_cpuid_setup`) with `-march=x86-64-v3`. Pinned the Linux x86-64 release build in `.github/workflows/release-cli.yml` to `ubuntu-24.04`, explicitly set `-march=x86-64 -mtune=generic` (`.cargo/config.toml` and release workflow) and `-C target-cpu=x86-64`, and added `scripts/check-x86-64-baseline.py` to gate both the C toolchain and the final ELF binary against non-baseline x86-64 instructions.

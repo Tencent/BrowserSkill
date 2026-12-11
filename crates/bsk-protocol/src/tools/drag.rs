@@ -1,5 +1,5 @@
 //! One bounded mouse gesture, with element identity at both ends.
-use super::{ActionExpectation, JavaScriptDialogInfo, KeyModifier, MouseButton};
+use super::{ActionExpectation, InputFidelity, JavaScriptDialogInfo, KeyModifier, MouseButton};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -79,6 +79,9 @@ pub struct DragParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
     pub expect: Option<Vec<ActionExpectation>>,
+    /// Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trusted: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -89,6 +92,8 @@ pub struct DragResult {
     /// Input delivery completed; application acceptance must be observed separately.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub dialogs: Vec<JavaScriptDialogInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_fidelity: Option<InputFidelity>,
 }
 
 #[cfg(test)]

@@ -36,6 +36,9 @@ substring is enough.
 | Timeout or unknown effect | Inspect current state before retrying; the action may already have happened. |
 | `fill_value_mismatch` | Read the field: formatting may still satisfy the request. Correct only a remaining difference; no blind refill or immediate handoff. |
 | Unsupported operation | Use available capabilities; suggest updating only if the missing feature is needed. |
+| `enhanced_mode_required` (Firefox) | The daemon initiates user confirmation (returning `enhance_id` in error data). Run `bsk browser enhance --wait` (or MCP `bsk_session` `action=browser_enhance`, `wait=true` with `enhance_id`), then run `bsk sync` (old `@eN` refs are invalidated after restart) and retry. |
+| `browser_restarted` (`not_found`) | Firefox restarted (enhanced mode or restore-normal); run `bsk sync` / `observe` to acquire fresh refs before retrying. |
+| `enhance_declined` / `enhance_unsupported` / `restart_blocked` | Respect user refusal or environment restriction; continue with standard-mode capabilities or report the blocker. |
 | `download_path_mismatch` | The browser completed the download outside BrowserSkill's transfer directory, so `bsk download` did not produce `--out`. The browser file is left in place; find it in the Downloads list and decide whether to use or remove it before retrying. A download manager such as Chrono may have overridden the filename suggestion; when one is present, disable or pause its renaming or download takeover. The browser may also have rejected the suggested filename or used a different save location; check both before retrying. Retry only if `--out` is still needed. |
 
 If both extensions suggest a name, updating or reinstalling BrowserSkill after

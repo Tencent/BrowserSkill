@@ -873,6 +873,45 @@ describe("handleSessionStop window release (issue #57)", () => {
     expect(sm.has("aa11")).toBe(false);
   });
 
+  it("prefers cdp.closeAgentTab over tabs.remove and falls back when it returns false", async () => {
+    const aw = fakeAgentWindow([agentWindowId]);
+    aw.ensureActiveTab = vi.fn(async () => 10);
+    const sm = new SessionManager({ agentWindow: aw });
+    const ctx = await sm.start("aa11");
+    ctx.agentCreatedTabs.add(11);
+    const state: FakeState = {
+      tabs: new Map([
+        [10, { id: 10, windowId: agentWindowId } as chrome.tabs.Tab],
+        [11, { id: 11, windowId: agentWindowId } as chrome.tabs.Tab],
+      ]),
+      windowsClosed: new Set(),
+      moves: [],
+    };
+    const { tabs, windows } = makeApis(state);
+    const closeAgentTab = vi.fn(async (_sessionId: string, tabId: number) => {
+      if (tabId === 10) {
+        state.tabs.delete(10);
+        return true;
+      }
+      return false;
+    });
+    const res = await handleSessionStop(
+      sm,
+      { session_id: "aa11" },
+      {
+        cdp: { detachSession: vi.fn(async () => {}), closeAgentTab },
+        tabManagement: { tabs, windows },
+        tabsQuery: makeQuery(state),
+      },
+    );
+    if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
+    expect(closeAgentTab).toHaveBeenCalledWith("aa11", 10);
+    expect(closeAgentTab).toHaveBeenCalledWith("aa11", 11);
+    expect(tabs.remove).not.toHaveBeenCalledWith(10);
+    expect(tabs.remove).toHaveBeenCalledWith(11);
+    expect(sm.has("aa11")).toBe(false);
+  });
+
   it("still returns a borrowed tab that was replaced via onReplaced while an earlier tab was returning", async () => {
     const aw = fakeAgentWindow([agentWindowId]);
     aw.ensureActiveTab = vi.fn(async () => 10);

@@ -99,6 +99,12 @@ pub struct IntentTicket {
     wal: IntentWal,
     operation_id: String,
     finished: bool,
+    /// Optional Firefox post-restart `physical -> external` tab ID mapper so
+    /// WAL settlement always keys entries under stable external tab IDs.
+    tab_externalizer: Option<(
+        Arc<super::enhance::EnhanceCoordinator>,
+        super::browsers::BrowserId,
+    )>,
 }
 
 impl Drop for IntentTicket {
@@ -110,6 +116,15 @@ impl Drop for IntentTicket {
 }
 
 impl IntentTicket {
+    pub(crate) fn with_tab_externalizer(
+        mut self,
+        enhance: Arc<super::enhance::EnhanceCoordinator>,
+        browser_id: super::browsers::BrowserId,
+    ) -> Self {
+        self.tab_externalizer = Some((enhance, browser_id));
+        self
+    }
+
     pub(crate) fn wal(&self) -> IntentWal {
         self.wal.clone()
     }
@@ -379,6 +394,7 @@ impl IntentWal {
                 wal: self.clone(),
                 operation_id: op_id,
                 finished: false,
+                tab_externalizer: None,
             },
             seq,
         )
@@ -473,7 +489,11 @@ impl IntentWal {
                     .or_else(|| d.pointer("/dialog/tab_id").and_then(Value::as_i64))
             }),
             Err(DispatchErrorRef::Dispatch(_)) => None,
-        };
+        }
+        .map(|tid| match &ticket.tab_externalizer {
+            Some((enhance, browser_id)) => enhance.external_tab_id(browser_id, tid),
+            None => tid,
+        });
 
         let mut guard = self.state.lock().expect("intent_wal state poisoned");
         let Some(mut entry) = guard.dispatched.remove(&ticket.operation_id) else {
@@ -1953,6 +1973,8 @@ mod tests {
                     let browser_id = BrowserId("browser-wal-1".into());
                     let client = Arc::new(BrowserClient {
                         id: browser_id.clone(),
+                        origin: String::new(),
+                        engine: bsk_protocol::BrowserEngine::Chromium,
                         browser_name: "Chromium".into(),
                         browser_version: "136.0".into(),
                         extension_version: "0.5.0".into(),
@@ -1964,6 +1986,7 @@ mod tests {
                         connected_at_ms: 1,
                         version_skew: false,
                         liveness: Liveness::default(),
+                        enhance: Default::default(),
                     });
                     state.browsers.insert(Arc::clone(&client));
 

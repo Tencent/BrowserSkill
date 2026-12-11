@@ -34,8 +34,12 @@ export default defineConfig({
   outDir: "dist",
   modules: ["@wxt-dev/module-react"],
   hooks: {
-    "build:manifestGenerated": (_wxt, manifest) => {
-      if (manifest.content_scripts?.length === 0) {
+    "build:manifestGenerated": (wxt, manifest) => {
+      if (wxt.config.browser === "firefox") {
+        // D10 (Plan B): Never inject static content scripts into user tabs on Firefox;
+        // controlled tabs receive scripts on demand via scripting.executeScript.
+        delete manifest.content_scripts;
+      } else if (manifest.content_scripts?.length === 0) {
         delete manifest.content_scripts;
       }
       if (manifest.host_permissions?.includes("<all_urls>")) {
@@ -43,43 +47,82 @@ export default defineConfig({
       }
     },
   },
-  manifest: {
-    name: "BrowserSkill",
-    description:
-      "Let AI agents use your logged-in browser in a separate Agent Window—without interrupting your work. Powered by the bsk CLI.",
-    // Flat debugger sessions are required to address out-of-process iframes.
-    minimum_chrome_version: "125",
-    permissions: [
-      "alarms",
-      "activeTab",
-      "debugger",
-      "downloads",
-      "idle",
-      "notifications",
-      "offscreen",
-      "scripting",
-      "tabs",
-      "tabGroups",
-      "storage",
-      "webNavigation",
-      "windows",
-    ],
-    host_permissions: ["<all_urls>"],
-    icons: {
-      16: "icon/logo.png",
-      32: "icon/logo.png",
-      48: "icon/logo.png",
-      128: "icon/logo.png",
-    },
-    action: {
-      default_title: "BrowserSkill",
-      default_icon: {
+  manifest: ({ browser }) => {
+    const common = {
+      name: "BrowserSkill",
+      description:
+        "Let AI agents use your logged-in browser in a separate Agent Window—without interrupting your work. Powered by the bsk CLI.",
+      host_permissions: ["<all_urls>"],
+      icons: {
         16: "icon/logo.png",
         32: "icon/logo.png",
         48: "icon/logo.png",
         128: "icon/logo.png",
       },
-    },
+      action: {
+        default_title: "BrowserSkill",
+        default_icon: {
+          16: "icon/logo.png",
+          32: "icon/logo.png",
+          48: "icon/logo.png",
+          128: "icon/logo.png",
+        },
+      },
+    };
+    if (browser === "firefox") {
+      return {
+        ...common,
+        permissions: [
+          "alarms",
+          "activeTab",
+          "downloads",
+          "idle",
+          "notifications",
+          "scripting",
+          "sessions",
+          "tabs",
+          "tabGroups",
+          "storage",
+          "webNavigation",
+          "webRequest",
+          "webRequestBlocking",
+          "webRequestFilterResponse",
+        ],
+        // Explicit CSP without upgrade-insecure-requests so ws://127.0.0.1:52800 connects on Firefox MV3.
+        content_security_policy: {
+          extension_pages: "script-src 'self'",
+        },
+        browser_specific_settings: {
+          gecko: {
+            id: "wxg_prc_cpg@tencent.com",
+            strict_min_version: "153.0",
+            data_collection_permissions: {
+              required: ["websiteContent", "websiteActivity", "browsingActivity"],
+            },
+          },
+        } as Record<string, unknown>,
+      };
+    }
+    return {
+      ...common,
+      // Flat debugger sessions are required to address out-of-process iframes.
+      minimum_chrome_version: "125",
+      permissions: [
+        "alarms",
+        "activeTab",
+        "debugger",
+        "downloads",
+        "idle",
+        "notifications",
+        "offscreen",
+        "scripting",
+        "tabs",
+        "tabGroups",
+        "storage",
+        "webNavigation",
+        "windows",
+      ],
+    };
   },
   vite: (env) => ({
     plugins: [
@@ -115,6 +158,7 @@ export default defineConfig({
       __BSK_EXT_BUILD__: JSON.stringify(EXTENSION_BUILD),
       __BSK_EXT_VERSION__: JSON.stringify(EXTENSION_VERSION),
       __BSK_DAEMON_WS_URL__: JSON.stringify(process.env.BSK_DAEMON_WS_URL ?? DEFAULT_DAEMON_WS_URL),
+      __BSK_TARGET_BROWSER__: JSON.stringify(env.browser ?? "chrome"),
     },
     resolve: {
       alias: {

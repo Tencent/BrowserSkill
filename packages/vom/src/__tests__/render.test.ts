@@ -1489,6 +1489,39 @@ describe("disabled form state", () => {
     expect(out.text).toContain('checkbox "Terms" [disabled] [unchecked] ="payload"');
     expect(out.text).not.toContain('button "Cancel" [disabled]');
   });
+
+  it("renders [readonly] on readonly textboxes without polluting custom combobox triggers", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "form", rect: { x: 0, y: 0, w: 400, h: 120 } }),
+        node({
+          id: 2,
+          parentId: 1,
+          backendNodeId: 201,
+          tag: "input",
+          role: "textbox",
+          name: "Code",
+          value: "LOCKED-01",
+          readonly: true,
+          rect: { x: 10, y: 10, w: 180, h: 28 },
+        }),
+        node({
+          id: 3,
+          parentId: 1,
+          backendNodeId: 202,
+          tag: "input",
+          role: "combobox",
+          name: "Currency",
+          readonly: true,
+          attrs: { type: "text", readonly: "" },
+          rect: { x: 10, y: 50, w: 180, h: 28 },
+        }),
+      ]),
+    );
+    expect(out.text).toContain('textbox "Code" [readonly] [filled] ="LOCKED-01"');
+    expect(out.text).toContain('combobox "Currency" [custom-dropdown: click to open]');
+    expect(out.text).not.toContain('combobox "Currency" [readonly]');
+  });
 });
 
 describe("drag affordances", () => {

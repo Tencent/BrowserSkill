@@ -87,6 +87,7 @@ import { handleSessionStart, handleSessionStop } from "./session";
 import {
   cdpBlockedUrlReason,
   chromeTabsApi,
+  enforceAgentWindow,
   evictSessionCdpRunner,
   lookupSession,
   resolveTargetTab,
@@ -112,6 +113,11 @@ type DispatcherCdpRunner = CdpRunner &
   NetworkCdpRunner &
   EmulateCdpRunner & {
     detachSession(sessionId: string): Promise<void>;
+    withRequestContext?<T>(
+      ctx: { sessionId?: string; trusted?: boolean; usedFidelity?: "synthetic" | "trusted" },
+      fn: (scopedCdp: DispatcherCdpRunner) => Promise<T>,
+    ): Promise<{ result: T; inputFidelity?: "synthetic" | "trusted" }>;
+    isEnhanced?(): boolean;
   };
 
 interface ToolContext {
@@ -164,6 +170,12 @@ export interface DispatcherDeps {
   interactionPreferences?: InteractionPreferenceStore;
   /** i18n notification copy for `tool.request_help` (resolved per-call). */
   helpNotificationCopy?: () => { title: string; body: string };
+  /**
+   * Daemon-to-extension RPC methods handled by another transport listener
+   * (e.g., Firefox enhance bridge `enhance.*` control-plane methods).
+   * Ignored here so `ToolDispatcher` does not race them with `unknown_method`.
+   */
+  externalRequestMethods?: ReadonlySet<string>;
 }
 
 /** Suggested wait before retrying a request refused while another settles.
@@ -201,6 +213,7 @@ export class ToolDispatcher {
   private readonly approveBorrow?: BorrowConfirmationApprover;
   private readonly interactionPreferences?: InteractionPreferenceStore;
   private readonly helpNotificationCopy?: () => { title: string; body: string };
+  private readonly externalRequestMethods?: ReadonlySet<string>;
   private readonly tabsOnRemoved?: TabRemovedEvent;
   private readonly windowsApi?: InputWindowsApi;
   private subscription: { dispose(): void } | null = null;
@@ -244,6 +257,7 @@ export class ToolDispatcher {
     this.approveBorrow = deps.approveBorrow;
     this.interactionPreferences = deps.interactionPreferences;
     this.helpNotificationCopy = deps.helpNotificationCopy;
+    this.externalRequestMethods = deps.externalRequestMethods;
     this.tabsOnRemoved =
       deps.tabsOnRemoved ?? (typeof chrome === "undefined" ? undefined : chrome.tabs?.onRemoved);
     this.windowsApi = deps.windowsApi;
@@ -449,6 +463,7 @@ export class ToolDispatcher {
 
   private async dispatch(msg: ProtocolFrame): Promise<void> {
     if (!isRequestFrame(msg)) return;
+    if (this.externalRequestMethods?.has(msg.method)) return;
     const raw = msg;
     const requestEpoch = this.connectionEpoch;
 
@@ -578,6 +593,7 @@ export class ToolDispatcher {
           },
         };
       } else if (
+        !stopsSession &&
         requestSessionId &&
         rawOperationId &&
         this.activeDialogOperations.has(requestSessionId)
@@ -602,7 +618,14 @@ export class ToolDispatcher {
           },
         };
       } else {
-        if (requestSessionId && rawOperationId) {
+        if (stopsSession && requestSessionId) {
+          for (const [rpcId, owner] of this.requestSessions) {
+            if (owner === requestSessionId && rpcId !== req.id) {
+              this.inflightAbortControllers.get(rpcId)?.abort();
+            }
+          }
+        }
+        if (!stopsSession && requestSessionId && rawOperationId) {
           this.activeDialogOperations.set(requestSessionId, {
             request: req,
             operationId: rawOperationId,
@@ -773,11 +796,32 @@ export class ToolDispatcher {
       code: "unsupported",
       message: "Shared-tab cooperation requires a compatible extension runtime",
     }),
-    "tool.video": async (params, { signal }) => {
+    "tool.video": async (params, { signal, cdp }) => {
       if (!this.video)
         return { code: "unsupported", message: "Video recording requires a compatible extension" };
       try {
-        return await this.video.rpc(params, signal);
+        const result = await this.video.rpc(params, signal);
+        // Any Firefox recording served by the extension VideoManager uses `tabs.captureTab`
+        // screenshot polling (native Firefox >=154 BiDi `.webm` screencasts are handled directly
+        // in the daemon), so always mark extension-side Firefox recordings as `degraded: true`.
+        if (!isRpcError(result) && typeof cdp?.isEnhanced === "function") {
+          if ("recording" in result && result.recording) {
+            return {
+              ...result,
+              recording: { ...result.recording, degraded: true },
+            };
+          }
+          if ("recordings" in result && Array.isArray(result.recordings)) {
+            return {
+              ...result,
+              recordings: result.recordings.map((grant) => ({
+                ...grant,
+                recording: { ...grant.recording, degraded: true },
+              })),
+            };
+          }
+        }
+        return result;
       } catch (error) {
         return videoError(error, signal?.aborted ? "cancelled" : "cdp_failed");
       }
@@ -949,7 +993,21 @@ export class ToolDispatcher {
     },
     "tool.console": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "console requires CDP" };
-      return handleConsole(this.sessions, params, { cdp, tabsApi: chromeTabsApi }, signal);
+      const result = await handleConsole(
+        this.sessions,
+        params,
+        { cdp, tabsApi: chromeTabsApi },
+        signal,
+      );
+      if (
+        !isRpcError(result) &&
+        params.include_browser === true &&
+        typeof cdp.isEnhanced === "function" &&
+        !cdp.isEnhanced()
+      ) {
+        return { ...result, degraded: true };
+      }
+      return result;
     },
     "tool.network": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "network requires CDP" };
@@ -1203,6 +1261,44 @@ export class ToolDispatcher {
     },
     "tool.evaluate": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "evaluate requires CDP" };
+      // D3 (AMO Policy 4.2): Firefox extension never evaluates arbitrary agent code.
+      // In enhanced mode, `CooperationController` has already validated ownership, human
+      // intervention, dialogs, and `expect` preconditions before reaching this handler; return
+      // a `daemon_execute` handoff so the daemon runs `script.evaluate` over BiDi.
+      if (typeof cdp.isEnhanced === "function") {
+        if (cdp.isEnhanced()) {
+          if (!params || typeof params.expression !== "string" || params.expression.length === 0) {
+            return { code: "invalid_params", message: "evaluate requires a non-empty expression" };
+          }
+          const ctxOrErr = lookupSession(this.sessions, params, "evaluate");
+          if (isRpcError(ctxOrErr)) return ctxOrErr;
+          const target = await resolveTargetTab(
+            this.sessions,
+            ctxOrErr,
+            params.tab_id,
+            chromeTabsApi,
+          );
+          if (isRpcError(target)) return target;
+          const denied = enforceAgentWindow(ctxOrErr, target, "evaluate");
+          if (denied) return denied;
+          return {
+            code: "enhanced_mode_required",
+            message: "tool.evaluate executes in daemon via Firefox BiDi",
+            data: {
+              capability: "evaluate",
+              daemon_execute: true,
+              effect_state: "unknown",
+              tab_id: target.tabId,
+            },
+          };
+        }
+        return {
+          code: "enhanced_mode_required",
+          message:
+            "tool.evaluate requires Firefox enhanced mode (run 'bsk browser enhance --wait')",
+          data: { capability: "evaluate" },
+        };
+      }
       return handleEvaluate(this.sessions, params, { cdp, tabsApi: chromeTabsApi, signal });
     },
     "tool.wait_for_navigation": async (params, { signal, cdp }) => {
@@ -1497,9 +1593,12 @@ export class ToolDispatcher {
     return { borrowed: borrowResult as TabBorrowResult };
   }
 
-  private cdpForSession(sessionId: string | undefined): DispatcherCdpRunner | undefined {
-    if (!this.cdp || !sessionId) return this.cdp;
-    return sessionCdpRunner(this.cdp, sessionId, () => this.sessions.has(sessionId));
+  private cdpForSession(
+    sessionId: string | undefined,
+    baseCdp: DispatcherCdpRunner | undefined = this.cdp,
+  ): DispatcherCdpRunner | undefined {
+    if (!baseCdp || !sessionId) return baseCdp;
+    return sessionCdpRunner(baseCdp, sessionId, () => this.sessions.has(sessionId));
   }
 
   private invoke(
@@ -1515,34 +1614,71 @@ export class ToolDispatcher {
       req.method !== "tool.session_stop"
         ? rawSessionId
         : undefined;
-    const sessionCdp = this.cdpForSession(sessionId);
-    const run = (cdp = sessionCdp, operationSignal = signal, completionSignal = operationSignal) =>
-      this.invokeTool(req, operationSignal, onInputSent, cdp, completionSignal);
-    // Modal control uses cached authority checks, without blocked renderer preparation.
-    if (TOOL_POLICIES[req.method].cooperation === "dialog") return run();
-    const dispatchMain = (): Promise<unknown> => {
-      if (req.method === "tool.cooperate" && this.cooperation && sessionCdp) {
-        const cdp = sessionCdp;
-        return this.releaseHoverLatch((req.params as { session_id: string }).session_id).then(() =>
-          this.cooperation!.run(req, cdp, signal, run),
-        );
-      }
-      return this.cooperation && sessionCdp
-        ? this.cooperation.run(req, sessionCdp, signal, run)
-        : run();
+    const dispatchWithBaseCdp = (baseCdp: DispatcherCdpRunner | undefined): Promise<unknown> => {
+      const sessionCdp = this.cdpForSession(sessionId, baseCdp);
+      const run = (
+        cdp = sessionCdp,
+        operationSignal = signal,
+        completionSignal = operationSignal,
+      ) => this.invokeTool(req, operationSignal, onInputSent, cdp, completionSignal);
+      // Modal control uses cached authority checks, without blocked renderer preparation.
+      if (TOOL_POLICIES[req.method].cooperation === "dialog") return run();
+      const dispatchMain = (): Promise<unknown> => {
+        if (req.method === "tool.cooperate" && this.cooperation && sessionCdp) {
+          const cdp = sessionCdp;
+          return this.releaseHoverLatch((req.params as { session_id: string }).session_id).then(
+            () => this.cooperation!.run(req, cdp, signal, run),
+          );
+        }
+        return this.cooperation && sessionCdp
+          ? this.cooperation.run(req, sessionCdp, signal, run)
+          : run();
+      };
+      const autoBorrow = this.tryStartAutoBorrow(req, signal);
+      if (!autoBorrow) return dispatchMain();
+      return autoBorrow.then((outcome) => {
+        if (outcome && "error" in outcome) return outcome.error;
+        if (outcome && "borrowed" in outcome && req.method === "tool.tab_select") {
+          return {
+            tab_id: outcome.borrowed.tab_id,
+            window_id: outcome.borrowed.agent_window_id,
+          };
+        }
+        return dispatchMain();
+      });
     };
-    const autoBorrow = this.tryStartAutoBorrow(req, signal);
-    if (!autoBorrow) return dispatchMain();
-    return autoBorrow.then((outcome) => {
-      if (outcome && "error" in outcome) return outcome.error;
-      if (outcome && "borrowed" in outcome && req.method === "tool.tab_select") {
-        return {
-          tab_id: outcome.borrowed.tab_id,
-          window_id: outcome.borrowed.agent_window_id,
-        };
-      }
-      return dispatchMain();
-    });
+    const trustedMethods = new Set<ExtensionToolMethod>([
+      "tool.click",
+      "tool.hover",
+      "tool.drag",
+      "tool.wheel",
+      "tool.fill",
+      "tool.press",
+    ]);
+    if (this.cdp?.withRequestContext && trustedMethods.has(req.method)) {
+      const trusted = Boolean((req.params as { trusted?: boolean }).trusted);
+      return this.cdp
+        .withRequestContext({ sessionId, trusted }, (scopedCdp) =>
+          dispatchWithBaseCdp(scopedCdp as DispatcherCdpRunner),
+        )
+        .then(({ result, inputFidelity }) => {
+          if (!isRpcError(result) && result && typeof result === "object") {
+            return {
+              ...(result as Record<string, unknown>),
+              input_fidelity: inputFidelity ?? (trusted ? "trusted" : "synthetic"),
+            };
+          }
+          return result;
+        });
+    }
+    if (this.cdp?.withRequestContext && req.method === "tool.emulate") {
+      return this.cdp
+        .withRequestContext({ sessionId, trusted: false }, (scopedCdp) =>
+          dispatchWithBaseCdp(scopedCdp as DispatcherCdpRunner),
+        )
+        .then(({ result }) => result);
+    }
+    return dispatchWithBaseCdp(this.cdp);
   }
 
   private async invokeTool<M extends ExtensionToolMethod>(
@@ -1571,6 +1707,26 @@ export class ToolDispatcher {
       signal,
     );
     if (preparationError) return preparationError;
+
+    const trustedMethods = new Set<ExtensionToolMethod>([
+      "tool.click",
+      "tool.hover",
+      "tool.drag",
+      "tool.wheel",
+      "tool.fill",
+      "tool.press",
+    ]);
+    if (trustedMethods.has(req.method)) {
+      const trusted = Boolean((req.params as { trusted?: boolean }).trusted);
+      if (trusted && typeof cdp?.isEnhanced === "function" && !cdp.isEnhanced()) {
+        return {
+          code: "enhanced_mode_required",
+          message:
+            "Trusted input requires Firefox enhanced mode (run 'bsk browser enhance --wait')",
+          data: { capability: "trusted_input" },
+        };
+      }
+    }
 
     return this.handlers[req.method](req.params, { signal, onInputSent, cdp, completionSignal });
   }

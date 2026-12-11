@@ -184,6 +184,13 @@
         "integer",
         "null"
       ]
+    },
+    "trusted": {
+      "description": "Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [

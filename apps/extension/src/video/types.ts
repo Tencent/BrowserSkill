@@ -49,6 +49,8 @@ export interface VideoRecording {
   completeness?: "complete" | "partial";
   error?: string;
   exported: boolean;
+  degraded?: boolean;
+  format?: string;
 }
 
 /** The capability and connection owner never enter UI snapshots or public events. */
@@ -107,7 +109,8 @@ export function videoFilename(recording: VideoRecording): string {
     .trim()
     .slice(0, 80);
   const date = new Date(recording.created_at).toISOString().replace(/[:.]/g, "-");
-  return `${title || "Video"}-${date}.mp4`;
+  const ext = recording.format === "webm" ? "webm" : "mp4";
+  return `${title || "Video"}-${date}.${ext}`;
 }
 
 export function validateVideoStart(value: VideoStartOptions): string | undefined {

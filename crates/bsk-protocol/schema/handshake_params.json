@@ -1,6 +1,14 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "BrowserEngine": {
+      "description": "Browser engine family reported during handshake and status snapshots.",
+      "enum": [
+        "chromium",
+        "firefox"
+      ],
+      "type": "string"
+    },
     "BrowserPeerInfo": {
       "properties": {
         "name": {
@@ -25,11 +33,36 @@
         "null"
       ]
     },
+    "bidi_mode": {
+      "description": "Optional BiDi mode descriptor (e.g. `\"none\"`, `\"restart_remote_agent\"`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "browser": {
       "$ref": "#/definitions/BrowserPeerInfo"
     },
     "client": {
       "type": "string"
+    },
+    "engine": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/BrowserEngine"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Browser engine family (`chromium` or `firefox`). Legacy extensions omit it (treated as `chromium`)."
+    },
+    "enhanced": {
+      "description": "Whether this browser is currently in Firefox enhanced mode (WebDriver BiDi).",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "instance_id": {
       "type": "string"
