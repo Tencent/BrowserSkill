@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prepareObservationRender, renderVom } from "../render";
+import { applyVomInteractionRecovery, prepareObservationRender, renderVom } from "../render";
 import type { VomNode, VomScene } from "../types";
 
 function node(p: Partial<VomNode> & { id: number }): VomNode {
@@ -121,6 +121,66 @@ describe("renderVom single-layer page", () => {
     );
     expect(out.text).toContain('@e1 textbox "Message editor"');
     expect(coreRefs(out.refs)).toEqual([{ ref: "e1", backendNodeId: 42 }]);
+  });
+
+  it("keeps a rich-text editor as one textbox when its paragraphs hold formatted words", () => {
+    // Blink reports every node inside an editing host as clickable.
+    const editor = [
+      node({
+        id: 1,
+        backendNodeId: 40,
+        name: "Comment",
+        attrs: { contenteditable: "true" },
+        rect: { x: 0, y: 0, w: 400, h: 120 },
+      }),
+      node({
+        id: 2,
+        parentId: 1,
+        backendNodeId: 41,
+        tag: "p",
+        text: "Thanks for the review.",
+        clickable: true,
+        rect: { x: 0, y: 0, w: 400, h: 20 },
+      }),
+      node({
+        id: 3,
+        parentId: 1,
+        backendNodeId: 42,
+        tag: "p",
+        text: "I'll ",
+        clickable: true,
+        rect: { x: 0, y: 24, w: 400, h: 20 },
+      }),
+      node({
+        id: 5,
+        parentId: 3,
+        backendNodeId: 43,
+        tag: "strong",
+        text: "update",
+        clickable: true,
+        rect: { x: 30, y: 24, w: 50, h: 20 },
+      }),
+      node({
+        id: 6,
+        parentId: 1,
+        backendNodeId: 44,
+        tag: "span",
+        name: "Remove attachment",
+        attrs: { contenteditable: "false" },
+        clickable: true,
+        rect: { x: 0, y: 60, w: 120, h: 20 },
+      }),
+    ];
+    // Recovery runs once while the graph is built and again at render time.
+    const out = renderVom(scene(applyVomInteractionRecovery(editor)));
+    expect(out.text).toContain('@e1 textbox "Comment"');
+    expect(out.text).not.toContain('button "Thanks for the review."');
+    expect(out.text).not.toContain('button "update"');
+    expect(out.text).toContain('button "Remove attachment"');
+    expect(coreRefs(out.refs)).toEqual([
+      { ref: "e1", backendNodeId: 40 },
+      { ref: "e2", backendNodeId: 44 },
+    ]);
   });
   it.each([
     { checked: true, marker: " [checked]" },
