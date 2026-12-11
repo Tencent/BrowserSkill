@@ -11,6 +11,7 @@ import {
 } from "@/cooperation/types";
 import { createStubCdpRunner } from "@/tools/shared";
 import { attachCooperationCapture } from "../cooperation-capture";
+import { withSyntheticAgentInput } from "../dom-primitives";
 
 let dispose: (() => void) | undefined;
 afterEach(() => {
@@ -1377,4 +1378,47 @@ it("reports whether a style tied to focus could show or hide content", () => {
   expect(read()).toMatchObject({ focusNeutral: true });
   document.querySelector<HTMLElement>("#menu-button")!.focus();
   expect(read()).toMatchObject({ focusNeutral: false });
+});
+
+it("attributes trusted side effects of Firefox synthetic agent input without masking real human input", async () => {
+  document.body.innerHTML = `
+    <label for="confirm">Confirm</label>
+    <input id="confirm" type="checkbox" name="confirm" />
+    <div id="editor" contenteditable="true" aria-label="Editor"></div>
+  `;
+  const read = collector();
+  read();
+  const checkbox = document.querySelector<HTMLInputElement>("#confirm")!;
+  const editor = document.querySelector<HTMLElement>("#editor")!;
+
+  // 1. Synthetic click on checkbox causes browser-native trusted input/change.
+  withSyntheticAgentInput(() => {
+    checkbox.checked = true;
+    const inputEvt = new Event("input", { bubbles: true, composed: true });
+    Object.defineProperty(inputEvt, "isTrusted", { value: true });
+    checkbox.dispatchEvent(inputEvt);
+    const changeEvt = new Event("change", { bubbles: true });
+    Object.defineProperty(changeEvt, "isTrusted", { value: true });
+    checkbox.dispatchEvent(changeEvt);
+  });
+  expect(read()).toMatchObject({ human: 0, editing: false });
+
+  // 2. Synthetic execCommand("insertText") on contenteditable emits trusted input without matching beforeinput.
+  Object.defineProperty(editor, "isContentEditable", { configurable: true, get: () => true });
+  editor.focus();
+  withSyntheticAgentInput(() => {
+    editor.textContent = "第一段";
+    const inputEvt = new Event("input", { bubbles: true, composed: true });
+    Object.defineProperty(inputEvt, "isTrusted", { value: true });
+    editor.dispatchEvent(inputEvt);
+  });
+  expect(read()).toMatchObject({ human: 0, editing: false });
+
+  // 3. After synthetic task ends, real human trusted input still revokes authority immediately.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  editor.textContent = "真人修改";
+  const humanEvt = new Event("input", { bubbles: true, composed: true });
+  Object.defineProperty(humanEvt, "isTrusted", { value: true });
+  editor.dispatchEvent(humanEvt);
+  expect(read()).toMatchObject({ human: 1, editing: true });
 });

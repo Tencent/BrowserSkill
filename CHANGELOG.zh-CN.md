@@ -8,6 +8,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 ### 新增
 
 - **发版测评站点可达性 preflight**：`release_audit.py preflight` 从 `run.json.site_urls` 逐站记录 HTTP 状态、重定向链、耗时、代理模式与传输错误分类；`gate` 将摘要作为环境证据嵌入报告，不改变放行判定（[#791](https://github.com/Tencent/BrowserSkill/issues/791)）。
+- **Firefox 支持（普通模式 + WebDriver BiDi 增强模式）**：新增 Firefox MV3 扩展构建目标（`pnpm ext:build:firefox`），内置零 `eval` 编译期预注册 CDP 适配层（`firefox-cdp-shim`，符合 AMO 4.2 审核规范）、仅注入受控标签页的按需脚本机制（`registration: "runtime"`，零静态全局内容脚本）、按标签页隔离的网络捕获/拦截、Firefox 下载改道、借用确认弹窗兜底及事件页视频录制宿主；同步在守护进程、CLI 与 MCP 中支持 Firefox 增强模式（`bsk browser enhance` / `restore-normal`、`bsk video start` 自动触发增强、MCP `bsk_browser` 的 `enhance`/`restore_normal` 以及基于 WebDriver BiDi 的可信输入、`evaluate`、模拟、弹窗、控制台与录屏支持），配套用户确认弹窗、跨重启会话与标签页 ID 恢复、崩溃回滚日志与隐私风险提示（#882）。
 
 ### 修复
 
@@ -22,6 +23,11 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 Rust 侧 VOM 解析器（`recipe::vom` 与 `daemon::run_log`）无法解析 `[field: "..."]` 绑定标签以及无引号名称控件（因缺少前导空格导致 `[filled] ="•••"` 漏判）的问题，恢复无标签输入框的 Recipe 唯一匹配与密码掩码 `="•••"` 敏感标记记录；同步修复 `run_log` 在无正文补丁的 `delta` 回执下未更新 `tab.context` 的问题，并将 v0.5/v0.6 VOM 语法全量补入跨语言契约夹具 `vom_contract.json`。
 - 修复 `scripts/release.mjs` 仅更新并暂存 `CHANGELOG.md` 而遗漏 `CHANGELOG.zh-CN.md` 的问题，统一 `scripts/check-crate-skill.mjs` 的 `SKILL.md` 2,000 字节上限校验，新增根目录 `AGENTS.md` 工程护栏，并清理文档与 Rust 测试中过期的协议/CLI 说明及假 VOM 语法。
 - 修复 `bsk click`、`bsk hover` 以及以同样方式解析 `--selector` 的其他命令（`fill`、`press`、`select`、`scroll-to`、`wheel`、`wait-for-element`）在选择器无法被 Chrome 解析时（例如 Playwright 写法的 `button:has-text("Go")` 或 `text=Go`）报 `cdp_failed` 并附带原始内容 `{"code":-32000,"message":"DOM Error while querying"}` 的问题：现在返回 `invalid_params` 和 `Invalid CSS selector: …`，与 `bsk read`、`bsk extract` 原有的行为一致（#848）。
+- 修复 `bsk fill` 在自行维护文本模型的富文本编辑器（例如 Draft.js）上的问题：清空时直接移除了编辑器渲染的节点，编辑器并不知情，导致再次填写时页面显示新值、编辑器内部却仍是旧草稿后接新文本，首次填写则可能使编辑器显示为空（`actual_value: ""`、`formatted: true`）。现在 `fill` 先选中编辑器内容，再插入新值将其覆盖，与全选后输入一致；空值以同样方式删除，编辑器因此会收到 `beforeinput` 与 `input`（`insertText`、`deleteContentBackward`）；已经为空的编辑器不再清空。与在选区上输入一样，替换段落文本时会保留第一个段落。
+- 修复 `bsk debug` 的 mock 规则在跨域请求上失败、却仍报告 mock 已生效的问题。此前模拟响应不带 CORS 头，页面会收到 `TypeError: Failed to fetch`；浏览器的 CORS 预检请求要么在规则指定了方法时发到真实服务器，要么被规则当成唯一一次命中消耗掉。现在跨域请求的 mock 会允许页面的来源（除非规则自己设置了 `access-control-allow-origin`），mock 和 block 规则会自行应答预检请求，且不计为命中。
+- 修复 `bsk extract` 读错由 UI 组件库拆成两个原生表格（仅含表头的表格后紧跟仅含表体的表格）渲染的表格的问题（例如 Element Plus 的表格）：此前 `discover` 会列出两个目标，带列名的那个提取出来是空表且没有任何警告，另一个返回的行使用 `Column 1`、`Column 2` 等生成列名；不带选择器的 `extract table` 报 `extract_target_ambiguous`；`--selector '.el-table'` 报 `extract_structure_invalid`。现在这样的一对表格按一张表读取：`discover` 只列出一个带表头列名的目标，提取该目标、其中任一张表或组件根元素，都会以真实表头名称返回表体各行。选择器或 ref 指向非表格元素时，现在会提取其中唯一的表格。中间有可见内容或列数不同的表格仍各自独立，没有表体行的表头表格仍是有效的空表。
+- 修复 `fill` 处理以 `<body>` 作为编辑宿主的 iframe 富文本编辑器（例如默认 iframe 模式下的 TinyMCE）时的问题：此前它会删除编辑器原有内容，把文字输入到页面上其他获得焦点的字段中，却仍报告成功。原因是未获得焦点的文档仍会把 body 报告为活动元素，`fill` 因此从未让编辑器获得焦点。现在会先让这种 body 获得焦点，再清空和输入。
+- 修复 `bsk press` 在 `Shift` 加字符键时输入未上档字符的问题：此前 `Shift+a` 输入 `a`，`Shift+1` 输入 `1`，页面按键事件报告 `key: "a"` 且 `shiftKey: true`，而回复仍报告成功。原因是 Chromium 按给定的文本插入，不会自行应用修饰键。现在 `press` 会按美式键盘布局发送 Shift 产生的字符（`A`、`!`、`:`），物理键位不变，回复中的 `key` 也报告该字符。
 
 ## [0.6.0] - 2026-11-30
 

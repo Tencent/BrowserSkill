@@ -1,0 +1,88 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "BrowserEngine": {
+      "description": "Browser engine family reported during handshake and status snapshots.",
+      "enum": [
+        "chromium",
+        "firefox"
+      ],
+      "type": "string"
+    },
+    "EnhanceState": {
+      "description": "Lifecycle state of the per-browser Firefox enhanced-mode state machine.",
+      "enum": [
+        "unavailable",
+        "awaiting_consent",
+        "preflight",
+        "preparing",
+        "quitting",
+        "relaunching",
+        "connecting",
+        "recovering",
+        "enhanced",
+        "degraded",
+        "unexpected_enhanced"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "affected_sessions": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "bidi_port": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "browser_instance_id": {
+      "type": "string"
+    },
+    "degraded_reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "engine": {
+      "$ref": "#/definitions/BrowserEngine"
+    },
+    "enhance_id": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "enhanced": {
+      "type": "boolean"
+    },
+    "enhanced_since_ms": {
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "state": {
+      "$ref": "#/definitions/EnhanceState"
+    }
+  },
+  "required": [
+    "browser_instance_id",
+    "engine",
+    "state",
+    "enhanced",
+    "affected_sessions"
+  ],
+  "title": "BrowserEnhanceStatusResult",
+  "type": "object"
+}

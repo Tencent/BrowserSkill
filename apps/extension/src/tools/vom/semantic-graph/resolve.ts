@@ -65,6 +65,7 @@ interface ExtractedAxProps {
   focused?: string;
   modal?: string;
   disabled?: string;
+  readonly?: string;
   selected?: string;
   controls?: string;
 }
@@ -77,6 +78,7 @@ const TRACKED_AX_PROPS = new Set<keyof ExtractedAxProps>([
   "focused",
   "modal",
   "disabled",
+  "readonly",
   "selected",
   "controls",
 ]);
@@ -1236,6 +1238,10 @@ export function resolveSemanticGraph(
         (!axIgnored && axProps?.disabled === "true") ||
         Object.prototype.hasOwnProperty.call(attrs, "disabled") ||
         (attrs["aria-disabled"] ?? "").toLowerCase() === "true",
+      readonly:
+        (!axIgnored && axProps?.readonly === "true") ||
+        Object.prototype.hasOwnProperty.call(attrs, "readonly") ||
+        (attrs["aria-readonly"] ?? "").toLowerCase() === "true",
       inert: Object.prototype.hasOwnProperty.call(attrs, "inert"),
       hasNativeDescendant: indexes.hasNativeDescendant(node.id),
       insideNative: node.domParentId ? indexes.isOrInsideNative(node.domParentId) : false,

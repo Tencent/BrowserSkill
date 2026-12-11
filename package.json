@@ -12,15 +12,20 @@
     "eval:browser:dynamic-read": "node evals/browser/cases/regression/cooperation/dynamic-read.mjs",
     "eval:browser:cooperation": "node evals/browser/cases/regression/cooperation/run.mjs",
     "ext:build": "pnpm --filter @browser-skill/extension build",
+    "ext:build:firefox": "pnpm --filter @browser-skill/extension build:firefox",
     "ext:build:zip": "pnpm --filter @browser-skill/extension zip",
+    "ext:zip:firefox": "pnpm --filter @browser-skill/extension zip:firefox",
     "ext:dev": "pnpm --filter @browser-skill/extension dev",
+    "ext:dev:firefox": "pnpm --filter @browser-skill/extension dev:firefox",
     "ext:test": "pnpm --filter @browser-skill/extension test",
     "ext:test:browser": "node scripts/run-browser-tests.mjs",
     "dsh:test": "pnpm --filter @wxg-prc-cpg/browser-skill-dsh-plugin test",
     "vom:test": "pnpm --filter @browser-skill/vom test",
     "lint": "biome check . && stylelint \"**/*.css\"",
     "format": "biome format --write .",
-    "protocol:generate": "node scripts/protocol.mjs"
+    "protocol:generate": "node scripts/protocol.mjs",
+    "firefox:registry:generate": "node scripts/firefox/generate-fn-registry.mjs",
+    "firefox:registry:check": "node scripts/firefox/generate-fn-registry.mjs --check"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.3.14",

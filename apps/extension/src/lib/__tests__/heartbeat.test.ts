@@ -127,4 +127,22 @@ describe("startHeartbeat", () => {
     handle.beatForTest();
     expect(captured).toEqual({ event: HEARTBEAT_EVENT, payload: {} });
   });
+
+  it("invokes onBeat hook on each tick and swallows hook errors", () => {
+    const timers = makeTimers();
+    const active = makeActiveSource();
+    const send = vi.fn();
+    const onBeat = vi.fn(() => {
+      throw new Error("platform info unavailable");
+    });
+    const handle = startHeartbeat({
+      send,
+      onBeat,
+      onActiveChange: active.subscribe,
+      timers: timers.api,
+    });
+    expect(() => handle.beatForTest()).not.toThrow();
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(onBeat).toHaveBeenCalledTimes(1);
+  });
 });

@@ -61,6 +61,9 @@ pub struct DragArgs {
     pub duration: u32,
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 fn target(value: String, x: f64, y: f64) -> Result<DragTarget, CliError> {
@@ -152,6 +155,7 @@ pub fn dispatch(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let info = ensure_daemon().context("ensure daemon is running")?;
     let reply: DragResult = op_ctx.call(
@@ -167,8 +171,9 @@ pub fn dispatch(
             serde_json::to_string_pretty(&reply).map_err(|e| CliError::Local(e.into()))?
         ),
         Format::Human => {
+            let fidelity = crate::cli::interaction::synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "drag input delivered tab={} from=({}, {}) to=({}, {}); observe to verify",
+                "drag input delivered tab={} from=({}, {}) to=({}, {}); observe to verify{fidelity}",
                 reply.tab_id, reply.source.x, reply.source.y, reply.target.x, reply.target.y
             );
             print_dialog_summaries(&reply.dialogs);

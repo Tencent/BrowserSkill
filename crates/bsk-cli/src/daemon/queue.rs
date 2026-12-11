@@ -256,6 +256,10 @@ impl QueueSlot {
         self.wal_ticket = Some(ticket);
     }
 
+    pub fn take_wal_ticket(&mut self) -> Option<IntentTicket> {
+        self.wal_ticket.take()
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -535,6 +539,76 @@ impl ToolQueueRegistry {
         // on a later sweep rather than interrupting the tool.
         self.sessions.touch(&sid);
         outcome.map_err(|error| error.with_session_end_reason(inflight.as_deref()))
+    }
+
+    /// Run an in-process daemon handler under the session's exclusive serial lock
+    /// (same `accepting` / `busy` / `active` / cancel semantics as [`Self::dispatch_with_context`])
+    /// so daemon-executed tools like Firefox BiDi screencast start cannot overlap
+    /// with queued extension tools (`click`, `fill`, etc.).
+    pub async fn run_exclusive<T, F, Fut>(
+        &self,
+        sid: &SessionId,
+        method: &Method,
+        inflight: Option<Arc<ToolInflightEntry>>,
+        work: F,
+    ) -> Result<T, DispatchError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        if let Some(ref entry) = inflight
+            && entry.is_cancelled()
+        {
+            return Err(DispatchError::Rpc(
+                entry.cancel_error("tool cancelled before dispatch"),
+            ));
+        }
+        let state = {
+            let guard = self.queues.lock().expect("tool queue registry poisoned");
+            let Some(entry) = guard.get(sid) else {
+                return Err(self.session_missing(sid));
+            };
+            if !entry.accepting {
+                return Err(DispatchError::SessionStopping);
+            }
+            let mut queue_state = entry.state.lock().expect("queue state poisoned");
+            if queue_state.busy {
+                return Err(DispatchError::SessionBusy);
+            }
+            queue_state.busy = true;
+            queue_state.active = Some(DebugActivity {
+                state: "running".into(),
+                command_id: inflight.as_ref().map(|entry| entry.cli_rpc_id.clone()),
+                method: Some(method.wire_name().to_owned()),
+                started_at: Some(epoch_ms()),
+                elapsed_ms: Some(0),
+                wait_complete: None,
+                wait_timed_out: None,
+            });
+            Arc::clone(&entry.state)
+        };
+        struct BusyResetGuard(Arc<Mutex<QueueState>>);
+        impl Drop for BusyResetGuard {
+            fn drop(&mut self) {
+                let mut qs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                qs.busy = false;
+                qs.active = None;
+            }
+        }
+        let _busy_guard = BusyResetGuard(state);
+        let _activity_lease = self.sessions.begin_activity(sid);
+        self.sessions.touch(sid);
+        let result = if let Some(ref entry) = inflight {
+            let cancel_tok = entry.cancel_token();
+            tokio::select! {
+                res = work() => res.map_err(|err| DispatchError::Rpc(err).with_session_end_reason(Some(entry.as_ref()))),
+                _ = cancel_tok.cancelled() => Err(DispatchError::Rpc(entry.cancel_error("tool cancelled while running"))),
+            }
+        } else {
+            work().await.map_err(DispatchError::Rpc)
+        };
+        self.sessions.touch(sid);
+        result
     }
 
     pub fn activity(&self, sid: &SessionId) -> Result<DebugActivity, DispatchError> {
@@ -1333,6 +1407,11 @@ async fn forward_one(
         }
         WaitOutcome::Timeout => {
             client.pending.lock().unwrap().cancel(&rpc_id);
+            // Best-effort cancel for ordinary tools that do not block the queue on
+            // cleanup: without notifying the extension, its in-flight handler stays
+            // registered in `activeDialogOperations` and causes subsequent commands
+            // on the same session to fail with "Previous operation is still settling".
+            let _ = send_deadline_cancel();
             match policy.outcome {
                 Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::Timeout)),
                 Outcome::FileTransfer => {
@@ -1610,7 +1689,7 @@ enum WaitOutcome {
 
 /// A dialog adds one bounded 60s decision budget to the original RPC deadline.
 /// Ordinary requests retain their original timeout; repeated dialogs cannot reset it forever.
-async fn dialog_deadline(
+pub(super) async fn dialog_deadline(
     timeout: Duration,
     mut changes: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
@@ -2243,6 +2322,8 @@ mod action_timeout_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = Arc::new(BrowserClient {
             id: BrowserId("timeout-browser".into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "chrome".into(),
             browser_version: "1".into(),
             extension_version: "0.4.1".into(),
@@ -2254,6 +2335,7 @@ mod action_timeout_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            enhance: Mutex::new(Default::default()),
         });
         browsers.insert(Arc::clone(&client));
         let sid = SessionId("timeout-session".into());
@@ -2369,5 +2451,12 @@ mod action_timeout_tests {
                 assert_eq!(data["phase"], phase);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_read_timeout_sends_best_effort_cancel_to_release_extension_slot() {
+        let error = timeout_action(Method::ToolSnapshot, None).await;
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("tool RPC timed out after"));
     }
 }

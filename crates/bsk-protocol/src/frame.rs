@@ -176,6 +176,10 @@ pub enum EventFrame {
     BrowserDisconnected(EmptyEventPayload),
     #[serde(rename = "browser.connected")]
     BrowserConnected(EmptyEventPayload),
+    #[serde(rename = "bidi.event")]
+    BidiEvent(crate::enhance::BidiEventPayload),
+    #[serde(rename = "browser.enhance_progress")]
+    BrowserEnhanceProgress(crate::enhance::BrowserEnhanceProgressEvent),
 }
 
 impl EventFrame {
@@ -193,6 +197,8 @@ impl EventFrame {
             Self::SessionTabReplaced(_) => EventKind::SessionTabReplaced,
             Self::BrowserDisconnected(_) => EventKind::BrowserDisconnected,
             Self::BrowserConnected(_) => EventKind::BrowserConnected,
+            Self::BidiEvent(_) => EventKind::BidiEvent,
+            Self::BrowserEnhanceProgress(_) => EventKind::BrowserEnhanceProgress,
         }
     }
 
@@ -236,6 +242,10 @@ impl EventFrame {
                 Self::BrowserDisconnected(serde_json::from_value(payload)?)
             }
             EventKind::BrowserConnected => Self::BrowserConnected(serde_json::from_value(payload)?),
+            EventKind::BidiEvent => Self::BidiEvent(serde_json::from_value(payload)?),
+            EventKind::BrowserEnhanceProgress => {
+                Self::BrowserEnhanceProgress(serde_json::from_value(payload)?)
+            }
         })
     }
 }
@@ -295,6 +305,10 @@ pub enum EventKind {
     BrowserDisconnected,
     #[serde(rename = "browser.connected")]
     BrowserConnected,
+    #[serde(rename = "bidi.event")]
+    BidiEvent,
+    #[serde(rename = "browser.enhance_progress")]
+    BrowserEnhanceProgress,
 }
 
 impl EventKind {
@@ -311,6 +325,8 @@ impl EventKind {
         Self::SessionTabReplaced,
         Self::BrowserDisconnected,
         Self::BrowserConnected,
+        Self::BidiEvent,
+        Self::BrowserEnhanceProgress,
     ];
 
     pub const fn wire_name(&self) -> &'static str {
@@ -327,6 +343,8 @@ impl EventKind {
             Self::SessionTabReplaced => "session.tab_replaced",
             Self::BrowserDisconnected => "browser.disconnected",
             Self::BrowserConnected => "browser.connected",
+            Self::BidiEvent => "bidi.event",
+            Self::BrowserEnhanceProgress => "browser.enhance_progress",
         }
     }
 }

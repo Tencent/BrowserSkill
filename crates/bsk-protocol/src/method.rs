@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{MethodDescriptor, MethodOwner};
+use crate::enhance::*;
 use crate::local_auth::*;
 use crate::system::*;
 use crate::tools::*;
@@ -244,6 +245,15 @@ methods! {
     SessionList => ("session.list", SessionListParams, SessionListResult),
     SessionRunLog => ("session.run_log", SessionRunLogParams, RunLog),
     BrowserList => ("browser.list", BrowserListParams, BrowserListResult),
+    BrowserEnhance => ("browser.enhance", BrowserEnhanceParams, BrowserEnhanceResult),
+    BrowserEnhanceAwait => ("browser.enhance_await", BrowserEnhanceAwaitParams, BrowserEnhanceAwaitResult),
+    BrowserEnhanceStatus => ("browser.enhance_status", BrowserEnhanceStatusParams, BrowserEnhanceStatusResult),
+    BrowserRestoreNormal => ("browser.restore_normal", BrowserRestoreNormalParams, BrowserRestoreNormalResult),
+    BidiSend => ("bidi.send", BidiSendParams, BidiSendResult),
+    EnhanceConsent => ("enhance.consent", EnhanceConsentRequestParams, EnhanceConsentResult),
+    EnhancePrepare => ("enhance.prepare", EnhancePrepareParams, EnhancePrepareResult),
+    EnhanceRecover => ("enhance.recover", EnhanceRecoverParams, EnhanceRecoverResult),
+    EnhanceProbeWindow => ("enhance.probe_window", EnhanceProbeWindowParams, EnhanceProbeWindowResult),
     ToolSessionStart => ("tool.session_start", SessionStartParams, SessionStartResult),
     ToolSessionStop => ("tool.session_stop", SessionStopParams, SessionStopOutcome),
     ToolWindowResize => ("tool.window_resize", WindowResizeParams, WindowResizeResult),
@@ -533,6 +543,69 @@ impl Method {
                 deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
                 wal: Never, dialog: Bypass, queue: Serial, implicit_session: Never, auto_inject: Never, tab_transition: false,
                 background: None, resume: Effect, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserEnhance => method_spec!(
+                owner: Daemon, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Serial, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserEnhanceAwait => method_spec!(
+                owner: Daemon, effect: PassiveRead, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserEnhanceStatus => method_spec!(
+                owner: Daemon, effect: PassiveRead, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserRestoreNormal => method_spec!(
+                owner: Daemon, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Serial, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BidiSend => method_spec!(
+                owner: Daemon, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceConsent => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhancePrepare => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceRecover => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceProbeWindow => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
                 debug_evidence: None, audit_key: None, recipe: Ignore
             ),
             Self::ToolSessionStart => method_spec!(

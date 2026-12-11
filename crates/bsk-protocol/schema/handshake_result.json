@@ -15,6 +15,20 @@
         "null"
       ]
     },
+    "bidi_mode": {
+      "description": "Active BiDi mode on the daemon side, if any.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "enhanced": {
+      "description": "Whether the daemon has an active enhanced-mode BiDi session for this browser.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "min_compatible_peer": {
       "description": "**Deprecated** — legacy app-semver floor. New peers should use\n`min_compatible_protocol`; this field is optional and ignored.",
       "type": [

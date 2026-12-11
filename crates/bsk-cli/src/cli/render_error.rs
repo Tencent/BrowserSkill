@@ -134,6 +134,46 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
             ),
             1,
         ),
+        ErrorCode::EnhancedModeRequired => info(
+            "this operation requires Firefox enhanced mode (WebDriver BiDi)",
+            Some(
+                "run `bsk browser enhance --wait` (or wait for the pending confirmation prompt) and then re-observe before retrying",
+            ),
+            Some(
+                "this capability requires Firefox enhanced mode; call bsk_session(action='browser_enhance', wait=true) or ask the user to approve the restart prompt, then re-observe before retrying",
+            ),
+            1,
+        ),
+        ErrorCode::RestartBlocked => info(
+            "Firefox did not exit cleanly before entering enhanced mode",
+            Some(
+                "dismiss any open leave-page or download confirmation dialog in Firefox and retry `bsk browser enhance --wait`",
+            ),
+            Some(
+                "Firefox exit was blocked by an open dialog; ask the user to save/dismiss prompts in Firefox and retry",
+            ),
+            3,
+        ),
+        ErrorCode::EnhanceUnsupported => info(
+            "Firefox enhanced mode is not supported in this environment",
+            Some(
+                "check error data.reason (e.g. permanent private browsing, Snap/Flatpak sandbox, or enterprise RemoteAgent policy)",
+            ),
+            Some(
+                "Firefox enhanced mode is unavailable in this environment; inspect data.reason and continue with standard extension capabilities",
+            ),
+            1,
+        ),
+        ErrorCode::EnhanceFailed => info(
+            "Firefox enhanced mode restart or BiDi connection failed",
+            Some(
+                "check `bsk browser status` and retry `bsk browser enhance --wait`, or restore normal mode with `bsk browser restore-normal`",
+            ),
+            Some(
+                "Firefox enhanced mode failed and rolled back; check browser status before retrying",
+            ),
+            3,
+        ),
         ErrorCode::UnknownMethod => info(
             "daemon does not recognise this RPC method",
             Some(
@@ -443,6 +483,56 @@ pub fn reason_info_for_error(
             Some(
                 "start a new session with bsk_session(action='open'|'start'); for longer tasks, ask the user to start the daemon with a larger `--session-idle` (default 5m); the Agent Window and any tab it opened were closed with the session",
             ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::EnhanceDeclined) => info(
+            "the user declined restarting Firefox into enhanced mode",
+            Some(
+                "continue with standard extension mode, or ask the user before requesting enhanced mode again",
+            ),
+            Some(
+                "the user declined Firefox enhanced mode; continue with standard extension capabilities",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BrowserRestarted) => info(
+            "element reference or cache expired because Firefox restarted",
+            Some("run `bsk observe` (or `bsk snapshot`) to obtain fresh refs before retrying"),
+            Some(
+                "Firefox restarted and invalidated previous refs; call bsk_observe before retrying",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BrowserRestarting) => info(
+            "operation ended because Firefox is restarting",
+            Some("wait for `bsk browser enhance --wait` to complete, then re-observe"),
+            Some("Firefox is restarting; wait for enhancement to finish and re-observe"),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::DialogBeforeHook) => info(
+            "a JavaScript dialog opened before the page hook attached and blocked the tab",
+            Some(
+                "dismiss the dialog manually in Firefox or switch to enhanced mode via `bsk browser enhance --wait`",
+            ),
+            Some(
+                "an early dialog blocked the page before the hook attached; ask the user to dismiss it or enable Firefox enhanced mode",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BidiSessionOrphaned) => info(
+            "Firefox enhanced mode BiDi session is orphaned and cannot be reclaimed",
+            Some(
+                "restart Firefox via `bsk browser restore-normal` or `bsk browser enhance --wait`",
+            ),
+            Some(
+                "the previous BiDi session is orphaned; ask the user to restart Firefox via restore-normal or enhance",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::TouchUnsupported) => info(
+            "touch emulation is not supported on Firefox",
+            Some("omit --touch / --max-touch-points when targeting Firefox"),
+            Some("touch emulation is unsupported on Firefox; omit touch overrides"),
             base.exit_code,
         ),
         (_, RpcErrorReason::UserMovedTab) => info(
@@ -1242,6 +1332,10 @@ mod tests {
 
         assert_eq!(exit_code_for(ErrorCode::DialogPending), 6);
         assert_eq!(exit_code_for(ErrorCode::PairingRequired), 1);
+        assert_eq!(exit_code_for(ErrorCode::EnhancedModeRequired), 1);
+        assert_eq!(exit_code_for(ErrorCode::RestartBlocked), 3);
+        assert_eq!(exit_code_for(ErrorCode::EnhanceUnsupported), 1);
+        assert_eq!(exit_code_for(ErrorCode::EnhanceFailed), 3);
     }
 
     /// Every code must carry a non-empty summary; an empty `summary`

@@ -66,6 +66,10 @@ pub struct DaemonState {
     pub scopes: super::scopes::ImplicitScopeRegistry,
     /// `<3ms` write-ahead intent ledger guarding against blind replay (`RM-03`).
     pub intent_wal: super::intent_wal::IntentWal,
+    /// Firefox enhanced-mode coordinator (state machine, BiDi client, restart grace).
+    pub enhance: Arc<super::enhance::EnhanceCoordinator>,
+    /// Daemon-owned Firefox Enhanced Mode native BiDi screencast recordings (D8).
+    pub bidi_videos: Arc<super::bidi_video::BidiVideoRegistry>,
 }
 
 impl DaemonState {
@@ -131,6 +135,8 @@ impl DaemonState {
         let transfer_dirs = self.transfers.drain_session_dirs(&session_id.0);
         self.run_logs.remove_session(&session_id.0);
         self.scopes.on_session_ended(session_id, reason);
+        self.bidi_videos.on_session_ended(session_id);
+        self.enhance.invalidate_session_window(session_id);
         let wal_seq = self.intent_wal.record_session_ended(session_id);
         (removed, transfer_dirs, wal_seq, audit_end)
     }
@@ -331,6 +337,8 @@ impl DaemonState {
             run_logs: Default::default(),
             scopes: Default::default(),
             intent_wal,
+            enhance: Arc::new(super::enhance::EnhanceCoordinator::default()),
+            bidi_videos: Arc::new(super::bidi_video::BidiVideoRegistry::default()),
         }
     }
 }
@@ -376,6 +384,13 @@ impl DaemonHandle {
     /// Stop the WS server (and IPC if running). Returns once both join
     /// handles complete.
     pub async fn shutdown(self) {
+        // Stop any active BiDi screencasts cleanly before ending BiDi sessions.
+        self.state
+            .bidi_videos
+            .stop_all_recordings("browser_restarted")
+            .await;
+        // 7.13: Cleanly send `session.end` on every active Firefox BiDi connection.
+        self.state.enhance.shutdown_all_bidi().await;
         self.session_idle_task.abort();
         let _ = await_join(self.session_idle_task).await;
         self.browser_liveness_task.abort();

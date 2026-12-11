@@ -76,7 +76,7 @@ export interface SessionStartDeps {
 
 export interface SessionStopDeps {
   signal?: AbortSignal;
-  cdp?: Partial<Pick<CdpRunner, "releaseSessionTab">> &
+  cdp?: Partial<Pick<CdpRunner, "releaseSessionTab" | "closeAgentTab">> &
     DialogCleanupCdp & {
       detachSession(sessionId: string): Promise<void>;
     };
@@ -369,7 +369,10 @@ async function stopSession(
               continue;
             }
           }
-          await tabsApi.remove(tabId);
+          const closedViaDriver = await deps.cdp?.closeAgentTab?.(params.session_id, tabId);
+          if (!closedViaDriver) {
+            await tabsApi.remove(tabId);
+          }
           ctx.agentCreatedTabs.delete(tabId);
         } catch (err) {
           // Tab may already be gone (closed by the user). Non-fatal.

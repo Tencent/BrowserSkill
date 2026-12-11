@@ -586,4 +586,31 @@ mod tests {
             .is_ok()
         );
     }
+
+    #[test]
+    fn guarded_actions_accept_cooperation_metadata_in_cli_dispatch() {
+        for action in [
+            DebugAction::Replay,
+            DebugAction::RuleAdd,
+            DebugAction::RuleEnable,
+            DebugAction::RuleDisable,
+            DebugAction::RuleRemove,
+        ] {
+            assert!(
+                action.cooperation_guarded(),
+                "{action:?} should be cooperation_guarded"
+            );
+        }
+        for action in [
+            DebugAction::Status,
+            DebugAction::Requests,
+            DebugAction::Rules,
+            DebugAction::Export,
+        ] {
+            assert!(
+                !action.cooperation_guarded(),
+                "{action:?} should not be cooperation_guarded"
+            );
+        }
+    }
 }

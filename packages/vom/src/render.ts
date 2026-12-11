@@ -1158,6 +1158,7 @@ function renderNodeLine(
   const role = normalizedRole(node);
   const fillable = ["textbox", "searchbox"].includes(role);
   if (node.disabled) line += " [disabled]";
+  if (node.readonly && role !== "combobox") line += " [readonly]";
   const selection = selectionMarker(node);
   if (selection) line += ` [${selection}]`;
   if (node.checked !== undefined) {

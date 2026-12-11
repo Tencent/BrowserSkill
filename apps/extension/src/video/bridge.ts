@@ -18,17 +18,24 @@ export function attachVideoBridge(
 ): void {
   const downloads = new VideoDownloads(video, host);
   downloads.attach();
+  const handleHostEvent = (event: { recording_id: string; failed?: boolean }) => {
+    void (
+      event.failed
+        ? video.stop(event.recording_id, "encoding_failed")
+        : video.finished(event.recording_id)
+    ).catch(() => {});
+  };
+  host.onEvent?.(handleHostEvent);
   chrome.runtime.onMessage.addListener((message, sender, respond) => {
     if (message?.kind === VIDEO_HOST_EVENT) {
       if (
         sender.id === chrome.runtime.id &&
         sender.url === chrome.runtime.getURL("video-offscreen.html")
       )
-        void (
-          message.failed
-            ? video.stop(message.recording_id, "encoding_failed")
-            : video.finished(message.recording_id)
-        ).catch(() => {});
+        handleHostEvent({
+          recording_id: message.recording_id,
+          failed: Boolean(message.failed),
+        });
       return false;
     }
     if (message?.type === VIDEO_OVERLAY) {
@@ -45,9 +52,17 @@ export function attachVideoBridge(
         const current = await chrome.webNavigation.getFrame(
           frame as chrome.webNavigation.GetFrameDetails,
         );
+        // Firefox does not populate Chromium's `frameType` or `documentLifecycle` fields.
+        const isOutermost =
+          current?.frameType !== undefined
+            ? current.frameType === "outermost_frame"
+            : current?.parentFrameId === -1;
+        const isActive =
+          current?.documentLifecycle === undefined || current.documentLifecycle === "active";
         if (
-          current?.frameType !== "outermost_frame" ||
-          current.documentLifecycle !== "active" ||
+          !current ||
+          !isOutermost ||
+          !isActive ||
           (sender.documentId && current.documentId !== sender.documentId)
         )
           throw new Error("Video overlay document changed");

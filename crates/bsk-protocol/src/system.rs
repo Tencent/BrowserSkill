@@ -424,6 +424,24 @@ mod compat_tests {
     }
 }
 
+/// Browser engine family reported during handshake and status snapshots.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BrowserEngine {
+    #[default]
+    Chromium,
+    Firefox,
+}
+
+impl BrowserEngine {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Chromium => "chromium",
+            Self::Firefox => "firefox",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct BrowserPeerInfo {
     pub name: String,
@@ -474,6 +492,15 @@ pub struct HandshakeRequest {
     pub identity: HandshakeParams,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_enabled: Option<bool>,
+    /// Browser engine family (`chromium` or `firefox`). Legacy extensions omit it (treated as `chromium`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
+    /// Whether this browser is currently in Firefox enhanced mode (WebDriver BiDi).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhanced: Option<bool>,
+    /// Optional BiDi mode descriptor (e.g. `"none"`, `"restart_remote_agent"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bidi_mode: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -484,6 +511,12 @@ pub struct HandshakeResponse {
     pub audit_version: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub audit_ready: Option<bool>,
+    /// Whether the daemon has an active enhanced-mode BiDi session for this browser.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhanced: Option<bool>,
+    /// Active BiDi mode on the daemon side, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bidi_mode: Option<String>,
 }
 
 #[cfg(test)]
@@ -544,6 +577,18 @@ pub struct BrowserStatusEntry {
     /// frame arrives.
     #[serde(default)]
     pub unresponsive: bool,
+    /// Browser engine family (`chromium` or `firefox`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine: Option<BrowserEngine>,
+    /// True when this browser has an active Firefox enhanced-mode BiDi session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub enhanced: bool,
+    /// Active BiDi mode descriptor when enhanced.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bidi_mode: Option<String>,
+    /// Current enhanced-mode state machine phase for Firefox instances.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enhance_state: Option<crate::enhance::EnhanceState>,
 }
 
 /// Snapshot of a single live session.
