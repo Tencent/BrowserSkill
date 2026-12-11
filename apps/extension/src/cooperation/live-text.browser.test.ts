@@ -11,8 +11,10 @@ import { createFrameDocumentInfo, type FrameDocumentInfo } from "@/browser-drive
 import { SessionManager } from "@/session-manager/manager";
 import { type EmulateCdpRunner, handleEmulate } from "@/tools/emulate";
 import { handleEvaluate } from "@/tools/evaluate";
+import { handleExtract } from "@/tools/extract";
 import { handleBlur, handleClick, handleFill, handlePress } from "@/tools/interaction";
 import { handleObserve, handleScreenshot, handleSnapshot } from "@/tools/observation";
+import { handleRead } from "@/tools/read";
 import { type CdpRunner, createStubCdpRunner } from "@/tools/shared";
 import type { RequestFrame } from "@/transport/types";
 import { CooperationController } from "./controller";
@@ -92,6 +94,20 @@ const pages: Record<string, string> = {
     <p id="viewport"></p><script>
     const sample = () => document.querySelector('#viewport').textContent = innerWidth + 'x' + innerHeight;
     addEventListener('resize', sample); sample();</script>`,
+  // A sign-in form whose eye button shows the password as text, as most sites do.
+  password: `<main><form aria-label="Sign in" onsubmit="event.preventDefault()">
+    <label>User <input id="user" name="username"></label>
+    <label>Password <input id="pw" name="password" type="password"></label>
+    <button id="eye" type="button" onclick="document.querySelector('#pw').type='text'">Show password</button>
+    </form></main>`,
+  // The same fields laid out as a table, for extraction.
+  "password-table": `<main><form aria-label="Sign in" onsubmit="event.preventDefault()">
+    <table id="account"><tr><th>Field</th><th>Value</th></tr>
+      <tr><td>User</td><td><input id="user" name="username" aria-label="User"></td></tr>
+      <tr><td>Password</td><td><input id="pw" name="password" type="password" aria-label="Password"></td></tr>
+    </table>
+    <button id="eye" type="button" onclick="document.querySelector('#pw').type='text'">Show password</button>
+    </form></main>`,
   canvas: `<canvas id="canvas" width="200" height="100"></canvas>
     <script>const context = document.querySelector('canvas').getContext('2d');
       context.fillStyle = 'blue'; context.fillRect(0, 0, 200, 100);</script>`,
@@ -267,6 +283,8 @@ async function withCooperation(
           "tool.blur": handleBlur as never,
           "tool.evaluate": handleEvaluate as never,
           "tool.emulate": handleEmulate as never,
+          "tool.read": handleRead as never,
+          "tool.extract": handleExtract as never,
         };
         const act = (method: string, params: object) => {
           const request: RequestFrame = {
@@ -515,6 +533,59 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("completed input during frame navi
 describe.skipIf(!process.env.BSK_TEST_CHROME)("shared control with self-updating text", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
+  });
+
+  it("keeps a password out of observe, read and extract after its show-password toggle", async () => {
+    const secret = "BSK_SYNTHETIC_PASSWORD";
+    await withCooperation(async (page) => {
+      // Each action changes the page, so each takes a fresh context.
+      const context = async () => (await page.sync()).context_id;
+      const signInAndShow = async (name: string) => {
+        await page.open(name);
+        for (const [selector, value] of [
+          ["#user", "alice"],
+          ["#pw", secret],
+        ]) {
+          const filled = await page.act("tool.fill", {
+            context_id: await context(),
+            selector,
+            value,
+          });
+          expect(filled, JSON.stringify(filled)).not.toHaveProperty("code");
+        }
+        const shown = await page.click(await context(), "#eye");
+        expect(shown, JSON.stringify(shown)).not.toHaveProperty("code");
+        expect(await page.read("document.querySelector('#pw').type")).toBe("text");
+        expect(await page.value("#pw")).toBe(secret);
+      };
+      const read = (selector: string) =>
+        page.act("tool.read", { selector, fields: [{ key: "value", read: "value" }] });
+      const safe = (tool: string, output: Reply) => {
+        expect(output, `${tool}: ${JSON.stringify(output)}`).not.toHaveProperty("code");
+        expect(JSON.stringify(output), tool).not.toContain(secret);
+        return output;
+      };
+
+      // Each tool still reports the neighbouring field, so it did read the form.
+      await signInAndShow("password");
+      for (const visual of [true, false]) {
+        const observed = safe(visual ? "observe" : "snapshot", await page.observe(visual));
+        expect(observed.text).toMatch(/textbox "User" \[filled\] ="alice"/);
+        expect(observed.text).toMatch(/textbox "Password" \[filled\] ="•••"/);
+      }
+      expect(safe("read", await read("#pw")).items[0]).toMatchObject({
+        values: { value: null },
+        redacted: ["value"],
+      });
+      expect((await read("#user")).items[0]).toMatchObject({ values: { value: "alice" } });
+
+      await signInAndShow("password-table");
+      const table = safe(
+        "extract",
+        await page.act("tool.extract", { action: "table", selector: "#account" }),
+      );
+      expect(JSON.stringify(table)).toContain("alice");
+    });
   });
 
   it("reports a plain text clock once, then stops refusing every action", async () => {

@@ -4,7 +4,11 @@ import {
   frameProcessIdentityKey,
   toFrameDocumentHandle,
 } from "@/browser-driver/frame-handles";
-import { RECORD_PASSWORD_ATTRIBUTE, sensitiveAutocomplete } from "@/lib/sensitive-autocomplete";
+import {
+  RECORD_PASSWORD_ATTRIBUTE,
+  revealedPasswordInput,
+  sensitiveAutocomplete,
+} from "@/lib/sensitive-autocomplete";
 import { createCaptureCheckpoint } from "./capture-abort";
 import type { CapturedNode } from "./capture-types";
 import type { DecodedDocument, DecodedNode } from "./facts";
@@ -125,7 +129,8 @@ function isSensitiveFormControl(node: Pick<CapturedNode, "tag" | "attrs">): bool
     (node.tag === "input" &&
       ((node.attrs.type ?? "").toLowerCase() === "password" ||
         Object.prototype.hasOwnProperty.call(node.attrs, RECORD_PASSWORD_ATTRIBUTE))) ||
-    sensitiveAutocomplete(node.attrs.autocomplete)
+    sensitiveAutocomplete(node.attrs.autocomplete) ||
+    revealedPasswordInput(node.tag, node.attrs)
   );
 }
 

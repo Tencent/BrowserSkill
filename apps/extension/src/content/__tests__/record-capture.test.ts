@@ -110,6 +110,30 @@ describe("record-capture semantic", () => {
   });
 
   it.each([
+    ["shown before recording started", false],
+    ["swapped for a text input by its toggle", true],
+  ])("masks a password field %s", (_name, swap) => {
+    // Neither case changes `type` on a node the recorder watched.
+    document.body.innerHTML = swap
+      ? `<span id="slot"><input type="password" name="password" aria-label="Password"></span>`
+      : `<input type="text" name="password" aria-label="Password">`;
+    const capture = startRecordCapture("rec-1", (step) => steps.push(step));
+    if (swap) {
+      document.querySelector("#slot")!.innerHTML =
+        `<input type="text" name="password" aria-label="Password">`;
+    }
+    const input = document.querySelector("input")!;
+    input.dispatchEvent(new FocusEvent("focusin", { bubbles: true }));
+    input.value = "BSK_SYNTHETIC_PASSWORD";
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+    input.dispatchEvent(new FocusEvent("focusout", { bubbles: true }));
+    capture.dispose();
+
+    expect(steps).toEqual([expect.objectContaining({ op: "fill", value: "***", redacted: true })]);
+    expect(JSON.stringify(steps)).not.toContain("BSK_SYNTHETIC_PASSWORD");
+  });
+
+  it.each([
     ["after a masked edit", true],
     ["before the first edit", false],
   ])("keeps masking a password field shown as text %s", (_name, editWhileHidden) => {
