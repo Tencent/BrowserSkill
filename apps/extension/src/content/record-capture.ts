@@ -632,6 +632,17 @@ export function startRecordCapture(
     fillSession.lastValue = fillableValue(el);
   };
 
+  /**
+   * Takes over a value the page wrote into the field since the last keystroke, such as
+   * the option an autocomplete picks on Tab. A field the page emptied (a multi-select
+   * that adds a chip) keeps what was typed, as in `commitPickedValue`.
+   */
+  const syncPageWrittenValue = (el: FillableElement) => {
+    if (!fillSession || fillSession.element !== el) return;
+    const value = fillableValue(el);
+    if (value !== "") fillSession.lastValue = value;
+  };
+
   const ensureFillSession = (el: FillableElement) => {
     if (fillSession?.element === el) return;
     if (fillSession) commitFillSession();
@@ -1053,7 +1064,7 @@ export function startRecordCapture(
         : null);
     if (!target) return;
     if (!fillSession || fillSession.element !== target) return;
-    syncFillSessionValue(target);
+    syncPageWrittenValue(target);
     commitFillSession();
   };
 
@@ -1113,6 +1124,9 @@ export function startRecordCapture(
     if (target instanceof HTMLSelectElement) {
       recordSelect(target);
     } else {
+      // Tab is not a recorded key, so a Tab pick arrives here, before the blur.
+      const changed = fillableFromTarget(target);
+      if (changed) syncPageWrittenValue(changed);
       commitFillSession();
     }
   };

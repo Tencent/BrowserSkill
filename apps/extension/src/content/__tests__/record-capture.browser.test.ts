@@ -232,7 +232,7 @@ interface OptionCase {
   markup: string;
   setup: string;
   typed?: string;
-  /** Selector of the option to click, or `keyboard` for ArrowDown twice and Enter. */
+  /** Selector of the option to click, or `keyboard` / `tab` for ArrowDown twice and that key. */
   pick: string;
   steps: unknown[];
 }
@@ -304,6 +304,41 @@ describe.skipIf(!chromeExecutable)("autocomplete option recording in Chrome", ()
         ["click", "Search"],
       ],
     },
+    {
+      name: "a highlighted option picked with Tab",
+      markup: cityList('role="combobox" aria-autocomplete="list"'),
+      setup:
+        "let active = -1; field.addEventListener('keydown', event => { const options = [...menu.children]; if (event.key === 'ArrowDown') { active = Math.min(active + 1, options.length - 1); event.preventDefault(); } else if (event.key === 'Tab' && active >= 0) { field.value = options[active].textContent; } });",
+      typed: "new y",
+      pick: "tab",
+      steps: [
+        ["fill", "New York Mills", "blur"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "typed text kept when Tab turns the option into a chip and clears the field",
+      markup: `<div id="chips"></div>${cityList('role="combobox" aria-autocomplete="list"')}`,
+      setup:
+        "let active = -1; field.addEventListener('keydown', event => { const options = [...menu.children]; if (event.key === 'ArrowDown') { active = Math.min(active + 1, options.length - 1); event.preventDefault(); } else if (event.key === 'Tab' && active >= 0) { chips.append(options[active].textContent); field.value = ''; } });",
+      typed: "new",
+      pick: "tab",
+      steps: [
+        ["fill", "new", "blur"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "typed text left as it is when Tab picks nothing",
+      markup: cityList('role="combobox" aria-autocomplete="list"'),
+      setup: "",
+      typed: "new y",
+      pick: "tab",
+      steps: [
+        ["fill", "new y", "blur"],
+        ["click", "Search"],
+      ],
+    },
   ])("records $name", async (fixture: OptionCase) => {
     const { targetId } = await send<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
@@ -350,10 +385,11 @@ describe.skipIf(!chromeExecutable)("autocomplete option recording in Chrome", ()
         window.capture=RecordCaptureFixture.startRecordCapture('option-pick',step=>steps.push(step),{captureNavigation:false});`);
       await click("#field");
       if (fixture.typed) await send("Input.insertText", { text: fixture.typed }, sessionId);
-      if (fixture.pick === "keyboard") {
+      if (fixture.pick === "keyboard" || fixture.pick === "tab") {
         await press("ArrowDown", 40);
         await press("ArrowDown", 40);
-        await press("Enter", 13);
+        if (fixture.pick === "tab") await press("Tab", 9);
+        else await press("Enter", 13);
       } else await click(fixture.pick);
       await click("#go");
       const steps = await evaluate<RecordStepPayload[]>("capture.dispose(); steps");
