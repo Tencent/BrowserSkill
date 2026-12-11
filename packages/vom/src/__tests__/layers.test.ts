@@ -265,4 +265,138 @@ describe("detectBlockingLayer", () => {
       ),
     ).toBeNull();
   });
+
+  it("handles reverse paint-order shells, portals, cycles, and duplicate IDs in collectMainShellAncestorIds", () => {
+    // Nested non-<main> positioned shells whose paintOrder is higher than their own descendants
+    const revNodes = [
+      node({
+        id: 1,
+        tag: "body",
+        role: "rootwebarea",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 0,
+      }),
+      node({
+        id: 2,
+        parentId: 1,
+        tag: "div",
+        position: "fixed",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 50,
+      }),
+      node({
+        id: 3,
+        parentId: 2,
+        tag: "div",
+        position: "fixed",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 40,
+      }),
+      node({
+        id: 4,
+        parentId: 3,
+        tag: "header",
+        role: "banner",
+        rect: { x: 0, y: 0, w: 1000, h: 60 },
+        paintOrder: 5,
+      }),
+      // Portal-like node reparented under body semantically, but DOM-descended from shell 3
+      node({
+        id: 5,
+        parentId: 1,
+        domAncestorIds: [3, 2, 1],
+        tag: "div",
+        text: "inside portal",
+        rect: { x: 10, y: 80, w: 120, h: 20 },
+        paintOrder: 3,
+      }),
+    ];
+    expect(detectBlockingLayer(revNodes, VP)).toBeNull();
+
+    // Outside foreground node at lower paintOrder prevents shell exemption
+    const blockedNodes = [
+      ...revNodes,
+      node({
+        id: 6,
+        parentId: 1,
+        tag: "div",
+        text: "underlying page",
+        rect: { x: 10, y: 120, w: 120, h: 20 },
+        paintOrder: 2,
+      }),
+    ];
+    expect(detectBlockingLayer(blockedNodes, VP)?.rootId).toBe(2);
+
+    // Cyclic parentId components fall back cleanly without hanging
+    const cyclicNodes = [
+      node({
+        id: 1,
+        tag: "body",
+        role: "rootwebarea",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 0,
+      }),
+      node({
+        id: 2,
+        parentId: 3,
+        tag: "div",
+        position: "fixed",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 10,
+      }),
+      node({
+        id: 3,
+        parentId: 2,
+        tag: "header",
+        role: "banner",
+        rect: { x: 0, y: 0, w: 1000, h: 60 },
+        paintOrder: 11,
+      }),
+    ];
+    expect(detectBlockingLayer(cyclicNodes, VP)).toBeNull();
+
+    // Duplicate IDs sharing two parents fall back cleanly to exact BFS subtree checks
+    const dupNodes = [
+      node({
+        id: 1,
+        tag: "body",
+        role: "rootwebarea",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 0,
+      }),
+      node({
+        id: 2,
+        parentId: 1,
+        tag: "div",
+        position: "fixed",
+        rect: { x: 0, y: 0, w: 1000, h: 800 },
+        paintOrder: 10,
+      }),
+      node({
+        id: 3,
+        parentId: 2,
+        tag: "header",
+        role: "banner",
+        rect: { x: 0, y: 0, w: 1000, h: 60 },
+        paintOrder: 11,
+      }),
+      node({
+        id: 4,
+        parentId: 2,
+        tag: "div",
+        text: "child under shell",
+        rect: { x: 0, y: 70, w: 100, h: 20 },
+        paintOrder: 5,
+      }),
+      node({
+        id: 4,
+        parentId: 1,
+        tag: "div",
+        text: "dup id under root",
+        rect: { x: 0, y: 70, w: 100, h: 20 },
+        paintOrder: 5,
+      }),
+    ];
+    expect(detectBlockingLayer(dupNodes, VP)).toBeNull();
+  });
 });
