@@ -2099,6 +2099,9 @@ export class CooperationController implements ControlAuthority {
     // All of them in brief, so the caller can judge whether they matter to it.
     let observedSummary: ObservedChanges | undefined;
     let nativeInputStarted = false;
+    // Whether a native input event has been dispatched. A tool that changes the DOM
+    // marks input as started before any event is sent.
+    let nativeInputDispatched = false;
     const context = targetPolicy && !targeted ? state.baseline : state.context;
     const rootFrameId = context?.evidence?.rootFrameId;
     const mainDocumentRef = (ref: string) => {
@@ -2515,7 +2518,8 @@ export class CooperationController implements ControlAuthority {
       assert();
     };
     // A target's own scroll into view can make a virtual list re-bind its row slot
-    // to another record after verifyDecision passed. Check its row again before input.
+    // to another record after verifyDecision passed. Check its row again before input
+    // and before a DOM write.
     const verifyRows = async () => {
       if (!targeted || script) return;
       for (const node of [actionTarget, destinationTarget]) {
@@ -2835,6 +2839,9 @@ export class CooperationController implements ControlAuthority {
                 await verifyRows();
                 if (expectations.length > 0) await verifyExpectations();
               }
+            } else if (targeted && !nativeInputDispatched) {
+              // Fill marks its DOM mutation first, then scrolls and focuses in one step.
+              await verifyRows();
             }
           },
           finishInput: async (input) => {
@@ -2864,6 +2871,7 @@ export class CooperationController implements ControlAuthority {
               preparationHover ||= method === "Input.dispatchMouseEvent";
             }
             nativeInputStarted ||= startsInput || (targeted && primaryEffect(method));
+            nativeInputDispatched ||= startsInput;
           },
           verifyPointerTarget: async (node, point, offset) => {
             try {
@@ -2878,6 +2886,9 @@ export class CooperationController implements ControlAuthority {
             await this.refresh(state, undefined, false, actionReplyTimeoutMs, operationSignal);
             assert();
             if (targeted) {
+              // Select scrolls to its control before this point; fill does before its
+              // second write. Neither sends native input that would check the row.
+              if (!nativeInputDispatched) await verifyRows();
               if (!nativeInputStarted && expectations.length > 0) {
                 await verifyExpectations();
               }

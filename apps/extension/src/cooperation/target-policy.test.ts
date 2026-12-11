@@ -151,6 +151,10 @@ afterEach(() => {
 });
 
 describe("recycled virtual rows", () => {
+  afterEach(() => {
+    vi.mocked(checkTargetRow).mockImplementation(async () => undefined);
+  });
+
   it("checks the target's row again before the pointer input it scrolled for", async () => {
     const f = await fixture();
     // The decision check passed; the target's scroll into view then re-bound its slot.
@@ -166,6 +170,90 @@ describe("recycled virtual rows", () => {
     expect(checkActionTarget).toHaveBeenCalled();
     expect(checkTargetRow).toHaveBeenCalled();
     expect(f.send).not.toHaveBeenCalled();
+  });
+
+  const recycled = {
+    code: "permission_denied",
+    message: "row",
+    data: { reason: "virtual_row_recycled" },
+  } as const;
+  const sent = (f: Awaited<ReturnType<typeof fixture>>, method: string) =>
+    f.send.mock.calls.filter((call: unknown[]) => call[1] === method).length;
+
+  it("checks the row again before a select changes the control it scrolled to", async () => {
+    const f = await fixture();
+    let scrolled = false;
+    vi.mocked(checkTargetRow).mockImplementation(async () => (scrolled ? recycled : undefined));
+    const result = await f.run({ ref: "e1" }, "tool.select", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.send(7, "DOM.focus", { backendNodeId: 4 });
+      scrolled = true;
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: "function() { this.value = 'held'; }",
+      });
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled" },
+    });
+    expect(sent(f, "Runtime.callFunctionOn")).toBe(0);
+  });
+
+  it("checks the row again before a fill types into the field its own step scrolled to", async () => {
+    const f = await fixture();
+    let scrolled = false;
+    vi.mocked(checkTargetRow).mockImplementation(async () => (scrolled ? recycled : undefined));
+    const result = await f.run({ ref: "e1" }, "tool.fill", async (runner) => {
+      // Fill marks its DOM mutation first; the step that follows scrolls and focuses.
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: "function() { this.scrollIntoView(); this.focus(); }",
+      });
+      scrolled = true;
+      await runner.send(7, "Input.insertText", { text: "held" });
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled" },
+    });
+    expect(sent(f, "Runtime.callFunctionOn")).toBe(1);
+    expect(sent(f, "Input.insertText")).toBe(0);
+  });
+
+  it("checks the row again before a fill assigns a value after its scroll", async () => {
+    const f = await fixture();
+    let scrolled = false;
+    vi.mocked(checkTargetRow).mockImplementation(async () => (scrolled ? recycled : undefined));
+    const assign = "function(expected) { this.value = expected; }";
+    const result = await f.run({ ref: "e1" }, "tool.fill", async (runner) => {
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: "function() { this.scrollIntoView(); this.focus(); }",
+      });
+      scrolled = true;
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: assign,
+      });
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled" },
+    });
+    expect(
+      f.send.mock.calls.some(
+        (call: unknown[]) =>
+          (call[2] as { functionDeclaration?: string })?.functionDeclaration === assign,
+      ),
+    ).toBe(false);
   });
 });
 
