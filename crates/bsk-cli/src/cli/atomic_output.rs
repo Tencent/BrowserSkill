@@ -1,6 +1,9 @@
 //! Atomic visibility boundary for files received into a same-directory temp.
 
+use std::io::Write;
 use std::path::Path;
+
+use anyhow::Context;
 
 use crate::cli::error::CliError;
 
@@ -57,6 +60,49 @@ pub fn commit(temp: &Path, out: &Path, overwrite: bool) -> std::io::Result<()> {
     } else {
         create_new(temp, out)
     }
+}
+
+/// Write `bytes` to a same-directory temp file, fsync, and atomically commit it
+/// to `out`. Cleans up the temp file on any error so partial output never leaks.
+pub(crate) fn write_bytes_atomically(
+    out: &Path,
+    bytes: &[u8],
+    overwrite: bool,
+    label: &str,
+) -> Result<(), CliError> {
+    if !overwrite && out.exists() {
+        return Err(crate::cli::download::output_exists(out));
+    }
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let temp = parent.join(format!(
+        ".bsk-{label}-{}.part",
+        uuid::Uuid::new_v4().simple()
+    ));
+    let result = (|| {
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .with_context(|| format!("create {label} temporary file {}", temp.display()))
+            .map_err(CliError::Local)?;
+        file.write_all(bytes)
+            .with_context(|| format!("write {label} bytes"))
+            .map_err(CliError::Local)?;
+        file.sync_all()
+            .with_context(|| format!("flush {label}"))
+            .map_err(CliError::Local)?;
+        drop(file);
+        commit(&temp, out, overwrite)
+            .with_context(|| format!("save {label} to {}", out.display()))
+            .map_err(CliError::Local)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&temp);
+    }
+    result
 }
 
 // ponytail: a link fails on volumes without hard links (FAT, exFAT); switch to
