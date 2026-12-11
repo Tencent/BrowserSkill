@@ -68,7 +68,21 @@ export function matchObservationTarget(input: {
     const matches = candidates.filter((candidate) =>
       candidateMatches(candidate, geometry, input.hint?.geometrySpace ?? "top"),
     );
-    if (matches.length === 1) return descriptor(matches[0]!.ref!);
+    if (matches.length === 1) {
+      const [only] = matches;
+      // The observation can predate the click: a filter typed just before it, or a scroll
+      // by whole rows, puts another element where the target sat. When the rect match
+      // carries a different name and exactly one other ref carries the captured role and
+      // name, that ref is the target. Without such a ref, names from the two naming
+      // paths can differ for the same element, so the rect match stands.
+      if (!matchesSemantics(only!.ref!, input.fallback)) {
+        const named = candidates.filter(
+          (candidate) => candidate.ref && matchesSemantics(candidate.ref, input.fallback),
+        );
+        if (named.length === 1 && named[0] !== only) return descriptor(named[0]!.ref!);
+      }
+      return descriptor(only!.ref!);
+    }
     // No rect matches once the page has scrolled or the element has changed size since the
     // observation. A name that only one same-tag ref carries still identifies the target.
     const pool = matches.length > 0 ? matches : normalized(input.fallback?.name) ? candidates : [];
