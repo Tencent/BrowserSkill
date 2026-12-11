@@ -1498,6 +1498,151 @@ describe("buildFrameVomScene", () => {
     expect(rendered).toContain('      @e2 textbox "验证码"');
   });
 
+  // Chrome names a cell, and an ARIA grid row, from its content, and that
+  // includes the value of a text field inside it.
+  it.each<
+    [
+      string,
+      {
+        names: { page?: string; row: string; cell: string };
+        value: string;
+        autocomplete?: string;
+        expected: { page?: string; row: string | undefined; cell: string | undefined };
+      },
+    ]
+  >([
+    [
+      "drops a cell and row name that repeat a masked field's value",
+      {
+        names: { row: "Card 4111111111111111", cell: "4111111111111111" },
+        value: "4111111111111111",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "drops the name when the value sits beside other text",
+      {
+        names: { row: "Card", cell: "4111111111111111 Show" },
+        value: "4111111111111111",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "keeps the page title even when it contains the value",
+      {
+        names: { page: "Order 482913", row: "Code", cell: "482913" },
+        value: "482913",
+        autocomplete: "one-time-code",
+        expected: { page: "Order 482913", row: "Code", cell: undefined },
+      },
+    ],
+    [
+      "falls back to the row's own text when a one-character value matches its name",
+      {
+        names: { row: "Card 4 of 5", cell: "4" },
+        value: "4",
+        autocomplete: "one-time-code",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "keeps names around an empty masked field",
+      {
+        names: { row: "Card details", cell: "Card number" },
+        value: "",
+        expected: { row: "Card details", cell: "Card number" },
+      },
+    ],
+    [
+      "keeps names that do not contain the value",
+      {
+        names: { row: "Card details", cell: "Card number" },
+        value: "4111111111111111",
+        expected: { row: "Card details", cell: "Card number" },
+      },
+    ],
+    [
+      "keeps names that repeat an ordinary field's value",
+      {
+        names: { row: "User alice", cell: "alice" },
+        value: "alice",
+        autocomplete: "username",
+        expected: { row: "User alice", cell: "alice" },
+      },
+    ],
+  ])("%s", (_title, { names, value, autocomplete = "cc-number", expected }) => {
+    const name = (text: string) => ({ type: "computedString", value: text });
+    const role = (text: string) => ({ type: "role", value: text });
+    const axNodes: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: role("RootWebArea"),
+        name: name(names.page ?? "Checkout"),
+        backendDOMNodeId: 1,
+        childIds: ["2"],
+      },
+      {
+        nodeId: "2",
+        parentId: "1",
+        role: role("row"),
+        name: name(names.row),
+        backendDOMNodeId: 20,
+        childIds: ["3", "5"],
+      },
+      { nodeId: "3", parentId: "2", role: role("cell"), backendDOMNodeId: 30, childIds: ["4"] },
+      { nodeId: "4", parentId: "3", role: role("StaticText"), name: name("Card") },
+      {
+        nodeId: "5",
+        parentId: "2",
+        role: role("cell"),
+        name: name(names.cell),
+        backendDOMNodeId: 40,
+        childIds: ["6"],
+      },
+      // The field sits one level down, as it does inside a wrapper element.
+      { nodeId: "6", parentId: "5", role: role("generic"), backendDOMNodeId: 41, childIds: ["7"] },
+      {
+        nodeId: "7",
+        parentId: "6",
+        role: role("textbox"),
+        name: name("Card"),
+        value: { value },
+        backendDOMNodeId: 50,
+      },
+    ];
+    const box = (backendNodeId: number, parentBackendNodeId: number | null, tag: string) => ({
+      backendNodeId,
+      parentBackendNodeId,
+      tag,
+      attrs: {} as Record<string, string>,
+      rect: { x: 0, y: 0, w: 300, h: 30 },
+      paintOrder: backendNodeId,
+      position: "static",
+      pointerEvents: "auto",
+    });
+    const scene = buildTestScene(axNodes, {
+      viewport: { width: 1000, height: 800 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        box(1, null, "html"),
+        box(20, 1, "tr"),
+        box(30, 20, "td"),
+        box(40, 20, "td"),
+        box(41, 40, "div"),
+        { ...box(50, 41, "input"), attrs: { type: "text", autocomplete } },
+      ],
+    });
+    const nameOf = (backendNodeId: number) =>
+      scene.nodes.find((node) => node.backendNodeId === backendNodeId)?.name;
+    expect({ page: nameOf(1), row: nameOf(20), cell: nameOf(40) }).toEqual({
+      page: names.page ?? "Checkout",
+      ...expected,
+    });
+    // Outside the page title, a masked value appears nowhere in the rendered text.
+    const rendered = renderVom(scene).text.replace(names.page ?? "", "");
+    if (value && autocomplete !== "username") expect(rendered).not.toContain(value);
+  });
+
   it.each([
     "current-password",
     "section-login current-password",

@@ -751,13 +751,19 @@ function resolvedName(
   supplementalNames: ReadonlyMap<string, string>,
   identifierFallback: boolean,
   isSensitive: boolean,
+  maskedValuesInside: readonly string[] | undefined,
 ): string | undefined {
   const attrs = node.dom?.attrs ?? EMPTY_ATTRS;
   const axIgnored = node.ax?.ignored === true;
   const skipTaintedAxName =
     !axIgnored && node.ax !== undefined && indexes.hasExcludedAxTextDescendant(node.id);
+  const axName = axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name);
+  // Chrome names a cell or grid row from its content, which includes the value
+  // of a text field inside it. None of the sources below read a field's value.
+  const repeatsMaskedValue =
+    axName !== undefined && maskedValuesInside?.some((value) => axName.includes(value));
   let name =
-    (axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name)) ??
+    (repeatsMaskedValue ? undefined : axName) ??
     (attrs["aria-labelledby"] ? ariaLabelledText(node, indexes) : undefined) ??
     clean(attrs["aria-label"]) ??
     nativeLabelText(node, indexes) ??
@@ -1139,17 +1145,43 @@ export function resolveSemanticGraph(
   const identifierFallback = options.identifierFallback ?? true;
   const redactUnverifiedAxValues = options.redactUnverifiedAxValues ?? false;
   const nodes = new Map<SemanticNodeId, ResolvedSemanticNode>();
+  const masked = (
+    node: SemanticGraphNode,
+    axProps: ExtractedAxProps | undefined,
+    role: string | undefined,
+  ): boolean =>
+    sensitive(node, axProps) ||
+    (redactUnverifiedAxValues &&
+      node.dom === undefined &&
+      ["textbox", "searchbox", "combobox"].includes(role?.toLowerCase() ?? ""));
+  // Each masked field's value, filed under every element that contains the field.
+  // The page itself is left out: its name is the document title, not its content.
+  const maskedValuesInside = new Map<SemanticNodeId, string[]>();
+  for (const node of graph.nodes.values()) {
+    const value = axValue(node.ax?.value);
+    if (!value || !masked(node, extractAxProps(node.ax), resolvedRole(node).value)) continue;
+    // The accessibility and DOM trees can disagree about ancestry; follow both.
+    const filed = new Set<SemanticNodeId>();
+    for (const parentOf of ["axParentId", "domParentId"] as const) {
+      const climbed = new Set<SemanticNodeId>([node.id]);
+      for (let id = node[parentOf]; id && !climbed.has(id); id = graph.nodes.get(id)?.[parentOf]) {
+        climbed.add(id);
+        if (filed.has(id)) continue;
+        filed.add(id);
+        if (["rootwebarea", "webarea"].includes(indexes.axRoleLower.get(id) ?? "")) continue;
+        const values = maskedValuesInside.get(id);
+        if (values) values.push(value);
+        else maskedValuesInside.set(id, [value]);
+      }
+    }
+  }
   for (const node of graph.nodes.values()) {
     const axProps = extractAxProps(node.ax);
     const axIgnored = node.ax?.ignored === true;
     const roleResolution = resolvedRole(node);
     const role = roleResolution.value;
     const tag = node.dom?.tag.toLowerCase() ?? "";
-    const isSensitive =
-      sensitive(node, axProps) ||
-      (redactUnverifiedAxValues &&
-        node.dom === undefined &&
-        ["textbox", "searchbox", "combobox"].includes(role?.toLowerCase() ?? ""));
+    const isSensitive = masked(node, axProps, role);
     const name = resolvedName(
       node,
       role,
@@ -1159,6 +1191,7 @@ export function resolveSemanticGraph(
       supplementalNames,
       identifierFallback,
       isSensitive,
+      maskedValuesInside.get(node.id),
     );
     const sourceValue = node.dom?.formValue ?? axValue(node.ax?.value);
     const value = isSensitive ? undefined : sourceValue;
