@@ -136,6 +136,12 @@ describe("source-preserving evidence redaction", () => {
     "password",
     "pass",
     "user[pass]",
+    "current_pass",
+    "userPass",
+    "db-pass",
+    "pass1",
+    "password1",
+    "new_password2",
     "user[password]",
     "credentials.password",
     "password_confirmation",
@@ -160,7 +166,8 @@ describe("source-preserving evidence redaction", () => {
   });
 
   it("preserves non-secret form encoding, ordering and duplicates for replay", () => {
-    const text = "name=Alice%20Smith&label=a%2fb&v=1&v=2&flag&empty=&passport=US&bypass=1";
+    const text =
+      "name=Alice%20Smith&label=a%2fb&v=1&v=2&flag&empty=&passport=US&bypass=1&pass_through=1&passes=3";
     expect(redactBody(text, "application/x-www-form-urlencoded")).toMatchObject({
       text,
       replay_safe: true,
