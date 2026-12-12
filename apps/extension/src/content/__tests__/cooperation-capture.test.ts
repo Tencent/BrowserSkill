@@ -769,6 +769,26 @@ it("attributes a keyless caret command to the Agent while preserving subsequent 
   expect(read()).toMatchObject({ human: 1, editing: true, busy: true });
 });
 
+it("samples text overflow locally without publishing full values or a value digest", () => {
+  document.body.innerHTML = "<input>".repeat(65) + "<textarea></textarea>";
+  const tail = document.querySelector("textarea")!;
+  tail.value = "a".repeat(500) + "private-tail";
+  const read = collector();
+  const first = read()!;
+  expect(first.fieldsComplete).toBe(false);
+  expect(first.overflowSample).toBeDefined();
+  expect(read()).toMatchObject({ overflowSample: first.overflowSample, revision: first.revision });
+  expect(JSON.stringify(first)).not.toContain("private-tail");
+  tail.value += "!";
+  const next = read()!;
+  expect(next.revision).toBeGreaterThan(first.revision);
+  expect(next.overflowSample).toBe(first.overflowSample);
+  tail.replaceWith(tail.cloneNode(true));
+  expect(read()!.overflowSample).not.toBe(first.overflowSample);
+  document.body.append(document.createElement("select"));
+  expect(read()!.overflowSample).toBeUndefined();
+});
+
 it("detects silent value changes beyond the bounded delta and excludes password values", () => {
   document.body.innerHTML =
     Array.from(
@@ -779,6 +799,7 @@ it("detects silent value changes beyond the bounded delta and excludes password 
   const first = read()!;
   expect(first.fieldsComplete).toBe(false);
   expect(first.fields).toHaveLength(64);
+  expect(first.overflowSample).toBeUndefined();
   document.querySelectorAll("input")[64].value = "new";
   const second = read()!;
   expect(second.revision).toBeGreaterThan(first.revision);

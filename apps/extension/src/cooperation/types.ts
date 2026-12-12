@@ -95,6 +95,8 @@ export interface FrameState {
   lastInput: number;
   fields: FieldChange[];
   fieldsComplete?: boolean;
+  /** Local identity of the ordered text controls omitted from fields. Never a value digest. */
+  overflowSample?: number;
   events: HumanActivity[];
 }
 
