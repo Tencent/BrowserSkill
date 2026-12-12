@@ -21,6 +21,9 @@ export function attachVisualEntries(
   graph: StructuredSemanticGraph,
   candidates: readonly VisualCandidate[],
 ): VomScene {
+  // Most pages have no visual refs. Avoid indexing and sorting the entire
+  // semantic tree just to place an empty list.
+  if (!candidates.length) return { ...scene, visuals: [] };
   const retained = new Map(
     scene.nodes
       .filter((n) => n.backendNodeId !== undefined)
@@ -227,8 +230,13 @@ function page(
   ];
   const footer = `@more observe --cursor ${nextToken}; use this page's ${state.stableRefs ? "visual " : ""}refs before continuing.`;
   if (continued && state.buffer[0]?.context) headers.push(state.buffer[0].context);
-  const fixed = [...headers, ...state.output.notices];
-  let used = fixed.reduce((n, line) => n + cost(line), 0);
+  // Uncapped captures never need a token estimate. For capped captures
+  // account for each rendered string once, including the shared footer.
+  const bounded = Number.isFinite(max);
+  const footerCost = bounded && allowContinuation ? cost(footer) : 0;
+  let used = bounded
+    ? [...headers, ...state.output.notices].reduce((n, line) => n + cost(line), 0)
+    : 0;
   if (allowContinuation && used > max)
     return failure("max_tokens is too small for observation headers and notices");
   const lines = [...headers];
@@ -244,21 +252,24 @@ function page(
     }
     const row = state.buffer[emitted];
     if (!row) break;
-    const reserve =
-      allowContinuation && (state.buffer.length > emitted + 1 || !state.exhausted)
-        ? cost(footer)
-        : 0;
     let text = row.text;
-    if (used + cost(text) + reserve > max && row.minimal) text = row.minimal;
-    if (used + cost(text) + reserve > max) {
-      if (allowContinuation && !emitted)
-        return failure("max_tokens is too small to advance; increase the budget");
-      break;
+    if (bounded) {
+      const reserve = state.buffer.length > emitted + 1 || !state.exhausted ? footerCost : 0;
+      let rowCost = cost(text);
+      if (used + rowCost + reserve > max && row.minimal && row.minimal !== text) {
+        text = row.minimal;
+        rowCost = cost(text);
+      }
+      if (used + rowCost + reserve > max) {
+        if (allowContinuation && !emitted)
+          return failure("max_tokens is too small to advance; increase the budget");
+        break;
+      }
+      used += rowCost;
     }
     if (row.ref) refs.push({ ...row.ref, line: lines.length });
     if (row.frameId) frameIds.add(row.frameId);
     lines.push(text);
-    used += cost(text);
     emitted++;
   }
   lines.push(...state.output.notices);
