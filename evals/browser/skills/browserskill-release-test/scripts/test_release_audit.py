@@ -56,6 +56,10 @@ class PreflightHandler(BaseHTTPRequestHandler):
         self.respond(head=False)
 
     def respond(self, head):
+        if self.path == "/bad-status":
+            self.close_connection = True
+            self.wfile.write(b"garbage\r\n")
+            return
         if self.path == "/ok":
             self.send_response(200)
             self.send_header("Content-Type", "text/html")
@@ -68,6 +72,9 @@ class PreflightHandler(BaseHTTPRequestHandler):
             self.end_headers()
         elif self.path == "/missing":
             self.send_response(404)
+            self.end_headers()
+        elif self.path == "/unavailable":
+            self.send_response(503)
             self.end_headers()
         elif self.path == "/slow":
             time.sleep(0.5)
@@ -292,6 +299,23 @@ class AuditTests(unittest.TestCase):
         self.assertEqual(report["sites"][0]["error_type"], "connection")
         self.assertEqual(report["summary"]["failed"], 1)
 
+    def test_preflight_records_protocol_error_and_checks_following_sites(self):
+        self.init()
+        with self.preflight_server() as base:
+            code, report = self.preflight(
+                [base + "/bad-status", base + "/ok"], timeout=1
+            )
+        self.assertEqual(code, 1)
+        bad, ok = report["sites"]
+        self.assertFalse(bad["ok"])
+        self.assertIsNone(bad["status"])
+        self.assertEqual(bad["error_type"], "other")
+        self.assertEqual([a["method"] for a in bad["attempts"]], ["HEAD", "GET"])
+        self.assertTrue(ok["ok"])
+        self.assertEqual(
+            report["summary"], {"total": 2, "ok": 1, "reachable": 1, "failed": 1}
+        )
+
     def test_preflight_error_classification(self):
         self.assertEqual(audit.preflight_error_type(socket.gaierror()), "dns")
         self.assertEqual(audit.preflight_error_type(ssl.SSLError()), "tls")
@@ -306,45 +330,76 @@ class AuditTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             audit.preflight(NS(run=str(self.root), timeout=1))
 
+    def unavailable_site_preflight(self):
+        with self.preflight_server() as base:
+            code, report = self.preflight(
+                [base + "/ok", base + "/unavailable"], timeout=1
+            )
+        self.assertEqual(code, 1)
+        return report
+
     def test_gate_reports_preflight_without_changing_pass(self):
         self.init()
         rid = self.execute()
         self.fill(rid)
-        audit.write(
-            self.root / "preflight.json",
-            {
-                "schema_version": 1,
-                "checked_at": "2026-11-21T00:00:00Z",
-                "timeout_s": 1,
-                "proxy_mode": "direct",
-                "summary": {"total": 1, "ok": 0, "reachable": 1, "failed": 0},
-                "sites": [
-                    {
-                        "url": "https://example.invalid/",
-                        "ok": False,
-                        "status": 503,
-                        "error_type": "http",
-                    }
-                ],
-            },
-        )
         code, report = self.gate()
         self.assertEqual(code, 0)
+        self.assertIsNone(report["preflight"])
+        evidence = self.unavailable_site_preflight()
+        code, report = self.gate()
+        self.assertEqual(code, 0, report["errors"])
         self.assertTrue(report["release_ready"])
-        self.assertEqual(report["preflight"]["summary"]["ok"], 0)
+        self.assertEqual(
+            report["preflight"]["summary"],
+            {"total": 2, "ok": 1, "reachable": 2, "failed": 0},
+        )
         self.assertEqual(report["preflight"]["not_ok"][0]["status"], 503)
-        self.assertEqual(report["preflight"]["proxy_mode"], "direct")
+        self.assertEqual(report["preflight"]["proxy_mode"], evidence["proxy_mode"])
 
     def test_malformed_preflight_blocks(self):
         self.init()
         rid = self.execute()
         self.fill(rid)
-        audit.write(self.root / "preflight.json", {"schema_version": 99})
-        code, report = self.gate()
-        self.assertEqual(code, 1)
-        self.assertTrue(
-            any("Preflight evidence is malformed" in e for e in report["errors"])
-        )
+        valid = self.unavailable_site_preflight()
+
+        up, down = valid["sites"]
+        counts = valid["summary"]
+        cases = {
+            "null root": None,
+            "list root": [],
+            "unsupported schema": {**valid, "schema_version": 99},
+            "other candidate": {**valid, "candidate": "other-build"},
+            "other binary": {**valid, "binary_sha256": "0" * 64},
+            "missing site": {
+                **valid,
+                "sites": [up],
+                "summary": {"total": 1, "ok": 1, "reachable": 1, "failed": 0},
+            },
+            "reordered sites": {**valid, "sites": [down, up]},
+            "inconsistent counts": {**valid, "summary": {**counts, "ok": 2}},
+            "boolean count": {**valid, "summary": {**counts, "ok": True}},
+            "site not object": {**valid, "sites": [up, "down"]},
+            "ok not boolean": {**valid, "sites": [up, {**down, "ok": 0}]},
+            "status not integer": {**valid, "sites": [up, {**down, "status": "503"}]},
+            "503 counted as success": {
+                **valid,
+                "sites": [up, {**down, "ok": True}],
+                "summary": {**counts, "ok": 2},
+            },
+        }
+        for name, evidence in cases.items():
+            with self.subTest(name):
+                audit.write(self.root / "preflight.json", evidence)
+                code, report = self.gate()
+                self.assertEqual(code, 1)
+                self.assertFalse(report["release_ready"])
+                self.assertTrue(
+                    any(
+                        "Preflight evidence is malformed" in e
+                        for e in report["errors"]
+                    ),
+                    report["errors"],
+                )
 
     def test_declared_negative_exact_error_passes(self):
         self.init([{"id": "NEG", "negative": True, "required_commands": ["status"]}])
