@@ -7,6 +7,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 新增
 
+- 新增 `open --compact --json` 和 `sync --compact`，减少重复输出的页面正文。MCP 的 `bsk_session` 同步支持 `compact: true`。扩展在 target 模式下可复用未变化的大型文本表单观察结果，并合并简单表格行中的重复单元格，保留操作引用。
 - **Firefox 支持（普通模式 + WebDriver BiDi 增强模式）**：新增 Firefox MV3 扩展构建目标（`pnpm ext:build:firefox`），内置零 `eval` 编译期预注册 CDP 适配层（`firefox-cdp-shim`，符合 AMO 4.2 审核规范）、仅注入受控标签页的按需脚本机制（`registration: "runtime"`，零静态全局内容脚本）、按标签页隔离的网络捕获/拦截、Firefox 下载改道、借用确认弹窗兜底及事件页视频录制宿主；同步在守护进程、CLI 与 MCP 中支持 Firefox 增强模式（`bsk browser enhance` / `restore-normal`、`bsk video start` 自动触发增强、MCP `bsk_browser` 的 `enhance`/`restore_normal` 以及基于 WebDriver BiDi 的可信输入、`evaluate`、模拟、弹窗、控制台与录屏支持），配套用户确认弹窗、跨重启会话与标签页 ID 恢复、崩溃回滚日志与隐私风险提示（#882）。
 
 ### 修复
