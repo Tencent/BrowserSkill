@@ -40,6 +40,20 @@ recorder 不注入 session/receipt、不重试、不修正 Bsk 参数。`stdout`
 
 admin 命令明确加 `--lane admin`，使用相同 raw binary、`RUN/admin-runtime`。stdio MCP 可将协议 NDJSON 输入放 RUN 内，通过 `--stdin-file inputs/mcp.ndjson -- mcp` 送入，或使用 `exec --interactive --timeout 900 -- mcp` 放入托管 PTY。
 
+## 站点可达性 preflight
+
+`init` 把本轮公网站点清单写入 `run.json.site_urls`。开始公网实战前显式运行：
+
+```bash
+python3 "$SKILL/scripts/release_audit.py" preflight --run "$RUN" --timeout 8
+```
+
+它只发 HTTP `HEAD`（收到 403/405/501、连接失败或超时时回退一次有界 `GET`），不启动浏览器、不写 `results.json`，输出 `$RUN/preflight.json`：每站记录 `status`、`final_url`、`redirect_chain`、`elapsed_ms`、`checked_at`、`error_type`（`dns` / `tls` / `timeout` / `connection` / `http` / `redirect` / `other`）与 `error`；顶层记录 `checked_at`、`timeout_s`、`summary`（`total` / `ok` / `reachable` / `failed`）和 `proxy_mode`（`direct` / `env` / `system` / `pac`，只记模式，不记代理主机）。退出码 `0` 表示全部站点返回 `<400`；`1` 表示有站点不可达或返回 4xx/5xx（证据仍写出）；`2` 表示参数或 IO 错误。
+
+预检只检查 HTTP 可达性，无法判断登录墙、验证码或 JS 渲染结果。单站 HTTP 协议错误（如 `BadStatusLine`）会记入该站的检查结果，后续站点照常检查。站点失败本身不改变 `release_ready`，实战结果仍按实际情况登记，`blocked` 不能算作 passed。
+
+`preflight.json` 可选。文件存在时，`gate` 核对本轮的 `candidate`、`binary_sha256` 和站点清单（含顺序），根据每站的 `status` 和 `error_type` 校验 `ok`，再核对 `summary` 中的整数计数。证据格式错误或内容不符时，`gate` 在 `gate.json` 中记录错误并阻止放行。校验通过后，报告包含预检摘要、`proxy_mode` 和文件的 SHA-256。
+
 ## 每项结果与放行检查
 
 结果 JSON 写在 RUN 下，`records` 是 recorder 返回的真实 UUID；JSON pointer 路径以当轮输出为准。每条 passed 至少有可追溯 Bsk 记录、原始输出断言和具体业务 oracle。产物路径必须在 RUN 内。

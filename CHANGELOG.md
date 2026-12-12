@@ -11,6 +11,10 @@ determines which versions can connect.
 
 ### Added
 
+- **Release-test reachability preflight**: `release_audit.py preflight` records
+  each real-site HTTP status, redirect chain, latency, proxy mode, and transport
+  error class from `run.json.site_urls`; `gate` embeds the summary as environment
+  evidence without changing pass criteria ([#791](https://github.com/Tencent/BrowserSkill/issues/791)).
 - **Firefox support (Normal Mode + WebDriver BiDi Enhanced Mode)**: Added a Firefox MV3 extension build (`pnpm ext:build:firefox`) with a zero-`eval` precompiled CDP shim (`firefox-cdp-shim`, AMO Policy 4.2 compliant), on-demand controlled-tab script injection (`registration: "runtime"`, zero static content scripts on normal user tabs), tab-scoped network capture/interception, Firefox download rerouting, popup borrow confirmation fallback, and in-page video recording host; added daemon-managed Firefox Enhanced Mode (`bsk browser enhance` / `restore-normal`, `bsk video start` auto-enhance, MCP `bsk_browser` `enhance`/`restore_normal`, and WebDriver BiDi trusted input, `evaluate`, emulation, dialog, console, and screencast video support) with consent UI, cross-restart session/tab recovery, crash rollback journal, and privacy warnings (#882).
 
 ### Fixed
