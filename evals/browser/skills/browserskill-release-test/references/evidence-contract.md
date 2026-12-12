@@ -50,7 +50,9 @@ python3 "$SKILL/scripts/release_audit.py" preflight --run "$RUN" --timeout 8
 
 它只发 HTTP `HEAD`（收到 403/405/501、连接失败或超时时回退一次有界 `GET`），不启动浏览器、不写 `results.json`，输出 `$RUN/preflight.json`：每站记录 `status`、`final_url`、`redirect_chain`、`elapsed_ms`、`checked_at`、`error_type`（`dns` / `tls` / `timeout` / `connection` / `http` / `redirect` / `other`）与 `error`；顶层记录 `checked_at`、`timeout_s`、`summary`（`total` / `ok` / `reachable` / `failed`）和 `proxy_mode`（`direct` / `env` / `system` / `pac`，只记模式，不记代理主机）。退出码 `0` 表示全部站点返回 `<400`；`1` 表示有站点不可达或返回 4xx/5xx（证据仍写出）；`2` 表示参数或 IO 错误。
 
-preflight 是环境证据，不是放行条件：站点不可达时仍按实际结果登记，`blocked` 永远不能算作 passed。`gate` 在 `preflight.json` 存在时把摘要、`proxy_mode` 和 sha256 写进 `gate.json`；只有文件损坏才报错，站点失败本身不改变 `release_ready`。它只证明 HTTP 可达，不能替代登录墙、验证码或 JS 渲染判断。
+预检只检查 HTTP 可达性，无法判断登录墙、验证码或 JS 渲染结果。单站 HTTP 协议错误（如 `BadStatusLine`）会记入该站的检查结果，后续站点照常检查。站点失败本身不改变 `release_ready`，实战结果仍按实际情况登记，`blocked` 不能算作 passed。
+
+`preflight.json` 可选。文件存在时，`gate` 核对本轮的 `candidate`、`binary_sha256` 和站点清单（含顺序），根据每站的 `status` 和 `error_type` 校验 `ok`，再核对 `summary` 中的整数计数。证据格式错误或内容不符时，`gate` 在 `gate.json` 中记录错误并阻止放行。校验通过后，报告包含预检摘要、`proxy_mode` 和文件的 SHA-256。
 
 ## 每项结果与放行检查
 

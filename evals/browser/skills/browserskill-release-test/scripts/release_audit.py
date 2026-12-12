@@ -4,6 +4,7 @@
 import argparse
 import datetime as dt
 import hashlib
+import http.client
 import json
 import math
 import os
@@ -530,7 +531,7 @@ def preflight_request(url, method, timeout, redirects):
             "error_type": error_type,
             "error": "HTTP " + str(exc.code) + " " + str(exc.reason),
         }
-    except (urllib.error.URLError, OSError, ValueError) as exc:
+    except (urllib.error.URLError, http.client.HTTPException, OSError, ValueError) as exc:
         return {
             "method": method,
             "status": None,
@@ -539,6 +540,11 @@ def preflight_request(url, method, timeout, redirects):
             "error_type": preflight_error_type(exc),
             "error": str(getattr(exc, "reason", exc)),
         }
+
+
+def preflight_ok(site):
+    status = site["status"]
+    return site["error_type"] is None and status is not None and 200 <= status < 400
 
 
 def preflight_check_site(url, timeout):
@@ -555,14 +561,9 @@ def preflight_check_site(url, timeout):
         redirects = RecordingRedirectHandler()
         attempt = preflight_request(url, "GET", timeout, redirects)
         attempts.append(attempt)
-    ok = (
-        attempt["error_type"] is None
-        and isinstance(attempt["status"], int)
-        and 200 <= attempt["status"] < 400
-    )
     result = {
         "url": url,
-        "ok": ok,
+        "ok": preflight_ok(attempt),
         "method": attempt["method"],
         "status": attempt["status"],
         "final_url": attempt["final_url"],
@@ -577,6 +578,45 @@ def preflight_check_site(url, timeout):
     return result
 
 
+def preflight_summary(sites):
+    return {
+        "total": len(sites),
+        "ok": sum(1 for site in sites if site["ok"]),
+        "reachable": sum(1 for site in sites if site["status"] is not None),
+        "failed": sum(1 for site in sites if site["status"] is None),
+    }
+
+
+def validate_preflight(evidence, cfg):
+    if not isinstance(evidence, dict):
+        raise ValueError("root must be an object")
+    version = evidence.get("schema_version")
+    if type(version) is not int or version != PREFLIGHT_SCHEMA_VERSION:
+        raise ValueError("unsupported schema version")
+    for field in ("candidate", "binary_sha256"):
+        if evidence.get(field) != cfg[field]:
+            raise ValueError(field + " does not match run.json")
+    sites = evidence.get("sites")
+    if not isinstance(sites, list) or not sites:
+        raise ValueError("expected a nonempty site list")
+    for site in sites:
+        if not isinstance(site, dict) or not isinstance(site.get("url"), str):
+            raise ValueError("expected a site with a URL")
+        if site["status"] is not None and type(site["status"]) is not int:
+            raise ValueError("status must be an integer or null")
+        if site.get("ok") is not preflight_ok(site):
+            raise ValueError("site ok does not match status and error_type")
+    if [site["url"] for site in sites] != cfg["site_urls"]:
+        raise ValueError("sites do not match run.json site_urls")
+    summary = evidence.get("summary")
+    if (
+        not isinstance(summary, dict)
+        or any(type(n) is not int for n in summary.values())
+        or summary != preflight_summary(sites)
+    ):
+        raise ValueError("summary does not match sites")
+
+
 def preflight(args):
     root = Path(args.run).resolve()
     cfg = load(root / "run.json")
@@ -587,12 +627,7 @@ def preflight(args):
     if not timeout > 0:
         raise ValueError("--timeout must be greater than zero")
     sites = [preflight_check_site(str(url), timeout) for url in urls]
-    summary = {
-        "total": len(sites),
-        "ok": sum(1 for site in sites if site["ok"]),
-        "reachable": sum(1 for site in sites if site["status"] is not None),
-        "failed": sum(1 for site in sites if site["status"] is None),
-    }
+    summary = preflight_summary(sites)
     report = {
         "schema_version": PREFLIGHT_SCHEMA_VERSION,
         "checked_at": now(),
@@ -2160,15 +2195,7 @@ def gate(root):
     if preflight_path.exists():
         try:
             evidence = load(preflight_path)
-            if evidence.get("schema_version") != PREFLIGHT_SCHEMA_VERSION:
-                raise ValueError("unsupported schema version")
-            sites = evidence.get("sites")
-            if (
-                not isinstance(sites, list)
-                or not all(isinstance(site, dict) for site in sites)
-                or not isinstance(evidence.get("summary"), dict)
-            ):
-                raise ValueError("missing summary or sites")
+            validate_preflight(evidence, cfg)
             preflight_report = {
                 "checked_at": evidence.get("checked_at"),
                 "proxy_mode": evidence.get("proxy_mode"),
@@ -2180,7 +2207,7 @@ def gate(root):
                         "status": site.get("status"),
                         "error_type": site.get("error_type"),
                     }
-                    for site in sites
+                    for site in evidence["sites"]
                     if not site.get("ok")
                 ],
             }
