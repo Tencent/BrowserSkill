@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct ConsoleParams {
     pub session_id: String,
     /// Optional target tab. Defaults to the Agent Window's currently active tab.
@@ -23,6 +24,12 @@ pub struct ConsoleParams {
     /// Include structured stack frames. Defaults to false.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub include_stack: Option<bool>,
+    /// Include browser-level console entries (requires Firefox enhanced mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub include_browser: Option<bool>,
+    /// Optional cooperation context validated by the extension without renewing control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -78,11 +85,17 @@ pub struct ConsoleEntry {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ConsoleResult {
     pub tab_id: i64,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub entries: Vec<ConsoleEntry>,
     pub next_since: u64,
     #[serde(default)]
     pub truncated: bool,
+    /// True when browser-level logs were requested but only page-level logs are available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub degraded: Option<bool>,
+    /// Unix epoch ms when Firefox page-level hook began capturing (logs before this may be missed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_started_at: Option<i64>,
 }
 
 #[cfg(test)]
@@ -99,6 +112,8 @@ mod tests {
             limit: None,
             max_text_chars: None,
             include_stack: None,
+            include_browser: None,
+            context_id: None,
         };
         let value = serde_json::to_value(&params).unwrap();
         assert_eq!(value["session_id"], "aa11");
@@ -134,6 +149,8 @@ mod tests {
             }],
             next_since: 12,
             truncated: true,
+            degraded: None,
+            capture_started_at: None,
         };
         let value = serde_json::to_value(&result).unwrap();
         assert_eq!(value["entries"][0]["kind"], json!("exception"));

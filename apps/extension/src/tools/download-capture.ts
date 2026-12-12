@@ -5,7 +5,7 @@
 // no CDP intent on the clicked target, so a navigation target that the clicked
 // tab opens after mouse press supplies the intent URL instead.
 
-import type { CdpTarget } from "@/browser-driver/frame-graph";
+import type { FrameDocumentGraph, FrameDocumentHandle } from "@/browser-driver/frame-handles";
 import type { ClickResult, RpcError, TransferEffectState } from "@/transport/types";
 import { transferError } from "./errors";
 import { type CdpRunner, isRpcError } from "./shared";
@@ -29,7 +29,12 @@ interface ListenerEvent<T> {
 export interface DownloadsApi {
   onCreated: ListenerEvent<(item: chrome.downloads.DownloadItem) => void>;
   onChanged: ListenerEvent<(delta: chrome.downloads.DownloadDelta) => void>;
-  onDeterminingFilename: ListenerEvent<DeterminingFilenameListener>;
+  /** Chromium-only filename routing hook; absent in Firefox WebExtensions. */
+  onDeterminingFilename?: ListenerEvent<DeterminingFilenameListener>;
+  /** Optional download launcher used as Firefox fallback when `onDeterminingFilename` is unavailable. */
+  download?: (
+    options: chrome.downloads.DownloadOptions & { incognito?: boolean },
+  ) => Promise<number>;
   search(query: chrome.downloads.DownloadQuery): Promise<chrome.downloads.DownloadItem[]>;
   cancel(downloadId: number): Promise<void>;
   removeFile(downloadId: number): Promise<void>;
@@ -43,8 +48,9 @@ export const chromeDownloadsApi: DownloadsApi = {
     return chrome.downloads.onChanged;
   },
   get onDeterminingFilename() {
-    return chrome.downloads.onDeterminingFilename;
+    return chrome.downloads?.onDeterminingFilename;
   },
+  download: (options) => chrome.downloads.download(options),
   search: (query) => chrome.downloads.search(query),
   cancel: (id) => chrome.downloads.cancel(id),
   removeFile: (id) => chrome.downloads.removeFile(id),
@@ -64,7 +70,7 @@ export const chromeNavigationTargetsApi: NavigationTargetsApi = {
 
 export interface DownloadCaptureOptions {
   cdp: CdpRunner;
-  target: CdpTarget;
+  handle: FrameDocumentHandle;
   expectedFrameId?: string;
   downloads: DownloadsApi;
   navigationTargets?: NavigationTargetsApi;
@@ -96,6 +102,7 @@ interface DownloadCandidate {
   suggest: (suggestion?: chrome.downloads.DownloadFilenameSuggestion) => void;
   suggested: boolean;
   afterDispatch: boolean;
+  graceExpired?: boolean;
   graceTimer: ReturnType<typeof setTimeout>;
 }
 
@@ -104,14 +111,47 @@ function safeBasename(filename: string): string {
   return basename && basename !== "." && basename !== ".." ? basename : "download";
 }
 
+function basenameFromUrl(url: string): string {
+  try {
+    const parsed = new URL(url);
+    const segment = parsed.pathname.split("/").filter(Boolean).pop();
+    if (segment) return decodeURIComponent(segment);
+  } catch {
+    // Ignore malformed URLs.
+  }
+  return "download";
+}
+
+function resolveDownloadBasename(
+  item: chrome.downloads.DownloadItem,
+  intent: DownloadIntent | undefined,
+): string {
+  if (intent?.suggestedFilename) return safeBasename(intent.suggestedFilename);
+  if (item.filename) return safeBasename(item.filename);
+  return safeBasename(basenameFromUrl(item.finalUrl || item.url));
+}
+
+function base64ToUint8Array(base64: string): Uint8Array {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i++) bytes[i] = binary.charCodeAt(i);
+  return bytes;
+}
+
 function isInBrowserRelativeDir(filename: string, browserRelativeDir: string): boolean {
   const parent = filename.split(/[\\/]/).slice(0, -1);
   const expected = browserRelativeDir.split("/");
   return parent.slice(-expected.length).join("/") === browserRelativeDir;
 }
 
-function sameTarget(source: { tabId?: number; sessionId?: string }, target: CdpTarget): boolean {
-  return source.tabId === target.tabId && source.sessionId === target.sessionId;
+function urlOrigin(url: string | undefined): string | undefined {
+  if (!url) return undefined;
+  try {
+    const origin = new URL(url).origin;
+    return origin && origin !== "null" ? origin : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function matchesIntent(item: chrome.downloads.DownloadItem, intent: DownloadIntent): boolean {
@@ -218,10 +258,10 @@ export async function captureBrowserDownload(
   };
   const matchesCdpIntent = (candidate: DownloadCandidate): boolean =>
     intent !== undefined && matchesIntent(candidate.item, intent);
-  // Pre-dispatch candidates cannot come from the popup opened by this click.
+  // Pre-dispatch candidates cannot come from the click or popup triggered here.
   const attributable = (candidate: DownloadCandidate): boolean =>
-    matchesCdpIntent(candidate) ||
-    (candidate.afterDispatch && matchesPopupUrl(candidate.item, popupUrls));
+    candidate.afterDispatch &&
+    (matchesCdpIntent(candidate) || matchesPopupUrl(candidate.item, popupUrls));
   const matchingCandidates = (): DownloadCandidate[] =>
     [...candidates.values()].filter((candidate) => !candidate.suggested && attributable(candidate));
 
@@ -240,6 +280,14 @@ export async function captureBrowserDownload(
     candidate.suggested = true;
     clearTimeout(candidate.graceTimer);
     capturedId = candidate.item.id;
+    // Release any other unrelated concurrent downloads immediately instead of
+    // stalling their Chrome filename suggestion until this transfer finishes.
+    for (const other of [...candidates.values()]) {
+      if (other.item.id === candidate.item.id) continue;
+      clearTimeout(other.graceTimer);
+      suggestDefault(other);
+      candidates.delete(other.item.id);
+    }
     const filename =
       intent && matchesCdpIntent(candidate) ? intent.suggestedFilename : candidate.item.filename;
     candidate.suggest({
@@ -271,6 +319,165 @@ export async function captureBrowserDownload(
     }
   };
 
+  const determiningApi = options.downloads.onDeterminingFilename;
+  const hasDeterminingFilename =
+    determiningApi !== undefined && typeof determiningApi.addListener === "function";
+  const routedDownloadIds = new Set<number>();
+  const reroutedOriginalIds = new Set<number>();
+  const tempObjectUrls: string[] = [];
+  let reroutingInFlight = false;
+  let firefoxTabOrigin: string | undefined;
+  let firefoxTabIncognito: boolean | undefined;
+  const isRootFrameDownload =
+    (!options.handle.frameId || options.handle.frameId === "0") &&
+    (!options.expectedFrameId || options.expectedFrameId === "0");
+
+  const matchesFirefoxDownload = (item: chrome.downloads.DownloadItem): boolean => {
+    if (!dispatched) return false;
+    if (item.byExtensionId) return false;
+    if (
+      firefoxTabIncognito !== undefined &&
+      typeof item.incognito === "boolean" &&
+      item.incognito !== firefoxTabIncognito
+    ) {
+      return false;
+    }
+    if (matchesPopupUrl(item, popupUrls)) return true;
+    if (isRootFrameDownload && firefoxTabOrigin) {
+      const refOrigin = urlOrigin(item.referrer);
+      if (refOrigin && refOrigin !== firefoxTabOrigin) return false;
+    }
+    if (intent !== undefined) {
+      return matchesIntent(item, intent);
+    }
+    return true;
+  };
+
+  const rerouteFirefoxDownload = async (origItem: chrome.downloads.DownloadItem): Promise<void> => {
+    const size = knownSize(origItem);
+    if (size !== undefined && options.maxByteSize !== undefined && size > options.maxByteSize) {
+      await cleanupClaimedDownload(options.downloads, origItem.id).catch(() => undefined);
+      fail(new Error(`download exceeds transfer limit ${options.maxByteSize}`));
+      return;
+    }
+    if (
+      origItem.filename &&
+      isInBrowserRelativeDir(origItem.filename, options.browserRelativeDir)
+    ) {
+      capturedId = origItem.id;
+      if (origItem.state === "interrupted") {
+        fail(new Error(origItem.error ?? "download interrupted"));
+      } else if (origItem.state === "complete") {
+        complete(origItem);
+      }
+      return;
+    }
+    if (typeof options.downloads.download !== "function") {
+      fail(
+        new Error(
+          "browser does not support downloads.onDeterminingFilename or downloads.download routing",
+        ),
+      );
+      return;
+    }
+    const rawUrl = origItem.finalUrl || origItem.url;
+    const base = resolveDownloadBasename(origItem, intent);
+    const targetFilename = `${options.browserRelativeDir}/${base}`;
+    let downloadUrl = rawUrl;
+    let createdBlobUrl: string | undefined;
+    const revokeBlobIfCreated = () => {
+      if (!createdBlobUrl) return;
+      const idx = tempObjectUrls.indexOf(createdBlobUrl);
+      if (idx !== -1) tempObjectUrls.splice(idx, 1);
+      try {
+        URL.revokeObjectURL(createdBlobUrl);
+      } catch {
+        // Ignore.
+      }
+      createdBlobUrl = undefined;
+    };
+    try {
+      if (rawUrl.startsWith("blob:")) {
+        const blobData = await options.cdp.send<{
+          bytesBase64?: string;
+          mimeType?: string;
+          byteLength?: number;
+        }>(options.handle.tabId, "Page.readBlobUrl", {
+          url: rawUrl,
+          ...(options.handle.frameId ? { frameId: options.handle.frameId } : {}),
+          ...(options.maxByteSize !== undefined ? { maxBytes: options.maxByteSize } : {}),
+        });
+        if (typeof blobData?.bytesBase64 !== "string") {
+          throw new Error("failed to read blob download content from page");
+        }
+        const bytes = base64ToUint8Array(blobData.bytesBase64);
+        if (options.maxByteSize !== undefined && bytes.byteLength > options.maxByteSize) {
+          throw new Error(`download exceeds transfer limit ${options.maxByteSize}`);
+        }
+        const blob = new Blob([bytes as BlobPart], {
+          type: blobData.mimeType || origItem.mime || "application/octet-stream",
+        });
+        downloadUrl = URL.createObjectURL(blob);
+        createdBlobUrl = downloadUrl;
+        tempObjectUrls.push(downloadUrl);
+      }
+      if (settled) {
+        revokeBlobIfCreated();
+        void cleanupClaimedDownload(options.downloads, origItem.id).catch(() => undefined);
+        return;
+      }
+      const isIncognito = Boolean(firefoxTabIncognito || origItem.incognito);
+      const routedId = await options.downloads.download({
+        url: downloadUrl,
+        filename: targetFilename,
+        conflictAction: "overwrite",
+        saveAs: false,
+        ...(isIncognito ? { incognito: true } : {}),
+      });
+      routedDownloadIds.add(routedId);
+      // Clean up the original default-directory download so we don't leave duplicates behind.
+      void cleanupClaimedDownload(options.downloads, origItem.id).catch(() => undefined);
+      if (settled) {
+        revokeBlobIfCreated();
+        void cleanupClaimedDownload(options.downloads, routedId).catch(() => undefined);
+        return;
+      }
+      capturedId = routedId;
+      const existing = createdItems.get(routedId);
+      if (existing?.state === "interrupted") {
+        fail(new Error(existing.error ?? "download interrupted"));
+        return;
+      }
+      if (existing?.state === "complete") {
+        complete(existing);
+        return;
+      }
+      const [queried] = await options.downloads.search({ id: routedId });
+      if (settled || !queried) return;
+      if (queried.state === "interrupted") {
+        fail(new Error(queried.error ?? "download interrupted"));
+      } else if (queried.state === "complete") {
+        complete(queried);
+      }
+    } catch (err) {
+      void cleanupClaimedDownload(options.downloads, origItem.id).catch(() => undefined);
+      fail(err instanceof Error ? err : new Error(String(err)));
+    }
+  };
+
+  let pendingHierarchyChecks = 0;
+  const expireCandidate = (candidate: DownloadCandidate) => {
+    if (settled || capturedId !== undefined || !candidates.has(candidate.item.id)) return;
+    if (pendingHierarchyChecks > 0) {
+      candidate.graceExpired = true;
+      return;
+    }
+    suggestDefault(candidate);
+    candidates.delete(candidate.item.id);
+    if (attributable(candidate) && capturedId === undefined) {
+      fail(new Error("download correlation grace elapsed before unique attribution"));
+    }
+  };
   const determiningListener: DeterminingFilenameListener = (item, suggest) => {
     if (settled || capturedId !== undefined) {
       suggest();
@@ -281,13 +488,7 @@ export async function captureBrowserDownload(
       suggest,
       suggested: false,
       afterDispatch: dispatched,
-      graceTimer: setTimeout(() => {
-        suggestDefault(candidate);
-        candidates.delete(item.id);
-        if (attributable(candidate) && capturedId === undefined) {
-          fail(new Error("download correlation grace elapsed before unique attribution"));
-        }
-      }, CORRELATION_GRACE_MS),
+      graceTimer: setTimeout(() => expireCandidate(candidate), CORRELATION_GRACE_MS),
     };
     candidates.set(item.id, candidate);
     reconcile();
@@ -296,6 +497,29 @@ export async function captureBrowserDownload(
   const createdListener = (item: chrome.downloads.DownloadItem) => {
     if (settled) return;
     createdItems.set(item.id, item);
+    if (!hasDeterminingFilename) {
+      if (routedDownloadIds.has(item.id)) {
+        if (capturedId === item.id) {
+          if (item.state === "interrupted") {
+            fail(new Error(item.error ?? "download interrupted"));
+          } else if (item.state === "complete") {
+            complete(item);
+          }
+        }
+        return;
+      }
+      if (
+        capturedId === undefined &&
+        !reroutingInFlight &&
+        !reroutedOriginalIds.has(item.id) &&
+        matchesFirefoxDownload(item)
+      ) {
+        reroutingInFlight = true;
+        reroutedOriginalIds.add(item.id);
+        void rerouteFirefoxDownload(item);
+      }
+      return;
+    }
     if (capturedId !== item.id) return;
     if (item.state === "interrupted") {
       fail(new Error(item.error ?? "download interrupted"));
@@ -329,61 +553,173 @@ export async function captureBrowserDownload(
   const navigationTargetListener = (
     details: chrome.webNavigation.WebNavigationSourceCallbackDetails,
   ) => {
-    if (settled || !dispatched || details.sourceTabId !== options.target.tabId) return;
+    if (settled || !dispatched || details.sourceTabId !== options.handle.tabId) return;
     popupUrls.add(details.url);
     reconcile();
   };
-  const cdpSubscription = options.cdp.onEvent?.((source, method, raw) => {
-    if (settled || method !== "Page.downloadWillBegin" || !sameTarget(source, options.target))
-      return;
-    if (capturedId !== undefined && options.inputSignal?.aborted) return;
-    const event = raw as { url?: unknown; suggestedFilename?: unknown; frameId?: unknown };
-    if (typeof event.url !== "string" || typeof event.suggestedFilename !== "string") return;
-    if (options.expectedFrameId && event.frameId !== options.expectedFrameId) {
-      fail(new Error("download originated from a different frame"));
-      return;
+  const targetFrameId = options.expectedFrameId || options.handle.frameId || undefined;
+  const frameParents = new Map<string, string>();
+  let hierarchyGraphPromise: Promise<FrameDocumentGraph | undefined> | undefined;
+  const isDescendantOf = (frameId: string, ancestorId: string): boolean => {
+    const seen = new Set<string>();
+    let current: string | undefined = frameId;
+    while (current && !seen.has(current)) {
+      if (current === ancestorId) return true;
+      seen.add(current);
+      current = frameParents.get(current);
     }
+    return false;
+  };
+  const recordIntent = (nextIntent: DownloadIntent) => {
+    if (settled) return;
+    if (capturedId !== undefined && options.inputSignal?.aborted) return;
     if (intent) {
       fail(new Error("download trigger produced more than one browser download intent"));
       return;
     }
-    intent = {
+    intent = nextIntent;
+    reconcile();
+  };
+  const loadFrameHierarchy = (refresh = false): Promise<FrameDocumentGraph | undefined> => {
+    if (refresh || !hierarchyGraphPromise) {
+      const remaining = Math.max(1, deadline - Date.now());
+      const budget = Math.min(remaining, 1_500);
+      hierarchyGraphPromise = waitBounded(
+        options.cdp.getFrameDocuments(options.handle.tabId, options.signal, {
+          includeOwners: false,
+          skipQuietWaitWhenIdle: true,
+          childReadTimeoutMs: Math.min(budget, 500),
+        }),
+        Date.now() + budget,
+        options.signal,
+        "resolving download frame hierarchy timed out",
+      )
+        .then((graph) => {
+          for (const frame of graph.frames) {
+            if (frame.parentFrameId) frameParents.set(frame.frameId, frame.parentFrameId);
+          }
+          for (const unavailable of graph.unavailableFrames ?? []) {
+            if (unavailable.parentFrameId) {
+              frameParents.set(unavailable.frameId, unavailable.parentFrameId);
+            }
+          }
+          return graph;
+        })
+        .catch(() => undefined);
+    }
+    return hierarchyGraphPromise;
+  };
+  const cdpSubscription = options.cdp.onEvent(options.handle.tabId, (source, method, raw) => {
+    if (settled || source.tabId !== options.handle.tabId) return;
+    if (method === "Page.frameAttached") {
+      const attached = raw as { frameId?: unknown; parentFrameId?: unknown };
+      if (typeof attached.frameId === "string" && typeof attached.parentFrameId === "string") {
+        frameParents.set(attached.frameId, attached.parentFrameId);
+      }
+      return;
+    }
+    if (method !== "Page.downloadWillBegin") return;
+    if (!dispatched) return;
+    if (capturedId !== undefined && options.inputSignal?.aborted) return;
+    // In Firefox fallback mode, `Page.downloadWillBegin` is synthesized from the same
+    // `chrome.downloads.onCreated` stream without independent frame/tab attribution;
+    // rely on `matchesFirefoxDownload` in `createdListener` so unrelated downloads cannot
+    // poison `intent` or bypass origin/incognito checks.
+    if (!hasDeterminingFilename) return;
+    const event = raw as { url?: unknown; suggestedFilename?: unknown; frameId?: unknown };
+    if (typeof event.url !== "string" || typeof event.suggestedFilename !== "string") return;
+    const eventFrameId =
+      typeof event.frameId === "string" && event.frameId.length > 0 ? event.frameId : undefined;
+    const parsedIntent: DownloadIntent = {
       url: event.url,
       suggestedFilename: event.suggestedFilename,
-      ...(typeof event.frameId === "string" ? { frameId: event.frameId } : {}),
+      ...(eventFrameId ? { frameId: eventFrameId } : {}),
     };
-    reconcile();
-  });
-  if (!cdpSubscription) {
-    return captureError("CDP download intent subscription unavailable", "none", "arm");
-  }
-
-  options.downloads.onDeterminingFilename.addListener(determiningListener);
-  options.downloads.onCreated.addListener(createdListener);
-  options.downloads.onChanged.addListener(changedListener);
-  options.navigationTargets?.onCreatedNavigationTarget.addListener(navigationTargetListener);
-  options.signal?.addEventListener("abort", onAbort, { once: true });
-  options.inputSignal?.addEventListener("abort", onInputAbort, { once: true });
-  operationTimer = setTimeout(
-    () => fail(new Error("download did not complete before timeout")),
-    options.timeoutMs,
-  );
-  sizePoll = setInterval(() => {
-    if (capturedId === undefined || settled || options.maxByteSize === undefined) return;
-    void options.downloads
-      .search({ id: capturedId })
-      .then(([item]) => {
-        if (!item || settled) return;
-        if (item.bytesReceived > (options.maxByteSize as number)) {
-          fail(new Error(`download exceeds transfer limit ${options.maxByteSize}`));
+    const exactFrame =
+      options.cdp.isEventFromFrame(source, options.handle) &&
+      (!targetFrameId || !eventFrameId || eventFrameId === targetFrameId);
+    if (
+      exactFrame ||
+      !targetFrameId ||
+      (eventFrameId !== undefined && isDescendantOf(eventFrameId, targetFrameId))
+    ) {
+      recordIntent(parsedIntent);
+      return;
+    }
+    // Hidden download iframes (<iframe src="/export">, <form target="hidden-iframe">)
+    // and cross-origin CDN download iframes may already exist before this click or
+    // run in a child OOPIF target. Resolve the tab's frame hierarchy lazily and accept
+    // downloads from targetFrameId's subtree (or any frame in the tab when triggered
+    // from the root main document), while still ignoring unrelated sibling frames.
+    pendingHierarchyChecks++;
+    void loadFrameHierarchy()
+      .then(async (graph) => {
+        if (settled || !graph) return;
+        let accepted =
+          graph.rootFrameId === targetFrameId ||
+          (eventFrameId !== undefined && isDescendantOf(eventFrameId, targetFrameId));
+        if (!accepted && eventFrameId !== undefined && !frameParents.has(eventFrameId)) {
+          const refreshed = await loadFrameHierarchy(true);
+          if (settled || !refreshed) return;
+          accepted =
+            refreshed.rootFrameId === targetFrameId || isDescendantOf(eventFrameId, targetFrameId);
         }
+        if (accepted) recordIntent(parsedIntent);
       })
-      .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
-  }, SIZE_POLL_MS);
+      .finally(() => {
+        pendingHierarchyChecks = Math.max(0, pendingHierarchyChecks - 1);
+        if (pendingHierarchyChecks === 0 && !settled && capturedId === undefined) {
+          for (const candidate of [...candidates.values()]) {
+            if (candidate.graceExpired && !attributable(candidate)) {
+              expireCandidate(candidate);
+            }
+          }
+          reconcile();
+        }
+      });
+  });
+  let releaseTabAttachment: (() => void) | undefined;
 
   try {
+    releaseTabAttachment = options.cdp.retainTabAttachment(options.handle.tabId);
+    determiningApi?.addListener(determiningListener);
+    options.downloads.onCreated.addListener(createdListener);
+    options.downloads.onChanged.addListener(changedListener);
+    options.navigationTargets?.onCreatedNavigationTarget.addListener(navigationTargetListener);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    options.inputSignal?.addEventListener("abort", onInputAbort, { once: true });
+    operationTimer = setTimeout(
+      () => fail(new Error("download did not complete before timeout")),
+      options.timeoutMs,
+    );
+    sizePoll = setInterval(() => {
+      if (capturedId === undefined || settled || options.maxByteSize === undefined) return;
+      void options.downloads
+        .search({ id: capturedId })
+        .then(([item]) => {
+          if (!item || settled) return;
+          if (item.bytesReceived > (options.maxByteSize as number)) {
+            fail(new Error(`download exceeds transfer limit ${options.maxByteSize}`));
+          }
+        })
+        .catch((err) => fail(err instanceof Error ? err : new Error(String(err))));
+    }, SIZE_POLL_MS);
+
     if (options.signal?.aborted || options.inputSignal?.aborted)
       throw new DOMException("aborted", "AbortError");
+    if (
+      !hasDeterminingFilename &&
+      typeof chrome !== "undefined" &&
+      typeof chrome.tabs?.get === "function"
+    ) {
+      try {
+        const tab = await chrome.tabs.get(options.handle.tabId);
+        firefoxTabOrigin = urlOrigin(tab?.url);
+        if (typeof tab?.incognito === "boolean") firefoxTabIncognito = tab.incognito;
+      } catch {
+        // Proceed without tab origin narrowing if tabs.get is unavailable.
+      }
+    }
     // A failed completion can stop a pending trigger, while successful file
     // completion still needs a click acknowledgement within the same deadline.
     const captureFailure = completion.then(() => new Promise<never>(() => {}));
@@ -451,11 +787,18 @@ export async function captureBrowserDownload(
     if (sizePoll) clearInterval(sizePoll);
     options.signal?.removeEventListener("abort", onAbort);
     options.inputSignal?.removeEventListener("abort", onInputAbort);
-    options.downloads.onDeterminingFilename.removeListener(determiningListener);
+    determiningApi?.removeListener(determiningListener);
     options.downloads.onCreated.removeListener(createdListener);
     options.downloads.onChanged.removeListener(changedListener);
     options.navigationTargets?.onCreatedNavigationTarget.removeListener(navigationTargetListener);
     cdpSubscription.dispose();
+    for (const url of tempObjectUrls) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore cleanup errors for temporary blob URLs.
+      }
+    }
     for (const candidate of candidates.values()) {
       clearTimeout(candidate.graceTimer);
       if (candidate.item.id !== capturedId) suggestDefault(candidate);
@@ -480,6 +823,8 @@ export async function captureBrowserDownload(
       }
     } catch {
       if (failureResult?.data) failureResult.data.cleanup_state = "failed";
+    } finally {
+      releaseTabAttachment?.();
     }
   }
 }

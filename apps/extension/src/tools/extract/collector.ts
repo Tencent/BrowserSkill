@@ -25,7 +25,10 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
   const tableSelector = 'table,[role="table"],[role="grid"],[role="treegrid"]';
   const listSelector = 'ul,ol,[role="list"]';
   const sensitiveInputSelector =
+    options.sensitive ??
     'input[type="password"],input[type="hidden"],[data-bsk-record-password],[autocomplete~="current-password" i],[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete^="cc-" i],[autocomplete*=" cc-" i]';
+  const overlaySelector =
+    options.overlaySelector ?? "[data-bsk-overlay],[data-bsk-overlay-host],browser-skill-overlay";
   const hiddenSubtrees = new WeakMap<Element, boolean>();
   const styles = new WeakMap<Element, CSSStyleDeclaration>();
   const styleOf = (element: Element) => {
@@ -65,6 +68,12 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       element !== parent.querySelector(":scope > summary")
     );
   };
+  // `[hidden]` is only a UA-stylesheet default, so the attribute says nothing
+  // about what actually renders: author CSS can restore the box, from an inline
+  // declaration or from any stylesheet rule. Chromium has already resolved that
+  // cascade by the time we read computed style, which makes the display check
+  // below the authority. hidden="until-found" is the exception, because its
+  // hiding is content-visibility rather than display.
   const isSubtreeHidden = (node: Element): boolean => {
     const cached = hiddenSubtrees.get(node);
     if (cached !== undefined) return cached;
@@ -83,7 +92,7 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       // Chromium ignores content-visibility on ordinary inline, boxless and
       // non-cell table boxes. Keep their rendered contents extractable.
       if (
-        current.hasAttribute("hidden") ||
+        current.getAttribute("hidden") === "until-found" ||
         current.hasAttribute("data-bsk-overlay") ||
         current.hasAttribute("data-bsk-overlay-host") ||
         current.tagName.toLowerCase() === "browser-skill-overlay" ||
@@ -110,9 +119,9 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
     for (const item of chain) hiddenSubtrees.set(item, value);
     return value;
   };
-  const childrenOf = (element: Element): ArrayLike<Node> => {
+  const childrenOf = (element: Element, includeClosedDetails = false): ArrayLike<Node> => {
     if (element instanceof HTMLSlotElement) return element.assignedNodes({ flatten: true });
-    if (element instanceof HTMLDetailsElement && !element.open) {
+    if (element instanceof HTMLDetailsElement && !element.open && !includeClosedDetails) {
       const summary = element.querySelector(":scope > summary");
       return summary ? [summary] : [];
     }
@@ -164,6 +173,45 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
     "textPath",
     "foreignObject",
   ]);
+  const caseLocales = new WeakMap<Element, string>();
+  const caseLocaleOf = (element: Element): string => {
+    const chain: Element[] = [];
+    let current: Element | null = element;
+    let locale = "";
+    while (current) {
+      tick();
+      const known = caseLocales.get(current);
+      if (known !== undefined) {
+        locale = known;
+        break;
+      }
+      chain.push(current);
+      const language =
+        current.getAttribute("lang") ??
+        current.getAttributeNS("http://www.w3.org/XML/1998/namespace", "lang");
+      if (language !== null) {
+        // Use supported casing locales, with Unicode's default mapping for
+        // unknown/invalid tags rather than the browser's UI locale.
+        locale = /^(tr|az|lt|el)(?:-|$)/i.exec(language)?.[1].toLowerCase() ?? "";
+        break;
+      }
+      // Follow the rendered ancestry for slotted elements.
+      current =
+        current.assignedSlot ??
+        current.parentElement ??
+        ((current.getRootNode() as ShadowRoot).host || null);
+    }
+    for (const item of chain) caseLocales.set(item, locale);
+    return locale;
+  };
+  const caseText = (value: string, parent: Element): string => {
+    const transform = styleOf(parent).textTransform;
+    if (transform !== "uppercase" && transform !== "lowercase") return value;
+    const locale = caseLocaleOf(parent);
+    if (transform === "uppercase")
+      return locale ? value.toLocaleUpperCase(locale) : value.toUpperCase();
+    return locale ? value.toLocaleLowerCase(locale) : value.toLowerCase();
+  };
   const text = (root: Element): string => {
     if (isSubtreeHidden(root)) return "";
     const pieces: string[] = [];
@@ -204,12 +252,10 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
         if (collapsed.endsWith(" ")) pendingSpace = true;
       }
     };
-    type TextVisit = { node: Node; whiteSpace: string; visible: boolean; exit?: boolean };
-    const stack: TextVisit[] = [
-      { node: root, whiteSpace: styleOf(root).whiteSpace, visible: !isVisibilityHidden(root) },
-    ];
+    type TextVisit = { node: Node; parent: Element; visible: boolean; exit?: boolean };
+    const stack: TextVisit[] = [{ node: root, parent: root, visible: !isVisibilityHidden(root) }];
     while (stack.length) {
-      const { node, whiteSpace, visible, exit } = stack.pop()!;
+      const { node, parent, visible, exit } = stack.pop()!;
       if (node !== root) tick();
       if (exit) {
         pendingBreak = true;
@@ -217,7 +263,7 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
         continue;
       }
       if (node.nodeType === Node.TEXT_NODE) {
-        if (visible) append(node.nodeValue ?? "", whiteSpace);
+        if (visible) append(caseText(node.nodeValue ?? "", parent), styleOf(parent).whiteSpace);
         continue;
       }
       if (!(node instanceof Element)) continue;
@@ -242,15 +288,15 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       if (block) {
         pendingBreak = true;
         pendingSpace = false;
-        stack.push({ node, whiteSpace, visible: nodeVisible, exit: true });
+        stack.push({ node, parent, visible: nodeVisible, exit: true });
       }
       if (node instanceof HTMLInputElement) {
         if (nodeVisible && !["checkbox", "radio", "file", "image"].includes(node.type))
-          append(node.value, "pre-wrap");
+          append(caseText(node.value, node), "pre-wrap");
         continue;
       }
       if (node instanceof HTMLTextAreaElement) {
-        if (nodeVisible) append(node.value, "pre-wrap");
+        if (nodeVisible) append(caseText(node.value, node), "pre-wrap");
         continue;
       }
       if (node instanceof HTMLSelectElement) {
@@ -258,13 +304,17 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
         for (const [index, option] of Array.from(node.selectedOptions).entries()) {
           tick();
           if (index) newline();
-          append(option.label, "normal");
+          // `label` is the rendered option text and already falls back to the
+          // text content in a browser; read it explicitly for DOM
+          // implementations that do not expose the property, and case it like
+          // every other rendered leaf.
+          append(caseText(option.label ?? option.textContent ?? "", option), "normal");
         }
         continue;
       }
       const children = childrenOf(node);
       for (let index = children.length - 1; index >= 0; index--)
-        stack.push({ node: children[index], whiteSpace: style.whiteSpace, visible: nodeVisible });
+        stack.push({ node: children[index], parent: node, visible: nodeVisible });
     }
     return pieces.join("");
   };
@@ -310,6 +360,37 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
     } catch {
       return fail("extract_selector_invalid", `Invalid CSS selector: ${selector}`);
     }
+  };
+  const isOverlayElement = (element: Element): boolean =>
+    element.hasAttribute("data-bsk-overlay") ||
+    element.hasAttribute("data-bsk-overlay-host") ||
+    element.tagName.toLowerCase() === "browser-skill-overlay" ||
+    Boolean(element.closest(overlaySelector));
+  const selectAcrossOpenShadowRoots = (root: ParentNode, selector: string): Element[] => {
+    const matches: Element[] = [];
+    for (const node of select(root, selector)) {
+      if (!isOverlayElement(node)) matches.push(node);
+    }
+    const roots: ParentNode[] = [root];
+    while (roots.length) {
+      const currentRoot = roots.pop()!;
+      const walker = document.createTreeWalker(currentRoot, NodeFilter.SHOW_ELEMENT);
+      for (
+        let el = walker.nextNode() as Element | null;
+        el;
+        el = walker.nextNode() as Element | null
+      ) {
+        tick();
+        if (isOverlayElement(el)) continue;
+        if (el.shadowRoot) {
+          for (const node of select(el.shadowRoot, selector)) {
+            if (!isOverlayElement(node)) matches.push(node);
+          }
+          roots.push(el.shadowRoot);
+        }
+      }
+    }
+    return matches;
   };
   // Invalid ARIA positions fall back to DOM order with a warning, like spans
   // and counts; only conflicting cells remain structural errors.
@@ -365,12 +446,131 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
     result.omitted_rows!.push(ariaIndex(element, attribute, fallback).value);
     result.warnings.push("hidden_rows_omitted");
   };
+  const isPresentational = (element: Element) =>
+    ["presentation", "none"].includes(element.getAttribute("role") ?? "");
+  // Element Plus, Element UI and antd with a fixed header render one table as
+  // two native tables: a header-only table, then a body-only table that
+  // scrolls under it. Read such a pair as one table when nothing rendered
+  // separates them and their columns line up. A header-only table on its own
+  // stays a valid zero-row table.
+  type SplitTable = { head: HTMLTableElement; body: HTMLTableElement; gutters: Set<Element> };
+  const splitTables = new WeakMap<Element, SplitTable | null>();
+  const after = (node: Node): Node | null => {
+    for (let current: Node | null = node; current; current = current.parentNode)
+      if (current.nextSibling) return current.nextSibling;
+    return null;
+  };
+  const pairSplitBody = (head: Element): SplitTable | null => {
+    if (!(head instanceof HTMLTableElement) || isPresentational(head) || !head.rows.length)
+      return null;
+    for (const row of head.rows) {
+      tick();
+      if (row.parentElement?.tagName !== "THEAD") return null;
+    }
+    // The body is the next table, reached through nothing but empty or
+    // hidden wrappers.
+    let body: Element | undefined;
+    for (let node = after(head), visits = 0; node && !body; visits++) {
+      tick();
+      if (visits === 64) return null;
+      if (node instanceof Element) {
+        if (node.matches(tableSelector)) body = node;
+        else if (isSubtreeHidden(node) || node.matches("script,style,template,noscript"))
+          node = after(node);
+        else if (
+          node.matches("input,select,textarea,button,img,svg,canvas,video,iframe,object,embed")
+        )
+          return null;
+        else node = node.firstChild ?? after(node);
+        continue;
+      }
+      const parent = node.parentElement;
+      if (
+        node.nodeType === Node.TEXT_NODE &&
+        /\S/.test(node.nodeValue ?? "") &&
+        parent &&
+        !isSubtreeHidden(parent) &&
+        !isVisibilityHidden(parent)
+      )
+        return null;
+      node = after(node);
+    }
+    if (
+      !(body instanceof HTMLTableElement) ||
+      isPresentational(body) ||
+      body.tHead ||
+      body.caption ||
+      isHidden(head) ||
+      isHidden(body)
+    )
+      return null;
+    const first = body.rows[0];
+    if (!first?.cells.length) return null;
+    let width = 0;
+    for (const cell of first.cells) {
+      tick();
+      if (cell.tagName === "TH") return null;
+      width += cell.colSpan;
+    }
+    // Lay out the header grid. Past the body's columns it may hold one empty
+    // column only, which reserves room for the body's scrollbar.
+    const gutters = new Set<Element>();
+    const covered: number[] = [];
+    for (const row of head.rows) {
+      let column = 0;
+      for (const cell of row.cells) {
+        while ((covered[column] ?? 0) > 0) column++;
+        const end = column + cell.colSpan;
+        if (end > width + 1) return null;
+        if (end > width) {
+          if (column < width || /\S/.test(cell.textContent ?? "")) return null;
+          gutters.add(cell);
+        }
+        for (; column < end; column++) {
+          tick();
+          covered[column] = cell.rowSpan || Number.POSITIVE_INFINITY;
+        }
+      }
+      for (let index = 0; index < covered.length; index++) covered[index]--;
+    }
+    return covered.length < width ? null : { head, body, gutters };
+  };
+  const splitBodyOf = (head: Element): SplitTable | null => {
+    let split = splitTables.get(head);
+    if (split === undefined) {
+      splitTables.set(head, null);
+      split = pairSplitBody(head);
+      splitTables.set(head, split);
+    }
+    return split;
+  };
+  // Also find the pair from its body table, through the nearest table before it.
+  const splitTableOf = (table: Element): SplitTable | null => {
+    const split = splitBodyOf(table);
+    if (split || !(table instanceof HTMLTableElement) || table.tHead) return split;
+    let node: Node | null = table;
+    for (let visits = 0; node && visits < 64; visits++) {
+      tick();
+      if (node.previousSibling) {
+        node = node.previousSibling;
+        while (node.lastChild && !(node instanceof Element && node.matches(tableSelector))) {
+          tick();
+          node = node.lastChild;
+        }
+      } else node = node.parentNode;
+      if (node instanceof Element && node.matches(tableSelector)) {
+        const pair = splitBodyOf(node);
+        return pair?.body === table ? pair : null;
+      }
+    }
+    return null;
+  };
   try {
     if (options.anchored && (!this.isConnected || this.ownerDocument !== document))
       fail("extract_target_stale", "The extraction target no longer belongs to this document");
     let root = options.anchored ? this : document.documentElement;
     if (options.selector) {
-      const matches = select(document, options.selector);
+      const matches = selectAcrossOpenShadowRoots(document, options.selector);
       if (matches.length === 0)
         fail("selector_not_found", "No extraction target matches the selector");
       if (matches.length !== 1)
@@ -381,6 +581,8 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       const stack: Element[] = [root];
       const tables: RawTarget[] = [];
       const lists: RawTarget[] = [];
+      // Body tables already listed through their split header table.
+      const merged = new Set<Element>();
       let found = 0;
       try {
         while (stack.length) {
@@ -389,19 +591,28 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
           if (isHidden(element)) continue;
           if (
             element.matches(`${tableSelector},${listSelector}`) &&
-            !["presentation", "none"].includes(element.getAttribute("role") ?? "")
+            !isPresentational(element) &&
+            !merged.has(element)
           ) {
             found++;
-            const candidates = element.matches(tableSelector) ? tables : lists;
+            const table = element.matches(tableSelector);
+            const candidates = table ? tables : lists;
             if (tables.length === 32) {
               stop("target_limit");
               break;
             }
+            const split = table ? splitBodyOf(element) : null;
+            if (split) merged.add(split.body);
             if (candidates.length < 32) {
               const columns: string[] = [];
               for (const header of select(element, 'th,[role="columnheader"]')) {
                 if (columns.length >= 8) break;
-                if (header.closest(tableSelector) !== element || isHidden(header)) continue;
+                if (
+                  header.closest(tableSelector) !== element ||
+                  isHidden(header) ||
+                  split?.gutters.has(header)
+                )
+                  continue;
                 const role = header.getAttribute("role");
                 const scope = header.getAttribute("scope") ?? "";
                 const row = header.closest('tr,[role="row"]');
@@ -421,7 +632,7 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
                 element.id ||
                 element.tagName.toLowerCase();
               candidates.push({
-                kind: element.matches(tableSelector) ? "table" : "list",
+                kind: table ? "table" : "list",
                 name: label.slice(0, 500),
                 columns,
                 node: element as unknown as { backendNodeId: number },
@@ -440,20 +651,41 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       if (!result.truncated && found > 32) stop("target_limit");
       return result;
     }
-    if (!options.anchored && !options.selector) {
-      const matches = select(root, options.action === "table" ? tableSelector : listSelector);
+    // A table named through a wrapper, such as a table component's root
+    // element, resolves to the one table inside it.
+    const scoped = options.anchored || options.selector !== undefined;
+    if (!scoped || (options.action === "table" && !root.matches(tableSelector))) {
+      if (scoped && isHidden(root))
+        fail("extract_target_hidden", "The extraction container is hidden");
+      const matches = selectAcrossOpenShadowRoots(
+        root,
+        options.action === "table" ? tableSelector : listSelector,
+      );
+      const merged = new Set<Element>();
       let selected: Element | undefined;
       for (const node of matches) {
         tick();
-        if (isHidden(node) || ["presentation", "none"].includes(node.getAttribute("role") ?? ""))
-          continue;
+        if (merged.has(node) || isHidden(node) || isPresentational(node)) continue;
         if (selected)
-          fail("extract_target_ambiguous", "Multiple containers found; use discover or a selector");
+          fail(
+            "extract_target_ambiguous",
+            scoped
+              ? "The target contains multiple tables; use discover or a narrower selector"
+              : "Multiple containers found; use discover or a selector",
+          );
+        const split = options.action === "table" ? splitBodyOf(node) : null;
+        if (split) merged.add(split.body);
         selected = node;
       }
-      if (!selected) fail("selector_not_found", "No extractable container found");
+      if (!selected) {
+        if (scoped) fail("extract_structure_invalid", "Target is not an HTML or ARIA table/grid");
+        fail("selector_not_found", "No extractable container found");
+      }
       root = selected!;
     }
+    // Read a split pair from its header table, whichever of the two was named.
+    const split = options.action === "table" ? splitTableOf(root) : null;
+    if (split) root = split.head;
     if (isHidden(root)) fail("extract_target_hidden", "The extraction container is hidden");
     for (const [attribute, field] of [
       ["aria-rowcount", "declared_rows"],
@@ -467,14 +699,39 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
         { key: "text", name: "Text", selector: ":scope", read: "text" },
         { key: "url", name: "URL", selector: "a[href]", read: "href" },
       ];
+      // Walk the rendered composition lazily: selectors and closest() cannot
+      // follow assigned slots. Include closed-details content so hidden items
+      // still advance source positions and are handled by isHidden()/omit().
+      // Nested lists own their own items and default links.
+      function* listElements(
+        start: Element,
+        selector: string,
+        includeClosedDetails = false,
+      ): Generator<Element> {
+        const stack = [{ nodes: childrenOf(start, includeClosedDetails), index: 0 }];
+        while (stack.length) {
+          const frame = stack[stack.length - 1];
+          if (frame.index === frame.nodes.length) {
+            stack.pop();
+            continue;
+          }
+          tick();
+          const node = frame.nodes[frame.index++];
+          if (!(node instanceof Element) || node.matches(listSelector)) continue;
+          if (node.matches(selector)) yield node;
+          const nodes = childrenOf(node, includeClosedDetails);
+          if (nodes.length) stack.push({ nodes, index: 0 });
+        }
+      }
       const nodes = options.item_selector
         ? select(root, options.item_selector)
-        : select(root, 'li,[role="listitem"]');
+        : root.matches(listSelector)
+          ? listElements(root, 'li,[role="listitem"]', true)
+          : [];
       let sourceRow = 0;
-      for (const item of nodes) {
-        try {
+      try {
+        for (const item of nodes) {
           tick();
-          if (!options.item_selector && item.closest(listSelector) !== root) continue;
           sourceRow++;
           if (isHidden(item)) {
             omit(item, sourceRow, "aria-posinset");
@@ -496,7 +753,12 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
                   : Math.max(result.declared_rows, count);
           }
           for (const field of fields) {
-            const matches = field.selector === ":scope" ? [item] : select(item, field.selector);
+            const matches =
+              field.selector === ":scope"
+                ? [item]
+                : !options.fields && field.key === "url"
+                  ? listElements(item, field.selector)
+                  : select(item, field.selector);
             const visible: Element[] = [];
             for (const match of matches) {
               tick();
@@ -539,13 +801,10 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
           };
           result.items.push(row);
           result.item_sources.push(source);
-        } catch (error) {
-          if (isLimit(error) && result.items.length) {
-            stop(limitReason(error, "collection_limit"));
-            break;
-          }
-          throw error;
         }
+      } catch (error) {
+        if (!isLimit(error) || !result.items.length) throw error;
+        stop(limitReason(error, "collection_limit"));
       }
       return result;
     }
@@ -553,7 +812,11 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       fail("extract_structure_invalid", "Target is not an HTML or ARIA table/grid");
     const native = root instanceof HTMLTableElement;
     result.aria_rows = !native;
-    const rows = native ? (root as HTMLTableElement).rows : select(root, '[role="row"]');
+    const rows = split
+      ? [...split.head.rows, ...split.body.rows]
+      : native
+        ? (root as HTMLTableElement).rows
+        : select(root, '[role="row"]');
     const groups = new Map<Element | null, number>();
     let dataRows = 0;
     const dataPositions = new Set<number>();
@@ -563,7 +826,8 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
       try {
         tick();
         const element = rows[index];
-        if (element.closest(tableSelector) !== root) continue;
+        const owner = element.closest(tableSelector);
+        if (owner !== root && owner !== split?.body) continue;
         ownedRows++;
         if (isHidden(element)) {
           omit(element, ownedRows, "aria-rowindex");
@@ -600,7 +864,8 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
         for (let cellIndex = 0; cellIndex < rowCells.length; cellIndex++) {
           tick();
           const cell = rowCells[cellIndex];
-          if (cell.closest(native ? "tr" : '[role="row"]') !== element) continue;
+          if (cell.closest(native ? "tr" : '[role="row"]') !== element || split?.gutters.has(cell))
+            continue;
           if (cells.length === options.max_columns) fail("extract_limit", "Column budget exceeded");
           const scope = cell.getAttribute("scope") ?? "";
           if (

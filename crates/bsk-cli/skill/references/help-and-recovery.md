@@ -36,6 +36,9 @@ substring is enough.
 | Timeout or unknown effect | Inspect current state before retrying; the action may already have happened. |
 | `fill_value_mismatch` | Read the field: formatting may still satisfy the request. Correct only a remaining difference; no blind refill or immediate handoff. |
 | Unsupported operation | Use available capabilities; suggest updating only if the missing feature is needed. |
+| `enhanced_mode_required` (Firefox) | The daemon initiates user confirmation (returning `enhance_id` in error data). Run `bsk browser enhance --wait` (or MCP `bsk_session` `action=browser_enhance`, `wait=true` with `enhance_id`), then run `bsk sync` (old `@eN` refs are invalidated after restart) and retry. |
+| `browser_restarted` (`not_found`) | Firefox restarted (enhanced mode or restore-normal); run `bsk sync` / `observe` to acquire fresh refs before retrying. |
+| `enhance_declined` / `enhance_unsupported` / `restart_blocked` | Respect user refusal or environment restriction; continue with standard-mode capabilities or report the blocker. |
 | `download_path_mismatch` | The browser completed the download outside BrowserSkill's transfer directory, so `bsk download` did not produce `--out`. The browser file is left in place; find it in the Downloads list and decide whether to use or remove it before retrying. A download manager such as Chrono may have overridden the filename suggestion; when one is present, disable or pause its renaming or download takeover. The browser may also have rejected the suggested filename or used a different save location; check both before retrying. Retry only if `--out` is still needed. |
 
 If both extensions suggest a name, updating or reinstalling BrowserSkill after
@@ -55,3 +58,13 @@ may remain blocked. Report a specific blocker only when inputs/capabilities are
 missing or viable approaches are exhausted; continue independent work. Do not loop
 on identical failures, repeat unknown effects or switch backends to bypass limits.
 On an unrecoverable failure, report the blocker and stop the owned session.
+
+For observation_changed while gathering data on a changing page, use the fixed
+read/extract path (`bsk_inspect` action=read/extract in MCP). Do not resubmit
+arbitrary evaluate in a sync loop. When a script is still needed, state what it
+relies on (`--expect`, or `--depends-on` under strict policy) so only that is
+checked; `evaluate --unverified` is the last resort when that cannot be stated
+([scripts](cooperation.md#scripts)). A refusal is known to have no effect only
+when effect_state=none; unknown results still require application inspection.
+
+In MCP, handle human/dialog/control flows via `bsk_assist` (`request_help`, `dialog_status`, `dialog_accept`, `dialog_dismiss`, `emulate`, `operation_await`, `operation_cancel`), borrow or return user tabs via `bsk_tabs` (`borrow`, `return`), and resolve uncertain WAL effects via `bsk_ledger` (`status`, `resolve`).

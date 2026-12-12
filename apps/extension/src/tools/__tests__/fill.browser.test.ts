@@ -1,11 +1,11 @@
 // @vitest-environment node
-// Opt in with BSK_FILL_CHROME=/path/to/chrome; the suite owns its browser/profile and each test gets a fresh tab.
+// Opt in with BSK_TEST_CHROME=/path/to/chrome; the suite owns its browser/profile and each test gets a fresh tab.
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import type { CdpFrame } from "@/browser-driver/frame-graph";
+import { type FrameDocumentInfo, toFrameDocumentHandle } from "@/browser-driver/frame-handles";
 import { SessionManager } from "@/session-manager/manager";
-import { handleFill } from "../interaction";
+import { handleFill, handlePress } from "../interaction";
 import { handleObserve } from "../observation";
-import type { CdpRunner } from "../shared";
+import { type CdpRunner, createStubCdpRunner } from "../shared";
 
 type Send = <T = Record<string, unknown>>(
   method: string,
@@ -17,7 +17,7 @@ let browserSend: Send;
 let closeBrowser: (() => void) | undefined;
 let browserRun: Promise<void> | undefined;
 
-if (process.env.BSK_FILL_CHROME) {
+if (process.env.BSK_TEST_CHROME) {
   beforeAll(async () => {
     const { withChrome } = await import(
       new URL(
@@ -29,7 +29,7 @@ if (process.env.BSK_FILL_CHROME) {
     const closed = Promise.withResolvers<void>();
     closeBrowser = () => closed.resolve();
     browserRun = withChrome(
-      { executable: process.env.BSK_FILL_CHROME, deviceScale: 1, zoom: 1 },
+      { executable: process.env.BSK_TEST_CHROME, deviceScale: 1, zoom: 1 },
       async (send: Send) => {
         ready.resolve(send);
         await closed.promise;
@@ -45,7 +45,16 @@ if (process.env.BSK_FILL_CHROME) {
 }
 
 async function withFillBrowser(
-  { background, markup }: { background: boolean; markup: string },
+  {
+    background,
+    markup,
+    window: ownWindow = false,
+  }: {
+    background: boolean;
+    markup: string;
+    /** With `background`, a visible page in an unfocused window instead of a hidden tab. */
+    window?: boolean;
+  },
   run: (h: {
     evaluate: (expression: string) => Promise<unknown>;
     ref: (expression: string) => Promise<void>;
@@ -56,6 +65,7 @@ async function withFillBrowser(
       selector?: string,
       ref?: string,
     ) => ReturnType<typeof handleFill>;
+    press: (key: string, selector: string) => ReturnType<typeof handlePress>;
     afterCommand: (hook: (method: string, params?: object) => void | Promise<void>) => void;
     activate: () => Promise<void>;
     calls: string[];
@@ -67,6 +77,7 @@ async function withFillBrowser(
   const { targetId } = await send<{ targetId: string }>("Target.createTarget", {
     url: "about:blank",
     background,
+    ...(ownWindow ? { newWindow: true } : {}),
   });
   try {
     const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", {
@@ -95,43 +106,47 @@ async function withFillBrowser(
     const ctx = await manager.start("aa11");
     const calls: string[] = [];
     let afterCommand: ((method: string, params?: object) => void | Promise<void>) | undefined;
-    const cdp: CdpRunner = {
+    const cdp: CdpRunner = createStubCdpRunner({
       send: async (_tabId, method, params) => {
         calls.push(method);
         const result = await send(method, params, sessionId);
         await afterCommand?.(method, params);
         return result as never;
       },
-    };
-    cdp.sendToTarget = (_target, method, params) => cdp.send(4, method, params);
-    cdp.getAttachmentId = () => sessionId;
-    cdp.getFrameGraph = async () => {
-      type FrameTree = { frame: { id: string }; childFrames?: FrameTree[] };
-      const { frameTree } = await send<{ frameTree: FrameTree }>(
-        "Page.getFrameTree",
-        {},
-        sessionId,
-      );
-      const frames: CdpFrame[] = [];
-      const visit = async (tree: FrameTree, parentFrameId?: string) => {
-        const owner = parentFrameId
-          ? await send<{ backendNodeId: number }>(
-              "DOM.getFrameOwner",
-              { frameId: tree.frame.id },
-              sessionId,
-            )
-          : undefined;
-        frames.push({
-          frameId: tree.frame.id,
-          parentFrameId,
-          target: { tabId: 4 },
-          ownerBackendNodeId: owner?.backendNodeId,
-        });
-        for (const child of tree.childFrames ?? []) await visit(child, tree.frame.id);
-      };
-      await visit(frameTree);
-      return { rootFrameId: frameTree.frame.id, frames };
-    };
+      sendToFrame: (_handle, method, params) => cdp.send(4, method, params),
+      getAttachmentId: () => sessionId,
+      getFrameDocuments: async () => {
+        type FrameTree = { frame: { id: string; loaderId?: string }; childFrames?: FrameTree[] };
+        const { frameTree } = await send<{ frameTree: FrameTree }>(
+          "Page.getFrameTree",
+          {},
+          sessionId,
+        );
+        const frames: FrameDocumentInfo[] = [];
+        const visit = async (tree: FrameTree, parentFrameId?: string) => {
+          const owner = parentFrameId
+            ? await send<{ backendNodeId: number }>(
+                "DOM.getFrameOwner",
+                { frameId: tree.frame.id },
+                sessionId,
+              )
+            : undefined;
+          const loaderId = tree.frame.loaderId ?? "";
+          frames.push({
+            handle: toFrameDocumentHandle(4, { frameId: tree.frame.id, loaderId }),
+            frameId: tree.frame.id,
+            loaderId,
+            parentFrameId,
+            ownerBackendNodeId: owner?.backendNodeId,
+            processKey: "root",
+            isOutOfProcess: false,
+          });
+          for (const child of tree.childFrames ?? []) await visit(child, tree.frame.id);
+        };
+        await visit(frameTree);
+        return { rootFrameId: frameTree.frame.id, frames };
+      },
+    });
     const deps = {
       cdp,
       tabsApi: {
@@ -175,6 +190,7 @@ async function withFillBrowser(
           },
           { ...deps, signal },
         ),
+      press: (key, selector) => handlePress(manager, { session_id: "aa11", selector, key }, deps),
     });
   } finally {
     await send("Target.closeTarget", { targetId });
@@ -204,7 +220,7 @@ const unchangedState = `JSON.stringify({
   scroll: [scrollX, scrollY], events: window.fillEvents
 })`;
 
-describe.skipIf(!process.env.BSK_FILL_CHROME)("native controls and editing hosts", () => {
+describe.skipIf(!process.env.BSK_TEST_CHROME)("native controls and editing hosts", () => {
   describe.each([
     ["foreground", false],
     ["background", true],
@@ -279,26 +295,61 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("native controls and editing hosts
       );
     }, 30_000);
 
-    it.each([
-      ['<input id="target" type="number" value="12">', "invalid"],
-      ['<input id="target" maxlength="3" value="old">', "longer"],
-    ])(
-      "rejects invalid values before focus: %s",
-      async (markup, value) => {
-        await withFillBrowser({ background, markup: guard + markup }, async (h) => {
+    it("rejects invalid number values before focus", async () => {
+      await withFillBrowser(
+        { background, markup: guard + '<input id="target" type="number" value="12">' },
+        async (h) => {
           await h.ref("document.querySelector('#target')");
           await h.evaluate("document.querySelector('#guard').focus(); window.fillEvents = []");
           const before = await h.evaluate(unchangedState);
-          expect(await h.fill(value)).toMatchObject({
+          expect(await h.fill("invalid")).toMatchObject({
             code: "invalid_params",
             data: { reason: "fill_value_invalid" },
           });
           expect(await h.evaluate(unchangedState)).toBe(before);
           expect(h.calls).not.toContain("DOM.focus");
-        });
-      },
-      30_000,
-    );
+        },
+      );
+    }, 30_000);
+
+    it("accepts maxlength truncation optimistically and reports actual_value", async () => {
+      await withFillBrowser(
+        { background, markup: guard + '<input id="target" maxlength="3" value="old">' },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          expect(await h.fill("longer")).toMatchObject({
+            value_length: 3,
+            actual_value: "lon",
+            formatted: true,
+          });
+          expect(await h.evaluate("document.querySelector('#target').value")).toBe("lon");
+        },
+      );
+    }, 30_000);
+
+    it("flags password maxlength truncation with formatted: true without leaking actual_value", async () => {
+      await withFillBrowser(
+        { background, markup: guard + '<input id="target" type="password" maxlength="6">' },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          const truncated = await h.fill("supersecret");
+          expect(truncated).toMatchObject({
+            value_length: 6,
+            formatted: true,
+          });
+          expect(truncated).not.toHaveProperty("actual_value");
+          expect(JSON.stringify(truncated)).not.toMatch(/supers|supersecret/);
+          expect(await h.evaluate("document.querySelector('#target').value")).toBe("supers");
+
+          const exact = await h.fill("secret");
+          expect(exact).toMatchObject({ value_length: 6 });
+          expect(exact).not.toHaveProperty("formatted");
+          expect(exact).not.toHaveProperty("actual_value");
+          expect(JSON.stringify(exact)).not.toContain("secret");
+          expect(await h.evaluate("document.querySelector('#target').value")).toBe("secret");
+        },
+      );
+    }, 30_000);
 
     it("uses the same contract for selectors", async () => {
       await withFillBrowser({ background, markup: editorMarkup }, async (h) => {
@@ -324,13 +375,14 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("native controls and editing hosts
         `);
         await h.ref("document.querySelector('#host').shadowRoot.querySelector('input')");
         expect(await h.fill("")).toMatchObject({ value_length: 0 });
-        expect(await h.evaluate("window.inputValues")).toEqual(["", ""]);
+        // Clearing notifies once; the completion step no longer repeats it.
+        expect(await h.evaluate("window.inputValues")).toEqual([""]);
       });
     });
   });
 });
 
-describe.skipIf(!process.env.BSK_FILL_CHROME)("fill lifecycle and discoverability", () => {
+describe.skipIf(!process.env.BSK_TEST_CHROME)("fill lifecycle and discoverability", () => {
   it.each([
     "",
     "true",
@@ -448,14 +500,40 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill lifecycle and discoverabilit
     );
   }, 30_000);
 
+  // TinyMCE, CKEditor 4 and similar editors make an iframe's <body> the editing host.
+  it.each([
+    ["while another field has focus", "document.querySelector('#guard').focus()"],
+    ["while nothing has focus", "document.activeElement.blur()"],
+  ])(
+    "fills an iframe body editor %s",
+    async (_name, focus) => {
+      await withFillBrowser({ background: false, markup: guard }, async (h) => {
+        const body = "document.querySelector('iframe').contentDocument.body";
+        await h.evaluate(`(() => {
+        const frame = document.createElement('iframe');
+        document.body.append(frame);
+        const doc = frame.contentDocument;
+        doc.open();
+        doc.write('<body contenteditable="true"><p>Existing draft</p></body>');
+        doc.close();
+      })()`);
+        await h.evaluate(focus);
+        await h.ref(body);
+        expect(await h.fill("Body text")).toMatchObject({ value_length: 9 });
+        expect(await h.evaluate(`${body}.textContent`)).toBe("Body text");
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        expect(await h.fill(" more", false)).toMatchObject({ value_length: 14 });
+        expect(await h.evaluate(`${body}.textContent`)).toBe("Body text more");
+      });
+    },
+    30_000,
+  );
+
   it.each([
     ["DOM.resolveNode", "old"],
-    ["DOM.scrollIntoViewIfNeeded", "old"],
-    ["DOM.focus", "old"],
-    ["cleared", ""],
+    ["selected", "old"],
     ["Input.insertText", "hello"],
-    ["notified", "hello"],
-    ["verified", "hello"],
+    ["finalized", "hello"],
   ])(
     "cancels after %s without leaving temporary content",
     async (phase, expected) => {
@@ -465,13 +543,17 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill lifecycle and discoverabilit
           await h.ref("document.querySelector('#target')");
           const controller = new AbortController();
           h.afterCommand((method, params) => {
-            const declaration =
-              (params as { functionDeclaration?: string })?.functionDeclaration ?? "";
+            const script = params as {
+              functionDeclaration?: string;
+              arguments?: { value: unknown }[];
+            };
+            const declaration = script?.functionDeclaration ?? "";
             const matched =
               method === phase ||
-              (phase === "cleared" && declaration.includes("this.textContent = ''")) ||
-              (phase === "notified" && declaration.includes("new Event('change'")) ||
-              (phase === "verified" && declaration.startsWith("function(expected)"));
+              (phase === "selected" &&
+                declaration.startsWith("function(before, placeCaret") &&
+                script.arguments?.[1].value === true) ||
+              (phase === "finalized" && declaration.includes("new Event('change'"));
             if (matched) controller.abort();
           });
           expect(await h.fill("hello", true, controller.signal)).toMatchObject({
@@ -504,7 +586,8 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill lifecycle and discoverabilit
           "replacement",
         );
         expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
-        if (event !== "change") expect(h.calls).not.toContain("Input.insertText");
+        // The editor's first input and change events come from the write itself.
+        if (event === "focus") expect(h.calls).not.toContain("Input.insertText");
       },
     );
   }, 30_000);
@@ -528,26 +611,84 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill lifecycle and discoverabilit
   }, 30_000);
 });
 
-describe.skipIf(!process.env.BSK_FILL_CHROME)("fill focus changes", () => {
+describe.skipIf(!process.env.BSK_TEST_CHROME)("fill focus changes", () => {
   it.each([
-    ["input", '<input id="target" value="old">', "value"],
-    ["textarea", '<textarea id="target">old</textarea>', "value"],
-    ["contenteditable", '<div id="target" contenteditable="true">old</div>', "textContent"],
+    ["input", "hidden tab", '<input id="target" value="old">', "value"],
+    ["textarea", "hidden tab", '<textarea id="target">old</textarea>', "value"],
+    [
+      "contenteditable",
+      "hidden tab",
+      '<div id="target" contenteditable="true">old</div>',
+      "textContent",
+    ],
+    ["input", "unfocused window", '<input id="target" value="old">', "value"],
+    [
+      "contenteditable",
+      "unfocused window",
+      '<div id="target" contenteditable="true">old</div>',
+      "textContent",
+    ],
   ] as const)(
-    "keeps a background %s clear after tab activation",
-    async (_name, markup, field) => {
-      await withFillBrowser({ background: true, markup: guard + markup }, async (h) => {
-        await h.ref("document.querySelector('#target')");
-        await h.evaluate(`document.querySelector('#target').addEventListener('focus', () => {
-        document.querySelector('#target').${field} = 'default';
-      })`);
-        expect(await h.fill("")).toMatchObject({ value_length: 0 });
-        expect(await h.evaluate(`document.querySelector('#target').${field}`)).toBe("");
-        await h.activate();
-        expect(await h.evaluate(`document.querySelector('#target').${field}`)).toBe("");
-        expect(h.calls).toContain("Input.dispatchKeyEvent");
-        expect(h.calls).not.toContain("Input.insertText");
-      });
+    "clears focus-initialized defaults on a background non-empty %s fill in a %s",
+    async (_name, where, markup, field) => {
+      const ownWindow = where === "unfocused window";
+      await withFillBrowser(
+        { background: true, window: ownWindow, markup: guard + markup },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          await h.evaluate(`(() => {
+            const target = document.querySelector('#target');
+            target.addEventListener('focus', () => {
+              target.${field} = 'default';
+              target.dataset.focusInitialized = 'true';
+            });
+          })()`);
+          expect(await h.fill("hello")).toMatchObject({ value_length: 5, actual_value: "hello" });
+          expect(
+            await h.evaluate("document.querySelector('#target').dataset.focusInitialized"),
+          ).toBe("true");
+          expect(await h.evaluate(`document.querySelector('#target').${field}`)).toBe("hello");
+          await h.activate();
+          expect(await h.evaluate(`document.querySelector('#target').${field}`)).toBe("hello");
+        },
+      );
+    },
+    30_000,
+  );
+
+  it.each([
+    ["input", '<input id="target" value="old">'],
+    ["date", '<input id="target" type="date" value="2026-01-01">'],
+    ["contenteditable", '<div id="target" contenteditable="true">old</div>'],
+  ] as const)(
+    "flushes focus in an unfocused window on a %s without key or pointer events the page can see",
+    async (name, markup) => {
+      await withFillBrowser(
+        { background: true, window: true, markup: guard + markup },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          await h.evaluate(`(() => {
+          window.seen = [];
+          for (const type of ['keydown', 'keyup', 'keypress', 'pointermove', 'mousemove',
+            'pointerover', 'mouseover', 'pointerout', 'mouseout']) {
+            window.addEventListener(type, (event) => window.seen.push(type + ':' + event.isTrusted), true);
+          }
+          // One-time-code fields often move focus to the next box on keyup.
+          document.querySelector('#target').addEventListener('keyup', () => {
+            document.querySelector('#guard').focus();
+          });
+        })()`);
+          const value = name === "date" ? "2026-10-14" : "4";
+          expect(await h.fill(value)).toMatchObject({ value_length: value.length });
+          expect(
+            await h.evaluate(
+              `document.querySelector('#target').${name === "contenteditable" ? "textContent" : "value"}`,
+            ),
+          ).toBe(value);
+          expect(await h.evaluate("window.seen")).toEqual([]);
+          expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        },
+      );
     },
     30_000,
   );
@@ -562,6 +703,28 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill focus changes", () => {
         })`);
         expect(await h.fill("")).toMatchObject({ data: { reason: "fill_focus_lost" } });
         expect(await h.evaluate("document.querySelector('#target').value")).toBe("old");
+      },
+    );
+  }, 30_000);
+
+  it("does not type into or delete from another input when deferred background focus redirects", async () => {
+    await withFillBrowser(
+      {
+        background: true,
+        markup: guard + '<input id="target" type="password" value="old-secret">',
+      },
+      async (h) => {
+        await h.ref("document.querySelector('#target')");
+        await h.evaluate(`document.querySelector('#target').addEventListener('focus', () => {
+          const g = document.querySelector('#guard');
+          g.focus();
+          g.select();
+        })`);
+        const result = await h.fill("super-secret-password");
+        expect(result).toMatchObject({ data: { reason: "fill_focus_lost" } });
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        expect(await h.evaluate("document.querySelector('#target').value")).toBe("old-secret");
+        expect(h.calls).not.toContain("Input.insertText");
       },
     );
   }, 30_000);
@@ -596,21 +759,27 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill focus changes", () => {
   }, 30_000);
 });
 
-describe.skipIf(!process.env.BSK_FILL_CHROME)("date-like fill regressions", () => {
+describe.skipIf(!process.env.BSK_TEST_CHROME)("date-like fill regressions", () => {
   it("keeps a background date fill after the tab becomes active", async () => {
     await withFillBrowser(
       { background: true, markup: guard + '<input id="target" type="date">' },
       async (h) => {
         await h.ref("document.querySelector('#target')");
-        await h.evaluate(`document.querySelector('#target').addEventListener('focus', () => {
-          document.querySelector('#target').value = '2026-01-01';
-        })`);
+        await h.evaluate(`(() => {
+          const target = document.querySelector('#target');
+          target.addEventListener('focus', () => {
+            target.value = '2026-01-01';
+            target.dataset.focusInitialized = 'true';
+          });
+        })()`);
         expect(await h.fill("2026-10-14")).toMatchObject({ value_length: 10 });
+        expect(await h.evaluate("document.querySelector('#target').dataset.focusInitialized")).toBe(
+          "true",
+        );
         expect(await h.evaluate("document.querySelector('#target').value")).toBe("2026-10-14");
         await h.activate();
         expect(await h.evaluate("document.hasFocus()")).toBe(true);
         expect(await h.evaluate("document.querySelector('#target').value")).toBe("2026-10-14");
-        expect(h.calls).toContain("Input.dispatchKeyEvent");
         expect(h.calls).not.toContain("Input.insertText");
       },
     );
@@ -632,20 +801,50 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("date-like fill regressions", () =
         },
         async (h) => {
           await h.ref("document.querySelector('#target')");
-          await h.evaluate(`document.querySelector('#target').addEventListener('focus', () => {
-            document.querySelector('#target').value = '${defaultValue}';
-          })`);
+          await h.evaluate(`window.fillEvents = [];
+            const target = document.querySelector('#target');
+            target.addEventListener('focus', () => {
+              target.value = '${defaultValue}';
+              window.fillEvents.push('focus:' + target.value);
+            });
+            target.addEventListener('input', () => {
+              window.fillEvents.push('input:' + target.value);
+            });`);
           expect(await h.fill("")).toMatchObject({ value_length: 0 });
           expect(await h.evaluate("document.querySelector('#target').value")).toBe("");
+          expect(await h.evaluate("window.fillEvents")).toEqual([
+            `focus:${defaultValue}`,
+            "input:",
+          ]);
           await h.activate();
           expect(await h.evaluate("document.querySelector('#target').value")).toBe("");
-          expect(h.calls).toContain("Input.dispatchKeyEvent");
+          expect(
+            h.calls.some(
+              (method) =>
+                method === "Input.dispatchMouseEvent" || method === "Input.dispatchKeyEvent",
+            ),
+          ).toBe(true);
           expect(h.calls).not.toContain("Input.insertText");
         },
       );
     },
     30_000,
   );
+
+  it("does not clear a background date input before deferred focus redirects away", async () => {
+    await withFillBrowser(
+      { background: true, markup: guard + '<input id="target" type="date" value="2026-10-14">' },
+      async (h) => {
+        await h.ref("document.querySelector('#target')");
+        await h.evaluate(`document.querySelector('#target').addEventListener('focus', () => {
+          document.querySelector('#guard').focus();
+        })`);
+        expect(await h.fill("2026-12-31")).toMatchObject({ data: { reason: "fill_focus_lost" } });
+        expect(await h.evaluate("document.querySelector('#target').value")).toBe("2026-10-14");
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+      },
+    );
+  }, 30_000);
 
   it.each([
     ["date", "2026-10-14", "2026-10-15"],
@@ -797,7 +996,277 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("date-like fill regressions", () =
   );
 });
 
-describe.skipIf(!process.env.BSK_FILL_CHROME)("fill caret validation", () => {
+describe.skipIf(!process.env.BSK_TEST_CHROME)("fill caret validation", () => {
+  it.each([
+    [
+      "nested text",
+      "<p><strong>old</strong></p>",
+      "editor.querySelector('strong').firstChild",
+      "3",
+      "old",
+    ],
+    ["empty paragraph", "<p><br></p>", "editor.firstChild", "0", ""],
+    ["inline padding break", "old<br>", "editor.firstChild", "3", "old"],
+  ])(
+    "appends after an editor normalizes its end caret into %s",
+    async (_name: string, content: string, node: string, offset: string, before: string) => {
+      await withFillBrowser(
+        {
+          background: false,
+          markup:
+            guard +
+            `<div id="target" contenteditable="true" style="white-space:pre-wrap">${content}</div>`,
+        },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          h.afterCommand(async (method, params) => {
+            const script = params as {
+              functionDeclaration?: string;
+              arguments?: { value: unknown }[];
+            };
+            if (
+              method === "Runtime.callFunctionOn" &&
+              script.functionDeclaration?.startsWith("function(before, placeCaret") &&
+              script.arguments?.[1].value === true
+            ) {
+              await h.evaluate(`(() => {
+              const editor = document.querySelector('#target');
+              document.getSelection().collapse(${node}, ${offset});
+            })()`);
+            }
+          });
+          expect(await h.fill("hello", false)).toMatchObject({ value_length: before.length + 5 });
+          expect(await h.evaluate("document.querySelector('#target').textContent")).toBe(
+            `${before}hello`,
+          );
+          expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+          expect(h.calls.filter((method) => method === "Input.insertText")).toHaveLength(1);
+        },
+      );
+    },
+    30_000,
+  );
+
+  it.each([
+    true,
+    false,
+  ])("fills an empty ProseMirror editor with a noneditable placeholder (clear=%s)", async (clearBefore) => {
+    const value = "第一段正文。";
+    await withFillBrowser(
+      {
+        background: false,
+        markup:
+          guard +
+          '<div id="target" class="ProseMirror" contenteditable="true" style="white-space:pre-wrap"></div>',
+      },
+      async (h) => {
+        await h.ref("document.querySelector('#target')");
+        await h.evaluate(`(() => {
+            const editor = document.querySelector('#target');
+            const placeholder = () => {
+              if (editor.textContent === '') editor.innerHTML = '<p><span class="syl-placeholder ProseMirror-widget" contenteditable="false" style="position:absolute;user-select:none;pointer-events:none">请输入正文</span><img class="ProseMirror-separator" alt=""><br class="ProseMirror-trailingBreak"></p>';
+            };
+            placeholder();
+            editor.addEventListener('input', () => {
+              placeholder();
+              const widget = editor.querySelector('.ProseMirror-widget');
+              if (widget && editor.textContent !== widget.textContent) {
+                widget.remove();
+                editor.querySelector('.ProseMirror-separator')?.remove();
+                editor.querySelector('.ProseMirror-trailingBreak')?.remove();
+              }
+            });
+            document.addEventListener('selectionchange', () => {
+              const selection = document.getSelection();
+              if (selection?.isCollapsed && selection.anchorNode === editor &&
+                  selection.anchorOffset === editor.childNodes.length &&
+                  editor.querySelector('.ProseMirror-widget'))
+                selection.collapse(editor.firstChild, 1);
+            });
+          })()`);
+        h.afterCommand(async (method, params) => {
+          const script = params as {
+            functionDeclaration?: string;
+            arguments?: { value: unknown }[];
+          };
+          if (
+            method === "Runtime.callFunctionOn" &&
+            script.functionDeclaration?.startsWith("function(before, placeCaret") &&
+            script.arguments?.[1].value === true
+          )
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+        expect(await h.fill(value, clearBefore)).toMatchObject({ value_length: value.length });
+        expect(await h.evaluate("document.querySelector('#target').innerText")).toBe(value);
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        expect(h.calls.filter((method) => method === "Input.insertText")).toHaveLength(1);
+      },
+    );
+  }, 30_000);
+
+  it("replaces existing text in a ProseMirror editor that restores a placeholder widget when cleared", async () => {
+    const value = "替换后的正文。";
+    await withFillBrowser(
+      {
+        background: false,
+        markup:
+          guard +
+          '<div id="target" class="ProseMirror" contenteditable="true" style="white-space:pre-wrap"><p>旧正文</p></div>',
+      },
+      async (h) => {
+        await h.ref("document.querySelector('#target')");
+        await h.evaluate(`(() => {
+            const editor = document.querySelector('#target');
+            editor.addEventListener('input', () => {
+              if (editor.textContent === '') {
+                editor.innerHTML = '<p><span class="syl-placeholder ProseMirror-widget" contenteditable="false" style="position:absolute;user-select:none;pointer-events:none">请输入正文</span><img class="ProseMirror-separator" alt=""><br class="ProseMirror-trailingBreak"></p>';
+              } else {
+                const widget = editor.querySelector('.ProseMirror-widget');
+                if (widget && editor.textContent !== widget.textContent) {
+                  widget.remove();
+                  editor.querySelector('.ProseMirror-separator')?.remove();
+                  editor.querySelector('.ProseMirror-trailingBreak')?.remove();
+                }
+              }
+            });
+            document.addEventListener('selectionchange', () => {
+              const selection = document.getSelection();
+              if (selection?.isCollapsed && selection.anchorNode === editor &&
+                  selection.anchorOffset === editor.childNodes.length &&
+                  editor.querySelector('.ProseMirror-widget'))
+                selection.collapse(editor.firstChild, 1);
+            });
+          })()`);
+        expect(await h.fill(value, true)).toMatchObject({ value_length: value.length });
+        expect(await h.evaluate("document.querySelector('#target').innerText")).toBe(value);
+        expect(await h.fill("", true)).toMatchObject({ value_length: 0 });
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+      },
+    );
+  }, 30_000);
+
+  it("replaces a draft after selection synchronization in an empty rich-text paragraph", async () => {
+    const value = "A long message for the editor. ".repeat(40);
+    await withFillBrowser(
+      {
+        background: false,
+        markup:
+          guard +
+          '<div id="target" contenteditable="true" style="white-space:pre-wrap"><p>existing draft</p></div>',
+      },
+      async (h) => {
+        await h.ref("document.querySelector('#target')");
+        await h.evaluate(`(() => {
+          const editor = document.querySelector('#target');
+          editor.addEventListener('input', () => {
+            if (!editor.textContent) editor.innerHTML = '<p><br></p>';
+          });
+          document.addEventListener('selectionchange', () => {
+            const selection = document.getSelection();
+            if (selection?.isCollapsed && selection.anchorNode === editor &&
+                selection.anchorOffset === editor.childNodes.length && !editor.textContent)
+              selection.collapse(editor.firstChild, 0);
+          });
+        })()`);
+        h.afterCommand(async (method, params) => {
+          const script = params as {
+            functionDeclaration?: string;
+            arguments?: { value: unknown }[];
+          };
+          if (
+            method === "Runtime.callFunctionOn" &&
+            script.functionDeclaration?.startsWith("function(before, placeCaret") &&
+            script.arguments?.[1].value === true
+          )
+            await new Promise((resolve) => setTimeout(resolve, 20));
+        });
+        expect(await h.fill(value)).toMatchObject({ value_length: value.length });
+        expect(await h.evaluate("document.querySelector('#target').textContent")).toBe(value);
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        expect(h.calls.filter((method) => method === "Input.insertText")).toHaveLength(1);
+      },
+    );
+  }, 30_000);
+
+  it.each([
+    ["text in the middle", "<p>old</p>", "editor.firstChild.firstChild", "1"],
+    ["before an image", '<p>old<img alt=""></p>', "editor.firstChild.firstChild", "3"],
+    [
+      "before a document image carrying the separator class",
+      '<p><img class="ProseMirror-separator" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" alt=""></p>',
+      "editor.firstChild",
+      "0",
+    ],
+    ["inside an image", '<p>old<img alt=""></p>', "editor.querySelector('img')", "0"],
+    ["before two line breaks", "<p>old<br><br></p>", "editor.firstChild.firstChild", "3"],
+    ["before empty line breaks", "<p><br><br></p>", "editor.firstChild", "0"],
+    [
+      "before text next to a widget",
+      '<p><span class="ProseMirror-widget" contenteditable="false">placeholder</span>old</p>',
+      "editor.firstChild",
+      "1",
+    ],
+    [
+      "before multiple line breaks next to a widget",
+      '<p><span class="ProseMirror-widget" contenteditable="false">placeholder</span><br><br></p>',
+      "editor.firstChild",
+      "1",
+    ],
+    ["before another block", "<p>old</p><p><br></p>", "editor.firstChild.firstChild", "3"],
+    ["before a separate break", "<p>old</p><br>", "editor.firstChild.firstChild", "3"],
+    [
+      "inside a noneditable atom",
+      '<p>old<span contenteditable="false">atom</span></p>',
+      "editor.querySelector('span').firstChild",
+      "4",
+    ],
+    [
+      "inside an independent editing host",
+      '<p>old<span contenteditable="false"><span contenteditable="true">inner</span></span></p>',
+      "editor.querySelector('[contenteditable=true]').firstChild",
+      "5",
+    ],
+  ])(
+    "refuses an editor caret moved %s",
+    async (_name: string, content: string, node: string, offset: string) => {
+      await withFillBrowser(
+        {
+          background: false,
+          markup:
+            guard +
+            `<div id="target" class="ProseMirror" contenteditable="true" style="white-space:pre-wrap">${content}</div>`,
+        },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          const before = await h.evaluate("document.querySelector('#target').innerHTML");
+          h.afterCommand(async (method, params) => {
+            const script = params as {
+              functionDeclaration?: string;
+              arguments?: { value: unknown }[];
+            };
+            if (
+              method === "Runtime.callFunctionOn" &&
+              script.functionDeclaration?.startsWith("function(before, placeCaret") &&
+              script.arguments?.[1].value === true
+            ) {
+              await h.evaluate(`(() => {
+              const editor = document.querySelector('#target');
+              document.getSelection().collapse(${node}, ${offset});
+            })()`);
+            }
+          });
+          expect(await h.fill("hello", false)).toMatchObject({
+            data: { reason: "fill_focus_lost" },
+          });
+          expect(await h.evaluate("document.querySelector('#target').innerHTML")).toBe(before);
+          expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+          expect(h.calls).not.toContain("Input.insertText");
+        },
+      );
+    },
+    30_000,
+  );
+
   it("stops if page code moves the caret within the same editor", async () => {
     await withFillBrowser(
       { background: false, markup: guard + '<div id="target" contenteditable="true">old</div>' },
@@ -824,4 +1293,232 @@ describe.skipIf(!process.env.BSK_FILL_CHROME)("fill caret validation", () => {
       },
     );
   }, 30_000);
+
+  it.each([
+    ["onto its text", "editor.firstChild.firstChild, 0, editor.lastChild.firstChild, 6", true],
+    ["to the last line", "editor.lastChild.firstChild, 0, editor.lastChild.firstChild, 6", false],
+    ["to a caret", "editor, 0, editor, 0", false],
+  ] as const)(
+    "checks an editor selection moved %s before replacing its text",
+    async (_name, extent, replaced) => {
+      await withFillBrowser(
+        {
+          background: false,
+          markup: guard + '<div id="target" contenteditable="true"><p>old</p><p>second</p></div>',
+        },
+        async (h) => {
+          await h.ref("document.querySelector('#target')");
+          const before = await h.evaluate("document.querySelector('#target').innerHTML");
+          h.afterCommand(async (method, params) => {
+            const script = params as {
+              functionDeclaration?: string;
+              arguments?: { value: unknown }[];
+            };
+            if (
+              method === "Runtime.callFunctionOn" &&
+              script.functionDeclaration?.startsWith("function(before, placeCaret") &&
+              script.arguments?.[1].value === true
+            ) {
+              await h.evaluate(`(() => {
+              const editor = document.querySelector('#target');
+              document.getSelection().setBaseAndExtent(${extent});
+            })()`);
+            }
+          });
+          if (replaced) {
+            expect(await h.fill("hello")).toMatchObject({ value_length: 5, actual_value: "hello" });
+            expect(await h.evaluate("document.querySelector('#target').innerText")).toBe("hello");
+          } else {
+            expect(await h.fill("hello")).toMatchObject({ data: { reason: "fill_focus_lost" } });
+            expect(await h.evaluate("document.querySelector('#target').innerHTML")).toBe(before);
+            expect(h.calls).not.toContain("Input.insertText");
+          }
+          expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+        },
+      );
+    },
+    30_000,
+  );
+});
+
+// Like Draft.js (X's post box), the editor keeps its text in a model and renders
+// it into nodes it owns, and keeps rendering into them after a page removes them.
+// It maps the DOM selection into the model, applies typed text from textInput
+// (React's onBeforeInput), and on input only reconciles the leaf at the caret.
+const draftEditor = (initial: string) => `(() => {
+  const editor = document.querySelector('#target');
+  const draft = window.draft = { text: ${JSON.stringify(initial)}, start: 0, end: 0, errors: [] };
+  editor.innerHTML = '<div data-contents="true"><div data-block="true" data-offset-key="a-0-0">' +
+    '<div data-offset-key="a-0-0"><span data-offset-key="a-0-0"></span></div></div></div>';
+  const leaf = editor.querySelector('span');
+  const render = () => {
+    const node = document.createElement(draft.text ? 'span' : 'br');
+    node.dataset.text = 'true';
+    if (draft.text) node.textContent = draft.text;
+    leaf.replaceChildren(node);
+  };
+  render();
+  const point = (node, offset) => {
+    if (node === editor) {
+      if (!editor.firstElementChild?.matches('[data-contents]')) return null;
+      return offset === 0 ? 0 : draft.text.length;
+    }
+    const element = node.nodeType === Node.TEXT_NODE ? node.parentElement : node;
+    if (!editor.contains(element?.closest('[data-offset-key]'))) return null;
+    return node.nodeType === Node.TEXT_NODE ? offset : offset === 0 ? 0 : draft.text.length;
+  };
+  document.addEventListener('selectionchange', () => {
+    const selection = document.getSelection();
+    if (document.activeElement !== editor || !selection.rangeCount) return;
+    const anchor = point(selection.anchorNode, selection.anchorOffset);
+    const focus = point(selection.focusNode, selection.focusOffset);
+    if (anchor === null || focus === null) return void draft.errors.push('selectionchange');
+    draft.start = Math.min(anchor, focus);
+    draft.end = Math.max(anchor, focus);
+  });
+  let pending;
+  editor.addEventListener('textInput', (event) => {
+    const text = draft.text.slice(0, draft.start) + event.data + draft.text.slice(draft.end);
+    const caret = draft.start + event.data.length;
+    if (draft.start === draft.end && draft.start > 0) {
+      pending = { text, start: caret, end: caret };
+      return;
+    }
+    // A replacement, or text at the start of a leaf, is rendered by the editor.
+    event.preventDefault();
+    Object.assign(draft, { text, start: caret, end: caret });
+    render();
+    if (editor.contains(leaf)) document.getSelection().collapse(leaf.firstChild.firstChild, caret);
+  });
+  editor.addEventListener('input', () => {
+    if (pending) Object.assign(draft, pending);
+    pending = undefined;
+    const anchor = document.getSelection().anchorNode;
+    const element = anchor?.nodeType === Node.TEXT_NODE ? anchor.parentElement : anchor;
+    const owner = element?.closest('[data-offset-key]');
+    if (!editor.contains(owner)) return void draft.errors.push('input');
+    draft.text = owner.textContent;
+  });
+})()`;
+
+describe.skipIf(!process.env.BSK_TEST_CHROME)("fill editors that keep their own model", () => {
+  it.each([
+    "old draft",
+    "",
+  ])("replaces the text of a Draft.js-style editor that starts with %j", async (initial) => {
+    await withFillBrowser(
+      {
+        background: false,
+        markup: `${guard}<div id="target" contenteditable="true" style="white-space:pre-wrap"></div>`,
+      },
+      async (h) => {
+        await h.evaluate(draftEditor(initial));
+        await h.ref("document.querySelector('#target')");
+        for (const [value, clearBefore, expected] of [
+          ["hello", true, "hello"],
+          ["bye", true, "bye"],
+          ["!", false, "bye!"],
+        ] as const) {
+          const result = await h.fill(value, clearBefore);
+          const editor = await h.evaluate(
+            "({ model: draft.text, dom: document.querySelector('#target').innerText, errors: draft.errors })",
+          );
+          expect({ result, editor }).toMatchObject({
+            result: { value_length: expected.length, actual_value: expected },
+            editor: { model: expected, dom: expected, errors: [] },
+          });
+          expect(result).not.toHaveProperty("formatted");
+        }
+        expect(await h.evaluate("document.querySelector('#guard').value")).toBe("untouched");
+      },
+    );
+  }, 30_000);
+});
+
+describe.skipIf(!process.env.BSK_TEST_CHROME)("fill native event deduplication", () => {
+  it.each([
+    ["input append", '<input id="target">', "value", "hello", false, ["hello"]],
+    ["input clear", '<input id="target" value="old">', "value", "hello", true, ["", "hello"]],
+    ["input clear to empty", '<input id="target" value="old">', "value", "", true, [""]],
+    ["textarea append", '<textarea id="target"></textarea>', "value", "hello", false, ["hello"]],
+    [
+      "contenteditable append",
+      '<div id="target" contenteditable="true"></div>',
+      "textContent",
+      "hello",
+      false,
+      ["hello"],
+    ],
+    // The inserted text replaces the selected text in one edit.
+    [
+      "contenteditable clear",
+      '<div id="target" contenteditable="true">old</div>',
+      "textContent",
+      "hello",
+      true,
+      ["hello"],
+    ],
+    [
+      "contenteditable clear to empty",
+      '<div id="target" contenteditable="true">old</div>',
+      "textContent",
+      "",
+      true,
+      [""],
+    ],
+  ] as const)(
+    "does not duplicate the native input for %s",
+    async (_name, markup, field, value, clearBefore, expected) => {
+      await withFillBrowser({ background: false, markup: guard + markup }, async (h) => {
+        await h.ref("document.querySelector('#target')");
+        await h.evaluate(`window.fillInputs = [];
+          document.querySelector('#target').addEventListener('input', (event) => {
+            window.fillInputs.push(event.target.${field});
+          });`);
+        expect(await h.fill(value, clearBefore)).toMatchObject({ value_length: value.length });
+        expect(await h.evaluate("window.fillInputs")).toEqual(expected);
+      });
+    },
+    30_000,
+  );
+});
+
+describe.skipIf(!process.env.BSK_TEST_CHROME)("press with Shift", () => {
+  it.each([
+    ["Shift+a", "A"],
+    ["Shift+1", "!"],
+    ["Shift+;", ":"],
+    ["Shift+A", "A"],
+    ["a", "a"],
+    ["A", "A"],
+  ])(
+    "types the shifted character for %s",
+    async (key, typed) => {
+      await withFillBrowser(
+        { background: false, markup: '<textarea id="target"></textarea>' },
+        async (h) => {
+          await h.evaluate(`window.pressKeys = [];
+          document.querySelector('#target').addEventListener('keydown', (event) => {
+            window.pressKeys.push([event.key, event.code, event.shiftKey]);
+          });`);
+          const shift = key.startsWith("Shift+");
+          expect(await h.press(key, "#target")).toMatchObject({
+            key: typed,
+            modifiers: shift ? ["shift"] : [],
+          });
+          expect(await h.evaluate("document.querySelector('#target').value")).toBe(typed);
+          const [[eventKey, code, shiftKey]] = (await h.evaluate("window.pressKeys")) as [
+            string,
+            string,
+            boolean,
+          ][];
+          expect([eventKey, shiftKey]).toEqual([typed, shift]);
+          expect(code).toBe(
+            key.includes("1") ? "Digit1" : key.includes(";") ? "Semicolon" : "KeyA",
+          );
+        },
+      );
+    },
+    30_000,
+  );
 });

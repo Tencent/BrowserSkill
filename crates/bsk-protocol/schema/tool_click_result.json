@@ -1,65 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "ClickResult",
-  "type": "object",
-  "required": [
-    "tab_id",
-    "x",
-    "y"
-  ],
-  "properties": {
-    "dialogs": {
-      "description": "Native JS dialogs observed and auto-handled during this call.",
-      "type": "array",
-      "items": {
-        "$ref": "#/definitions/JavaScriptDialogInfo"
-      }
-    },
-    "tab_id": {
-      "type": "integer",
-      "format": "int64"
-    },
-    "used_ref": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "used_selector": {
-      "type": [
-        "string",
-        "null"
-      ]
-    },
-    "x": {
-      "description": "Viewport-relative click coordinates (CSS pixels). Reported so agents can correlate with a follow-up `tool.screenshot`.",
-      "type": "number",
-      "format": "double"
-    },
-    "y": {
-      "type": "number",
-      "format": "double"
-    }
-  },
   "definitions": {
+    "InputFidelity": {
+      "description": "Fidelity of input delivery on Firefox (`synthetic` JS events vs `trusted` BiDi input).",
+      "enum": [
+        "synthetic",
+        "trusted"
+      ],
+      "type": "string"
+    },
     "JavaScriptDialogHandledAction": {
       "description": "How the extension resolved the dialog so CDP could continue.",
-      "type": "string",
       "enum": [
         "accepted",
         "dismissed"
-      ]
+      ],
+      "type": "string"
     },
     "JavaScriptDialogInfo": {
       "description": "One observed + handled JavaScript dialog during a tool call.",
-      "type": "object",
-      "required": [
-        "handled",
-        "message",
-        "sequence",
-        "tab_id",
-        "type"
-      ],
       "properties": {
         "default_prompt": {
           "type": [
@@ -81,13 +40,13 @@
         },
         "sequence": {
           "description": "Monotonic per-tab sequence for ordering within a session.",
-          "type": "integer",
           "format": "uint64",
-          "minimum": 0.0
+          "minimum": 0,
+          "type": "integer"
         },
         "tab_id": {
-          "type": "integer",
-          "format": "int64"
+          "format": "int64",
+          "type": "integer"
         },
         "type": {
           "$ref": "#/definitions/JavaScriptDialogType"
@@ -98,17 +57,77 @@
             "null"
           ]
         }
-      }
+      },
+      "required": [
+        "tab_id",
+        "type",
+        "message",
+        "handled",
+        "sequence"
+      ],
+      "type": "object"
     },
     "JavaScriptDialogType": {
       "description": "Native JS dialog kind reported by CDP.",
-      "type": "string",
       "enum": [
         "alert",
         "confirm",
         "prompt",
         "beforeunload"
-      ]
+      ],
+      "type": "string"
     }
-  }
+  },
+  "properties": {
+    "dialogs": {
+      "description": "Native JS dialogs observed and auto-handled during this call.",
+      "items": {
+        "$ref": "#/definitions/JavaScriptDialogInfo"
+      },
+      "type": "array"
+    },
+    "input_fidelity": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/InputFidelity"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Reported on Firefox to indicate whether synthetic events or trusted BiDi input was used."
+    },
+    "tab_id": {
+      "format": "int64",
+      "type": "integer"
+    },
+    "used_ref": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "used_selector": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "x": {
+      "description": "Viewport-relative click coordinates (CSS pixels). Reported so\nagents can correlate with a follow-up `tool.screenshot`.",
+      "format": "double",
+      "type": "number"
+    },
+    "y": {
+      "format": "double",
+      "type": "number"
+    }
+  },
+  "required": [
+    "tab_id",
+    "x",
+    "y"
+  ],
+  "title": "ClickResult",
+  "type": "object"
 }

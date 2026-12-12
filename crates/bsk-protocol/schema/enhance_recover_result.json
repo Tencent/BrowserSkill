@@ -1,0 +1,83 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EnhanceRecoveredSession": {
+      "properties": {
+        "agent_window_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "reopened_urls": {
+          "default": [],
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "tab_mappings": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/EnhanceTabIdMapping"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "session_id",
+        "agent_window_id",
+        "tab_mappings",
+        "reopened_urls"
+      ],
+      "type": "object"
+    },
+    "EnhanceTabIdMapping": {
+      "properties": {
+        "new_tab_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "old_tab_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "old_tab_id",
+        "new_tab_id"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "recovered_sessions": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/EnhanceRecoveredSession"
+      },
+      "type": "array"
+    },
+    "reopened_tab_count": {
+      "default": 0,
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "tab_mappings": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/EnhanceTabIdMapping"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "recovered_sessions",
+    "tab_mappings",
+    "reopened_tab_count"
+  ],
+  "title": "EnhanceRecoverResult",
+  "type": "object"
+}

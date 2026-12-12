@@ -1,0 +1,25 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "approved": {
+      "type": "boolean"
+    },
+    "choice": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "approved"
+  ],
+  "title": "EnhanceConsentResult",
+  "type": "object"
+}

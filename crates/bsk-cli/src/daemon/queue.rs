@@ -40,6 +40,7 @@ use std::time::Duration;
 use bsk_protocol::tools::DebugActivity;
 use bsk_protocol::{
     ErrorCode, Frame, Method, RequestFrame, ResponseBody, ResponseFrame, RpcError, RpcId,
+    WsCorrelation,
 };
 use rand::Rng;
 use serde_json::Value;
@@ -49,7 +50,9 @@ use tracing::{debug, warn};
 use super::abort::AbortToken;
 use super::browsers::BrowserRegistry;
 use super::inflight::{PromoteOutcome, ToolInflightEntry};
+use super::intent_wal::IntentTicket;
 use super::sessions::{SessionId, SessionRegistry};
+use super::tool_policy::{Outcome, execution_policy};
 
 /// Bounded queue capacity per session. Picked per design §5 ("tokio
 /// mpsc channel(64)"). A queue overflowing this many in-flight jobs
@@ -72,6 +75,7 @@ pub const CANCEL_CLEANUP_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct ToolJob {
     pub method: Method,
     pub params: Value,
+    pub correlation: WsCorrelation,
     pub timeout: Duration,
     pub respond: oneshot::Sender<Result<Value, RpcError>>,
     /// Inflight handle pre-registered by the IPC handler before the
@@ -101,6 +105,10 @@ pub struct ToolJob {
     /// task argument; carrying it on the job lets the registry
     /// short-circuit queued jobs without needing a back-channel.
     pub session_id: SessionId,
+    /// Optional Intent WAL ticket for mutating tools. Settled inside the worker
+    /// (recording `SETTLED` or `UNKNOWN` and flushing to disk) *before*
+    /// `clear_busy` releases the per-session slot.
+    pub wal_ticket: Option<IntentTicket>,
 }
 
 /// Errors surfaced by [`ToolQueueRegistry::dispatch`].
@@ -141,12 +149,18 @@ pub enum DispatchError {
 }
 
 impl DispatchError {
-    fn with_session_end_reason(self, entry: Option<&ToolInflightEntry>) -> Self {
-        if entry.and_then(ToolInflightEntry::cancel_reason)
-            != Some(super::inflight::CancelReason::UserMovedTab)
-        {
-            return self;
-        }
+    pub(super) fn with_session_end_reason(self, entry: Option<&ToolInflightEntry>) -> Self {
+        let terminal_reason = match entry.and_then(ToolInflightEntry::cancel_reason) {
+            Some(super::inflight::CancelReason::UserMovedTab) => {
+                bsk_protocol::RpcErrorReason::UserMovedTab.as_str()
+            }
+            Some(super::inflight::CancelReason::SessionEnded(reason))
+                if reason != bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str() =>
+            {
+                reason
+            }
+            _ => return self,
+        };
         // Apply the terminal cause when returning to the caller, including when
         // the outer wait expires before the worker finishes cancellation cleanup.
         let mut error = self.into_rpc();
@@ -156,7 +170,7 @@ impl DispatchError {
         } else if !data.is_object() {
             *data = serde_json::json!({ "details": data.take() });
         }
-        data["reason"] = serde_json::json!(crate::rpc_reason::SESSION_USER_MOVED_TAB);
+        data["reason"] = serde_json::json!(terminal_reason);
         Self::Rpc(error)
     }
 
@@ -214,7 +228,9 @@ fn session_busy_rpc() -> RpcError {
     RpcError {
         code: ErrorCode::Timeout,
         message: "session already has an unfinished command".into(),
-        data: Some(serde_json::json!({ "reason": crate::rpc_reason::SESSION_BUSY })),
+        data: Some(
+            serde_json::json!({ "reason": bsk_protocol::RpcErrorReason::SessionBusy.as_str() }),
+        ),
     }
 }
 
@@ -222,6 +238,40 @@ fn clear_busy(state: &Mutex<QueueState>) {
     let mut guard = state.lock().expect("queue state poisoned");
     guard.busy = false;
     guard.active = None;
+}
+
+/// RAII reservation of a session queue's single-flight `busy` slot.
+/// Dropping an unconsumed slot clears `busy` (after dropping any attached
+/// WAL ticket so an abandoned ticket records `UNKNOWN` before `busy` clears).
+pub struct QueueSlot {
+    session_id: SessionId,
+    sender: mpsc::Sender<ToolJob>,
+    state: Arc<Mutex<QueueState>>,
+    wal_ticket: Option<IntentTicket>,
+    armed: bool,
+}
+
+impl QueueSlot {
+    pub fn attach_wal_ticket(&mut self, ticket: IntentTicket) {
+        self.wal_ticket = Some(ticket);
+    }
+
+    pub fn take_wal_ticket(&mut self) -> Option<IntentTicket> {
+        self.wal_ticket.take()
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for QueueSlot {
+    fn drop(&mut self) {
+        drop(self.wal_ticket.take());
+        if self.armed {
+            clear_busy(&self.state);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -321,6 +371,47 @@ impl ToolQueueRegistry {
         });
     }
 
+    /// Spawn the worker task for `sid` only if `sid` is still live in
+    /// [`SessionRegistry`], holding the queue map lock across the liveness check.
+    ///
+    /// Because `teardown_session` removes `sid` from `SessionRegistry` *before*
+    /// calling `tool_queues.remove(sid)` (and never holds `SessionRegistry`'s
+    /// lock while locking `queues`), any concurrent teardown either:
+    /// 1. removes `sid` from `SessionRegistry` first -> this method sees
+    ///    `!contains(sid)` and spawns nothing (preserving the `ended` tombstone),
+    /// 2. or runs `tool_queues.remove(sid)` after this method releases `queues`
+    ///    -> removes the just-inserted queue so the worker exits immediately.
+    pub fn spawn_if_live(&self, sid: SessionId) -> bool {
+        let (tx, rx) = mpsc::channel::<ToolJob>(QUEUE_CAPACITY);
+        let state = Arc::new(Mutex::new(QueueState::default()));
+        let previous = {
+            let mut guard = self.queues.lock().expect("tool queue registry poisoned");
+            if !self.sessions.contains(&sid) {
+                return false;
+            }
+            guard.insert(
+                sid.clone(),
+                QueueEntry {
+                    sender: tx,
+                    accepting: true,
+                    state: Arc::clone(&state),
+                },
+            )
+        };
+        if previous.is_some() {
+            warn!(
+                session = %sid,
+                "tool queue respawned; previous worker will drain remaining jobs and exit"
+            );
+        }
+        let browsers = Arc::clone(&self.browsers);
+        let sessions = Arc::clone(&self.sessions);
+        tokio::spawn(async move {
+            run_worker(sid, rx, state, browsers, sessions).await;
+        });
+        true
+    }
+
     /// Drop the sender for `sid`. The worker observes the closed
     /// channel and exits after finishing any job already taken from
     /// the queue. Returns `true` if a queue was actually removed.
@@ -354,7 +445,125 @@ impl ToolQueueRegistry {
         timeout: Duration,
         inflight: Option<Arc<ToolInflightEntry>>,
     ) -> Result<Value, DispatchError> {
-        let (sender, state) = {
+        self.dispatch_with_context(
+            sid,
+            method,
+            params,
+            WsCorrelation::default(),
+            timeout,
+            inflight,
+        )
+        .await
+    }
+
+    /// Reserve the session queue's single-flight `busy` slot before performing
+    /// per-session preconditions such as Intent WAL gating and `DISPATCHED`
+    /// persistence. Dropping the returned [`QueueSlot`] without handing it to
+    /// [`Self::dispatch_reserved`] automatically clears `busy`.
+    pub fn reserve_busy(
+        &self,
+        sid: &SessionId,
+        method: &Method,
+        inflight: Option<&ToolInflightEntry>,
+    ) -> Result<QueueSlot, DispatchError> {
+        let guard = self.queues.lock().expect("tool queue registry poisoned");
+        let Some(entry) = guard.get(sid) else {
+            return Err(self.session_missing(sid));
+        };
+        if !entry.accepting {
+            return Err(DispatchError::SessionStopping);
+        }
+        let mut queue_state = entry.state.lock().expect("queue state poisoned");
+        if queue_state.busy {
+            return Err(DispatchError::SessionBusy);
+        }
+        queue_state.busy = true;
+        queue_state.active = Some(DebugActivity {
+            state: "running".into(),
+            command_id: inflight.map(|entry| entry.cli_rpc_id.clone()),
+            method: Some(method.wire_name().to_owned()),
+            started_at: Some(epoch_ms()),
+            elapsed_ms: Some(0),
+            wait_complete: None,
+            wait_timed_out: None,
+        });
+        Ok(QueueSlot {
+            session_id: sid.clone(),
+            sender: entry.sender.clone(),
+            state: Arc::clone(&entry.state),
+            wal_ticket: None,
+            armed: true,
+        })
+    }
+
+    pub async fn dispatch_with_context(
+        &self,
+        sid: &SessionId,
+        method: Method,
+        params: Value,
+        correlation: WsCorrelation,
+        timeout: Duration,
+        inflight: Option<Arc<ToolInflightEntry>>,
+    ) -> Result<Value, DispatchError> {
+        let slot = self.reserve_busy(sid, &method, inflight.as_deref())?;
+        self.dispatch_reserved(slot, method, params, correlation, timeout, inflight)
+            .await
+    }
+
+    pub async fn dispatch_reserved(
+        &self,
+        slot: QueueSlot,
+        method: Method,
+        params: Value,
+        correlation: WsCorrelation,
+        timeout: Duration,
+        inflight: Option<Arc<ToolInflightEntry>>,
+    ) -> Result<Value, DispatchError> {
+        let sid = slot.session_id.clone();
+        self.sessions.touch(&sid);
+        let outcome = dispatch_with_sender(
+            slot,
+            method,
+            params,
+            correlation,
+            timeout,
+            false,
+            inflight.clone(),
+            None,
+            CANCEL_CLEANUP_TIMEOUT,
+        )
+        .await;
+        // A long-running request may outlive the idle threshold. Touching
+        // after completion prevents the reaper from immediately closing it;
+        // while it is running, session.stop observes SessionBusy and retries
+        // on a later sweep rather than interrupting the tool.
+        self.sessions.touch(&sid);
+        outcome.map_err(|error| error.with_session_end_reason(inflight.as_deref()))
+    }
+
+    /// Run an in-process daemon handler under the session's exclusive serial lock
+    /// (same `accepting` / `busy` / `active` / cancel semantics as [`Self::dispatch_with_context`])
+    /// so daemon-executed tools like Firefox BiDi screencast start cannot overlap
+    /// with queued extension tools (`click`, `fill`, etc.).
+    pub async fn run_exclusive<T, F, Fut>(
+        &self,
+        sid: &SessionId,
+        method: &Method,
+        inflight: Option<Arc<ToolInflightEntry>>,
+        work: F,
+    ) -> Result<T, DispatchError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        if let Some(ref entry) = inflight
+            && entry.is_cancelled()
+        {
+            return Err(DispatchError::Rpc(
+                entry.cancel_error("tool cancelled before dispatch"),
+            ));
+        }
+        let state = {
             let guard = self.queues.lock().expect("tool queue registry poisoned");
             let Some(entry) = guard.get(sid) else {
                 return Err(self.session_missing(sid));
@@ -370,36 +579,36 @@ impl ToolQueueRegistry {
             queue_state.active = Some(DebugActivity {
                 state: "running".into(),
                 command_id: inflight.as_ref().map(|entry| entry.cli_rpc_id.clone()),
-                method: serde_json::to_value(&method)
-                    .ok()
-                    .and_then(|value| value.as_str().map(str::to_owned)),
+                method: Some(method.wire_name().to_owned()),
                 started_at: Some(epoch_ms()),
                 elapsed_ms: Some(0),
                 wait_complete: None,
                 wait_timed_out: None,
             });
-            (entry.sender.clone(), Arc::clone(&entry.state))
+            Arc::clone(&entry.state)
+        };
+        struct BusyResetGuard(Arc<Mutex<QueueState>>);
+        impl Drop for BusyResetGuard {
+            fn drop(&mut self) {
+                let mut qs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                qs.busy = false;
+                qs.active = None;
+            }
+        }
+        let _busy_guard = BusyResetGuard(state);
+        let _activity_lease = self.sessions.begin_activity(sid);
+        self.sessions.touch(sid);
+        let result = if let Some(ref entry) = inflight {
+            let cancel_tok = entry.cancel_token();
+            tokio::select! {
+                res = work() => res.map_err(|err| DispatchError::Rpc(err).with_session_end_reason(Some(entry.as_ref()))),
+                _ = cancel_tok.cancelled() => Err(DispatchError::Rpc(entry.cancel_error("tool cancelled while running"))),
+            }
+        } else {
+            work().await.map_err(DispatchError::Rpc)
         };
         self.sessions.touch(sid);
-        let outcome = dispatch_with_sender(
-            sender,
-            state,
-            sid.clone(),
-            method,
-            params,
-            timeout,
-            false,
-            inflight.clone(),
-            None,
-            CANCEL_CLEANUP_TIMEOUT,
-        )
-        .await;
-        // A long-running request may outlive the idle threshold. Touching
-        // after completion prevents the reaper from immediately closing it;
-        // while it is running, session.stop observes SessionBusy and retries
-        // on a later sweep rather than interrupting the tool.
-        self.sessions.touch(sid);
-        outcome.map_err(|error| error.with_session_end_reason(inflight.as_deref()))
+        result
     }
 
     pub fn activity(&self, sid: &SessionId) -> Result<DebugActivity, DispatchError> {
@@ -431,6 +640,7 @@ impl ToolQueueRegistry {
         milliseconds: u32,
         cancel: AbortToken,
     ) -> Result<DebugActivity, DispatchError> {
+        let _activity_lease = self.sessions.begin_activity(sid);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(milliseconds.into());
         loop {
             let mut activity = self.activity(sid)?;
@@ -461,6 +671,26 @@ impl ToolQueueRegistry {
         timeout: Duration,
         inflight: Option<Arc<ToolInflightEntry>>,
     ) -> Result<Value, DispatchError> {
+        self.dispatch_unlocked_with_context(
+            sid,
+            method,
+            params,
+            WsCorrelation::default(),
+            timeout,
+            inflight,
+        )
+        .await
+    }
+
+    pub async fn dispatch_unlocked_with_context(
+        &self,
+        sid: &SessionId,
+        method: Method,
+        params: Value,
+        correlation: WsCorrelation,
+        timeout: Duration,
+        inflight: Option<Arc<ToolInflightEntry>>,
+    ) -> Result<Value, DispatchError> {
         {
             let guard = self.queues.lock().expect("tool queue registry poisoned");
             let Some(entry) = guard.get(sid) else {
@@ -470,16 +700,19 @@ impl ToolQueueRegistry {
                 return Err(DispatchError::SessionStopping);
             }
         }
+        let _activity_lease = self.sessions.begin_activity(sid);
         let (respond_tx, _respond_rx) = oneshot::channel();
         let job = ToolJob {
             method,
             params,
+            correlation,
             timeout,
             respond: respond_tx,
             inflight,
             lifecycle_cancel: None,
             cancel_cleanup_timeout: CANCEL_CLEANUP_TIMEOUT,
             session_id: sid.clone(),
+            wal_ticket: None,
         };
         forward_one(sid, &self.browsers, &self.sessions, &job)
             .await
@@ -500,7 +733,7 @@ impl ToolQueueRegistry {
         timeout: Duration,
         cancel: Option<AbortToken>,
     ) -> Result<Value, DispatchError> {
-        let (sender, state) = {
+        let slot = {
             let mut guard = self.queues.lock().expect("tool queue registry poisoned");
             let Some(entry) = guard.get_mut(sid) else {
                 return Err(self.session_missing(sid));
@@ -514,14 +747,19 @@ impl ToolQueueRegistry {
             }
             queue_state.busy = true;
             entry.accepting = false;
-            (entry.sender.clone(), Arc::clone(&entry.state))
+            QueueSlot {
+                session_id: sid.clone(),
+                sender: entry.sender.clone(),
+                state: Arc::clone(&entry.state),
+                wal_ticket: None,
+                armed: true,
+            }
         };
         dispatch_with_sender(
-            sender,
-            state,
-            sid.clone(),
+            slot,
             method,
             params,
+            WsCorrelation::default(),
             timeout,
             true,
             None,
@@ -534,30 +772,33 @@ impl ToolQueueRegistry {
 
 #[allow(clippy::too_many_arguments)]
 async fn dispatch_with_sender(
-    sender: mpsc::Sender<ToolJob>,
-    state: Arc<Mutex<QueueState>>,
-    session_id: SessionId,
+    mut slot: QueueSlot,
     method: Method,
     params: Value,
+    correlation: WsCorrelation,
     timeout: Duration,
     wait_for_capacity: bool,
     inflight: Option<Arc<ToolInflightEntry>>,
     lifecycle_cancel: Option<AbortToken>,
     cancel_cleanup_timeout: Duration,
 ) -> Result<Value, DispatchError> {
-    let deadline_cleanup = waits_for_deadline_cleanup(&method);
+    let deadline_cleanup = waits_for_deadline_cleanup(&method, &params);
     let (respond_tx, respond_rx) = oneshot::channel();
+    let wal_ticket = slot.wal_ticket.take();
     let job = ToolJob {
         method,
         params,
+        correlation,
         timeout,
         respond: respond_tx,
         inflight,
         lifecycle_cancel,
         cancel_cleanup_timeout,
-        session_id,
+        session_id: slot.session_id.clone(),
+        wal_ticket,
     };
     let lifecycle_cancellable = job.lifecycle_cancel.is_some();
+    let inflight_cancellable = job.inflight.is_some();
     let dialog_changes = job
         .inflight
         .as_ref()
@@ -565,31 +806,45 @@ async fn dispatch_with_sender(
     if wait_for_capacity {
         let waited = tokio::time::timeout(
             timeout.saturating_add(Duration::from_secs(1)),
-            sender.send(job),
+            slot.sender.send(job),
         )
         .await;
         match waited {
-            Ok(Ok(())) => {}
-            Ok(Err(_)) => {
-                clear_busy(&state);
+            Ok(Ok(())) => slot.disarm(),
+            Ok(Err(send_err)) => {
+                let mut unsent = send_err.0;
+                if let Some(ticket) = unsent.wal_ticket.take() {
+                    ticket
+                        .finish_dispatch_error_async(&unsent.method, &DispatchError::QueueClosed)
+                        .await;
+                }
                 return Err(DispatchError::QueueClosed);
             }
             Err(_) => {
-                clear_busy(&state);
                 return Err(DispatchError::Timeout);
             }
         }
-    } else if let Err(send_err) = sender.try_send(job) {
-        clear_busy(&state);
-        return Err(match send_err {
-            mpsc::error::TrySendError::Full(_) => DispatchError::QueueFull,
-            mpsc::error::TrySendError::Closed(_) => DispatchError::QueueClosed,
-        });
+    } else if let Err(send_err) = slot.sender.try_send(job) {
+        let (err, mut unsent) = match send_err {
+            mpsc::error::TrySendError::Full(job) => (DispatchError::QueueFull, job),
+            mpsc::error::TrySendError::Closed(job) => (DispatchError::QueueClosed, job),
+        };
+        if let Some(ticket) = unsent.wal_ticket.take() {
+            ticket
+                .finish_dispatch_error_async(&unsent.method, &err)
+                .await;
+        }
+        return Err(err);
+    } else {
+        slot.disarm();
     }
-    // Lifecycle teardown, native input and effect-aware transfers keep the worker busy
-    // for bounded compensation after their original deadline. Keep the outer
-    // waiter alive for the same grace period so it cannot abandon reconciliation.
-    let response_grace = if lifecycle_cancellable || deadline_cleanup {
+    // Lifecycle teardown, page actions, effect-aware transfers, AND any
+    // cancellable inflight tool keep the worker busy for bounded compensation
+    // (`cancel_cleanup_timeout`) after cancellation or deadline. Keep the outer
+    // waiter alive for the same grace period so cancelling a non-`cancel_at_deadline`
+    // tool near its deadline cannot return a premature `Timeout` while the worker
+    // is still cleaning up (leaving `busy == true`).
+    let response_grace = if lifecycle_cancellable || deadline_cleanup || inflight_cancellable {
         cancel_cleanup_timeout
     } else {
         Duration::ZERO
@@ -621,10 +876,61 @@ async fn run_worker(
     sessions: Arc<SessionRegistry>,
 ) {
     debug!(session = %sid, "tool queue worker started");
-    while let Some(job) = rx.recv().await {
+    while let Some(mut job) = rx.recv().await {
         let result = forward_one(&sid, &browsers, &sessions, &job).await;
-        clear_busy(&state);
-        let _ = job.respond.send(result);
+        // Settle the Intent WAL ticket (including disk flush) BEFORE clearing
+        // `busy` so neither `bsk debug wait` nor a concurrent mutating RPC can
+        // observe an idle queue before `UNKNOWN` is committed.
+        let wal_undelivered_ok = job
+            .wal_ticket
+            .as_ref()
+            .filter(|_| result.is_ok())
+            .map(|ticket| (ticket.wal(), ticket.operation_id().to_owned()));
+        if let Some(ticket) = job.wal_ticket.take() {
+            if job.respond.is_closed() {
+                // Caller already timed out or disconnected without seeing the reply.
+                // Preserve deterministic non-dispatched errors, but treat an
+                // unobserved `Ok` conservatively as `UNKNOWN`.
+                match &result {
+                    Err(_) => {
+                        ticket.finish_rpc_result_async(&job.method, &result).await;
+                    }
+                    Ok(_) => {
+                        ticket
+                            .finish_dispatch_error_async(&job.method, &DispatchError::Timeout)
+                            .await;
+                    }
+                }
+            } else {
+                ticket.finish_rpc_result_async(&job.method, &result).await;
+            }
+        }
+        // Deliver the reply and clear `busy` under `state`'s lock so:
+        // 1. A caller waking from `respond` cannot observe a spurious `SessionBusy`
+        //    on its very next command.
+        // 2. If the caller's deadline expired *during* the WAL flush (`send` fails
+        //    for an `Ok` result), `busy` remains held until we promote the
+        //    undelivered `Ok` entry to `UNKNOWN` and flush it.
+        let promote_undelivered_ok = {
+            let mut guard = state.lock().expect("queue state poisoned");
+            match job.respond.send(result) {
+                Ok(()) => {
+                    guard.busy = false;
+                    guard.active = None;
+                    None
+                }
+                Err(unsent) if unsent.is_ok() && wal_undelivered_ok.is_some() => wal_undelivered_ok,
+                Err(_) => {
+                    guard.busy = false;
+                    guard.active = None;
+                    None
+                }
+            }
+        };
+        if let Some((wal, op_id)) = promote_undelivered_ok {
+            wal.mark_undelivered_ok_unknown_async(&op_id).await;
+            clear_busy(&state);
+        }
     }
     debug!(session = %sid, "tool queue worker exiting");
 }
@@ -651,37 +957,40 @@ async fn forward_one(
             .as_ref()
             .is_some_and(AbortToken::is_cancelled)
     {
-        return Err(cancelled_error(
+        return Err(tag_not_dispatched(cancelled_error(
             job.inflight.as_deref(),
             "tool dispatch cancelled before forwarding",
-        ));
+        )));
     }
     let Some(session) = sessions.get(sid) else {
-        return Err(RpcError {
+        return Err(tag_not_dispatched(RpcError {
             code: ErrorCode::NotFound,
             message: format!("session {sid} no longer exists"),
             data: None,
-        });
+        }));
     };
     let Some(client) = browsers.get(&session.browser_id) else {
-        return Err(RpcError {
+        return Err(tag_not_dispatched(RpcError {
             code: ErrorCode::NotFound,
             message: "owning browser is no longer connected".into(),
             data: None,
-        });
+        }));
     };
     // The browser is registered but has stopped answering; a call would
     // only hang until its own deadline. Nothing has been sent yet, so this
     // is the one place where "not executed" is certain.
     if client.is_unresponsive() {
-        return Err(super::browsers::extension_unresponsive_error());
+        return Err(tag_not_dispatched(
+            super::browsers::extension_unresponsive_error(),
+        ));
     }
     let rpc_id = next_rpc_id("tool");
-    let request = RequestFrame {
-        id: rpc_id.clone(),
-        method: job.method.clone(),
-        params: Some(job.params.clone()),
-    };
+    let request = RequestFrame::for_extension_ws(
+        rpc_id.clone(),
+        job.method.clone(),
+        job.params.clone(),
+        &job.correlation,
+    );
     // Promote the inflight entry to "forwarded" AND hand the WS request
     // frame to the socket inside the same critical section (review round 2
     // C1). The closure runs while the entry's inner lock is held, so a
@@ -708,10 +1017,10 @@ async fn forward_one(
             match outcome {
                 PromoteOutcome::Promoted => Some(entry.cancel_token()),
                 PromoteOutcome::Cancelled => {
-                    return Err(cancelled_error(
+                    return Err(tag_not_dispatched(cancelled_error(
                         Some(entry),
                         "tool dispatch cancelled before forwarding",
-                    ));
+                    )));
                 }
                 PromoteOutcome::SendFailed => return Err(not_dispatched_error(dispatched)),
             }
@@ -725,10 +1034,10 @@ async fn forward_one(
                 .as_ref()
                 .is_some_and(AbortToken::is_cancelled)
             {
-                return Err(cancelled_error(
+                return Err(tag_not_dispatched(cancelled_error(
                     None,
                     "session lifecycle cancelled before forwarding",
-                ));
+                )));
             }
             dispatched = Some(client.dispatch(request));
             if dispatched.as_ref().is_some_and(Result::is_err) {
@@ -749,6 +1058,8 @@ async fn forward_one(
             id: format!("cancel-{rpc_id}"),
             method: Method::Cancel,
             params: Some(serde_json::json!({ "rpc_id": rpc_id })),
+            audit_id: None,
+            operation_id: None,
         });
         if let Err(err) = client.sink.send(cancel) {
             warn!(%rpc_id, ?err, "failed to forward session lifecycle cancel");
@@ -765,11 +1076,13 @@ async fn forward_one(
                 id: format!("deadline-cancel-{rpc_id}"),
                 method: Method::Cancel,
                 params: Some(serde_json::json!({ "rpc_id": rpc_id })),
+                audit_id: None,
+                operation_id: None,
             }))
             .is_ok()
     };
     let deadline_cancel: Option<&(dyn Fn() -> bool + Sync)> =
-        waits_for_deadline_cleanup(&job.method).then_some(&send_deadline_cancel);
+        waits_for_deadline_cleanup(&job.method, &job.params).then_some(&send_deadline_cancel);
     let waited = await_with_dialog_cancel(
         job.timeout,
         job.cancel_cleanup_timeout,
@@ -789,17 +1102,18 @@ async fn forward_one(
         waited,
         WaitOutcome::Timeout | WaitOutcome::CleanupTimeout | WaitOutcome::TimeoutCleanupFailed
     ) && client.note_unresponsive_if_silent();
-    let response = match with_link_contract(&job.method, waited) {
+    let policy = execution_policy(&job.method, &job.params);
+    let response = match with_link_contract(&job.method, &job.params, waited) {
         WaitOutcome::Response(resp) => resp,
-        WaitOutcome::CancelledAfterResponse(resp) => {
-            if matches!(job.method, Method::ToolSessionStop | Method::ToolTabBorrow)
-                && let ResponseBody::Ok(value) = &resp.body
+        WaitOutcome::CancelledAfterResponse(resp) => match policy.outcome {
+            Outcome::SessionStop | Outcome::TabBorrow
+                if matches!(resp.body, ResponseBody::Ok(_)) =>
             {
                 // The extension completed teardown or committed the borrow
                 // before cancellation. Preserve its confirmed result.
-                return Ok(value.clone());
+                resp
             }
-            if is_native_input(&job.method) {
+            Outcome::EffectAwareInput | Outcome::EffectAwarePage => {
                 if let ResponseBody::Err(err) = &resp.body
                     && !matches!(err.code, ErrorCode::Cancelled | ErrorCode::UserAborted)
                 {
@@ -809,14 +1123,19 @@ async fn forward_one(
                     job.inflight.as_deref(),
                     "tool dispatch cancelled after extension cleanup",
                 );
-                error.data = Some(input_effect_data(Some(&resp.body)));
+                error.data = Some(input_effect_data(
+                    &job.method,
+                    policy.outcome,
+                    Some(&resp.body),
+                    "execution",
+                ));
                 return Err(error);
             }
-            // File transfer commits are irreversible. A late cancel cannot
-            // overwrite a confirmed success, and an unknown transfer effect
-            // must remain explicit so callers do not retry or release upload
-            // staging as though nothing happened.
-            if is_effect_aware_transfer(&job.method) {
+            Outcome::FileTransfer => {
+                // File transfer commits are irreversible. A late cancel cannot
+                // overwrite a confirmed success, and an unknown transfer effect
+                // must remain explicit so callers do not retry or release upload
+                // staging as though nothing happened.
                 match &resp.body {
                     ResponseBody::Ok(_) => resp,
                     ResponseBody::Err(err)
@@ -830,14 +1149,48 @@ async fn forward_one(
                     {
                         return Err(err.clone());
                     }
-                    ResponseBody::Err(_) => {
-                        return Err(cancelled_error(
+                    ResponseBody::Err(err) => {
+                        let mut cancelled = cancelled_error(
                             job.inflight.as_deref(),
                             "tool dispatch cancelled after extension cleanup",
-                        ));
+                        );
+                        let terminal_reason = cancelled
+                            .data
+                            .as_ref()
+                            .and_then(|d| d.get("reason"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        let mut data = if transfer_effect(err) == Some("none") {
+                            err.data
+                                .clone()
+                                .filter(Value::is_object)
+                                .unwrap_or_else(|| serde_json::json!({ "effect_state": "none" }))
+                        } else {
+                            let mut data = err
+                                .data
+                                .clone()
+                                .filter(Value::is_object)
+                                .unwrap_or_else(|| serde_json::json!({}));
+                            data["reason"] = serde_json::json!("transfer_outcome_unknown");
+                            data["effect_state"] = serde_json::json!("unknown");
+                            if data.get("phase").is_none() {
+                                data["phase"] = serde_json::json!("execution");
+                            }
+                            data
+                        };
+                        if let Some(reason) = terminal_reason {
+                            data["reason"] = serde_json::json!(reason);
+                        }
+                        cancelled.data = Some(data);
+                        return Err(cancelled);
                     }
                 }
-            } else {
+            }
+            Outcome::Ordinary
+            | Outcome::SessionStop
+            | Outcome::TabBorrow
+            | Outcome::RequestHelp
+            | Outcome::FullPageCapture => {
                 // For ordinary tools cancellation keeps the existing verdict,
                 // while non-cancel errors still expose compensation failures.
                 if let ResponseBody::Err(err) = resp.body
@@ -850,9 +1203,9 @@ async fn forward_one(
                     "tool dispatch cancelled after extension cleanup",
                 ));
             }
-        }
-        WaitOutcome::TimedOutAfterResponse(resp) => match resp.body {
-            body if is_native_input(&job.method) => {
+        },
+        WaitOutcome::TimedOutAfterResponse(resp) => match (policy.outcome, resp.body) {
+            (Outcome::EffectAwareInput | Outcome::EffectAwarePage, body) => {
                 if let ResponseBody::Err(err) = &body
                     && !matches!(err.code, ErrorCode::Cancelled | ErrorCode::UserAborted)
                 {
@@ -861,35 +1214,47 @@ async fn forward_one(
                 return Err(RpcError {
                     code: ErrorCode::Timeout,
                     message: format!("tool RPC timed out after {:?}", job.timeout),
-                    data: Some(input_effect_data(Some(&body))),
+                    data: Some(input_effect_data(
+                        &job.method,
+                        policy.outcome,
+                        Some(&body),
+                        "execution",
+                    )),
                 });
             }
-            ResponseBody::Ok(value)
-                if matches!(
-                    job.method,
-                    Method::ToolSessionStop | Method::ToolTabBorrow | Method::ToolRequestHelp
-                ) || is_effect_aware_transfer(&job.method) =>
-            {
+            (
+                Outcome::SessionStop
+                | Outcome::TabBorrow
+                | Outcome::RequestHelp
+                | Outcome::FileTransfer,
+                ResponseBody::Ok(value),
+            ) => {
                 // Preserve a completed operation or a settled human-help
                 // outcome received during deadline cleanup.
                 return Ok(value);
             }
-            ResponseBody::Err(err)
-                if !matches!(err.code, ErrorCode::Cancelled | ErrorCode::UserAborted) =>
-            {
+            (
+                Outcome::Ordinary
+                | Outcome::SessionStop
+                | Outcome::TabBorrow
+                | Outcome::RequestHelp
+                | Outcome::FullPageCapture
+                | Outcome::FileTransfer,
+                ResponseBody::Err(err),
+            ) if !matches!(err.code, ErrorCode::Cancelled | ErrorCode::UserAborted) => {
                 return Err(err);
             }
-            ResponseBody::Err(err) if is_effect_aware_transfer(&job.method) => {
+            (Outcome::FileTransfer, ResponseBody::Err(err)) => {
                 return Err(timed_out_transfer_error(&err));
             }
-            _ if matches!(job.method, Method::ToolTabBorrow | Method::ToolRequestHelp) => {
+            (Outcome::TabBorrow | Outcome::RequestHelp, _) => {
                 return Err(RpcError {
                     code: ErrorCode::Timeout,
                     message: "The human interaction deadline expired; the extension cancelled the request".into(),
                     data: Some(serde_json::json!({ "reason": "confirmation_timeout" })),
                 });
             }
-            _ => {
+            (Outcome::Ordinary | Outcome::SessionStop | Outcome::FullPageCapture, _) => {
                 return Err(RpcError {
                     code: ErrorCode::Timeout,
                     message: format!("tool RPC timed out after {:?}", job.timeout),
@@ -899,127 +1264,192 @@ async fn forward_one(
         },
         WaitOutcome::CleanupTimeout => {
             client.pending.lock().unwrap().cancel(&rpc_id);
-            if job.method == Method::ToolTabBorrow {
-                return Err(unknown_borrow_error(ErrorCode::Timeout));
+            match policy.outcome {
+                Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::Timeout)),
+                Outcome::FileTransfer => {
+                    return Err(unknown_transfer_error(
+                        ErrorCode::Timeout,
+                        "cancelled file transfer did not confirm its outcome before cleanup timed out",
+                        "cleanup",
+                        true,
+                    ));
+                }
+                Outcome::EffectAwareInput | Outcome::EffectAwarePage => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: format!(
+                            "cancelled tool did not finish cleanup within {:?}",
+                            job.cancel_cleanup_timeout
+                        ),
+                        data: Some(input_effect_data(
+                            &job.method,
+                            policy.outcome,
+                            None,
+                            "cleanup",
+                        )),
+                    });
+                }
+                Outcome::Ordinary
+                | Outcome::SessionStop
+                | Outcome::RequestHelp
+                | Outcome::FullPageCapture => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: format!(
+                            "cancelled tool did not finish cleanup within {:?}",
+                            job.cancel_cleanup_timeout
+                        ),
+                        data: Some(serde_json::json!({ "reason": "cancel_cleanup_timeout" })),
+                    });
+                }
             }
-            if is_effect_aware_transfer(&job.method) {
-                return Err(unknown_transfer_error(
-                    ErrorCode::Timeout,
-                    "cancelled file transfer did not confirm its outcome before cleanup timed out",
-                    "cleanup",
-                    true,
-                ));
-            }
-            return Err(RpcError {
-                code: ErrorCode::Timeout,
-                message: format!(
-                    "cancelled tool did not finish cleanup within {:?}",
-                    job.cancel_cleanup_timeout
-                ),
-                data: Some(if is_native_input(&job.method) {
-                    input_effect_data(None)
-                } else {
-                    serde_json::json!({ "reason": "cancel_cleanup_timeout" })
-                }),
-            });
         }
         WaitOutcome::TimeoutCleanupFailed => {
             client.pending.lock().unwrap().cancel(&rpc_id);
-            if matches!(
-                job.method,
-                Method::ToolEvaluate
-                    | Method::ToolNavigate
-                    | Method::ToolNavigateBack
-                    | Method::ToolNavigateForward
-                    | Method::ToolReload
-            ) {
-                return Err(RpcError {
-                    code: ErrorCode::Timeout,
-                    message: "page operation timed out and extension cleanup could not be confirmed; page effects may have occurred".into(),
-                    data: Some(serde_json::json!({
-                        "reason": "cancel_cleanup_timeout",
-                        "effect_state": "unknown",
-                    })),
-                });
+            match policy.outcome {
+                Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::Timeout)),
+                Outcome::RequestHelp => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: "request-help timed out and cleanup could not be confirmed".into(),
+                        data: Some(serde_json::json!({ "reason": "confirmation_timeout" })),
+                    });
+                }
+                Outcome::EffectAwarePage => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: "page operation timed out and extension cleanup could not be confirmed; page effects may have occurred".into(),
+                        data: Some(input_effect_data(
+                            &job.method,
+                            policy.outcome,
+                            None,
+                            "cleanup",
+                        )),
+                    });
+                }
+                Outcome::EffectAwareInput => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: "input timed out and extension cleanup could not be confirmed"
+                            .into(),
+                        data: Some(input_effect_data(
+                            &job.method,
+                            policy.outcome,
+                            None,
+                            "cleanup",
+                        )),
+                    });
+                }
+                Outcome::FullPageCapture => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message:
+                            "full-page screenshot timed out and extension cleanup could not be confirmed"
+                                .into(),
+                        data: Some(serde_json::json!({ "reason": "cancel_cleanup_timeout" })),
+                    });
+                }
+                Outcome::FileTransfer => {
+                    return Err(unknown_transfer_error(
+                        ErrorCode::Timeout,
+                        "file transfer timed out and cleanup could not be confirmed",
+                        "cleanup",
+                        true,
+                    ));
+                }
+                Outcome::Ordinary | Outcome::SessionStop => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: format!(
+                            "tool RPC timed out after {:?} and extension cleanup could not be confirmed",
+                            job.timeout
+                        ),
+                        data: Some(serde_json::json!({ "reason": "cancel_cleanup_timeout" })),
+                    });
+                }
             }
-            if job.method == Method::ToolTabBorrow {
-                return Err(unknown_borrow_error(ErrorCode::Timeout));
-            }
-            if job.method == Method::ToolRequestHelp {
-                return Err(RpcError {
-                    code: ErrorCode::Timeout,
-                    message: "request-help timed out and cleanup could not be confirmed".into(),
-                    data: Some(serde_json::json!({ "reason": "confirmation_timeout" })),
-                });
-            }
-            if is_native_input(&job.method) || job.method == Method::ToolScreenshotFullPage {
-                return Err(RpcError {
-                    code: ErrorCode::Timeout,
-                    message: if is_native_input(&job.method) {
-                        "input timed out and extension cleanup could not be confirmed".into()
-                    } else {
-                        "full-page screenshot timed out and extension cleanup could not be confirmed".into()
-                    },
-                    data: Some(if is_native_input(&job.method) {
-                        input_effect_data(None)
-                    } else {
-                        serde_json::json!({ "reason": "cancel_cleanup_timeout" })
-                    }),
-                });
-            }
-            return Err(unknown_transfer_error(
-                ErrorCode::Timeout,
-                "file transfer timed out and cleanup could not be confirmed",
-                "cleanup",
-                true,
-            ));
         }
         WaitOutcome::WaiterClosed => {
             client.pending.lock().unwrap().cancel(&rpc_id);
-            if job.method == Method::ToolTabBorrow {
-                return Err(unknown_borrow_error(ErrorCode::ProtocolError));
+            match policy.outcome {
+                Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::ProtocolError)),
+                Outcome::FileTransfer => {
+                    return Err(unknown_transfer_error(
+                        ErrorCode::ProtocolError,
+                        "file transfer transport closed after dispatch; outcome is unknown",
+                        "transport",
+                        false,
+                    ));
+                }
+                Outcome::EffectAwareInput | Outcome::EffectAwarePage => {
+                    return Err(RpcError {
+                        code: ErrorCode::ProtocolError,
+                        message: "transport closed mid-call".into(),
+                        data: Some(input_effect_data(
+                            &job.method,
+                            policy.outcome,
+                            None,
+                            "transport",
+                        )),
+                    });
+                }
+                Outcome::Ordinary
+                | Outcome::SessionStop
+                | Outcome::RequestHelp
+                | Outcome::FullPageCapture => {
+                    return Err(RpcError {
+                        code: ErrorCode::ProtocolError,
+                        message: "transport closed mid-call".into(),
+                        data: Some(super::browsers::extension_disconnected_data()),
+                    });
+                }
             }
-            if is_effect_aware_transfer(&job.method) {
-                return Err(unknown_transfer_error(
-                    ErrorCode::ProtocolError,
-                    "file transfer transport closed after dispatch; outcome is unknown",
-                    "transport",
-                    false,
-                ));
-            }
-            return Err(RpcError {
-                code: ErrorCode::ProtocolError,
-                message: "transport closed mid-call".into(),
-                data: Some(if is_native_input(&job.method) {
-                    input_effect_data(None)
-                } else {
-                    super::browsers::extension_disconnected_data()
-                }),
-            });
         }
         WaitOutcome::Timeout => {
             client.pending.lock().unwrap().cancel(&rpc_id);
-            if job.method == Method::ToolTabBorrow {
-                return Err(unknown_borrow_error(ErrorCode::Timeout));
+            // Best-effort cancel for ordinary tools that do not block the queue on
+            // cleanup: without notifying the extension, its in-flight handler stays
+            // registered in `activeDialogOperations` and causes subsequent commands
+            // on the same session to fail with "Previous operation is still settling".
+            let _ = send_deadline_cancel();
+            match policy.outcome {
+                Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::Timeout)),
+                Outcome::FileTransfer => {
+                    return Err(unknown_transfer_error(
+                        ErrorCode::Timeout,
+                        "file transfer timed out after dispatch; outcome is unknown",
+                        "transport",
+                        false,
+                    ));
+                }
+                Outcome::EffectAwareInput | Outcome::EffectAwarePage => {
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: format!("tool RPC timed out after {:?}", job.timeout),
+                        data: Some(input_effect_data(
+                            &job.method,
+                            policy.outcome,
+                            None,
+                            "transport",
+                        )),
+                    });
+                }
+                Outcome::Ordinary
+                | Outcome::SessionStop
+                | Outcome::RequestHelp
+                | Outcome::FullPageCapture => {
+                    // Only a method with nothing to report about side effects can
+                    // trade its timeout for the connection diagnosis.
+                    if silent {
+                        return Err(super::browsers::extension_unresponsive_error());
+                    }
+                    return Err(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: format!("tool RPC timed out after {:?}", job.timeout),
+                        data: None,
+                    });
+                }
             }
-            if is_effect_aware_transfer(&job.method) {
-                return Err(unknown_transfer_error(
-                    ErrorCode::Timeout,
-                    "file transfer timed out after dispatch; outcome is unknown",
-                    "transport",
-                    false,
-                ));
-            }
-            // Only a method with nothing to report about side effects can
-            // trade its timeout for the connection diagnosis.
-            if silent && !is_native_input(&job.method) {
-                return Err(super::browsers::extension_unresponsive_error());
-            }
-            return Err(RpcError {
-                code: ErrorCode::Timeout,
-                message: format!("tool RPC timed out after {:?}", job.timeout),
-                data: is_native_input(&job.method).then(|| input_effect_data(None)),
-            });
         }
     };
     match response.body {
@@ -1033,23 +1463,38 @@ async fn forward_one(
 /// stage — plain wait, cancel cleanup or deadline cleanup — so it is
 /// converted once, here, and every arm below then handles an error that
 /// already carries this method's effect contract.
-fn with_link_contract(method: &Method, waited: WaitOutcome) -> WaitOutcome {
-    fn settle(method: &Method, frame: ResponseFrame) -> ResponseFrame {
+fn with_link_contract(method: &Method, params: &Value, waited: WaitOutcome) -> WaitOutcome {
+    fn settle(method: &Method, params: &Value, frame: ResponseFrame) -> ResponseFrame {
+        let outcome = execution_policy(method, params).outcome;
         match frame.body {
             ResponseBody::Err(err) if super::browsers::is_link_failure(&err) => ResponseFrame {
                 id: frame.id,
-                body: ResponseBody::Err(link_failure_error(method, err)),
+                body: ResponseBody::Err(link_failure_error(method, outcome, err)),
             },
+            ResponseBody::Err(mut err)
+                if err.code == ErrorCode::Timeout && outcome.is_effect_aware_action() =>
+            {
+                err.data = Some(input_effect_data(
+                    method,
+                    outcome,
+                    Some(&ResponseBody::Err(err.clone())),
+                    "execution",
+                ));
+                ResponseFrame {
+                    id: frame.id,
+                    body: ResponseBody::Err(err),
+                }
+            }
             body => ResponseFrame { id: frame.id, body },
         }
     }
     match waited {
-        WaitOutcome::Response(frame) => WaitOutcome::Response(settle(method, frame)),
+        WaitOutcome::Response(frame) => WaitOutcome::Response(settle(method, params, frame)),
         WaitOutcome::CancelledAfterResponse(frame) => {
-            WaitOutcome::CancelledAfterResponse(settle(method, frame))
+            WaitOutcome::CancelledAfterResponse(settle(method, params, frame))
         }
         WaitOutcome::TimedOutAfterResponse(frame) => {
-            WaitOutcome::TimedOutAfterResponse(settle(method, frame))
+            WaitOutcome::TimedOutAfterResponse(settle(method, params, frame))
         }
         other => other,
     }
@@ -1058,24 +1503,44 @@ fn with_link_contract(method: &Method, waited: WaitOutcome) -> WaitOutcome {
 /// The request was already on the wire when the connection went away, so
 /// the extension may well have run it. Methods with a side effect keep
 /// their machine-readable "outcome unknown" contract; nothing is replayed.
-fn link_failure_error(method: &Method, err: RpcError) -> RpcError {
-    if is_native_input(method) {
-        return RpcError {
+fn link_failure_error(method: &Method, outcome: Outcome, err: RpcError) -> RpcError {
+    match outcome {
+        Outcome::EffectAwareInput | Outcome::EffectAwarePage => RpcError {
             code: err.code,
             message: err.message,
-            data: Some(input_effect_data(None)),
-        };
-    }
-    if is_effect_aware_transfer(method) {
-        return unknown_transfer_error(
+            data: Some(input_effect_data(method, outcome, None, "transport")),
+        },
+        Outcome::FileTransfer => unknown_transfer_error(
             err.code,
             "extension reconnected; file transfer outcome is unknown",
             "transport",
             false,
-        );
+        ),
+        Outcome::TabBorrow => unknown_borrow_error(err.code),
+        Outcome::Ordinary
+        | Outcome::SessionStop
+        | Outcome::RequestHelp
+        | Outcome::FullPageCapture => err,
     }
-    if matches!(method, Method::ToolTabBorrow) {
-        return unknown_borrow_error(err.code);
+}
+
+/// Stamp structured pre-dispatch absence proof onto errors returned strictly
+/// before `BrowserClient::dispatch` places any frame onto the browser socket.
+fn tag_not_dispatched(mut err: RpcError) -> RpcError {
+    let data = err.data.get_or_insert_with(|| serde_json::json!({}));
+    if data.is_null() {
+        *data = serde_json::json!({});
+    } else if !data.is_object() {
+        *data = serde_json::json!({ "details": data.take() });
+    }
+    data["dispatched"] = serde_json::json!(false);
+    data["effect_state"] = serde_json::json!("none");
+    if data.get("phase").is_none() {
+        data["phase"] = serde_json::json!("precondition");
+    }
+    if err.code == ErrorCode::Cancelled && data.get("reason").is_none() {
+        data["reason"] =
+            serde_json::json!(bsk_protocol::RpcErrorReason::CancelledBeforeDispatch.as_str());
     }
     err
 }
@@ -1085,54 +1550,70 @@ fn link_failure_error(method: &Method, err: RpcError) -> RpcError {
 fn not_dispatched_error(
     dispatched: Option<Result<oneshot::Receiver<ResponseFrame>, super::browsers::SendError>>,
 ) -> RpcError {
-    match dispatched {
+    let err = match dispatched {
         Some(Err(super::browsers::SendError::Terminated(cause))) => cause,
         _ => RpcError {
             code: ErrorCode::ProtocolError,
             message: "browser sink closed before request was queued".into(),
             data: Some(super::browsers::extension_disconnected_data()),
         },
-    }
-}
-
-fn is_native_input(method: &Method) -> bool {
-    matches!(
-        method,
-        Method::ToolClick | Method::ToolPress | Method::ToolWheel | Method::ToolDrag
-    )
+    };
+    tag_not_dispatched(err)
 }
 
 // Preserve the extension's knowledge of whether input was sent. A missing
 // cleanup response cannot establish that replaying the input would be safe.
-fn input_effect_data(response: Option<&ResponseBody>) -> Value {
-    if let Some(ResponseBody::Err(err)) = response
-        && let Some(data) = &err.data
-        && matches!(
-            data.get("effect_state").and_then(Value::as_str),
-            Some("none" | "unknown")
-        )
-    {
-        return data.clone();
+fn input_effect_data(
+    method: &Method,
+    outcome: Outcome,
+    response: Option<&ResponseBody>,
+    phase: &str,
+) -> Value {
+    let mut data = match response {
+        Some(ResponseBody::Err(err)) => err.data.clone().filter(Value::is_object),
+        Some(ResponseBody::Ok(val)) => {
+            let mut obj = serde_json::json!({});
+            if let Some(tid) = val
+                .get("tab_id")
+                .and_then(Value::as_i64)
+                .or_else(|| val.pointer("/dialog/tab_id").and_then(Value::as_i64))
+            {
+                obj["tab_id"] = serde_json::json!(tid);
+            }
+            Some(obj)
+        }
+        None => None,
     }
-    serde_json::json!({ "reason": "input_outcome_unknown", "effect_state": "unknown" })
+    .unwrap_or_else(|| serde_json::json!({}));
+    if !matches!(
+        data.get("effect_state").and_then(Value::as_str),
+        Some("none" | "unknown" | "committed")
+    ) {
+        data["effect_state"] = serde_json::json!("unknown");
+    }
+    if data.get("reason").is_none() {
+        data["reason"] = serde_json::json!(if phase == "cleanup"
+            && outcome == Outcome::EffectAwarePage
+        {
+            "cancel_cleanup_timeout"
+        } else if data["effect_state"] == "unknown" {
+            "input_outcome_unknown"
+        } else {
+            "action_timeout"
+        });
+    }
+    if data.get("phase").is_none() {
+        data["phase"] = serde_json::json!(phase);
+    }
+    data["operation"] = serde_json::json!(method);
+    data
 }
 
-// Native inputs and full-page screenshots must cancel at the daemon deadline: local
+// Page actions and full-page screenshots must cancel at the daemon deadline: local
 // deadlines cannot account for transit delays. Keep the queue held for cleanup.
 // Human interaction deadlines also dismiss their pending UI before releasing the queue.
-fn waits_for_deadline_cleanup(method: &Method) -> bool {
-    matches!(
-        method,
-        Method::ToolScreenshotFullPage
-            | Method::ToolTabBorrow
-            | Method::ToolRequestHelp
-            | Method::ToolEvaluate
-            | Method::ToolNavigate
-            | Method::ToolNavigateBack
-            | Method::ToolNavigateForward
-            | Method::ToolReload
-    ) || is_native_input(method)
-        || is_effect_aware_transfer(method)
+fn waits_for_deadline_cleanup(method: &Method, params: &Value) -> bool {
+    execution_policy(method, params).cancel_at_deadline
 }
 
 fn unknown_borrow_error(code: ErrorCode) -> RpcError {
@@ -1145,10 +1626,6 @@ fn unknown_borrow_error(code: ErrorCode) -> RpcError {
             serde_json::json!({ "reason": "borrow_outcome_unknown", "effect_state": "unknown" }),
         ),
     }
-}
-
-fn is_effect_aware_transfer(method: &Method) -> bool {
-    matches!(method, Method::ToolUpload | Method::ToolDownload)
 }
 
 fn transfer_effect(err: &RpcError) -> Option<&str> {
@@ -1212,7 +1689,7 @@ enum WaitOutcome {
 
 /// A dialog adds one bounded 60s decision budget to the original RPC deadline.
 /// Ordinary requests retain their original timeout; repeated dialogs cannot reset it forever.
-async fn dialog_deadline(
+pub(super) async fn dialog_deadline(
     timeout: Duration,
     mut changes: Option<tokio::sync::watch::Receiver<bool>>,
 ) {
@@ -1347,29 +1824,13 @@ async fn await_with_dialog_cancel(
 /// the result falls back to the legacy `Cancelled` code with
 /// `default_msg`.
 fn cancelled_error(entry: Option<&ToolInflightEntry>, default_msg: &str) -> RpcError {
-    use super::inflight::CancelReason;
-    let (code, message) = match entry.and_then(|e| e.cancel_reason()) {
-        Some(CancelReason::UserAborted) => (
-            ErrorCode::UserAborted,
-            "tool dispatch interrupted by user".to_string(),
-        ),
-        Some(CancelReason::UserMovedTab) => {
-            return RpcError {
-                code: ErrorCode::UserAborted,
-                message:
-                    "session ended because the user moved a controlled tab out of its Agent Window"
-                        .into(),
-                data: Some(
-                    serde_json::json!({ "reason": crate::rpc_reason::SESSION_USER_MOVED_TAB }),
-                ),
-            };
-        }
-        Some(CancelReason::Cancelled) | None => (ErrorCode::Cancelled, default_msg.to_string()),
-    };
-    RpcError {
-        code,
-        message,
-        data: None,
+    match entry {
+        Some(entry) => entry.cancel_error(default_msg),
+        None => RpcError {
+            code: ErrorCode::Cancelled,
+            message: default_msg.to_string(),
+            data: None,
+        },
     }
 }
 
@@ -1624,7 +2085,7 @@ mod forward_one_cancel_reason_tests {
         assert_eq!(error.code, ErrorCode::UserAborted);
         assert_eq!(
             error.data.unwrap()["reason"],
-            crate::rpc_reason::SESSION_USER_MOVED_TAB
+            bsk_protocol::RpcErrorReason::UserMovedTab.as_str()
         );
         assert!(error.message.contains("session ended"));
     }
@@ -1654,12 +2115,14 @@ mod tool_job_session_id_tests {
         let job = ToolJob {
             method: Method::ToolTabList,
             params: serde_json::json!({}),
+            correlation: WsCorrelation::default(),
             timeout: Duration::from_secs(1),
             respond: tx,
             inflight: None,
             lifecycle_cancel: None,
             cancel_cleanup_timeout: CANCEL_CLEANUP_TIMEOUT,
             session_id: SessionId("sess-A".into()),
+            wal_ticket: None,
         };
         assert_eq!(job.session_id.0, "sess-A");
     }
@@ -1721,11 +2184,19 @@ mod link_error_tests {
     }
 
     fn settled(method: Method, stage: fn(ResponseFrame) -> WaitOutcome) -> RpcError {
+        settled_with_params(method, &serde_json::Value::Null, stage)
+    }
+
+    fn settled_with_params(
+        method: Method,
+        params: &serde_json::Value,
+        stage: fn(ResponseFrame) -> WaitOutcome,
+    ) -> RpcError {
         let frame = ResponseFrame {
             id: "rpc".into(),
             body: ResponseBody::Err(reconnected()),
         };
-        match with_link_contract(&method, stage(frame)) {
+        match with_link_contract(&method, params, stage(frame)) {
             WaitOutcome::Response(frame)
             | WaitOutcome::CancelledAfterResponse(frame)
             | WaitOutcome::TimedOutAfterResponse(frame) => match frame.body {
@@ -1754,6 +2225,21 @@ mod link_error_tests {
             assert_eq!(upload["reason"], "transfer_outcome_unknown");
             assert_eq!(upload["effect_state"], "unknown");
 
+            let debug_replay = settled_with_params(
+                Method::ToolDebug,
+                &serde_json::json!({ "action": "replay" }),
+                stage,
+            );
+            let debug_replay = debug_replay.data.unwrap();
+            assert_eq!(debug_replay["effect_state"], "unknown");
+
+            let debug_list = settled_with_params(
+                Method::ToolDebug,
+                &serde_json::json!({ "action": "requests" }),
+                stage,
+            );
+            assert_eq!(debug_list.data.unwrap()["reason"], "extension_reconnected");
+
             let borrow = settled(Method::ToolTabBorrow, stage);
             assert_eq!(borrow.data.unwrap()["reason"], "borrow_outcome_unknown");
 
@@ -1772,7 +2258,11 @@ mod link_error_tests {
                 data: Some(serde_json::json!({ "reason": "navigation_timeout" })),
             }),
         };
-        match with_link_contract(&Method::ToolClick, WaitOutcome::Response(frame)) {
+        match with_link_contract(
+            &Method::ToolClick,
+            &serde_json::Value::Null,
+            WaitOutcome::Response(frame),
+        ) {
             WaitOutcome::Response(ResponseFrame {
                 body: ResponseBody::Err(err),
                 ..
@@ -1787,21 +2277,20 @@ mod link_error_tests {
 #[cfg(test)]
 mod ended_session_dispatch_tests {
     use super::{super::sessions::SessionEnd, DispatchError};
-    use crate::rpc_reason;
-    use bsk_protocol::ErrorCode;
+    use bsk_protocol::{ErrorCode, RpcErrorReason};
 
     #[test]
     fn ended_session_surfaces_reason_and_timestamp() {
         let rpc = DispatchError::SessionNotFound {
             ended: Some(SessionEnd {
-                reason: rpc_reason::SESSION_IDLE_TIMEOUT,
+                reason: RpcErrorReason::SessionIdleTimeout.as_str(),
                 ended_unix_ms: 1_760_000_000_000,
             }),
         }
         .into_rpc();
         assert_eq!(rpc.code, ErrorCode::NotFound);
         let data = rpc.data.expect("ended session must carry data");
-        assert_eq!(data["reason"], rpc_reason::SESSION_IDLE_TIMEOUT);
+        assert_eq!(data["reason"], RpcErrorReason::SessionIdleTimeout.as_str());
         assert_eq!(data["ended_unix_ms"], 1_760_000_000_000i64);
     }
 
@@ -1818,4 +2307,156 @@ fn epoch_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+#[cfg(test)]
+mod action_timeout_tests {
+    use super::*;
+    use crate::daemon::browsers::{BrowserClient, BrowserId, BrowserSink, Liveness, Pending};
+    use crate::daemon::sessions::Session;
+    use serde_json::json;
+
+    async fn timeout_action(method: Method, response: Option<ResponseBody>) -> RpcError {
+        let browsers = Arc::new(BrowserRegistry::new());
+        let sessions = Arc::new(SessionRegistry::new());
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let client = Arc::new(BrowserClient {
+            id: BrowserId("timeout-browser".into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
+            browser_name: "chrome".into(),
+            browser_version: "1".into(),
+            extension_version: "0.4.1".into(),
+            extension_protocol_version: "2.0".into(),
+            label: String::new(),
+            sink: BrowserSink { tx },
+            pending: Mutex::new(Pending::default()),
+            generation: super::super::browsers::next_browser_generation(),
+            connected_at_ms: 0,
+            version_skew: false,
+            liveness: Liveness::default(),
+            enhance: Mutex::new(Default::default()),
+        });
+        browsers.insert(Arc::clone(&client));
+        let sid = SessionId("timeout-session".into());
+        sessions.insert(Session {
+            controller: None,
+            interaction: None,
+            id: sid.clone(),
+            browser_id: client.id.clone(),
+            agent_window_id: Some(100),
+            created_at_ms: 0,
+        });
+        let (respond, _receiver) = oneshot::channel();
+        let task = tokio::spawn(async move {
+            forward_one(
+                &sid,
+                &browsers,
+                &sessions,
+                &ToolJob {
+                    method,
+                    params: json!({"session_id": sid.0}),
+                    correlation: WsCorrelation::default(),
+                    timeout: Duration::from_millis(20),
+                    respond,
+                    inflight: None,
+                    lifecycle_cancel: None,
+                    cancel_cleanup_timeout: Duration::from_millis(20),
+                    session_id: sid.clone(),
+                    wal_ticket: None,
+                },
+            )
+            .await
+        });
+        let Frame::Request(request) = rx.recv().await.unwrap() else {
+            panic!("request expected")
+        };
+        let Frame::Request(cancel) = tokio::time::timeout(Duration::from_secs(1), rx.recv())
+            .await
+            .expect("the deadline must send cancel")
+            .unwrap()
+        else {
+            panic!("cancel expected")
+        };
+        assert_eq!(cancel.method, Method::Cancel);
+        assert_eq!(cancel.params.unwrap()["rpc_id"], request.id);
+        if let Some(body) = response {
+            assert!(client.pending.lock().unwrap().resolve(ResponseFrame {
+                id: request.id,
+                body
+            }));
+        }
+        let error = tokio::time::timeout(Duration::from_secs(1), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(client.pending.lock().unwrap().waiter_count(), 0);
+        assert!(rx.try_recv().is_err(), "the action must never be replayed");
+        error
+    }
+
+    #[tokio::test]
+    async fn deadline_cleanup_preserves_readiness_and_effect_diagnostics() {
+        for method in [
+            Method::ToolFill,
+            Method::ToolSelect,
+            Method::ToolClick,
+            Method::ToolPress,
+            Method::ToolEvaluate,
+            Method::ToolNavigate,
+        ] {
+            let data = json!({
+                "reason": "target_readonly",
+                "phase": "precondition",
+                "effect_state": "none",
+                "recovery": "Inspect the target before choosing an action.",
+                "target": "#readonly"
+            });
+            let error = timeout_action(
+                method.clone(),
+                Some(ResponseBody::Err(RpcError {
+                    code: ErrorCode::Cancelled,
+                    message: "deadline cancelled the readiness wait".into(),
+                    data: Some(data.clone()),
+                })),
+            )
+            .await;
+            assert_eq!(error.code, ErrorCode::Timeout);
+            let mut expected = data;
+            expected["operation"] = json!(method);
+            assert_eq!(error.data.unwrap(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn missing_cleanup_and_late_receipts_keep_the_action_outcome_unknown() {
+        for method in [
+            Method::ToolFill,
+            Method::ToolSelect,
+            Method::ToolEvaluate,
+            Method::ToolNavigate,
+        ] {
+            for response in [None, Some(ResponseBody::Ok(json!({"tab_id": 7})))] {
+                let phase = if response.is_some() {
+                    "execution"
+                } else {
+                    "cleanup"
+                };
+                let error = timeout_action(method.clone(), response).await;
+                assert_eq!(error.code, ErrorCode::Timeout);
+                let data = error.data.unwrap();
+                assert_eq!(data["effect_state"], "unknown");
+                assert_eq!(data["operation"], json!(method));
+                assert_eq!(data["phase"], phase);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn ordinary_read_timeout_sends_best_effort_cancel_to_release_extension_slot() {
+        let error = timeout_action(Method::ToolSnapshot, None).await;
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("tool RPC timed out after"));
+    }
 }

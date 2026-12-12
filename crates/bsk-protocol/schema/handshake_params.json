@@ -1,21 +1,68 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
-  "title": "HandshakeParams",
-  "type": "object",
-  "required": [
-    "browser",
-    "client",
-    "instance_id",
-    "label",
-    "protocol_version",
-    "version"
-  ],
+  "definitions": {
+    "BrowserEngine": {
+      "description": "Browser engine family reported during handshake and status snapshots.",
+      "enum": [
+        "chromium",
+        "firefox"
+      ],
+      "type": "string"
+    },
+    "BrowserPeerInfo": {
+      "properties": {
+        "name": {
+          "type": "string"
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "name",
+        "version"
+      ],
+      "type": "object"
+    }
+  },
+  "description": "Current handshake envelope. The flattened identity remains source-compatible\nwith older Rust callers constructing `HandshakeParams` directly.",
   "properties": {
+    "audit_enabled": {
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
+    "bidi_mode": {
+      "description": "Optional BiDi mode descriptor (e.g. `\"none\"`, `\"restart_remote_agent\"`).",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "browser": {
       "$ref": "#/definitions/BrowserPeerInfo"
     },
     "client": {
       "type": "string"
+    },
+    "engine": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/BrowserEngine"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Browser engine family (`chromium` or `firefox`). Legacy extensions omit it (treated as `chromium`)."
+    },
+    "enhanced": {
+      "description": "Whether this browser is currently in Firefox enhanced mode (WebDriver BiDi).",
+      "type": [
+        "boolean",
+        "null"
+      ]
     },
     "instance_id": {
       "type": "string"
@@ -24,7 +71,7 @@
       "type": "string"
     },
     "min_compatible_peer": {
-      "description": "**Deprecated** — legacy app-semver floor kept for wire compat with pre-protocol peers. New code sends `\"0.0.0\"` and ignores on read.",
+      "description": "**Deprecated** — legacy app-semver floor kept for wire compat with\npre-protocol peers. New code sends `\"0.0.0\"` and ignores on read.",
       "type": [
         "string",
         "null"
@@ -45,21 +92,14 @@
       "type": "string"
     }
   },
-  "definitions": {
-    "BrowserPeerInfo": {
-      "type": "object",
-      "required": [
-        "name",
-        "version"
-      ],
-      "properties": {
-        "name": {
-          "type": "string"
-        },
-        "version": {
-          "type": "string"
-        }
-      }
-    }
-  }
+  "required": [
+    "client",
+    "version",
+    "protocol_version",
+    "instance_id",
+    "browser",
+    "label"
+  ],
+  "title": "HandshakeRequest",
+  "type": "object"
 }
