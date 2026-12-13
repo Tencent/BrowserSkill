@@ -12,7 +12,11 @@ import type { CdpRunner } from "../shared";
 import { throwIfAborted } from "./capture-abort";
 import { verifyDocumentIdentity } from "./document-identity";
 import type { DocumentIdentity } from "./facts";
-import { frameBackendKey, type StructuredSemanticGraph } from "./semantic-graph/types";
+import {
+  frameBackendKey,
+  type SemanticNodeId,
+  type StructuredSemanticGraph,
+} from "./semantic-graph/types";
 import type { VisualCandidate, VisualDiscoveryResult } from "./visual-discovery";
 
 /** Attach by source structure, never by spatial proximity or a guessed label. */
@@ -21,16 +25,19 @@ export function attachVisualEntries(
   graph: StructuredSemanticGraph,
   candidates: readonly VisualCandidate[],
 ): VomScene {
+  // Most pages have no visual refs. Avoid indexing and sorting the entire
+  // semantic tree just to place an empty list.
+  if (!candidates.length) return { ...scene, visuals: [] };
   const retained = new Map(
     scene.nodes
       .filter((n) => n.backendNodeId !== undefined)
       .map((n) => [frameBackendKey(n.frameId!, n.backendNodeId!), n.id]),
   );
   const byId = new Map(scene.nodes.map((n) => [n.id, n]));
-  const parents = new Map<string, number | null>();
-  function parentOf(id: string | undefined): number | null {
-    const path: string[] = [];
-    const seen = new Set<string>();
+  const parents = new Map<SemanticNodeId, number | null>();
+  function parentOf(id: SemanticNodeId | undefined): number | null {
+    const path: SemanticNodeId[] = [];
+    const seen = new Set<SemanticNodeId>();
     while (id && !parents.has(id)) {
       const node = graph.nodes.get(id);
       if (!node) break;
@@ -227,8 +234,13 @@ function page(
   ];
   const footer = `@more observe --cursor ${nextToken}; use this page's ${state.stableRefs ? "visual " : ""}refs before continuing.`;
   if (continued && state.buffer[0]?.context) headers.push(state.buffer[0].context);
-  const fixed = [...headers, ...state.output.notices];
-  let used = fixed.reduce((n, line) => n + cost(line), 0);
+  // Uncapped captures never need a token estimate. For capped captures
+  // account for each rendered string once, including the shared footer.
+  const bounded = Number.isFinite(max);
+  const footerCost = bounded && allowContinuation ? cost(footer) : 0;
+  let used = bounded
+    ? [...headers, ...state.output.notices].reduce((n, line) => n + cost(line), 0)
+    : 0;
   if (allowContinuation && used > max)
     return failure("max_tokens is too small for observation headers and notices");
   const lines = [...headers];
@@ -244,21 +256,24 @@ function page(
     }
     const row = state.buffer[emitted];
     if (!row) break;
-    const reserve =
-      allowContinuation && (state.buffer.length > emitted + 1 || !state.exhausted)
-        ? cost(footer)
-        : 0;
     let text = row.text;
-    if (used + cost(text) + reserve > max && row.minimal) text = row.minimal;
-    if (used + cost(text) + reserve > max) {
-      if (allowContinuation && !emitted)
-        return failure("max_tokens is too small to advance; increase the budget");
-      break;
+    if (bounded) {
+      const reserve = state.buffer.length > emitted + 1 || !state.exhausted ? footerCost : 0;
+      let rowCost = cost(text);
+      if (used + rowCost + reserve > max && row.minimal && row.minimal !== text) {
+        text = row.minimal;
+        rowCost = cost(text);
+      }
+      if (used + rowCost + reserve > max) {
+        if (allowContinuation && !emitted)
+          return failure("max_tokens is too small to advance; increase the budget");
+        break;
+      }
+      used += rowCost;
     }
     if (row.ref) refs.push({ ...row.ref, line: lines.length });
     if (row.frameId) frameIds.add(row.frameId);
     lines.push(text);
-    used += cost(text);
     emitted++;
   }
   lines.push(...state.output.notices);

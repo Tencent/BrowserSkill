@@ -511,6 +511,48 @@ describe.each(["strict", "target"] as const)("completed action receipts (%s)", (
 });
 
 describe("negotiated target control", () => {
+  it("reuses identical sampled text overflow only while the entire frame is unchanged", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    const first = await f.sync();
+    expect(first).toMatchObject({ kind: "baseline", baseline_reason: "fields_incomplete" });
+    const second = await f.sync();
+    expect(second).toMatchObject({
+      kind: "unchanged",
+      previous_observation_id: first.observation_id,
+      changes: [],
+    });
+    expect(second.observation_id).not.toBe(first.observation_id);
+    expect(handleSnapshot).toHaveBeenCalledTimes(2);
+    f.change({ overflowSample: 2, revision: 1 });
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({});
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({ fieldsComplete: true, overflowSample: undefined, revision: 2 });
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it.each([
+    "target",
+    "strict",
+  ] as const)("does not reuse unsupported incomplete fields in %s", async (policy) => {
+    const f = await fixture(policy);
+    f.change({ fieldsComplete: false, overflowSample: policy === "strict" ? 1 : undefined });
+    await f.sync();
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it("does not publish an unchanged receipt if text overflow changes during the second read", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    await f.sync();
+    const { frames } = await f.readFrames.mock.results.at(-1)!.value;
+    f.readFrames.mockResolvedValueOnce({ frames, gaps: [] });
+    f.change({}, false);
+    expect((await f.sync()).message).toContain("Page changed while synchronizing");
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
   it("allows repeated actions beside live fields without any private VOM captures", async () => {
     const f = await fixture();
     for (let tick = 1; tick <= 3; tick++) {

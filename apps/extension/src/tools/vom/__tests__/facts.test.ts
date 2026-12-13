@@ -17,6 +17,33 @@ function node(id: number, parent: number | null): DecodedNode {
 }
 
 describe("document facts", () => {
+  it("matches reordered layout rows, including row zero, without conflating styles or bounds", async () => {
+    const { nodes } = await decodeDocument(
+      {
+        nodes: { backendNodeId: [1, 2, 3, 4], nodeName: [0, 0, 0, 0] },
+        layout: {
+          nodeIndex: [3, 0, 1],
+          styles: [
+            [1, 2],
+            [1, 3],
+            [1, 3],
+          ],
+          bounds: [
+            [0, 0, 20, 30],
+            [5, 5, 10, 10],
+            [5, 6, 10, 10],
+          ],
+        },
+      },
+      ["DIV", "static", "none", "auto"],
+    );
+    expect(nodes.map((n) => n.pointerEvents)).toEqual(["auto", "auto", "auto", "none"]);
+    expect(nodes[2].layout).toBeUndefined();
+    expect(nodes[0].layout?.styles).toBe(nodes[1].layout?.styles);
+    expect(nodes[0].layout?.bounds).not.toEqual(nodes[1].layout?.bounds);
+    expect(nodes[3].layout?.bounds).toEqual([0, 0, 20, 30]);
+  });
+
   it.each([
     1_000, 10_000, 100_000,
   ])("indexes deep and wide inputs of %i without copying ancestors", async (count) => {

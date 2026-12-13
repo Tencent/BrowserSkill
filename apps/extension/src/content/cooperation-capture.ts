@@ -581,6 +581,8 @@ export function attachCooperationCapture() {
       if (nested) yield* controls(nested);
     }
   };
+  let overflowOrder: string | undefined;
+  let overflowSample = 0;
   let documentUrl = location.href;
   const read = () => {
     // Child SPA routes rotate `document` so `frameEpoch` invalidates iframe-bound
@@ -612,6 +614,8 @@ export function attachCooperationCapture() {
     }
     for (const element of fields.keys()) if (!element.isConnected) fields.delete(element);
     let fieldCount = 0;
+    let textOnly = true;
+    let overflow: string[] | undefined;
     const mediaByRoot = new Map<Document | ShadowRoot, { id: string }[]>();
     state.fieldsComplete = true;
     for (const target of controls(document)) {
@@ -623,14 +627,22 @@ export function attachCooperationCapture() {
             ? String(target.value)
             : (target.textContent ?? "");
       if (secret(target)) {
+        textOnly = false;
         fields.delete(target);
         if (target instanceof HTMLInputElement && target.type === "file")
           sampledValues.delete(target);
         else sampledValues.set(target, fullValue);
         continue;
       }
-      const value = fullValue.slice(0, 500);
-      const name = label(target);
+      if (
+        textOnly &&
+        !(
+          target instanceof HTMLTextAreaElement ||
+          (target instanceof HTMLInputElement &&
+            ["text", "search", "email", "url", "tel"].includes(target.type))
+        )
+      )
+        textOnly = false;
       let mediaProgress = false;
       if (target instanceof HTMLInputElement && target.type === "range") {
         const root = target.getRootNode() as Document | ShadowRoot;
@@ -660,7 +672,10 @@ export function attachCooperationCapture() {
         );
       }
       fieldCount++;
-      if (fieldCount > MAX_CHANGES || fullValue.length > 500) state.fieldsComplete = false;
+      if (fieldCount > MAX_CHANGES || fullValue.length > 500) {
+        state.fieldsComplete = false;
+        if (textOnly) (overflow ??= []).push(id(target));
+      }
       const sampled = sampledValues.get(target);
       if (sampled !== undefined && sampled !== fullValue) state.revision++;
       sampledValues.set(target, fullValue);
@@ -668,12 +683,20 @@ export function attachCooperationCapture() {
       if (fields.size < MAX_CHANGES || old)
         fields.set(target, {
           id: id(target),
-          label: name,
-          value,
+          label: label(target),
+          value: fullValue.slice(0, 500),
           ...(mediaProgress ? { kind: "media_progress" as const } : {}),
         });
     }
     for (const element of fields.keys()) if (!element.isConnected) fields.delete(element);
+    // Full values stay in sampledValues. Their changes advance revision, even
+    // without an input event. Also distinguish replaced or reordered controls.
+    const order = textOnly ? overflow?.join(",") : undefined;
+    if (order !== overflowOrder) {
+      overflowOrder = order;
+      overflowSample++;
+    }
+    state.overflowSample = order === undefined ? undefined : overflowSample;
     const media = [...roots].flatMap((root) =>
       [...root.querySelectorAll<HTMLMediaElement>("video,audio")]
         .filter((element) => !isExtensionOverlayNode(element))
