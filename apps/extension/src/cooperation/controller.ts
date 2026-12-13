@@ -1,4 +1,3 @@
-import { inspectVomLine } from "@browser-skill/vom";
 import { injectCooperationAllFrames } from "@/lib/runtime-content-scripts";
 import {
   isAgentControlledTab,
@@ -268,18 +267,38 @@ function quote(text: string): string {
   return JSON.stringify(points.length > 40 ? `${points.slice(0, 39).join("")}…` : text);
 }
 function sameFields(a: Frames, b: Frames, ignoreMediaProgress = false): boolean {
-  const stableFields = (frame: FrameState | undefined) =>
-    frame?.fields.map((field) =>
-      ignoreMediaProgress && field.kind === "media_progress"
-        ? { ...field, value: undefined }
-        : field,
-    );
+  if (a.size !== b.size) return false;
+  for (const [id, { fields }] of a) {
+    const other = b.get(id)?.fields;
+    if (!other || fields.length !== other.length) return false;
+    for (let i = 0; i < fields.length; i++) {
+      const left = fields[i];
+      const right = other[i];
+      if (
+        left.id !== right.id ||
+        left.label !== right.label ||
+        left.kind !== right.kind ||
+        (left.value !== right.value && !(ignoreMediaProgress && left.kind === "media_progress"))
+      )
+        return false;
+    }
+  }
+  return true;
+}
+// An incomplete field list cannot produce a delta. Only an identical, fully
+// sampled text form can reuse the previous observation under target control.
+function sameFieldSamples(a: Frames, b: Frames): boolean {
   return (
-    a.size === b.size &&
-    [...a].every(
-      ([id, frame]) =>
-        JSON.stringify(stableFields(frame)) === JSON.stringify(stableFields(b.get(id))),
-    )
+    sameFrames(a, b, "revision") &&
+    [...a].every(([id, frame]) => {
+      const other = b.get(id)!;
+      return frame.fieldsComplete !== false
+        ? other.fieldsComplete !== false
+        : other.fieldsComplete === false &&
+            frame.overflowSample !== undefined &&
+            frame.overflowSample === other.overflowSample;
+    }) &&
+    sameFields(a, b)
   );
 }
 function sameFocus(a: Frames, b: Frames): boolean {
@@ -1174,8 +1193,9 @@ export class CooperationController implements ControlAuthority {
         const frameEpoch = state.frameEpoch;
         const baseline = state.baseline;
         let evidence = baseline?.evidence;
-        const fieldsComplete = [...before.values()].every(
-          (frame) => frame.fieldsComplete !== false,
+        const fieldsComplete = [...before].every(
+          ([id, frame]) =>
+            frame.fieldsComplete !== false && baseline?.frames.get(id)?.fieldsComplete !== false,
         );
         const sameBudget = baseline !== undefined && baseline.maxTokens === params.max_tokens;
         const sameRootUrl = baseline?.frames.get(0)?.url === before.get(0)?.url;
@@ -1185,7 +1205,10 @@ export class CooperationController implements ControlAuthority {
           sameBudget &&
           baseline.frameEpoch === frameEpoch &&
           sameRootUrl &&
-          fieldsComplete &&
+          (fieldsComplete ||
+            (targetPolicy &&
+              !state.frameGaps.length &&
+              sameFieldSamples(baseline.frames, before))) &&
           baseline.refs === session.refStore.revision &&
           baseline.documentRevision === session.refStore.documentRevision(state.tabId) &&
           sameMedia(baseline.frames, before) &&
@@ -1198,7 +1221,7 @@ export class CooperationController implements ControlAuthority {
         // Target control otherwise re-captures after any activity. When all of it
         // is text a frame logged in full, patch the text the agent already holds.
         const patched =
-          baseline && comparable && !exact && targetPolicy
+          baseline && comparable && fieldsComplete && !exact && targetPolicy
             ? textDelta(baseline.held, params.max_tokens, baseline.frames, before)
             : undefined;
         const text = typeof patched === "object" ? patched : undefined;
@@ -1229,7 +1252,7 @@ export class CooperationController implements ControlAuthority {
         if (text && (text.lines.length || text.focusMoved)) evidence = undefined;
         // A delta updates the model's field values. Refresh private semantic
         // evidence too, without replacing refs or repeating page text to the model.
-        if (delta && baseline && !sameFields(baseline.frames, before))
+        if (delta && baseline && fieldsComplete && !sameFields(baseline.frames, before))
           await captureVomObservation(guardedRunner(cdp), state.tabId, target.url, {
             signal,
             accessibilityLease: state.accessibilityLease,
@@ -1273,6 +1296,14 @@ export class CooperationController implements ControlAuthority {
           signal.aborted ||
           state.epoch !== epoch ||
           (state.frameEpoch !== frameEpoch && (!targetPolicy || delta)) ||
+          (delta &&
+            !fieldsComplete &&
+            (state.frameGaps.length > 0 ||
+              !sameFieldSamples(before, after) ||
+              !sameFrames(before, after, "structure") ||
+              !sameFocus(before, after) ||
+              !sameViewport(before, after) ||
+              !sameMedia(before, after))) ||
           (!targetPolicy &&
             (!sameFields(before, after, true) ||
               !sameMedia(before, after) ||
@@ -1316,7 +1347,6 @@ export class CooperationController implements ControlAuthority {
                       text: observation.text,
                       truncated: observation.truncated,
                       maxTokens: params.max_tokens,
-                      lineMeta: observation.text.split("\n").map((line) => inspectVomLine(line)),
                     }
                   : text && baseline?.held
                     ? {
@@ -1381,27 +1411,30 @@ export class CooperationController implements ControlAuthority {
               ? { previous_observation_id: baseline.observationId }
               : {}),
             ...(text ? { observation_patch: { lines: text.lines } } : {}),
-            changes: [
-              ...(text?.changes ?? []),
-              ...[...after].flatMap(([frameId, frame]) =>
-                frame.fields.flatMap((field) => {
-                  const previous = baseline.frames
-                    .get(frameId)
-                    ?.fields.find((old) =>
-                      field.id ? old.id === field.id : old.label === field.label,
-                    );
-                  return previous?.value === field.value
-                    ? []
-                    : [
-                        {
-                          frame_id: frameId,
-                          ...field,
-                          ...(previous ? { previous_value: previous.value } : {}),
-                        },
-                      ];
-                }),
-              ),
-            ],
+            // Both reads of an overflow sample already matched the baseline.
+            changes: !fieldsComplete
+              ? []
+              : [
+                  ...(text?.changes ?? []),
+                  ...[...after].flatMap(([frameId, frame]) =>
+                    frame.fields.flatMap((field) => {
+                      const previous = baseline.frames
+                        .get(frameId)
+                        ?.fields.find((old) =>
+                          field.id ? old.id === field.id : old.label === field.label,
+                        );
+                      return previous?.value === field.value
+                        ? []
+                        : [
+                            {
+                              frame_id: frameId,
+                              ...field,
+                              ...(previous ? { previous_value: previous.value } : {}),
+                            },
+                          ];
+                    }),
+                  ),
+                ],
           };
         }
         return {

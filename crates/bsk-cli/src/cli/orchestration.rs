@@ -265,6 +265,27 @@ pub fn check_explicit_session_browser_conflict(
     Ok(())
 }
 
+/// Only a caller holding the immediately preceding full observation can
+/// opt out of replay. Waits may advance through unseen intermediate states.
+pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "unchanged"
+        && reply["history_complete"] == true
+        && reply["previous_context_id"].is_string()
+        && (!reply["observation_id"].is_string() || reply["previous_observation_id"].is_string())
+        && reply
+            .get("frame_gaps")
+            .is_none_or(|gaps| gaps.as_array().is_some_and(Vec::is_empty))
+        && reply["changes"].as_array().is_some_and(Vec::is_empty)
+        && reply.get("observation").is_none()
+        && reply.get("observation_patch").is_none()
+        && meta.is_some_and(|m| {
+            m.cache_reusable
+                && m.cached_vom.is_some()
+                && !m.cached_vom_truncated
+                && m.cached_vom_next_cursor.is_none()
+        })
+}
+
 /// Hydrate `/observation/*` fields from [`ScopeResultMeta`] when `cache_reusable`
 /// confirms an exact `unchanged` or text-delta-patched predecessor.
 pub fn hydrate_cached_observation(reply: &mut Value, scope_meta: Option<&ScopeResultMeta>) -> bool {
