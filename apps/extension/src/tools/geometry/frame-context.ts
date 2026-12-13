@@ -150,7 +150,9 @@ export class GeometryContext {
   }
 
   graph(): Promise<FrameDocumentGraph | null> {
-    this.graphPromise ??= this.cdp.getFrameDocuments(this.tabId).catch(() => null);
+    this.graphPromise ??= this.cdp
+      .getFrameDocuments(this.tabId, undefined, { skipQuietWaitWhenIdle: "single-frame" })
+      .catch(() => null);
     return this.graphPromise;
   }
 

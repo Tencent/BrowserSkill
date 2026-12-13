@@ -63,6 +63,14 @@ const SELF_COSMETIC =
 const cleanText = (value: string) => value.replace(/\s+/g, " ").trim();
 const isText = (node: Node | undefined): node is Text => node?.nodeType === 3;
 
+// Used only to prove absence. A collision costs another exact scan. Never
+// retain other elements' text or attribute values in the index.
+function textHash(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  return hash;
+}
+
 /** Isolated-world collection also covers frames; no page-world control API is exposed. */
 export function attachCooperationCapture() {
   let enabled = false;
@@ -362,11 +370,16 @@ export function attachCooperationCapture() {
       if (element.id && referenced.has(element.id)) return false;
     return true;
   };
+  type PeerIndex = { parentId: string; hashes: Set<number> };
+  let peers: PeerIndex | undefined;
   /**
    * The replacements a batch made when it changed nothing but visible text.
    * Undefined for every other batch: those keep requiring a fresh observation.
    */
   const textChanges = (records: MutationRecord[]): Omit<TextChange, "sequence">[] | undefined => {
+    // Only a repeat edit of the very same leaf can carry this index forward.
+    const prior = peers;
+    peers = undefined;
     const replaced = new Map<Text, string>();
     const removals = new Map<Node, MutationRecord>();
     const attributeRecords: MutationRecord[] = [];
@@ -432,7 +445,18 @@ export function attachCooperationCapture() {
         value,
       });
     }
-    if (changes.length && !unseenElsewhere(new Set(changes.map((c) => c.previous_value)))) return;
+    if (!changes.length) return changes;
+    const only = replaced.size === 1 ? replaced.keys().next().value : undefined;
+    const leaf =
+      only?.parentElement?.childNodes.length === 1 &&
+      records.every((r) =>
+        r.type === "characterData"
+          ? r.target === only
+          : r.type === "childList" && r.target === only.parentElement,
+      )
+        ? only
+        : undefined;
+    if (!unseenElsewhere(changes, leaf, prior)) return;
     return changes;
   };
   let burstStart = 0;
@@ -441,15 +465,37 @@ export function attachCooperationCapture() {
    * A replaced text is located in the observation by its old value alone, so
    * nothing else in this document may still read the same.
    */
-  const unseenElsewhere = (texts: Set<string>) => {
-    // ponytail: one walk of the document's text per text-only batch, at most ten
-    // a second. Faster tickers re-capture; index text nodes if they need deltas.
+  const unseenElsewhere = (
+    changes: Omit<TextChange, "sequence">[],
+    leaf: Text | undefined,
+    prior: PeerIndex | undefined,
+  ) => {
     const now = Date.now();
     if (now - burstStart > 1000) {
       burstStart = now;
       burst = 0;
+    } else if (
+      leaf &&
+      prior &&
+      prior.parentId === changes[0].id &&
+      !prior.hashes.has(textHash(changes[0].previous_value))
+    ) {
+      peers = prior;
+      return true;
     }
+    // Keep the ten walks/second limit, even on pages that constantly invalidate the index.
     if (++burst > 10) return false;
+    const texts = new Set(changes.map((c) => c.previous_value));
+    let hashes = leaf && burst >= 2 ? new Set<number>() : undefined;
+    const matches = (raw: string) => {
+      const text = cleanText(raw);
+      if (!text || text.length > MAX_TEXT) return false;
+      if (hashes) {
+        hashes.add(textHash(text));
+        if (hashes.size > 8192) hashes = undefined;
+      }
+      return texts.has(text);
+    };
     for (const root of roots) {
       const walker = document.createTreeWalker(
         root,
@@ -458,16 +504,17 @@ export function attachCooperationCapture() {
       );
       for (let current = walker.nextNode(); current; current = walker.nextNode()) {
         if (isText(current)) {
-          if (texts.has(cleanText(current.data))) return false;
+          if (current !== leaf && matches(current.data)) return false;
           continue;
         }
         const element = current as Element;
         for (const name of ["aria-label", "title", "alt", "placeholder", "value"]) {
           const value = element.getAttribute(name);
-          if (value && texts.has(cleanText(value))) return false;
+          if (value && matches(value)) return false;
         }
       }
     }
+    if (hashes) peers = { parentId: changes[0].id, hashes };
     return true;
   };
   const scheduleSubframeNotify = () => {
@@ -538,6 +585,7 @@ export function attachCooperationCapture() {
   const observer = new MutationObserver(mutations);
   const observeRoot = (root: Document | ShadowRoot) => {
     if (roots.has(root)) return;
+    peers = undefined;
     observer.observe(root, {
       subtree: true,
       childList: true,
@@ -1249,6 +1297,7 @@ export function attachCooperationCapture() {
       return false;
     }
     if (message.kind === COOPERATION_DISABLE) {
+      peers = undefined;
       enabled = false;
       lease = undefined;
       setListenersAttached(false);

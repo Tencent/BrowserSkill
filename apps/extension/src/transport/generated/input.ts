@@ -1949,6 +1949,10 @@ export interface ClickParams {
   image_y?: number;
   modifiers?: KeyModifier[];
   /**
+   * Skip popup observation for this input. New tabs will not gain task control.
+   */
+  no_popup_tracking?: boolean;
+  /**
    * Sync's single-use baseline for untargeted/visual actions under target policy,
    * including untargeted keys and displacement-only drags. Drags with a
    * target ref/selector need only context_id. A script needs it only when it
@@ -4679,6 +4683,10 @@ export interface PressParams {
    */
   key: string;
   modifiers?: KeyModifier[];
+  /**
+   * Skip popup observation for this input. New tabs will not gain task control.
+   */
+  no_popup_tracking?: boolean;
   /**
    * Sync's single-use baseline for untargeted/visual actions under target policy,
    * including untargeted keys and displacement-only drags. Drags with a

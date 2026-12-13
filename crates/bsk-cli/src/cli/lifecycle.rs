@@ -102,8 +102,8 @@ pub struct OpenArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct SyncArgs {
-    /// Omit a fully cached unchanged VOM if you hold the previous observation.
-    /// JSON includes full text only in observation.text.
+    /// Reuse the preceding complete VOM. JSON returns verified text patches
+    /// for eligible changes and omits unchanged pages.
     #[arg(long)]
     pub compact: bool,
 
@@ -1106,13 +1106,14 @@ fn format_state_receipt(
     // `delta` (without `--match-text` or `--json`) stays slim; unpatched field
     // deltas set `cache_reusable = false` and `cached_vom = None`, so stale VOM
     // is never resurrected.
-    let omit = compact
-        && sync
-        && !has_wait_conditions
-        && match_text.is_empty()
-        && !carried_activity
-        && super::orchestration::can_omit_cached_vom(reply, meta);
+    let reuse =
+        compact && sync && !has_wait_conditions && match_text.is_empty() && !carried_activity;
+    let omit = reuse && super::orchestration::can_omit_cached_vom(reply, meta);
+    let patch = reuse
+        && matches!(format, Format::Json)
+        && super::orchestration::can_return_text_patch(reply, meta);
     let hydrated_from_cache = !omit
+        && !patch
         && (!sync || unchanged || !match_text.is_empty() || matches!(format, Format::Json))
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
@@ -1194,8 +1195,12 @@ fn format_state_receipt(
             if !compact {
                 out["vom"] = Value::String(vom.to_owned());
             }
-            if omit {
-                out["vom_omitted"] = Value::Bool(true);
+            if omit || patch {
+                if patch {
+                    out["observation_patch"] = reply["observation_patch"].clone();
+                } else {
+                    out["vom_omitted"] = Value::Bool(true);
+                }
                 out["previous_context_id"] = reply["previous_context_id"].clone();
                 if let Some(id) = reply.get("previous_observation_id") {
                     out["previous_observation_id"] = id.clone();
@@ -1446,6 +1451,91 @@ mod tests {
         uncached.scope_meta.as_mut().unwrap().cache_reusable = false;
         let out = compact_receipt(uncached, Default::default(), Format::Human);
         assert!(!out.contains("vom_omitted") && !out.contains("Save"));
+    }
+
+    #[test]
+    fn compact_json_returns_only_a_verified_text_patch_with_both_predecessor_ids() {
+        let scopes = ImplicitScopeRegistry::new();
+        let sid = SessionId("one".into());
+        scopes.record_cooperate_result(
+            &sid,
+            &json!({
+                "kind":"baseline", "tab_id":7, "context_id":"ctx", "observation_id":"obs1",
+                "observation":{"text":"@vom 1\n  status \"Pending\"\n  @e1 button \"Details\""}
+            }),
+        );
+        let reply = json!({
+            "kind":"delta", "tab_id":7, "context_id":"ctx", "previous_context_id":"ctx",
+            "observation_id":"obs2", "previous_observation_id":"obs1", "history_complete":true,
+            "changes":[{"kind":"text","previous_value":"Pending","value":"Ready","lines":[2]}],
+            "observation_patch":{"lines":[{"line":2,"previous":"  status \"Pending\"","text":"  status \"Ready\""}]}
+        });
+        let state = SyncedState {
+            scope_meta: Some(scopes.record_cooperate_result(&sid, &reply)),
+            reply,
+            ..Default::default()
+        };
+        let render = |s| compact_receipt(s, Default::default(), Format::Json);
+        let slim: Value = serde_json::from_str(&render(state.clone())).unwrap();
+        assert_eq!(slim["kind"], "delta");
+        assert_eq!(slim["unchanged"], false);
+        assert_eq!(slim["previous_context_id"], "ctx");
+        assert_eq!(slim["previous_observation_id"], "obs1");
+        assert_eq!(slim["observation_id"], "obs2");
+        assert_eq!(slim["observation_patch"], state.reply["observation_patch"]);
+        assert_eq!(slim["changes"], state.reply["changes"]);
+        assert!(slim.get("observation").is_none() && slim.get("vom_omitted").is_none());
+        let full = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
+            Format::Json,
+        )
+        .unwrap();
+        assert!(full.contains("Ready") && full.contains("Details"));
+        for opts in [
+            ReceiptOptions {
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                match_text: &["Ready".into()],
+                ..Default::default()
+            },
+        ] {
+            let out = compact_receipt(state.clone(), opts, Format::Json);
+            assert!(out.contains("Details") && !out.contains("observation_patch"));
+        }
+        for change in [
+            json!({"previous_observation_id":null}),
+            json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"history_complete":false}),
+            json!({"changes":[{"kind":"field"}]}),
+            json!({"observation_patch":{"lines":[]}}),
+        ] {
+            let mut incomplete = state.clone();
+            incomplete
+                .reply
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(render(incomplete).contains("Details"));
+        }
+        let mut truncated = state.clone();
+        truncated.scope_meta.as_mut().unwrap().cached_vom_truncated = true;
+        assert!(render(truncated).contains("Details"));
+        let mut carried = state.clone();
+        carried.carried_activity = true;
+        assert!(render(carried).contains("Details"));
+        let mut rejected = state;
+        rejected.scope_meta.as_mut().unwrap().cache_reusable = false;
+        assert!(!render(rejected).contains("observation_patch"));
     }
 
     #[test]

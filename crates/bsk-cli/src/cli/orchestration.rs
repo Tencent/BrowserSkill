@@ -267,23 +267,42 @@ pub fn check_explicit_session_browser_conflict(
 
 /// Only a caller holding the immediately preceding full observation can
 /// opt out of replay. Waits may advance through unseen intermediate states.
-pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
-    reply["kind"] == "unchanged"
-        && reply["history_complete"] == true
+fn complete_cached_predecessor(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["history_complete"] == true
         && reply["previous_context_id"].is_string()
         && (!reply["observation_id"].is_string() || reply["previous_observation_id"].is_string())
         && reply
             .get("frame_gaps")
             .is_none_or(|gaps| gaps.as_array().is_some_and(Vec::is_empty))
-        && reply["changes"].as_array().is_some_and(Vec::is_empty)
         && reply.get("observation").is_none()
-        && reply.get("observation_patch").is_none()
         && meta.is_some_and(|m| {
             m.cache_reusable
                 && m.cached_vom.is_some()
                 && !m.cached_vom_truncated
                 && m.cached_vom_next_cursor.is_none()
         })
+}
+
+pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "unchanged"
+        && reply["changes"].as_array().is_some_and(Vec::is_empty)
+        && reply.get("observation_patch").is_none()
+        && complete_cached_predecessor(reply, meta)
+}
+
+/// The daemon only marks a delta reusable after checking its predecessor,
+/// budget, line numbers and old text against the cached observation.
+pub fn can_return_text_patch(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "delta"
+        && reply["observation_id"].is_string()
+        && reply["previous_observation_id"].is_string()
+        && reply["changes"].as_array().is_some_and(|changes| {
+            !changes.is_empty() && changes.iter().all(|change| change["kind"] == "text")
+        })
+        && reply["observation_patch"]["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty())
+        && complete_cached_predecessor(reply, meta)
 }
 
 /// Hydrate `/observation/*` fields from [`ScopeResultMeta`] when `cache_reusable`
@@ -344,6 +363,7 @@ mod tests {
 
     fn base_click() -> ClickParams {
         ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,

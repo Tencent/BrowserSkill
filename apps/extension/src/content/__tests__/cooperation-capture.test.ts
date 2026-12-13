@@ -1362,7 +1362,7 @@ it("marks the log incomplete once it drops a replacement", () => {
   const cell = document.querySelector("#cell")!;
   read();
   for (let version = 1; version <= 70; version++) {
-    // Reads are spaced out: the collector refuses to index a text ticker.
+    // Exercise multiple scan windows.
     vi.setSystemTime(Date.now() + 200);
     cell.textContent = `Version: rev-${version}`;
     read();
@@ -1374,13 +1374,52 @@ it("marks the log incomplete once it drops a replacement", () => {
   expect(state.textFloor).toBe(6);
 });
 
-it("stops logging text that changes more than ten times a second", () => {
+it("keeps a single fast ticker patchable and still detects a duplicate in another attribute", () => {
+  document.body.innerHTML = page;
+  const cell = document.querySelector("#cell")!;
+  document.querySelector("#other")!.setAttribute("title", "Tick 24");
+  const read = collector();
+  read();
+  for (let i = 1; i <= 24; i++) {
+    if (i % 2) cell.textContent = `Tick ${i}`;
+    else (cell.firstChild as Text).data = `Tick ${i}`;
+    read();
+  }
+  expect(read()).toMatchObject({ structure: 24, textual: 24 });
+  expect(
+    across(read, () => {
+      cell.textContent = "Tick 25";
+    }),
+  ).toMatchObject({ textual: 0, texts: [] });
+});
+
+it("drops ticker evidence after another mutation, including an edit in a shadow tree", () => {
+  document.body.innerHTML = page;
+  const shadow = document.querySelector("#other")!.attachShadow({ mode: "open" });
+  shadow.innerHTML = "<span>Other</span>";
+  const cell = document.querySelector("#cell")!;
+  const read = collector();
+  read();
+  for (let i = 1; i <= 3; i++) {
+    cell.textContent = `Tick ${i}`;
+    read();
+  }
+  shadow.querySelector("span")!.textContent = "Tick 3";
+  read();
+  expect(
+    across(read, () => {
+      cell.textContent = "Tick 4";
+    }),
+  ).toMatchObject({ textual: 0, texts: [] });
+});
+
+it("still limits document scans to ten per second when alternating text targets", () => {
   document.body.innerHTML = page;
   const read = collector();
-  const cell = document.querySelector("#cell")!;
+  const cells = document.querySelectorAll("#cell, #other");
   read();
   for (let version = 1; version <= 12; version++) {
-    cell.textContent = `Version: rev-${version}`;
+    cells[version % 2].textContent = `Version: rev-${version}`;
     read();
   }
   expect(read()).toMatchObject({ structure: 12, textual: 10 });

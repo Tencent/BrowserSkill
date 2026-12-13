@@ -2358,7 +2358,9 @@ struct InteractArgs {
     /// delta_x, delta_y. drag: source and target ({ref} or {selector}) or delta ({x, y}), mode,
     /// hold_ms. upload: files (array of paths), optional mode (input|drop; prefer the observed @eN
     /// ref of the visible upload button/trigger, or target input[type=file] directly via selector
-    /// even when hidden). download: out path, optional overwrite. All accept timeout_ms.
+    /// even when hidden). download: out path, optional overwrite. For in-page clicks and
+    /// key presses, no_popup_tracking=true skips waiting for and claiming new tabs.
+    /// All accept timeout_ms.
     #[serde(default)]
     params: Map<String, Value>,
     /// context_id from the latest sync. Required for actions on tabs under shared control.
