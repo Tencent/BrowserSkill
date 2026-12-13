@@ -9,10 +9,15 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { copyIsolatedExtension } from "../../../local-pairing.mjs";
+import { parentPort, workerData } from "node:worker_threads";
+import { attachPairingBackground, copyIsolatedExtension } from "../../../local-pairing.mjs";
 import { withChrome } from "../snapshot-coordinates/chrome.mjs";
 import { createMcpRegressionClient } from "./mcp-client.mjs";
 
+// Optional capture runs change live DOM and AX evidence between timed calls.
+// Trace separately to avoid instrumentation in the headline latency numbers.
+const trace = process.env.BSK_BENCH_TRACE === "1";
+const changes = trace || process.env.BSK_BENCH_CHANGES === "1";
 const cli = resolve(process.env.BSK_TEST_CLI ?? "target/release/bsk");
 const source = resolve(process.env.BSK_BENCH_EXTENSION ?? "apps/extension/dist/chrome-mv3");
 const executable = process.env.BSK_TEST_CHROME;
@@ -52,17 +57,66 @@ const server = createServer((req, res) => {
   res.setHeader("content-type", "text/html; charset=UTF-8");
   res.end("<!doctype html><title>Orders</title>" + (req.url === "/form" ? form : orders));
 });
+// Keep both synchronization points outside the timer in paired runs.
+async function rendezvous(message) {
+  const reply = once(parentPort, "message");
+  parentPort.postMessage(message);
+  assert.notEqual((await reply)[0], "cancel", "Paired benchmark cancelled");
+}
+
 const samples = {};
 async function measure(key, round, run) {
+  if (workerData?.paired) await rendezvous({ key, round });
   const start = performance.now();
   const text = await run();
   const ms = performance.now() - start;
+  if (workerData?.paired) {
+    // Ignore the volatile session and viewport header. Compare every rendered
+    // layer, control, value and action ref on forced and changed captures.
+    const compare = key.startsWith("orders.full") || key.endsWith(".changed");
+    if (compare) assert(text.includes("@layers "));
+    await rendezvous({ done: true, body: compare ? text.slice(text.indexOf("@layers ")) : null });
+  }
   if (round >= 0) {
     const sample = (samples[key] ??= { ms: [], bytes: [], text });
     sample.ms.push(ms);
     sample.bytes.push(Buffer.byteLength(text));
   }
   return text;
+}
+
+async function startTrace(send, extensionPath) {
+  const { sessionId } = await attachPairingBackground(send, extensionPath);
+  async function evaluate(expression) {
+    const reply = await send("Runtime.evaluate", { expression, returnByValue: true }, sessionId);
+    assert(!reply.exceptionDetails, reply.exceptionDetails?.text);
+    return reply.result.value;
+  }
+  // The disposable MV3 worker records timestamps only, never command data.
+  await evaluate(`(() => {
+    const dispatch = chrome.debugger.sendCommand.bind(chrome.debugger);
+    globalThis.captureTrace = [];
+    chrome.debugger.sendCommand = async (...args) => {
+      const start = performance.now();
+      const result = await dispatch(...args);
+      captureTrace.push([args[1], start, performance.now()]);
+      return result;
+    };
+  })()`);
+  return () => evaluate("captureTrace.splice(0)");
+}
+
+async function changePage(send, url) {
+  const target = (await send("Target.getTargets")).targetInfos.find((t) => t.url === url);
+  const { sessionId } = await send("Target.attachToTarget", {
+    targetId: target.targetId,
+    flatten: true,
+  });
+  return async (expression) => {
+    const result = await send("Runtime.evaluate", { expression }, sessionId);
+    assert(!result.exceptionDetails, result.exceptionDetails?.text);
+    return result.result.value;
+  };
 }
 
 let daemon;
@@ -89,6 +143,7 @@ try {
     },
     async (send) => {
       await poll(async () => JSON.parse(await bsk("browsers", "--json")).length);
+      const readTrace = trace ? await startTrace(send, extensionPath) : undefined;
       const mcp = await createMcpRegressionClient(cli, env);
       try {
         for (const page of ["orders", "form"]) {
@@ -127,7 +182,15 @@ try {
                 );
                 const full = await measure("orders.full", i, () => sync());
                 assert(!capped.includes("unchanged=true") && !full.includes("unchanged=true"));
-                assert(full.includes("ORD-2199") && capped.includes("ORD-2199"));
+                for (const output of [full, capped]) {
+                  assert(output.includes("ORD-2199"));
+                  assert.equal(output.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                  // Chrome can resize the viewport as the debugger banner appears.
+                  assert.equal(
+                    output.slice(output.indexOf("@layers ")).trimEnd(),
+                    text.slice(text.indexOf("@layers ")).trimEnd(),
+                  );
+                }
               }
               const normal = await measure(page + ".sync", i, () => sync());
               assert(normal.includes(page === "orders" ? "ORD-2199" : "record-159"));
@@ -157,21 +220,59 @@ try {
                 }
               }
             }
+            const evaluate = (changes || page === "form") && (await changePage(send, url));
+            if (changes) {
+              for (let i = -2; i < rounds; i++) {
+                const marker = "Revision-" + (i + 2);
+                const expression =
+                  page === "orders"
+                    ? `document.querySelector("tbody td").textContent = "Order ${marker}";
+                     document.querySelector("tbody button").setAttribute("aria-label", "View ${marker}")`
+                    : `document.querySelector("input").setAttribute("aria-label", "Field ${marker}");
+                     document.querySelectorAll("input")[159].value = "Tail-${marker}"`;
+                await evaluate(expression);
+                if (trace) await readTrace();
+                const output = await measure(page + ".changed", i, () => sync());
+                assert(!output.includes("unchanged=true"));
+                if (page === "orders") {
+                  assert(output.includes("Order " + marker) && output.includes("View " + marker));
+                  assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
+                  assert(output.includes("ORD-2199"));
+                } else {
+                  assert(output.includes("Field " + marker) && output.includes("Tail-" + marker));
+                }
+                if (trace) {
+                  const calls = await readTrace();
+                  const one = (name) => {
+                    const matches = calls.filter(([method]) => method === name);
+                    assert.equal(matches.length, 1, name);
+                    return matches[0];
+                  };
+                  const [, domStart, domEnd] = one("DOMSnapshot.captureSnapshot");
+                  const [, axStart, axEnd] = one("Accessibility.getFullAXTree");
+                  // Includes decoding and live form enrichment in both schedules.
+                  const identity = calls.find(
+                    ([method, start]) =>
+                      start >= Math.max(domEnd, axEnd) &&
+                      ["Page.createIsolatedWorld", "DOM.getDocument"].includes(method),
+                  );
+                  assert(identity);
+                  if (i >= 0) {
+                    const timings = samples[page + ".changed"];
+                    (timings.captureMs ??= []).push(identity[1] - Math.min(domStart, axStart));
+                    (timings.overlapMs ??= []).push(
+                      Math.max(0, Math.min(domEnd, axEnd) - Math.max(domStart, axStart)),
+                    );
+                  }
+                }
+              }
+            }
             if (page === "form") {
               // Change a value outside the first 64 fields, without DOM mutation or input events.
-              const target = (await send("Target.getTargets")).targetInfos.find(
-                (t) => t.url === url,
+              assert.equal(
+                await evaluate("document.querySelectorAll('input')[159].value='new-tail'"),
+                "new-tail",
               );
-              const { sessionId } = await send("Target.attachToTarget", {
-                targetId: target.targetId,
-                flatten: true,
-              });
-              const result = await send(
-                "Runtime.evaluate",
-                { expression: "document.querySelectorAll('input')[159].value='new-tail'" },
-                sessionId,
-              );
-              assert.equal(result.result.value, "new-tail");
               const updated = await sync(...(compact ? ["--compact"] : []));
               assert(updated.includes("new-tail") && !updated.includes("unchanged=true"));
             } else {
@@ -197,6 +298,8 @@ try {
           JSON.stringify({
             chrome: (await send("Browser.getVersion")).product,
             rounds,
+            changes,
+            trace,
             compact,
             samples,
           }),
