@@ -49,6 +49,9 @@ pub enum MouseButton {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClickParams {
+    /// Skip popup observation for this input. New tabs will not gain task control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_popup_tracking: Option<bool>,
     /// Single-use capture returned by a visual-ref screenshot; requires image coordinates.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_id: Option<String>,
@@ -411,6 +414,9 @@ pub struct FillResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct PressParams {
+    /// Skip popup observation for this input. New tabs will not gain task control.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub no_popup_tracking: Option<bool>,
     pub session_id: String,
     /// Logical key name. Accepts CDP `key` strings (`Enter`, `Escape`,
     /// `ArrowDown`, single characters like `a`), or a compound
@@ -562,6 +568,7 @@ mod tests {
     #[test]
     fn click_params_serialise_ref_field_name() {
         let p = ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,
@@ -582,6 +589,7 @@ mod tests {
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v.get("ref").and_then(|v| v.as_str()), Some("@e3"));
         assert!(v.get("ref_").is_none());
+        assert!(v.get("no_popup_tracking").is_none());
         let round: ClickParams = serde_json::from_value(v).unwrap();
         assert_eq!(round, p);
     }

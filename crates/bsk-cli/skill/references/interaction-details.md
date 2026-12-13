@@ -1,5 +1,9 @@
 # Interaction details
 
+- For a known in-page action, `click` and `press` accept `--no-popup-tracking`
+  (MCP `params.no_popup_tracking: true`). This skips the wait for new tabs
+  and gives up automatic control of any popup from that input. Keep the default
+  for links, sign-in, payment flows and any action that might open a tab.
 - Hover markers such as `[hover first: Shoes | Bags]`, `[has-submenu]`, or
   `[expanded]` identify triggers. Hover the trigger, observe, then use the revealed
   item's ref. Listed labels are not refs; do not click the trigger unless its own

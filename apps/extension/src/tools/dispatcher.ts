@@ -653,7 +653,7 @@ export class ToolDispatcher {
         let result = policy.opensTabs
           ? await withTaskPopups(
               this.sessions,
-              (req.params ?? {}) as { session_id?: string; tab_id?: number },
+              (req.params ?? {}) as Parameters<typeof withTaskPopups>[1],
               (inputSent) => this.invoke(req, ac.signal, inputSent),
               this.onAgentTabClaimed,
               ac.signal,

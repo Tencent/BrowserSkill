@@ -344,6 +344,7 @@ mod tests {
 
     fn base_click() -> ClickParams {
         ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,
