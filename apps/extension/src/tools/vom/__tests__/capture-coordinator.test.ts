@@ -464,6 +464,127 @@ describe("optional root layout deadlines", () => {
 });
 
 describe("captureObservationFacts", () => {
+  it.each([
+    "DOMSnapshot.captureSnapshot",
+    "Accessibility.getFullAXTree",
+  ])("starts both root reads and drains the slower %s before any follow-up read", async (slower) => {
+    const { cdp, logs } = fixture({ frames: [{ frameId: "main" }], form: true });
+    const original = cdp.sendToFrame;
+    let release!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    cdp.sendToFrame = async <T>(
+      handle: FrameDocumentHandle | FrameNodeHandle,
+      method: string,
+      params?: object,
+      guard?: CdpDispatchGuard,
+    ) => {
+      const result = await original<T>(handle, method, params, guard);
+      if (method === slower) await blocked;
+      return result;
+    };
+    const capture = captureObservationFacts(cdp, 4);
+    try {
+      await vi.waitFor(() => {
+        expect(logs.map((call) => call.method)).toContain("DOMSnapshot.captureSnapshot");
+        expect(logs.map((call) => call.method)).toContain("Accessibility.getFullAXTree");
+      });
+      expect(
+        logs.some(({ method }) =>
+          [
+            "Runtime.evaluate",
+            "DOM.getDocument",
+            "Page.createIsolatedWorld",
+            "Accessibility.disable",
+          ].includes(method),
+        ),
+      ).toBe(false);
+    } finally {
+      release();
+    }
+    const facts = await capture;
+    expect(facts.documents[0].identity).toBeDefined();
+    expect(facts.documents[0].axNodes).toHaveLength(1);
+    expect(facts.documents[0].domNodes.some((node) => node.formValue === "typed:main")).toBe(true);
+    expect(logs.filter((c) => c.method === "Accessibility.getFullAXTree")).toHaveLength(1);
+  });
+
+  it.each([
+    "DOMSnapshot.captureSnapshot",
+    "Accessibility.getFullAXTree",
+  ])("stops after a paired root %s timeout even when the other read fails softly", async (timedOut) => {
+    const { cdp, logs } = fixture({ frames: [{ frameId: "main" }], form: true });
+    const original = cdp.sendToFrame;
+    const attempts: string[] = [];
+    cdp.sendToFrame = async (handle, method, params, guard) => {
+      attempts.push(method);
+      if (method === timedOut)
+        throw new CdpReadTimeoutError(method, 4, CAPTURE_READ_TIMEOUT_MS, "root");
+      if (method === "DOMSnapshot.captureSnapshot" || method === "Accessibility.getFullAXTree")
+        throw new Error("no reply data");
+      return original(handle, method, params, guard);
+    };
+    const lease = new AccessibilityLease(4);
+    await expect(
+      captureObservationFacts(cdp, 4, undefined, undefined, { accessibilityLease: lease }),
+    ).rejects.toMatchObject({ name: "CdpReadTimeoutError", method: timedOut });
+    await lease.release(cdp);
+    expect(attempts.slice(-2)).toEqual([
+      "DOMSnapshot.captureSnapshot",
+      "Accessibility.getFullAXTree",
+    ]);
+    expect(logs.every(({ method }) => method.endsWith(".enable"))).toBe(true);
+  });
+
+  it.each([
+    "DOMSnapshot.captureSnapshot",
+    "Accessibility.enable",
+    "Accessibility.getFullAXTree",
+  ])("retains the other source without retrying a recoverable root %s failure", async (method) => {
+    const { cdp, logs } = fixture({ frames: [{ frameId: "main" }], fail: "main:" + method });
+    const facts = await captureObservationFacts(cdp, 4);
+    const domFailed = method === "DOMSnapshot.captureSnapshot";
+    expect(facts.documents[0].domNodes.length > 0).toBe(!domFailed);
+    expect(facts.documents[0].axNodes.length > 0).toBe(domFailed);
+    expect(logs.filter((call) => call.method === method)).toHaveLength(1);
+    expect(facts.issues).toContainEqual(
+      expect.objectContaining({ stage: domFailed ? "dom" : "ax" }),
+    );
+  });
+
+  it("drains a cancelled parallel read before releasing accessibility", async () => {
+    const { cdp, logs } = fixture({ frames: [{ frameId: "main" }] });
+    const original = cdp.sendToFrame;
+    let finish!: () => void;
+    const blocked = new Promise<void>((resolve) => {
+      finish = resolve;
+    });
+    const controller = new AbortController();
+    cdp.sendToFrame = async <T>(
+      handle: FrameDocumentHandle | FrameNodeHandle,
+      method: string,
+      params?: object,
+      guard?: CdpDispatchGuard,
+    ) => {
+      const value = await original<T>(handle, method, params, guard);
+      if (method === "Accessibility.getFullAXTree") await blocked;
+      if (method === "DOMSnapshot.captureSnapshot") controller.abort();
+      return value;
+    };
+    const result = expect(captureObservationFacts(cdp, 4, controller.signal)).rejects.toMatchObject(
+      { name: "AbortError" },
+    );
+    try {
+      await vi.waitFor(() => expect(controller.signal.aborted).toBe(true));
+      expect(logs.at(-1)?.method).toBe("Accessibility.getFullAXTree");
+    } finally {
+      finish();
+    }
+    await result;
+    expect(logs.at(-1)?.method).toBe("Accessibility.disable");
+  });
+
   it("isolates an ancestor session timeout encountered while projecting a nested OOPIF", async () => {
     const f = fixture({
       frames: [
@@ -654,6 +775,9 @@ describe("captureObservationFacts", () => {
     cdp.getFrameDocuments = async () => ({ ...graph, frames: graph.frames.slice(0, 1) });
     const facts = await captureObservationFacts(cdp, 4);
     expect(facts.documents.map((doc) => doc.frame.frameId)).toEqual(["main", "same", "nested"]);
+    expect(
+      logs.filter((c) => c.method === "Accessibility.getFullAXTree").map((c) => c.params.frameId),
+    ).toEqual(["main", "same", "nested"]);
     expect(facts.documents.every((doc) => doc.identity)).toBe(true);
     expect(logs.filter((call) => call.method === "Page.createIsolatedWorld")).toHaveLength(6);
     expect(logs.findIndex((call) => call.method === "Page.createIsolatedWorld")).toBeGreaterThan(
