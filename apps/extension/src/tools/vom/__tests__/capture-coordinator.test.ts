@@ -497,6 +497,40 @@ describe("captureObservationFacts", () => {
     }
   });
 
+  it("requires a complete local frame tree and checks each child's geometry", () => {
+    const page = (child?: number) => ({
+      nodes: {
+        nodeName: child === undefined ? [0] : [0, 1],
+        contentDocumentIndex: child === undefined ? undefined : { index: [1], value: [child] },
+      },
+      layout: { bounds: [[0, 0, 100, 80]] },
+    });
+    const root = page(1);
+    const nested = page(2);
+    const leaf = page();
+    const snapshot = {
+      strings: ["HTML", "IFRAME", "CANVAS"],
+      documents: [root, nested, leaf],
+    };
+    expect(canUseSceneSnapshot(snapshot, 3)).toBe(true);
+    expect(canUseSceneSnapshot(snapshot, 2)).toBe(false);
+    for (const documents of [
+      [root, page(1), leaf],
+      [root, page(3), leaf],
+      [root, page(), page(2)],
+      [root, page(), leaf],
+    ]) {
+      expect(canUseSceneSnapshot({ ...snapshot, documents }, 3)).toBe(false);
+    }
+    leaf.nodes.nodeName.push(1);
+    expect(canUseSceneSnapshot(snapshot, 3)).toBe(false);
+    leaf.nodes.nodeName[1] = 2;
+    expect(canUseSceneSnapshot(snapshot, 3)).toBe(false);
+    leaf.nodes.nodeName.pop();
+    leaf.layout.bounds[0][1] = -900;
+    expect(canUseSceneSnapshot(snapshot, 3)).toBe(false);
+  });
+
   it("checks the current DOM before omitting canvas geometry and resets the hint on navigation", async () => {
     const page = { frames: [{ frameId: "main" }], canvas: false };
     const { cdp, logs } = fixture(page);

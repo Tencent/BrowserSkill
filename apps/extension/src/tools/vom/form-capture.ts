@@ -321,8 +321,9 @@ export async function enrichFormControlStates(
 ): Promise<boolean> {
   const isControl = (node: CapturedNode) =>
     node.tag === "input" || node.tag === "textarea" || node.tag === "select";
-  if (!frameNodeGroups.some((nodes) => nodes.some(isControl))) return true;
-  const inputs = frameNodeGroups.length === 1 ? frameNodeGroups[0].filter(isControl) : [];
+  const controlGroups = frameNodeGroups.filter((nodes) => nodes.some(isControl));
+  if (!controlGroups.length) return true;
+  const inputs = controlGroups.length === 1 ? controlGroups[0].filter(isControl) : [];
   // Firefox's precompiled expression uses the default count of zero.
   const verify =
     !isFirefoxRuntime() &&

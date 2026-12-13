@@ -608,7 +608,9 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
         lease &&
         profile === VISUAL_SNAPSHOT &&
         batches.length === 1 &&
-        batch.frames.length === 1 &&
+        batch.frames.length > 0 &&
+        batch.frames.length < MAX_CAPTURE_READS &&
+        !unavailableFrameIds.size &&
         !batch.process.isOutOfProcess &&
         chrome
           ? lease
@@ -629,7 +631,7 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
         });
         throwCaptureAborted(signal);
         if (sceneLease) {
-          if (canUseSceneSnapshot(snapshot)) simpleScenes.add(sceneLease);
+          if (canUseSceneSnapshot(snapshot, batch.frames.length)) simpleScenes.add(sceneLease);
           else {
             simpleScenes.delete(sceneLease);
             if (sceneOnly) {

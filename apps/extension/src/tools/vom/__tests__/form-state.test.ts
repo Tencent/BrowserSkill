@@ -106,6 +106,45 @@ async function decodeControls(snap: ReturnType<typeof snapshot>) {
 }
 
 describe("form state identity", () => {
+  it("only verifies a single document's text fields even when sibling frames are present", async () => {
+    const fields = [
+      { id: 11, value: "one" },
+      { id: 12, value: "two" },
+    ];
+    const { cdp, nodes } = await fakeCdp([fields, []], (params) => {
+      expect(params.expression).toContain("const verifyCount = 2;");
+      return {
+        result: {
+          deepSerializedValue: {
+            type: "string",
+            value: JSON.stringify(
+              fields.map(({ value }) => ({
+                ...state(value),
+                placeholder: "snapshot placeholder",
+                inForm: false,
+              })),
+            ),
+          },
+        },
+      };
+    });
+    expect(await enrichFormControlStates(cdp, 7, nodes)).toBe(true);
+    expect(nodes[0].filter((n) => n.tag === "input").map((n) => n.inForm)).toEqual([false, false]);
+
+    const split = await fakeCdp([[fields[0]], [fields[1]]], (params) => {
+      expect(params.expression).toContain("const verifyCount = 0;");
+      return reply([
+        [12, { ...state("two"), inForm: false }],
+        [11, { ...state("one"), inForm: true }],
+      ]);
+    });
+    expect(await enrichFormControlStates(split.cdp, 7, split.nodes)).toBe(true);
+    expect(split.nodes.map((group) => group.find((n) => n.tag === "input")?.inForm)).toEqual([
+      true,
+      false,
+    ]);
+  });
+
   it.each([
     "match",
     "reordered",
