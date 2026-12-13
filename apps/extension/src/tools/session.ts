@@ -385,7 +385,8 @@ async function stopSession(
     if (ended) return ended;
 
     // Step 5: decide whether to release (keep) the window or close it.
-    let shouldRelease = (ctx.observedTabs?.size ?? 0) > 0;
+    // If Chrome cannot enumerate the window, never close known user pages.
+    let shouldRelease = Boolean(ctx.observedTabs?.size || ctx.userAddedTabs?.size);
     if (queryApi) {
       try {
         const liveWindowTabs = await queryApi.query({ windowId: ctx.agentWindowId });
@@ -447,7 +448,7 @@ async function stopSession(
         shouldRelease = userTabs.length > 0;
       } catch {
         // A failed query does not prove the window is gone. Preserve the
-        // release decision when observed tabs are known to require protection.
+        // release decision for observed popups and user-added tabs.
       }
     }
 

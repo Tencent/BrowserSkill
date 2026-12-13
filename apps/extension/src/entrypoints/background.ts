@@ -168,6 +168,8 @@ export default defineBackground(() => {
   const cooperation = attachCooperation(
     sessions,
     (tabId) => {
+      // A hand-back can happen after the last tabs.onUpdated for an external link.
+      windowRouting.resumeDeferred();
       void chrome.tabs
         .get(tabId)
         .then((tab) => pushOverlayStateForTab(tabId, tab.windowId))
@@ -187,12 +189,13 @@ export default defineBackground(() => {
       void ensureOverlayInjected(details.tabId, { documentId: details.documentId });
     },
   );
-  // Default collaboration is always present; only explicit help or recording
-  // suspends routing of unrelated tabs out of the task window.
+  // Default collaboration is always present; explicit help, recording, or user-held
+  // control suspends routing of unrelated tabs out of the task window.
   const windowRouting = new AgentWindowRouting(
     sessions,
     chrome,
     (id) => hasActiveHelp(id) || hasActiveRecording(id),
+    (id) => cooperation.isUserHeld(id),
   );
   attachLongScreenshot({
     isTabBusy: (tabId) => sessions.list().some((session) => isAgentControlledTab(session, tabId)),
@@ -355,7 +358,10 @@ export default defineBackground(() => {
     liveSessions: () => (firefox ? 0 : sessions.list().length),
     activeRecordings: () => (firefox ? 0 : (activeRecordingCount() ?? 0)),
   });
-  subscribeActiveRecordings?.(() => runtimeScripts.sync());
+  subscribeActiveRecordings?.(() => {
+    windowRouting.resumeDeferred();
+    return runtimeScripts.sync();
+  });
   const popupSnapshotRefreshers = new Set<() => void>();
   const controlModes = new Map<string, OverlayMode>();
   const minimizedControlSessions = new Set<string>();

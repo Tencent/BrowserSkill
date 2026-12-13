@@ -30,6 +30,8 @@ export interface SessionContext {
   observedTabs?: Set<number>;
   /** Unclassified arrivals and failed external moves must not become implicit tool targets. */
   pendingRoutingTabs?: Set<number>;
+  /** User-opened tabs retained in this Agent Window; excluded from implicit tool targeting. */
+  userAddedTabs?: Set<number>;
   /** Temporary deselection tabs used to preserve Linux window focus during native pointer input. */
   temporaryInputTabs?: Set<number>;
   createdAtMs: number;
@@ -306,6 +308,8 @@ export class SessionManager {
       const removedCreated = ctx.agentCreatedTabs.delete(tabId);
       const removedObserved = ctx.observedTabs?.delete(tabId) ?? false;
       const removedTemp = ctx.temporaryInputTabs?.delete(tabId) ?? false;
+      ctx.pendingRoutingTabs?.delete(tabId);
+      ctx.userAddedTabs?.delete(tabId);
       const removedBorrowed = !isWindowClosing && ctx.borrowedTabs.delete(tabId);
       if (removedCreated || removedObserved || removedTemp || removedBorrowed) {
         affected.push(ctx.sessionId);
@@ -370,6 +374,10 @@ export class SessionManager {
       if (ctx.pendingRoutingTabs?.has(removedTabId)) {
         ctx.pendingRoutingTabs.add(addedTabId);
         ctx.pendingRoutingTabs.delete(removedTabId);
+      }
+      if (ctx.userAddedTabs?.has(removedTabId)) {
+        ctx.userAddedTabs.add(addedTabId);
+        ctx.userAddedTabs.delete(removedTabId);
       }
       if (ctx.temporaryInputTabs?.has(removedTabId)) {
         ctx.temporaryInputTabs.add(addedTabId);
