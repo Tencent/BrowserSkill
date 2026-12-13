@@ -17,6 +17,7 @@ import { createMcpRegressionClient } from "./mcp-client.mjs";
 // Trace separately to avoid instrumentation in the headline latency numbers.
 const paired = process.env.BSK_BENCH_PAIRED === "1";
 const trace = process.env.BSK_BENCH_TRACE === "1";
+const input = process.env.BSK_BENCH_INPUT === "1";
 const changes = trace || process.env.BSK_BENCH_CHANGES === "1";
 const cli = resolve(process.env.BSK_TEST_CLI ?? "target/release/bsk");
 const source = resolve(process.env.BSK_BENCH_EXTENSION ?? "apps/extension/dist/chrome-mv3");
@@ -119,6 +120,66 @@ async function changePage(send, url) {
   };
 }
 
+// Apply only against the exact previous receipt. Check reconstructed page text
+// against a subsequent ordinary sync outside the measured input/receipt calls.
+async function checkCompactSync(key, i, sync, previous, expected) {
+  const receipt = JSON.parse(await measure(key, i, () => sync("--compact", "--json")));
+  let text = receipt.observation?.text;
+  if (receipt.observation_patch) {
+    assert.equal(receipt.previous_observation_id, previous.observation_id);
+    assert.equal(receipt.previous_context_id, previous.context_id);
+    assert(!receipt.unchanged && !receipt.observation && !receipt.vom_omitted);
+    const lines = previous.observation.text.split("\n");
+    for (const patch of receipt.observation_patch.lines) {
+      assert.equal(lines[patch.line - 1], patch.previous);
+      lines[patch.line - 1] = patch.text;
+    }
+    text = lines.join("\n");
+  }
+  assert(text.includes(expected));
+  const next = JSON.parse(await sync("--json"));
+  assert.equal(text, next.observation.text);
+  if (i >= 0 && receipt.observation_patch) {
+    samples[key].patches = (samples[key].patches ?? 0) + 1;
+  }
+  return next;
+}
+
+async function measureInput(session, sync, skipTracking, evaluate) {
+  let previous = JSON.parse(await sync("--json"));
+  for (let i = -2; i < rounds; i++) {
+    for (const [key, index] of [
+      ["click", 2],
+      ["click.inPage", 3],
+      ["press.inPage", 4],
+    ]) {
+      const label = "View order " + index;
+      const ref = previous.observation.text.match(new RegExp('(@e\\d+) button "' + label + '"'))[1];
+      const args = key === "press.inPage" ? ["press", "Enter", "--ref", ref] : ["click", ref];
+      args.push("--session", session, "--context", previous.context_id, "--json");
+      // A build predating the opt-out still performs the same in-page action.
+      if (key.endsWith(".inPage") && skipTracking) args.push("--no-popup-tracking");
+      await measure("orders." + key, i, () => bsk(...args));
+      previous = await checkCompactSync(
+        "orders." + key + ".sync",
+        i,
+        sync,
+        previous,
+        "Selected " + label,
+      );
+    }
+  }
+  // Twelve distinct mutation batches at the same leaf, above the ten full
+  // uniqueness walks allowed per second. Only the final sync is timed.
+  for (let i = -2; i < rounds; i++) {
+    const marker = "Ticker-" + (i + 2) + "-";
+    for (let tick = 0; tick < 12; tick++) {
+      await evaluate('document.querySelector("#result").firstChild.data="' + marker + tick + '"');
+    }
+    previous = await checkCompactSync("orders.ticker", i, sync, previous, marker + "11");
+  }
+}
+
 let daemon;
 try {
   server.listen(0, "127.0.0.1");
@@ -130,6 +191,7 @@ try {
   const extensionPath = await copyIsolatedExtension(source, join(home, "extension"), port);
   const compact =
     process.env.BSK_BENCH_COMPACT !== "0" && (await bsk("sync", "--help")).includes("--compact");
+  const skipTracking = input && (await bsk("click", "--help")).includes("--no-popup-tracking");
   await withChrome(
     {
       executable,
@@ -220,7 +282,7 @@ try {
                 }
               }
             }
-            const evaluate = (changes || page === "form") && (await changePage(send, url));
+            const evaluate = (changes || input || page === "form") && (await changePage(send, url));
             if (changes) {
               for (let i = -2; i < rounds; i++) {
                 const marker = "Revision-" + (i + 2);
@@ -282,6 +344,7 @@ try {
                   assert(receipt.observation.text.includes("ORD-2199") && !receipt.vom_omitted);
                 }
               }
+              if (input) await measureInput(session, sync, skipTracking, evaluate);
               const ref = text.match(/(@e\d+) button "View order 199"/)[1];
               await bsk("click", ref, "--session", session);
               assert(
@@ -301,6 +364,8 @@ try {
             changes,
             trace,
             compact,
+            input,
+            skipTracking,
             samples,
           }),
         );
