@@ -219,13 +219,13 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
           overlayHostConnected: !!overlayHost?.isConnected,
         };
       })()); }],
-  // tools/geometry/frame-context.ts:209
+  // tools/geometry/frame-context.ts:211
   ["expression:({ width: window.innerWidth, height: window.innerHeight })", function () { return (({ width: window.innerWidth, height: window.innerHeight })); }],
-  // browser-driver/chromium-cdp.ts:2774
+  // browser-driver/chromium-cdp.ts:2801
   ["expression:0", function () { return (0); }],
   // video/browser-fixture.ts:29
   ["expression:chrome.runtime.getManifest().name", function () { return (chrome.runtime.getManifest().name); }],
-  // browser-driver/chromium-cdp.ts:1393
+  // browser-driver/chromium-cdp.ts:1394
   ["expression:document.documentElement", function () { return (document.documentElement); }],
   // tools/interaction.ts:1540
   ["expression:document.querySelector(':hover') === null", function () { return (document.querySelector(':hover') === null); }],
@@ -1119,7 +1119,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
     readyForInsert,
   };
 }) as AnyPageFn],
-  // tools/geometry/frame-context.ts:332
+  // tools/geometry/frame-context.ts:334
   ["function:function() {\n          if (!this.isConnected) return null;\n          const style = getComputedStyle(this);\n          return {\n            width: this.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),\n            height: this.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)\n          };\n        }", (function() {
           if (!this.isConnected) return null;
           const style = getComputedStyle(this);
