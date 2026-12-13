@@ -422,20 +422,20 @@ async function commandScaffold(parsed) {
 async function commandSummarize(parsed) {
   const inputs = [...parsed.positionals, ...optionList(parsed, "input")];
   if (inputs.length === 0) throw new Error("summarize requires at least one report path");
-  const paths = [];
+  const paths = new Set();
   for (const input of inputs) {
     if (!input.includes("*")) {
-      paths.push(input);
+      paths.add(resolve(input));
       continue;
     }
     const { glob } = await import("node:fs/promises");
     const matches = [];
     for await (const match of glob(input.replaceAll("\\", "/"))) matches.push(match);
     if (!matches.length) throw new Error(`no reports matched ${input}`);
-    paths.push(...matches.sort());
+    for (const match of matches.sort()) paths.add(resolve(match));
   }
   const reports = await Promise.all(
-    paths.map(async (path) => JSON.parse(await readFile(resolve(path), "utf8"))),
+    [...paths].map(async (path) => JSON.parse(await readFile(path, "utf8"))),
   );
   const rows = summarizeReports(reports);
   if (option(parsed, "json", false)) console.log(JSON.stringify(rows, null, 2));
