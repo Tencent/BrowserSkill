@@ -40,6 +40,10 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Args)]
 pub struct OpenArgs {
+    /// In JSON, emit the VOM once in observation.text and omit the duplicate vom field.
+    #[arg(long)]
+    pub compact: bool,
+
     /// Destination URL to open.
     pub url: String,
 
@@ -98,6 +102,11 @@ pub struct OpenArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct SyncArgs {
+    /// Omit a fully cached unchanged VOM if you hold the previous observation.
+    /// JSON includes full text only in observation.text.
+    #[arg(long)]
+    pub compact: bool,
+
     /// Explicit session ID (omit to resolve via caller scope).
     #[arg(long)]
     pub session: Option<String>,
@@ -255,9 +264,10 @@ pub fn dispatch_open(
             .as_deref()
             .or(Some(nav_reply.url.as_str())),
         None,
-        &[],
-        12,
-        false,
+        ReceiptOptions {
+            compact: args.compact,
+            ..Default::default()
+        },
         format,
     )
 }
@@ -298,9 +308,13 @@ pub fn dispatch_sync(
         args.tab_id,
         None,
         None,
-        &args.match_text,
-        args.context_lines,
-        true,
+        ReceiptOptions {
+            sync: true,
+            compact: args.compact,
+            has_wait_conditions,
+            match_text: &args.match_text,
+            context_lines: args.context_lines,
+        },
         format,
     )
 }
@@ -1025,16 +1039,22 @@ fn format_activity_lines(reply: &Value) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct ReceiptOptions<'a> {
+    sync: bool,
+    compact: bool,
+    has_wait_conditions: bool,
+    match_text: &'a [String],
+    context_lines: u32,
+}
+
 fn render_state_receipt(
     state: SyncedState,
     fallback_session: Option<&str>,
     fallback_tab_id: Option<i64>,
     fallback_url: Option<&str>,
     fallback_title: Option<&str>,
-    match_text: &[String],
-    context_lines: u32,
-    emit_unchanged_flag: bool,
+    options: ReceiptOptions<'_>,
     format: Format,
 ) -> Result<(), CliError> {
     let rendered = format_state_receipt(
@@ -1043,27 +1063,29 @@ fn render_state_receipt(
         fallback_tab_id,
         fallback_url,
         fallback_title,
-        match_text,
-        context_lines,
-        emit_unchanged_flag,
+        options,
         format,
     )?;
     print!("{rendered}");
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_state_receipt(
     mut state: SyncedState,
     fallback_session: Option<&str>,
     fallback_tab_id: Option<i64>,
     fallback_url: Option<&str>,
     fallback_title: Option<&str>,
-    match_text: &[String],
-    context_lines: u32,
-    emit_unchanged_flag: bool,
+    options: ReceiptOptions<'_>,
     format: Format,
 ) -> Result<String, CliError> {
+    let ReceiptOptions {
+        sync,
+        compact,
+        has_wait_conditions,
+        match_text,
+        context_lines,
+    } = options;
     let SyncedState {
         ref mut reply,
         ref scope_meta,
@@ -1084,10 +1106,14 @@ fn format_state_receipt(
     // `delta` (without `--match-text` or `--json`) stays slim; unpatched field
     // deltas set `cache_reusable = false` and `cached_vom = None`, so stale VOM
     // is never resurrected.
-    let hydrated_from_cache = (!emit_unchanged_flag
-        || unchanged
-        || !match_text.is_empty()
-        || matches!(format, Format::Json))
+    let omit = compact
+        && sync
+        && !has_wait_conditions
+        && match_text.is_empty()
+        && !carried_activity
+        && super::orchestration::can_omit_cached_vom(reply, meta);
+    let hydrated_from_cache = !omit
+        && (!sync || unchanged || !match_text.is_empty() || matches!(format, Format::Json))
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
 
@@ -1164,8 +1190,17 @@ fn format_state_receipt(
                 "observation_id": observation_id,
                 "url": url,
                 "title": title,
-                "vom": vom,
             });
+            if !compact {
+                out["vom"] = Value::String(vom.to_owned());
+            }
+            if omit {
+                out["vom_omitted"] = Value::Bool(true);
+                out["previous_context_id"] = reply["previous_context_id"].clone();
+                if let Some(id) = reply.get("previous_observation_id") {
+                    out["previous_observation_id"] = id.clone();
+                }
+            }
             if let Some(obs) = short_obs {
                 out["obs"] = Value::String(obs.to_string());
             }
@@ -1189,7 +1224,7 @@ fn format_state_receipt(
                         Value::String(if is_delta { "merged" } else { "reused" }.into());
                 }
             }
-            if emit_unchanged_flag || unchanged {
+            if sync || unchanged {
                 out["unchanged"] = Value::Bool(unchanged);
             }
             if is_delta {
@@ -1208,8 +1243,12 @@ fn format_state_receipt(
             if history_incomplete {
                 out["history_complete"] = Value::Bool(false);
             }
-            let mut rendered =
-                serde_json::to_string_pretty(&out).map_err(|e| CliError::Local(e.into()))?;
+            let mut rendered = if compact {
+                serde_json::to_string(&out)
+            } else {
+                serde_json::to_string_pretty(&out)
+            }
+            .map_err(|e| CliError::Local(e.into()))?;
             rendered.push('\n');
             Ok(rendered)
         }
@@ -1218,10 +1257,16 @@ fn format_state_receipt(
             let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
             let quoted_title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
             let mut extra_flags = String::new();
-            if emit_unchanged_flag && unchanged {
+            if sync && unchanged {
                 extra_flags.push_str(" unchanged=true");
             } else if is_delta {
                 extra_flags.push_str(" delta=true");
+            }
+            if compact && let Some(obs) = short_obs.or(observation_id) {
+                let _ = write!(extra_flags, " obs={obs}");
+            }
+            if omit {
+                extra_flags.push_str(" vom_omitted=true");
             }
             if obs_truncated == Some(true) {
                 extra_flags.push_str(" truncated=true");
@@ -1307,6 +1352,100 @@ mod tests {
                 scope_meta: Some(meta),
             },
         )
+    }
+
+    fn compact_receipt(state: SyncedState, opts: ReceiptOptions<'_>, format: Format) -> String {
+        format_state_receipt(
+            state,
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                compact: true,
+                sync: true,
+                ..opts
+            },
+            format,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compact_sync_omits_only_an_exact_complete_replay() {
+        let state = SyncedState {
+            reply: json!({
+                "kind":"unchanged", "tab_id":7, "context_id":"ctx2",
+                "observation_id":"obs2", "previous_observation_id":"obs1",
+                "previous_context_id":"ctx1", "history_complete":true, "changes":[],
+            }),
+            scope_meta: Some(ScopeResultMeta {
+                cache_reusable: true,
+                session_id: "one".into(),
+                cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
+                short_obs: Some("o2".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let human = compact_receipt(state.clone(), Default::default(), Format::Human);
+        assert!(human.contains("unchanged=true obs=o2 vom_omitted=true"));
+        assert!(!human.contains("@vom"));
+        let slim: Value = serde_json::from_str(&compact_receipt(
+            state.clone(),
+            Default::default(),
+            Format::Json,
+        ))
+        .unwrap();
+        assert_eq!(slim["previous_observation_id"], "obs1");
+        assert_eq!(slim["observation_id"], "obs2");
+        assert_eq!(slim["vom_omitted"], true);
+        assert!(slim.get("observation").is_none() && slim.get("vom").is_none());
+
+        for options in [
+            ReceiptOptions {
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                match_text: &["Save".into()],
+                ..Default::default()
+            },
+        ] {
+            let out = compact_receipt(state.clone(), options, Format::Json);
+            assert!(!out.contains("vom_omitted"));
+            assert_eq!(out.matches("@vom").count(), 1);
+            assert!(out.contains("observation_origin"));
+        }
+        let mut truncated = state.clone();
+        let meta = truncated.scope_meta.as_mut().unwrap();
+        meta.cached_vom_truncated = true;
+        meta.cached_vom_next_cursor = Some("next".into());
+        let out = compact_receipt(truncated, Default::default(), Format::Human);
+        assert!(out.contains("next_cursor=") && out.contains("Save"));
+        for change in [
+            json!({"history_complete":false}),
+            json!({"previous_observation_id":null}),
+            json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"changes":[{"value":"new"}]}),
+            json!({"kind":"delta","observation_patch":{"lines":[]}}),
+            json!({"kind":"baseline","observation":{"text":"new"}}),
+        ] {
+            let mut changed = state.clone();
+            changed
+                .reply
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(!super::super::orchestration::can_omit_cached_vom(
+                &changed.reply,
+                changed.scope_meta.as_ref()
+            ));
+        }
+        let mut uncached = state;
+        uncached.scope_meta.as_mut().unwrap().cache_reusable = false;
+        let out = compact_receipt(uncached, Default::default(), Format::Human);
+        assert!(!out.contains("vom_omitted") && !out.contains("Save"));
     }
 
     #[test]
@@ -1731,9 +1870,19 @@ mod tests {
         assert_eq!(state.reply["kind"], "delta");
         assert!(state.reply.pointer("/observation/text").is_none());
 
-        let human =
-            format_state_receipt(state, None, None, None, None, &[], 12, true, Format::Human)
-                .unwrap();
+        let human = format_state_receipt(
+            state,
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
+            Format::Human,
+        )
+        .unwrap();
         assert_eq!(
             human,
             "[state session=s1 tab=7 ctx=c2 delta=true url=\"https://app.test/form\" title=\"Form\"]\n[change label=\"Email\" previous=\"old@app.test\" value=\"new@app.test\"]\n"
@@ -1789,9 +1938,10 @@ mod tests {
             None,
             None,
             None,
-            &[],
-            12,
-            true,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
             Format::Human,
         )
         .unwrap();
@@ -1801,8 +1951,19 @@ mod tests {
         );
 
         let json_out: Value = serde_json::from_str(
-            &format_state_receipt(state, None, None, None, None, &[], 12, true, Format::Json)
-                .unwrap(),
+            &format_state_receipt(
+                state,
+                None,
+                None,
+                None,
+                None,
+                ReceiptOptions {
+                    sync: true,
+                    ..Default::default()
+                },
+                Format::Json,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(json_out["unchanged"], true);
@@ -1981,9 +2142,10 @@ mod tests {
             None,
             None,
             None,
-            &[],
-            12,
-            true,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
             Format::Human,
         )
         .unwrap();
@@ -1993,8 +2155,19 @@ mod tests {
             "{human}"
         );
         let json_out: Value = serde_json::from_str(
-            &format_state_receipt(state, None, None, None, None, &[], 12, true, Format::Json)
-                .unwrap(),
+            &format_state_receipt(
+                state,
+                None,
+                None,
+                None,
+                None,
+                ReceiptOptions {
+                    sync: true,
+                    ..Default::default()
+                },
+                Format::Json,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(json_out["activity"][0]["type"], "pointerdown");
@@ -2283,9 +2456,12 @@ mod tests {
                 None,
                 None,
                 None,
-                &["Checkout".into()],
-                1,
-                true,
+                ReceiptOptions {
+                    sync: true,
+                    match_text: &["Checkout".into()],
+                    context_lines: 1,
+                    ..Default::default()
+                },
                 Format::Json,
             )
             .unwrap(),
@@ -2304,9 +2480,12 @@ mod tests {
             None,
             None,
             None,
-            &["Checkout".into()],
-            1,
-            true,
+            ReceiptOptions {
+                sync: true,
+                match_text: &["Checkout".into()],
+                context_lines: 1,
+                ..Default::default()
+            },
             Format::Human,
         )
         .unwrap();

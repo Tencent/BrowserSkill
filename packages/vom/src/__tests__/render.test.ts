@@ -2066,6 +2066,53 @@ describe("selection evidence", () => {
       expect(unitAndErrorForm.text).toContain(`[options: clause_1="${"甲".repeat(48)}…"*]`);
     });
 
+    it("folds only exact cell echoes and keeps the real action, row anchor and continuation context", () => {
+      const input = scene([
+        node({ id: 1, role: "table" }),
+        node({ id: 2, parentId: 1, tag: "tr", role: "row", name: "ORD-1 处理中" }),
+        node({ id: 3, parentId: 2, tag: "td", role: "cell", name: "ORD-1" }),
+        node({ id: 4, parentId: 3, role: "StaticText", name: "ORD-1" }),
+        node({ id: 8, parentId: 4, role: "InlineTextBox", name: "ORD-1" }),
+        node({ id: 5, parentId: 2, tag: "td", role: "cell", name: "处理中" }),
+        node({ id: 6, parentId: 2, tag: "td", role: "cell", name: "查看" }),
+        node({
+          id: 7,
+          parentId: 6,
+          tag: "button",
+          role: "button",
+          name: "查看",
+          backendNodeId: 37,
+          rowAnchor: "ORD-1",
+          disabled: true,
+        }),
+      ]);
+      const full = renderVom(input);
+      expect(full.text).toContain('row "ORD-1 | 处理中"\n      @e1 button "查看" [disabled]');
+      expect(full.text).not.toContain('cell "');
+      const implicit = structuredClone(input);
+      Object.assign(implicit.nodes[0], { tag: "tbody", role: "none" });
+      expect(renderVom(implicit).text).toContain('row "ORD-1 | 处理中"');
+      expect(full.refs).toMatchObject([{ backendNodeId: 37, rowAnchor: "ORD-1" }]);
+      const prepared = prepareObservationRender(input);
+      const rows = Array.from({ [Symbol.iterator]: () => prepared.rows });
+      expect(rows.at(-1)).toMatchObject({
+        context: '@context row "ORD-1 处理中"',
+        ref: { backendNodeId: 37 },
+      });
+      expect(renderVom(input, { maxDepth: 3 }).text).toContain('cell "ORD-1"');
+      for (const [index, patch] of [
+        [1, { attrs: { "aria-label": "ORD-1 处理中" } }],
+        [2, { attrs: { colspan: "2" } }],
+        [3, { name: "extra detail" }],
+        [5, { readonly: true }],
+        [6, { name: "Actions" }],
+      ] as const) {
+        const custom = structuredClone(input);
+        Object.assign(custom.nodes[index], patch);
+        expect(renderVom(custom).text).toContain('cell "ORD-1"');
+      }
+    });
+
     it("keeps 1-2 row tables and interactive rows expanded, and folds >= 3 consecutive pure read-only rows", () => {
       const shortTable = renderVom(
         scene([

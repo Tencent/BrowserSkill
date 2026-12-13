@@ -142,15 +142,15 @@ function resolvedRole(node: SemanticGraphNode): {
   value?: string;
   source: ResolvedSemanticNode["roleSource"];
 } {
-  const rawAxRole = clean(axValue(node.ax?.role));
-  const axRole = normalizeRole(rawAxRole);
-  const attrs = node.dom?.attrs ?? {};
-  const explicitDomRole = normalizeRole(attrs.role);
-  const nativeDomRole = nativeRole(node.dom?.tag.toLowerCase() ?? "", attrs);
+  const rawAxRole = axValue(node.ax?.role);
+  const axRole = rawAxRole?.toLowerCase();
   const usableAxRole = node.ax?.ignored !== true;
   if (usableAxRole && axRole && !["generic", "none", "presentation"].includes(axRole)) {
     return { value: rawAxRole, source: "ax" };
   }
+  const attrs = node.dom?.attrs ?? {};
+  const explicitDomRole = normalizeRole(attrs.role);
+  const nativeDomRole = nativeRole(node.dom?.tag.toLowerCase() ?? "", attrs);
   if (explicitDomRole) return { value: explicitDomRole, source: "dom-explicit" };
   if (nativeDomRole) return { value: nativeDomRole, source: "dom-native" };
   if (rawAxRole) {
@@ -1198,33 +1198,18 @@ export function resolveSemanticGraph(
           : node.dom?.zIndex;
     const rootZIndex =
       node.dom && node.dom.position !== "static" ? indexes.rootStackingZIndex(node.id) : undefined;
-    const vom: ResolvedSemanticNode["vom"] = {
+    const vom: VomNode = {
+      id: node.id,
+      parentId: node.axParentId ?? node.domParentId ?? null,
+      frameId: node.frameId,
+      contextScopeId: frame?.contextScopeId ?? node.frameId,
+      referenceable: node.backendNodeId !== undefined,
       tag,
       rect: node.dom?.rect ?? null,
       paintOrder: node.dom?.paintOrder ?? 0,
-      ...(resolvedZIndex !== undefined ? { zIndex: resolvedZIndex } : {}),
-      ...(rootZIndex !== undefined && rootZIndex !== resolvedZIndex ? { rootZIndex } : {}),
       position: node.dom?.position || "static",
       pointerEvents: node.dom?.pointerEvents || "auto",
-      ...(node.dom?.cursor ? { cursor: node.dom.cursor } : {}),
-      ...(node.dom?.clickable ? { clickable: true } : {}),
-      ...(role ? { role } : {}),
-      ...(name ? { name } : {}),
-      ...(value !== undefined ? { value } : {}),
-      ...(inForm !== undefined ? { inForm } : {}),
-      ...(checked !== undefined ? { checked } : {}),
-      ...(!axIgnored && axProps?.focused === "true" ? { focused: true } : {}),
-      ...(placeholder ? { placeholder } : {}),
       attrs,
-      ...(textContent ? { text: textContent } : {}),
-      ...(nearby ? { nearbyText: nearby } : {}),
-      ...(selectInfo
-        ? {
-            selectOptions: selectInfo.options,
-            ...(selectInfo.truncated ? { selectOptionsTruncated: true } : {}),
-          }
-        : {}),
-      ...(rowAnchor ? { rowAnchor } : {}),
       inputState: inputState(node, role, sourceValue, isSensitive, graph, indexes),
       sensitive: isSensitive,
       // An available AX result is authoritative, including ignored/nonmodal nodes,
@@ -1245,8 +1230,27 @@ export function resolveSemanticGraph(
       inert: Object.prototype.hasOwnProperty.call(attrs, "inert"),
       hasNativeDescendant: indexes.hasNativeDescendant(node.id),
       insideNative: node.domParentId ? indexes.isOrInsideNative(node.domParentId) : false,
-      ...(role?.toLowerCase() === "link" ? { href: externalHrefHost(attrs.href, frame?.url) } : {}),
     };
+    if (node.backendNodeId !== undefined) vom.backendNodeId = node.backendNodeId;
+    if (resolvedZIndex !== undefined) vom.zIndex = resolvedZIndex;
+    if (rootZIndex !== undefined && rootZIndex !== resolvedZIndex) vom.rootZIndex = rootZIndex;
+    if (node.dom?.cursor) vom.cursor = node.dom.cursor;
+    if (node.dom?.clickable) vom.clickable = true;
+    if (role) vom.role = role;
+    if (name) vom.name = name;
+    if (value !== undefined) vom.value = value;
+    if (inForm !== undefined) vom.inForm = inForm;
+    if (checked !== undefined) vom.checked = checked;
+    if (!axIgnored && axProps?.focused === "true") vom.focused = true;
+    if (placeholder) vom.placeholder = placeholder;
+    if (textContent) vom.text = textContent;
+    if (nearby) vom.nearbyText = nearby;
+    if (selectInfo) {
+      vom.selectOptions = selectInfo.options;
+      if (selectInfo.truncated) vom.selectOptionsTruncated = true;
+    }
+    if (rowAnchor) vom.rowAnchor = rowAnchor;
+    if (role?.toLowerCase() === "link") vom.href = externalHrefHost(attrs.href, frame?.url);
     const selected = axIgnored ? undefined : axProps?.selected;
     const expanded = axIgnored ? undefined : axProps?.expanded;
     const hasPopup = axIgnored ? undefined : axProps?.hasPopup;
@@ -1286,9 +1290,8 @@ export function resolveSemanticGraph(
     nodes.set(node.id, {
       ...node,
       vom,
-      referenceable: node.backendNodeId !== undefined,
       roleSource: roleResolution.source,
     });
   }
-  return { ...graph, nodes };
+  return { ...graph, nodes, domChildren: indexes.domChildren, axChildren: indexes.axChildren };
 }
