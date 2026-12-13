@@ -250,6 +250,23 @@ test("command adapter keeps long run names valid for the event server", async ()
   });
 });
 
+test("report summary only counts explicit passing verdicts", () => {
+  const [row] = summarizeReports([
+    {
+      results: [
+        { verification: { status: "passed" } },
+        { verification: { status: "passed-with-unverified" } },
+        { verification: { status: "failed" } },
+        { verification: { status: "skipped" } },
+        { execution: { exitCode: 0 } },
+      ],
+    },
+  ]);
+  assert.equal(row.runs, 5);
+  assert.equal(row.passRate, 2 / 5);
+  assert.equal(row.fullyVerifiedRate, 1 / 5);
+});
+
 test("report summary keeps partial verification distinct from full verification", () => {
   const rows = summarizeReports([
     {

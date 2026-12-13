@@ -36,9 +36,13 @@ export function summarizeReports(reports) {
         Boolean(result.executionError) ||
         result.execution?.timedOut ||
         (result.execution?.exitCode !== undefined && result.execution.exitCode !== 0);
-      if (executionFailed) group.executionFailures += 1;
-      if (result.verification?.status !== "failed" && !executionFailed) group.passed += 1;
-      if (result.verification?.status === "passed" && !executionFailed) group.fullyVerified += 1;
+      if (executionFailed) {
+        group.executionFailures += 1;
+        continue;
+      }
+      const status = result.verification?.status;
+      if (status === "passed" || status === "passed-with-unverified") group.passed += 1;
+      if (status === "passed") group.fullyVerified += 1;
     }
   }
 
