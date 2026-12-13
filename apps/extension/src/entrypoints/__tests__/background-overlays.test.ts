@@ -340,6 +340,7 @@ it("accepts an absent video listener but preserves real overlay replies and erro
 // routing controllers. Module-only routing tests cannot catch wiring regressions.
 it.each([
   "cooperation",
+  "held",
   "help",
   "recording",
 ])("respects external-tab routing and task pages during %s", async (mode) => {
@@ -348,8 +349,14 @@ it.each([
   vi.mocked(hasActiveHelp).mockReturnValue(mode === "help");
   vi.mocked(hasActiveRecording).mockReturnValue(mode === "recording");
   const tabs = new Map<number, chrome.tabs.Tab>();
-  const add = (id: number) => {
-    const tab = { id, windowId: 10, active: false, incognito: false } as chrome.tabs.Tab;
+  const add = (id: number, props: Partial<chrome.tabs.Tab> = {}) => {
+    const tab = {
+      id,
+      windowId: 10,
+      active: false,
+      incognito: false,
+      ...props,
+    } as chrome.tabs.Tab;
     tabs.set(id, tab);
     return tab;
   };
@@ -385,15 +392,23 @@ it.each([
   try {
     f.deps.cooperation!.startSession(f.task.sessionId);
     expect(f.deps.cooperation!.hasSession(f.task.sessionId)).toBe(true);
+    if (mode === "held") {
+      const rev = f.deps.cooperation!.view(10)!.revision;
+      await f.deps.cooperation!.control(10, rev, "hold");
+      expect(f.deps.cooperation!.isUserHeld(f.task.sessionId)).toBe(true);
+    }
     router.sync();
     await vi.advanceTimersByTimeAsync(0);
     f.onCreated.emit(add(20));
     f.onCreatedNavigationTarget.emit({ tabId: 20, sourceTabId: 10 });
+    f.onCreated.emit(add(25, { pendingUrl: "chrome://newtab/" }));
     f.onCreated.emit(add(30));
     await vi.advanceTimersByTimeAsync(150);
     expect(tabs.get(10)!.windowId).toBe(10);
     expect(tabs.get(20)!.windowId).toBe(10);
+    expect(tabs.get(25)!.windowId).toBe(10);
     expect(isAgentControlledTab(f.task, 20)).toBe(false);
+    expect(isAgentControlledTab(f.task, 25)).toBe(false);
     expect(isAgentControlledTab(f.task, 30)).toBe(false);
     if (mode === "cooperation") {
       expect(chrome.tabs.move).toHaveBeenCalledExactlyOnceWith(30, { windowId: 1, index: -1 });

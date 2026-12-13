@@ -187,12 +187,13 @@ export default defineBackground(() => {
       void ensureOverlayInjected(details.tabId, { documentId: details.documentId });
     },
   );
-  // Default collaboration is always present; only explicit help or recording
-  // suspends routing of unrelated tabs out of the task window.
+  // Default collaboration is always present; explicit help, recording, or user-held
+  // control suspends routing of unrelated tabs out of the task window.
   const windowRouting = new AgentWindowRouting(
     sessions,
     chrome,
     (id) => hasActiveHelp(id) || hasActiveRecording(id),
+    (id) => cooperation.isUserHeld(id),
   );
   attachLongScreenshot({
     isTabBusy: (tabId) => sessions.list().some((session) => isAgentControlledTab(session, tabId)),

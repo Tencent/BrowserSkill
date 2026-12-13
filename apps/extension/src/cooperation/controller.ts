@@ -408,6 +408,7 @@ export class CooperationController implements ControlAuthority {
   private readonly tabs = new Map<number, TabState>();
   /** Keep a lost task target until explicit replacement; never fall back to the active tab. */
   private readonly defaultTabs = new Map<string, number>();
+  private readonly stoppedSessions = new Set<string>();
   private readonly sessionCdps = new Map<string, Set<object>>();
   private readonly now: () => number;
   constructor(private readonly deps: CooperationDeps) {
@@ -607,6 +608,14 @@ export class CooperationController implements ControlAuthority {
   view(tabId: number): CooperationView | undefined {
     const state = this.tabs.get(tabId);
     return state ? this.stateView(state) : undefined;
+  }
+  /** Whether the user has explicitly held or stopped this session. */
+  isUserHeld(sessionId: string): boolean {
+    if (this.stoppedSessions.has(sessionId)) return true;
+    for (const state of this.tabs.values()) {
+      if (state.sessionId === sessionId && (state.held || state.stopped)) return true;
+    }
+    return false;
   }
   private humanBusyOrRecentInput(state: TabState): boolean {
     return [...state.frames.values()].some(
@@ -828,7 +837,17 @@ export class CooperationController implements ControlAuthority {
     }
     state.controlRevision++;
     state.authorityRevision++;
-    if (action === "resume") state.stopped = false;
+    if (action === "resume") {
+      state.stopped = false;
+      let anyStopped = false;
+      for (const candidate of this.tabs.values()) {
+        if (candidate.sessionId === state.sessionId && candidate.stopped) {
+          anyStopped = true;
+          break;
+        }
+      }
+      if (!anyStopped) this.stoppedSessions.delete(state.sessionId);
+    }
     this.sessionActivity(state.sessionId);
     const epoch = state.epoch;
     this.changed(state);
@@ -841,6 +860,7 @@ export class CooperationController implements ControlAuthority {
   release(sessionId: string) {
     for (const [id, state] of this.tabs) if (state.sessionId === sessionId) this.releaseTab(id);
     this.defaultTabs.delete(sessionId);
+    this.stoppedSessions.delete(sessionId);
     const cdps = this.sessionCdps.get(sessionId);
     if (cdps) {
       for (const cdp of cdps) evictSessionCdpRunner(cdp, sessionId);
@@ -874,6 +894,7 @@ export class CooperationController implements ControlAuthority {
     }
   }
   stopSession(sessionId: string) {
+    if (this.deps.sessions.has(sessionId)) this.stoppedSessions.add(sessionId);
     for (const state of this.tabs.values())
       if (state.sessionId === sessionId) {
         this.preserve(state);
@@ -897,6 +918,8 @@ export class CooperationController implements ControlAuthority {
     for (const state of this.tabs.values())
       if (!this.deps.sessions.has(state.sessionId)) stale.add(state.sessionId);
     for (const sessionId of this.sessionCdps.keys())
+      if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
+    for (const sessionId of this.stoppedSessions)
       if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
     for (const sessionId of stale) this.release(sessionId);
   }

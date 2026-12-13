@@ -57,13 +57,14 @@ globalThis.run=async(url,soak)=>{
  await chrome.windows.update(user.id,{focused:true,left:0,top:0,width:1400,height:1000});
  await wait(async()=>(await chrome.tabs.get(control.id)).status==='complete'&&(await chrome.windows.get(user.id)).focused,'control load');
  let humanAssistance=false;
- const router=new AgentWindowRouting(manager,chrome,()=>humanAssistance);
+ const router=new AgentWindowRouting(manager,chrome,()=>humanAssistance,(sid)=>cooperation.isUserHeld(sid));
  await sleep(300);
  const focused=[],activated=[],removed=[];
  chrome.windows.onFocusChanged.addListener(id=>focused.push(id));
  chrome.tabs.onActivated.addListener(info=>activated.push(info));
  chrome.tabs.onRemoved.addListener((id,info)=>removed.push({id,...info}));
  const task=await manager.start('background-regression',{size:{width:800,height:600}});
+ const homeTabId=[...task.agentCreatedTabs][0];
  cooperation.startSession(task.sessionId);
  check(cooperation.hasSession(task.sessionId),'default collaboration missing');
  router.sync();
@@ -254,9 +255,45 @@ globalThis.run=async(url,soak)=>{
    check((await chrome.tabs.get(page.id)).windowId===task.agentWindowId,'help popup was not kept in the task window');
    check(manager.findControllingSession(page.id)===null,'help provenance granted control');
   }
+  globalThis.phase='user new tab';
+  const userNewTab=await chrome.tabs.create({windowId:task.agentWindowId,active:true});
+  await sleep(400);
+  check((await chrome.tabs.get(userNewTab.id)).windowId===task.agentWindowId,'user New Tab was routed away');
+  check(manager.findControllingSession(userNewTab.id)===null,'user New Tab granted control');
+  await chrome.tabs.update(userNewTab.id,{url:url+'/user-new-tab'});
+  await wait(async()=>(await chrome.tabs.get(userNewTab.id)).status==='complete','user new tab load');
+  await sleep(400);
+  check((await chrome.tabs.get(userNewTab.id)).windowId===task.agentWindowId,'navigated user New Tab was routed away');
+  check(manager.findControllingSession(userNewTab.id)===null,'navigated user New Tab granted control');
+  const defaultAfterUserTab=await handleSnapshot(manager,{session_id:task.sessionId},deps);
+  check(!defaultAfterUserTab.code&&defaultAfterUserTab.tab_id!==userNewTab.id&&isAgentControlledTab(task,defaultAfterUserTab.tab_id),'default snapshot targeted user-opened tab');
+  const userChild=await openPage(userNewTab.id,'/user-new-tab-child');
+  await sleep(400);
+  check((await chrome.tabs.get(userChild.id)).windowId===task.agentWindowId,'user-opened child popup was routed away');
+  check(manager.findControllingSession(userChild.id)===null,'user-opened child popup granted control');
+  check(task.userAddedTabs?.has(userChild.id)===true,'user-opened child popup was not excluded from default targeting');
+  await chrome.tabs.remove(userChild.id);
+  await chrome.tabs.remove(userNewTab.id);
+  globalThis.phase='user held tab retention';
+  const holdResult=await cooperation.control(homeTabId,cooperation.view(homeTabId).revision,'hold');
+  check(holdResult.ok&&cooperation.isUserHeld(task.sessionId),'failed to hold cooperation control');
+  const heldTab=await chrome.tabs.create({windowId:task.agentWindowId,url:url+'/held-user-tab',active:true});
+  await wait(async()=>(await chrome.tabs.get(heldTab.id)).status==='complete','held user tab load');
+  await cooperation.control(homeTabId,cooperation.view(homeTabId).revision,'resume').catch(()=>{});
+  check(!cooperation.isUserHeld(task.sessionId),'expected resume to clear user hold');
+  await evaluate(heldTab.id,'document.title="After hold resume";void 0');
+  await sleep(400);
+  check((await chrome.tabs.get(heldTab.id)).windowId===task.agentWindowId,'tab added during user hold was routed away after resume');
+  check(manager.findControllingSession(heldTab.id)===null,'tab added during user hold granted control');
+  const defaultAfterHeldTab=await handleSnapshot(manager,{session_id:task.sessionId},deps);
+  check(!defaultAfterHeldTab.code&&defaultAfterHeldTab.tab_id!==heldTab.id&&isAgentControlledTab(task,defaultAfterHeldTab.tab_id),'default snapshot targeted active tab added during user hold');
+  const afterResumeExternal=await chrome.tabs.create({windowId:task.agentWindowId,url:url+'/external-after-resume',active:false});
+  await wait(async()=>(await chrome.tabs.get(afterResumeExternal.id)).windowId!==task.agentWindowId,'external tab after resume was not routed away');
+  await chrome.tabs.remove(afterResumeExternal.id);
+  await chrome.tabs.remove(heldTab.id);
   return {states,backgroundFocusEvents,nativeExternal:true,replacementWindow:nativeFallback.windowId,
-   replacementFocused,closedSourcePopup:true,humanAssistancePopupChain:true,defaultTargetProtected:true,
-   defaultCooperation:true};
+   replacementFocused,closedSourcePopup:true,humanAssistancePopupChain:true,userNewTabRetained:true,
+   userHeldTabRetained:true,defaultTargetProtected:true,defaultCooperation:true};
  } catch(error) {
   throw new Error(JSON.stringify({error:error.message,phase:globalThis.phase,id,idleId,control:control.id,states,focused,removed,
    tabs:(await chrome.tabs.query({})).map(({id,windowId,url,frozen,discarded,openerTabId})=>({id,windowId,url,frozen,discarded,openerTabId})),
