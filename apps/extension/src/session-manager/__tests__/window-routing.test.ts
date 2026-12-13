@@ -1065,3 +1065,158 @@ describe("Agent Window routing", () => {
     expect(f.task.userAddedTabs?.has(204)).toBe(false);
   });
 });
+
+describe("Agent Window routing across control transitions", () => {
+  it("does not close a window with a known retained user tab if the final tab query fails", async () => {
+    const f = await fixture();
+    const closeWindow = vi.spyOn(f.agentWindow, "remove");
+    const tab = f.add(101, { pendingUrl: "chrome://newtab/" });
+    tab.pendingUrl = undefined;
+    tab.url = "https://notes.example/edit";
+    f.api.tabs.onUpdated.emit(101, { url: tab.url }, tab);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(f.task.userAddedTabs?.has(101)).toBe(true);
+
+    const remove = vi.fn(async (id: number) => {
+      f.tabs.delete(id);
+      f.api.tabs.onRemoved.emit(id, { windowId: 10, isWindowClosing: false });
+    });
+    const stopped = await handleSessionStop(
+      f.manager,
+      { session_id: "agent" },
+      {
+        tabsQuery: {
+          get: f.api.tabs.get,
+          query: vi.fn().mockRejectedValue(new Error("query failed")),
+        },
+        tabManagement: { tabs: { ...f.api.tabs, remove } as never },
+      },
+    );
+    expect(stopped).toEqual({ window_released: true });
+    expect(remove).not.toHaveBeenCalledWith(101);
+    expect(closeWindow).not.toHaveBeenCalled();
+  });
+
+  it("keeps a root web tab added during recording out of local defaults once recording ends", async () => {
+    const f = await fixture();
+    f.tabs.get(100)!.active = false;
+    f.userControlled.mockReturnValue(true);
+    const tab = f.add(101, { active: true, url: "https://notes.example/" });
+    await vi.advanceTimersByTimeAsync(200);
+    f.userControlled.mockReturnValue(false);
+    f.api.tabs.onUpdated.emit(101, { title: "Notes" }, tab);
+    await vi.advanceTimersByTimeAsync(200);
+
+    expect(tab.windowId).toBe(10);
+    expect(f.manager.findControllingSession(101)).toBeNull();
+    expect(await resolveTargetTab(f.manager, f.task, undefined, f.api.tabs)).toMatchObject({
+      tabId: 100,
+    });
+  });
+
+  it("routes a pre-hold external link on resume without needing a further tab update", async () => {
+    const f = await fixture();
+    // The session's one-time startup scan has already run.
+    f.router.sync();
+    await vi.advanceTimersByTimeAsync(0);
+    const tab = f.add(101, { url: "https://external.example/" });
+    await vi.advanceTimersByTimeAsync(50);
+    f.userHeld.mockReturnValue(true);
+    await vi.advanceTimersByTimeAsync(150);
+    f.api.tabs.onUpdated.emit(101, { status: "complete" }, tab);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tab.windowId).toBe(10);
+    expect(f.task.pendingRoutingTabs?.has(101)).toBe(true);
+
+    f.userHeld.mockReturnValue(false);
+    f.router.sync();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(tab.windowId).toBe(1);
+    expect(f.task.pendingRoutingTabs?.has(101)).toBe(false);
+  });
+
+  it.each([
+    false,
+    true,
+  ])("preserves external routing through replacement in listener order (early onCreated=%s)", async (early) => {
+    const f = await fixture();
+    f.tabs.get(100)!.active = false;
+    const original = f.add(101, { active: true, url: "https://external.example/" });
+    expect(f.task.pendingRoutingTabs?.has(101)).toBe(true);
+    f.userHeld.mockReturnValue(true);
+    const replacement = { ...original, id: 201 };
+    f.tabs.delete(101);
+    f.tabs.set(201, replacement);
+    if (early) f.api.tabs.onCreated.emit(replacement);
+
+    // The router registers its own listener before background.ts registers the manager callback.
+    f.api.tabs.onReplaced.emit(201, 101);
+    f.manager.replaceTab(201, 101);
+    f.router.handleTabReplaced(201, 101);
+    expect(f.task.pendingRoutingTabs?.has(201)).toBe(true);
+    expect(f.task.userAddedTabs?.has(201) ?? false).toBe(false);
+    expect(await resolveTargetTab(f.manager, f.task, undefined, f.api.tabs)).toMatchObject({
+      tabId: 100,
+    });
+    f.api.tabs.onUpdated.emit(201, { status: "complete" }, replacement);
+    f.userHeld.mockReturnValue(false);
+    f.api.tabs.onUpdated.emit(201, { title: "External link" }, replacement);
+    await vi.advanceTimersByTimeAsync(300);
+    expect(replacement.windowId).toBe(1);
+  });
+
+  it("propagates user provenance to a popup opened before an unrelated creation completes", async () => {
+    const f = await fixture();
+    const finish = beginTabCreation(f.task);
+    const parent = f.add(101, { pendingUrl: "chrome://newtab/" });
+    parent.pendingUrl = undefined;
+    parent.url = "https://notes.example/";
+    f.api.tabs.onUpdated.emit(101, { url: parent.url }, parent);
+    f.tabs.get(100)!.active = false;
+    const child = f.add(102, { active: true, url: "https://notes.example/child" });
+    f.api.webNavigation.onCreatedNavigationTarget.emit({ tabId: 102, sourceTabId: 101 });
+    finish();
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(f.task.userAddedTabs?.has(101)).toBe(true);
+    expect(child.windowId).toBe(10);
+    expect(f.manager.findControllingSession(102)).toBeNull();
+    expect(await resolveTargetTab(f.manager, f.task, undefined, f.api.tabs)).toMatchObject({
+      tabId: 100,
+    });
+  });
+
+  it("does not mark children as user tabs when the pending creation claims their parent", async () => {
+    const f = await fixture();
+    const finish = beginTabCreation(f.task);
+    f.add(101, { pendingUrl: "chrome://newtab/" });
+    f.tabs.get(100)!.active = false;
+    f.api.webNavigation.onCreatedNavigationTarget.emit({ tabId: 102, sourceTabId: 101 });
+    f.add(102, { active: true, url: "https://task.example/popup" });
+    expect(f.task.pendingRoutingTabs?.has(102)).toBe(true);
+    f.task.agentCreatedTabs.add(101);
+    finish();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(f.task.userAddedTabs?.size ?? 0).toBe(0);
+    expect(await resolveTargetTab(f.manager, f.task, undefined, f.api.tabs)).toMatchObject({
+      tabId: 102,
+    });
+  });
+
+  it("uses hold state at attachment even when a creation is pending and tabs.get resolves after resume", async () => {
+    const f = await fixture();
+    const finish = beginTabCreation(f.task);
+    const tab = f.add(101, { windowId: 2, url: "https://notes.example/" });
+    f.userHeld.mockReturnValue(true);
+    let resolveGet!: (tab: chrome.tabs.Tab) => void;
+    f.api.tabs.get.mockImplementationOnce(() => new Promise((resolve) => (resolveGet = resolve)));
+    await f.api.tabs.move(101, { windowId: 10 });
+    f.userHeld.mockReturnValue(false);
+    resolveGet({ ...tab });
+    finish();
+    await vi.advanceTimersByTimeAsync(300);
+
+    expect(tab.windowId).toBe(10);
+    expect(f.task.userAddedTabs?.has(101)).toBe(true);
+  });
+});

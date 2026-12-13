@@ -168,6 +168,8 @@ export default defineBackground(() => {
   const cooperation = attachCooperation(
     sessions,
     (tabId) => {
+      // A hand-back can happen after the last tabs.onUpdated for an external link.
+      windowRouting.resumeDeferred();
       void chrome.tabs
         .get(tabId)
         .then((tab) => pushOverlayStateForTab(tabId, tab.windowId))
@@ -356,7 +358,10 @@ export default defineBackground(() => {
     liveSessions: () => (firefox ? 0 : sessions.list().length),
     activeRecordings: () => (firefox ? 0 : (activeRecordingCount() ?? 0)),
   });
-  subscribeActiveRecordings?.(() => runtimeScripts.sync());
+  subscribeActiveRecordings?.(() => {
+    windowRouting.resumeDeferred();
+    return runtimeScripts.sync();
+  });
   const popupSnapshotRefreshers = new Set<() => void>();
   const controlModes = new Map<string, OverlayMode>();
   const minimizedControlSessions = new Set<string>();

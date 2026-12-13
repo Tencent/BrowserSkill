@@ -389,6 +389,8 @@ it.each([
     typeof import("@/session-manager/window-routing")
   >("@/session-manager/window-routing");
   const router = new RealRouting(...vi.mocked(AgentWindowRouting).mock.calls.at(-1)!);
+  const backgroundRouter = vi.mocked(AgentWindowRouting).mock.instances.at(-1)!;
+  vi.mocked(backgroundRouter.resumeDeferred).mockImplementation(() => router.resumeDeferred());
   try {
     f.deps.cooperation!.startSession(f.task.sessionId);
     expect(f.deps.cooperation!.hasSession(f.task.sessionId)).toBe(true);
@@ -416,6 +418,12 @@ it.each([
     } else {
       expect(chrome.tabs.move).not.toHaveBeenCalled();
       expect(tabs.get(30)!.windowId).toBe(10);
+    }
+    if (mode === "recording") {
+      vi.mocked(hasActiveRecording).mockReturnValue(false);
+      await vi.mocked(subscribeActiveRecordings).mock.calls.at(-1)![0]();
+      // No onUpdated is needed to exclude a finished recording's pages.
+      expect(f.task.userAddedTabs?.has(30)).toBe(true);
     }
     expect(chrome.windows.update).not.toHaveBeenCalled();
     expect(chrome.tabs.update).not.toHaveBeenCalled();
