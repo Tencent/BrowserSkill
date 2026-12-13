@@ -43,6 +43,7 @@ import { handleDrag } from "./drag";
 import { type EmulateCdpRunner, handleEmulate } from "./emulate";
 import { classifyCdpError, rpcError } from "./errors";
 import { handleEvaluate } from "./evaluate";
+import { handlePdf, handleSnapshotMhtml } from "./export";
 import { handleExtract } from "./extract";
 import { handleRequestHelp } from "./human-loop";
 import type { InputWindowsApi } from "./input-readiness";
@@ -991,6 +992,10 @@ export class ToolDispatcher {
         signal,
       );
     },
+    "tool.pdf": async (params, { signal, cdp }) => {
+      if (!cdp) return { code: "unsupported", message: "pdf requires CDP" };
+      return handlePdf(this.sessions, params, { cdp, tabsApi: chromeTabsCaptureApi }, signal);
+    },
     "tool.console": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "console requires CDP" };
       const result = await handleConsole(
@@ -1019,6 +1024,15 @@ export class ToolDispatcher {
         params,
         () => handleSnapshot(this.sessions, params, { cdp, tabsApi: chromeTabsCaptureApi }, signal),
         {},
+        signal,
+      );
+    },
+    "tool.snapshot_mhtml": async (params, { signal, cdp }) => {
+      if (!cdp) return { code: "unsupported", message: "snapshot --mhtml requires CDP" };
+      return handleSnapshotMhtml(
+        this.sessions,
+        params,
+        { cdp, tabsApi: chromeTabsCaptureApi },
         signal,
       );
     },

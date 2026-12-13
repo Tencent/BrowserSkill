@@ -224,10 +224,12 @@ mod tests {
 
         for passive_read in [
             "snapshot",
+            "snapshot_mhtml",
             "get_html",
             "read",
             "extract",
             "screenshot",
+            "pdf",
             "console",
             "network",
             "wait_for_navigation",

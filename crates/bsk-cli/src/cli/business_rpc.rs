@@ -867,9 +867,11 @@ mod tests {
 
         for passive_method in [
             Method::ToolSnapshot,
+            Method::ToolSnapshotMhtml,
             Method::ToolGetHtml,
             Method::ToolExtract,
             Method::ToolScreenshot,
+            Method::ToolPdf,
             Method::ToolConsole,
             Method::ToolNetwork,
             Method::ToolWaitForNavigation,

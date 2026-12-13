@@ -5,11 +5,19 @@ bsk screenshot --session <id> --out viewport.png
 bsk screenshot --session <id> --ref @e3 --out element.png --json
 bsk screenshot --session <id> --full-page --out page.png
 bsk screenshot --session <id> --full-page --scope current --out loaded.png
+bsk pdf --session <id> --out page.pdf --paper A4 --landscape --background
+bsk snapshot --session <id> --mhtml --out page.mhtml
 ```
 
 Screenshots return a local PNG path; view the image to interpret it. `--out`
 replaces an existing file; omitting it uses a temporary path. `--json` includes
 dimensions and byte size. `--ref` and `--full-page` cannot be combined.
+
+For a searchable or self-contained archive of a logged-in page, use read-only
+`bsk pdf` (`--paper A4|Letter`, `--landscape`, `--background`, `--out`; MCP:
+`bsk_inspect` with `action: "pdf"`) or `bsk snapshot --mhtml --out page.mhtml`
+(MCP: `bsk_inspect` with `action: "snapshot", mhtml: true, out: "..."`). Both
+write atomically and return `{ tab_id, format, path, byte_size }` in JSON mode.
 
 Full-page mode scrolls an ordinary webpage and restores its position/styles.
 The default `--scope follow` follows appended content. Use `--scope current` when

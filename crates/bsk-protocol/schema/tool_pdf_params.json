@@ -1,0 +1,60 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "PdfPaper": {
+      "description": "Standard paper size presets for `tool.pdf` (`Page.printToPDF`).",
+      "enum": [
+        "A4",
+        "Letter"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Parameters for `tool.pdf` — export a tab to PDF via CDP `Page.printToPDF`.",
+  "properties": {
+    "background": {
+      "default": false,
+      "description": "Include CSS background colors and images (`printBackground`, defaults to `false`).",
+      "type": "boolean"
+    },
+    "context_id": {
+      "description": "Optional cooperation context validated by the extension without renewing control.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "landscape": {
+      "default": false,
+      "description": "Print in landscape orientation (defaults to portrait / `false`).",
+      "type": "boolean"
+    },
+    "paper": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/PdfPaper"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Standard paper size preset (`\"A4\"` or `\"Letter\"`). Defaults to Chrome's\ndefault (US Letter, 8.5 × 11 in) when omitted."
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "tab_id": {
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    }
+  },
+  "required": [
+    "session_id"
+  ],
+  "title": "PdfParams",
+  "type": "object"
+}
