@@ -416,12 +416,12 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
   throwCaptureAborted(signal);
   let graph: FrameDocumentGraph | undefined;
   try {
-    graph =
-      options.childReadTimeoutMs !== undefined
-        ? await cdp.getFrameDocuments(tabId, signal, {
-            childReadTimeoutMs: options.childReadTimeoutMs,
-          })
-        : await cdp.getFrameDocuments(tabId, signal);
+    graph = await cdp.getFrameDocuments(tabId, signal, {
+      skipQuietWaitWhenIdle: "single-frame",
+      ...(options.childReadTimeoutMs !== undefined
+        ? { childReadTimeoutMs: options.childReadTimeoutMs }
+        : {}),
+    });
   } catch (error) {
     forgetPendingAccessibility(tabId, axEnabled, error);
     if (isCaptureAbort(error)) throw error;
