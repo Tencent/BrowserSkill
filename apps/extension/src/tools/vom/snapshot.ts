@@ -53,7 +53,16 @@ export const BASIC_SNAPSHOT = {
   computedStyles: REQUESTED_STYLES,
 } as const;
 export const VISUAL_SNAPSHOT = { includeVisualFacts: true, computedStyles: VISUAL_STYLES } as const;
-export type SnapshotProfile = typeof BASIC_SNAPSHOT | typeof VISUAL_SNAPSHOT;
+/** The ordinary scene still needs display for semantic and visibility checks.
+ * The remaining visual columns and client boxes are consumed by canvas clipping. */
+export const SCENE_SNAPSHOT = {
+  includeVisualFacts: true,
+  computedStyles: [...REQUESTED_STYLES, "display"],
+} as const;
+export type SnapshotProfile =
+  | typeof BASIC_SNAPSHOT
+  | typeof VISUAL_SNAPSHOT
+  | typeof SCENE_SNAPSHOT;
 const EMPTY_STYLES: Readonly<Record<string, string>> = Object.freeze({});
 /** Sparse array format Chrome uses for infrequently-set per-node fields. */
 interface SparseArray {
@@ -110,6 +119,27 @@ export function snapshotFrameId(document: SnapshotDocument, strings: string[]): 
 export interface SnapshotReply {
   strings?: string[];
   documents?: SnapshotDocument[];
+}
+
+/** Prove this reply needs neither canvas clipping nor inner-scroll evidence.
+ * Check the raw bounds before filtering nodes, including text in shadow trees.
+ * The hidden-text policy consults scroll offsets only for boxes wholly above
+ * or left of the origin. Use zero here to cover every positive layout scale. */
+export function canUseSceneSnapshot(snapshot: SnapshotReply): boolean {
+  const strings = snapshot.strings;
+  const docs = snapshot.documents;
+  if (!strings || docs?.length !== 1) return false;
+  const { nodes, layout } = docs[0];
+  if (!nodes?.nodeName?.length || !layout?.bounds || nodes.contentDocumentIndex?.index.length)
+    return false;
+  for (const nameIndex of nodes.nodeName) {
+    const tag = strings[nameIndex]?.toLowerCase();
+    if (!tag || tag === "canvas" || tag === "iframe" || tag === "frame") return false;
+  }
+  for (const box of layout.bounds) {
+    if (box?.length === 4 && (box[0] + box[2] < 0 || box[1] + box[3] < 0)) return false;
+  }
+  return true;
 }
 
 function parseZIndex(value: string | undefined): number | undefined {

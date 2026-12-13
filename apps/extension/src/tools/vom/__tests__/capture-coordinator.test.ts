@@ -26,7 +26,13 @@ import {
   semanticCapture,
 } from "../capture-coordinator";
 import { buildSemanticGraph, buildSemanticVomScene } from "../semantic-graph";
-import { REQUESTED_STYLES, type SnapshotReply, VISUAL_STYLES } from "../snapshot";
+import {
+  canUseSceneSnapshot,
+  REQUESTED_STYLES,
+  SCENE_SNAPSHOT,
+  type SnapshotReply,
+  VISUAL_STYLES,
+} from "../snapshot";
 import { deduplicateVisualCandidates } from "../visual-dedup";
 import { discoverVisualCandidates } from "../visual-discovery";
 import { publishObservationPage } from "../visual-observation";
@@ -165,7 +171,9 @@ function fixture(
       if (method === "DOMSnapshot.captureSnapshot") {
         snapshots++;
         const requested = (params as { computedStyles: readonly string[] }).computedStyles;
-        expect([REQUESTED_STYLES, VISUAL_STYLES]).toContainEqual(requested);
+        expect([REQUESTED_STYLES, SCENE_SNAPSHOT.computedStyles, VISUAL_STYLES]).toContainEqual(
+          requested,
+        );
         result = {
           strings: [
             "#document",
@@ -464,6 +472,122 @@ describe("optional root layout deadlines", () => {
 });
 
 describe("captureObservationFacts", () => {
+  it("requires full geometry for negative text boxes, shadow canvases and embedded documents", () => {
+    const doc = {
+      nodes: { nodeName: [0, 1] },
+      layout: {
+        bounds: [
+          [0, 0, 200, 800],
+          [10, 0, 20, 20],
+        ],
+      },
+    };
+    const snapshot = { strings: ["HTML", "#text"], documents: [doc] };
+    expect(canUseSceneSnapshot(snapshot)).toBe(true);
+    for (const tag of ["CaNvAs", "IFRAME", "frame"]) {
+      expect(canUseSceneSnapshot({ ...snapshot, strings: ["HTML", tag] })).toBe(false);
+    }
+    expect(canUseSceneSnapshot({ ...snapshot, documents: [doc, doc] })).toBe(false);
+    for (const bounds of [
+      [-1000, 0, 20, 20],
+      [0, -1000, 20, 20],
+    ]) {
+      doc.layout.bounds[1] = bounds;
+      expect(canUseSceneSnapshot(snapshot)).toBe(false);
+    }
+  });
+
+  it("checks the current DOM before omitting canvas geometry and resets the hint on navigation", async () => {
+    const page = { frames: [{ frameId: "main" }], canvas: false };
+    const { cdp, logs } = fixture(page);
+    const lease = new AccessibilityLease(4);
+    const capture = () =>
+      captureObservationFacts(cdp, 4, undefined, undefined, {
+        accessibilityLease: lease,
+        includeVisualFacts: true,
+      });
+    const snapshots = () => logs.filter((call) => call.method === "DOMSnapshot.captureSnapshot");
+    try {
+      const cold = await capture();
+      const warm = await capture();
+      expect(snapshots().map((call) => call.params.includeDOMRects)).toEqual([true, false]);
+      expect(snapshots()[1].params.computedStyles).toEqual(SCENE_SNAPSHOT.computedStyles);
+      const scene = (facts: typeof cold) =>
+        buildSemanticVomScene({
+          documents: semanticCapture(facts).documents,
+          viewport: facts.viewport,
+          rootFrameId: facts.rootFrameId,
+        });
+      expect(scene(warm)).toEqual(scene(cold));
+      lease.markNeedsEnable();
+      await capture();
+      expect(snapshots().at(-1)?.params.includeDOMRects).toBe(true);
+      page.canvas = true;
+      logs.length = 0;
+      const canvas = await capture();
+      expect(snapshots().map((call) => call.params.includeDOMRects)).toEqual([false, true]);
+      expect(logs.filter((call) => call.method === "Accessibility.getFullAXTree")).toHaveLength(1);
+      expect((await discoverVisualCandidates(canvas)).candidates).toHaveLength(1);
+      await capture();
+      expect(snapshots().map((call) => call.params.includeDOMRects)).toEqual([false, true, true]);
+    } finally {
+      await lease.dispose();
+    }
+  });
+
+  it.each([
+    "root",
+    "oopif:remote",
+  ])("reads both leased AX trees while the %s snapshot is in flight", async (processKey) => {
+    const f = fixture({
+      frames: [
+        { frameId: "main" },
+        {
+          frameId: "child",
+          parentFrameId: "main",
+          ownerBackendNodeId: 3,
+          processKey,
+        },
+      ],
+    });
+    const lease = new AccessibilityLease(4);
+    const capture = () =>
+      captureObservationFacts(f.cdp, 4, undefined, undefined, { accessibilityLease: lease });
+    await capture();
+    f.logs.length = 0;
+    let release!: () => void;
+    const pending = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const send = f.cdp.sendToFrame;
+    f.cdp.sendToFrame = async <T>(
+      handle: FrameDocumentHandle | FrameNodeHandle,
+      method: string,
+      params?: object,
+      guard?: CdpDispatchGuard,
+    ) => {
+      const reply = await send<T>(handle, method, params, guard);
+      if (method === "DOMSnapshot.captureSnapshot") await pending;
+      return reply;
+    };
+    const result = capture();
+    const calls = () => f.logs.filter((call) => call.method === "Accessibility.getFullAXTree");
+    try {
+      try {
+        await vi.waitFor(() => expect(calls()).toHaveLength(2));
+        expect(f.logs.some((call) => call.method === "Page.createIsolatedWorld")).toBe(false);
+      } finally {
+        release();
+      }
+      const facts = await result;
+      expect(calls()).toHaveLength(2);
+      expect(facts.documents.map((doc) => doc.axNodes[0].frameId)).toEqual(["main", "child"]);
+    } finally {
+      await result.catch(() => {});
+      await lease.dispose();
+    }
+  });
+
   it.each([
     "DOMSnapshot.captureSnapshot",
     "Accessibility.getFullAXTree",
