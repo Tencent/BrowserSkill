@@ -12,7 +12,11 @@ import type { CdpRunner } from "../shared";
 import { throwIfAborted } from "./capture-abort";
 import { verifyDocumentIdentity } from "./document-identity";
 import type { DocumentIdentity } from "./facts";
-import { frameBackendKey, type StructuredSemanticGraph } from "./semantic-graph/types";
+import {
+  frameBackendKey,
+  type SemanticNodeId,
+  type StructuredSemanticGraph,
+} from "./semantic-graph/types";
 import type { VisualCandidate, VisualDiscoveryResult } from "./visual-discovery";
 
 /** Attach by source structure, never by spatial proximity or a guessed label. */
@@ -30,10 +34,10 @@ export function attachVisualEntries(
       .map((n) => [frameBackendKey(n.frameId!, n.backendNodeId!), n.id]),
   );
   const byId = new Map(scene.nodes.map((n) => [n.id, n]));
-  const parents = new Map<string, number | null>();
-  function parentOf(id: string | undefined): number | null {
-    const path: string[] = [];
-    const seen = new Set<string>();
+  const parents = new Map<SemanticNodeId, number | null>();
+  function parentOf(id: SemanticNodeId | undefined): number | null {
+    const path: SemanticNodeId[] = [];
+    const seen = new Set<SemanticNodeId>();
     while (id && !parents.has(id)) {
       const node = graph.nodes.get(id);
       if (!node) break;

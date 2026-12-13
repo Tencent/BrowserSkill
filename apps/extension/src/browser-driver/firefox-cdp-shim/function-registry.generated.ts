@@ -1164,7 +1164,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
         const bottom = Math.max(...rects.map((r) => r.bottom));
         return { x: left, y: top, width: right - left, height: bottom - top };
       }) as AnyPageFn],
-  // tools/vom/name-enrichment.ts:323
+  // tools/vom/name-enrichment.ts:315
   ["function:function() {\n    const ownRoot = this && typeof this.getRootNode === \"function\" ? this.getRootNode() : null;\n    const roots = ownRoot && ownRoot !== document ? [ownRoot, document] : [document];\n    const items = [];\n    const seen = new Set();\n    for (const root of roots) {\n      for (const el of Array.from(root.querySelectorAll(\"[role='tooltip']\"))) {\n        const style = getComputedStyle(el);\n        const rect = el.getBoundingClientRect();\n        if (rect.width <= 0 || rect.height <= 0) continue;\n        if (style.display === \"none\" || style.visibility === \"hidden\" || style.opacity === \"0\") continue;\n        const text = String(el.getAttribute(\"aria-label\") || el.getAttribute(\"title\") || el.textContent || \"\")\n          .replace(/\\s+/g, \" \")\n          .trim();\n        if (!text || text.length > 160 || seen.has(text)) continue;\n        seen.add(text);\n        items.push(text);\n      }\n    }\n    return items.slice(0, 20);\n  }", (function() {
     const ownRoot = this && typeof this.getRootNode === "function" ? this.getRootNode() : null;
     const roots = ownRoot && ownRoot !== document ? [ownRoot, document] : [document];
