@@ -18,6 +18,7 @@ import { createMcpRegressionClient } from "./mcp-client.mjs";
 const paired = process.env.BSK_BENCH_PAIRED === "1";
 const trace = process.env.BSK_BENCH_TRACE === "1";
 const input = process.env.BSK_BENCH_INPUT === "1";
+const withFrame = process.env.BSK_BENCH_FRAME === "1";
 const changes = trace || process.env.BSK_BENCH_CHANGES === "1";
 const cli = resolve(process.env.BSK_TEST_CLI ?? "target/release/bsk");
 const source = resolve(process.env.BSK_BENCH_EXTENSION ?? "apps/extension/dist/chrome-mv3");
@@ -54,9 +55,12 @@ const orders = `<h1>Orders</h1><form><label>Filter<input></label><button>Search<
 ${Array.from({ length: 200 }, (_, i) => `<tr><td>ORD-${2000 + i}</td><td>Customer ${i}</td><td>Processing</td><td><button onclick="document.querySelector('p').textContent='Selected '+this.textContent">View order ${i}</button></td></tr>`).join("")}
 </tbody></table>`;
 const form = `<form>${Array.from({ length: 160 }, (_, i) => `<input aria-label="Field ${i}" value="record-${i}">`).join("")}</form>`;
+const frame = withFrame
+  ? `<iframe title="Actions" srcdoc="${Array.from({ length: 100 }, (_, i) => `<button>Frame action ${i}</button>`).join("")}"></iframe>`
+  : "";
 const server = createServer((req, res) => {
   res.setHeader("content-type", "text/html; charset=UTF-8");
-  res.end("<!doctype html><title>Orders</title>" + (req.url === "/form" ? form : orders));
+  res.end("<!doctype html><title>Orders</title>" + (req.url === "/form" ? form : orders) + frame);
 });
 // Keep both synchronization points outside the timer in paired runs.
 async function rendezvous(message) {
@@ -296,6 +300,8 @@ try {
                 if (trace) await readTrace();
                 const output = await measure(page + ".changed", i, () => sync());
                 assert(!output.includes("unchanged=true"));
+                if (withFrame)
+                  assert.equal(output.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
                 if (page === "orders") {
                   assert(output.includes("Order " + marker) && output.includes("View " + marker));
                   assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
@@ -311,7 +317,12 @@ try {
                     return matches[0];
                   };
                   const [, domStart, domEnd] = one("DOMSnapshot.captureSnapshot");
-                  const [, axStart, axEnd] = one("Accessibility.getFullAXTree");
+                  const trees = calls.filter(
+                    ([method]) => method === "Accessibility.getFullAXTree",
+                  );
+                  assert.equal(trees.length, withFrame ? 2 : 1);
+                  const axStart = Math.min(...trees.map((entry) => entry[1]));
+                  const axEnd = Math.max(...trees.map((entry) => entry[2]));
                   // Includes decoding and live form enrichment in both schedules.
                   const identity = calls.find(
                     ([method, start]) =>
@@ -321,6 +332,9 @@ try {
                   assert(identity);
                   if (i >= 0) {
                     const timings = samples[page + ".changed"];
+                    (timings.domMs ??= []).push(domEnd - domStart);
+                    (timings.axMs ??= []).push(axEnd - axStart);
+                    (timings.afterTreesMs ??= []).push(identity[1] - Math.max(domEnd, axEnd));
                     (timings.captureMs ??= []).push(identity[1] - Math.min(domStart, axStart));
                     (timings.overlapMs ??= []).push(
                       Math.max(0, Math.min(domEnd, axEnd) - Math.max(domStart, axStart)),
@@ -362,6 +376,7 @@ try {
             chrome: (await send("Browser.getVersion")).product,
             rounds,
             changes,
+            withFrame,
             trace,
             compact,
             input,

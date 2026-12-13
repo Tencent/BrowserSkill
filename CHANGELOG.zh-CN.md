@@ -7,6 +7,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 新增
 
+- Chrome 重复采集普通页面时减少 DOM 快照数据量，核对纯文本表单时省去重复传输控件节点，并在少量框架间并行读取完整无障碍树。遇到 Canvas 或需要判断滚动位置的屏外内容时，仍采集完整几何信息。
 - Chrome 在稳定的单框架页面上跳过重复的框架发现等待。同一处普通文本频繁更新时可复用唯一性检查。`sync --compact --json` 可返回已校验的行补丁和前一版标识。确认操作只在当前页生效时，`click` 和 `press` 可加 `--no-popup-tracking`，跳过等待并放弃自动接管新标签页。
 - 新增 `open --compact --json` 和 `sync --compact`，减少重复输出的页面正文。MCP 的 `bsk_session` 同步支持 `compact: true`。扩展在 target 模式下可复用未变化的大型文本表单观察结果，并合并简单表格行中的重复单元格，保留操作引用。在只有一个调试目标的 Chrome 页面上，主框架的全量 DOM 快照和无障碍树改为并行读取，单次采集内复用已解码的样式和节点索引。
 - **Firefox 支持（普通模式 + WebDriver BiDi 增强模式）**：新增 Firefox MV3 扩展构建目标（`pnpm ext:build:firefox`），内置零 `eval` 编译期预注册 CDP 适配层（`firefox-cdp-shim`，符合 AMO 4.2 审核规范）、仅注入受控标签页的按需脚本机制（`registration: "runtime"`，零静态全局内容脚本）、按标签页隔离的网络捕获/拦截、Firefox 下载改道、借用确认弹窗兜底及事件页视频录制宿主；同步在守护进程、CLI 与 MCP 中支持 Firefox 增强模式（`bsk browser enhance` / `restore-normal`、`bsk video start` 自动触发增强、MCP `bsk_browser` 的 `enhance`/`restore_normal` 以及基于 WebDriver BiDi 的可信输入、`evaluate`、模拟、弹窗、控制台与录屏支持），配套用户确认弹窗、跨重启会话与标签页 ID 恢复、崩溃回滚日志与隐私风险提示（#882）。
