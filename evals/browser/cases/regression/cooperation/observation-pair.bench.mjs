@@ -2,22 +2,22 @@
 // Each worker owns a separate daemon, extension copy, and Chrome profile.
 // Only one timed command runs at a time. Alternate the leader each round.
 import assert from "node:assert/strict";
+import { fork } from "node:child_process";
 import { once } from "node:events";
-import { Worker } from "node:worker_threads";
 
 const before = process.env.BSK_BENCH_BASE_EXTENSION;
 assert(before, "Set BSK_BENCH_BASE_EXTENSION to the baseline extension directory");
 const outputs = ["", ""];
 const workers = [before, process.env.BSK_BENCH_EXTENSION].map((extension, index) => {
-  const worker = new Worker(new URL("./observation.bench.mjs", import.meta.url), {
-    workerData: { paired: true },
+  const worker = fork(new URL("./observation.bench.mjs", import.meta.url), [], {
     env: {
       ...process.env,
       BSK_BENCH_EXTENSION: extension ?? "apps/extension/dist/chrome-mv3",
       BSK_BENCH_CHANGES: "1",
+      BSK_BENCH_PAIRED: "1",
       BSK_BENCH_COMPACT: "0",
     },
-    stdout: true,
+    stdio: ["ignore", "pipe", "inherit", "ipc"],
   });
   worker.stdout.setEncoding("utf8").on("data", (chunk) => {
     outputs[index] += chunk;
@@ -28,7 +28,9 @@ const workers = [before, process.env.BSK_BENCH_EXTENSION].map((extension, index)
 let failed = false;
 function cancel() {
   failed = true;
-  for (const worker of workers) worker.postMessage("cancel");
+  for (const worker of workers) {
+    if (worker.connected) worker.send("cancel");
+  }
 }
 const ready = [null, null];
 let next;
@@ -36,11 +38,11 @@ let firstBody;
 let current;
 const exits = workers.map(async (worker, index) => {
   worker.on("message", (message) => {
-    if (failed) return worker.postMessage("cancel");
+    if (failed) return;
     if (message.done) {
       if (next) {
         firstBody = message.body;
-        next.postMessage("start");
+        next.send("start");
         next = undefined;
       } else {
         if (message.body !== firstBody) {
@@ -49,7 +51,7 @@ const exits = workers.map(async (worker, index) => {
           return;
         }
         // Both timers stopped. Allow setup for the following pair.
-        for (const peer of workers) peer.postMessage("continue");
+        for (const peer of workers) peer.send("continue");
       }
       return;
     }
@@ -63,9 +65,9 @@ const exits = workers.map(async (worker, index) => {
     ready.fill(null);
     const first = Math.abs(message.round % 2);
     next = workers[1 - first];
-    workers[first].postMessage("start");
+    workers[first].send("start");
   });
-  const [code] = await once(worker, "exit");
+  const [code] = await once(worker, "close");
   assert.equal(code, 0);
 });
 

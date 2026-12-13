@@ -9,13 +9,13 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
-import { parentPort, workerData } from "node:worker_threads";
 import { attachPairingBackground, copyIsolatedExtension } from "../../../local-pairing.mjs";
 import { withChrome } from "../snapshot-coordinates/chrome.mjs";
 import { createMcpRegressionClient } from "./mcp-client.mjs";
 
 // Optional capture runs change live DOM and AX evidence between timed calls.
 // Trace separately to avoid instrumentation in the headline latency numbers.
+const paired = process.env.BSK_BENCH_PAIRED === "1";
 const trace = process.env.BSK_BENCH_TRACE === "1";
 const changes = trace || process.env.BSK_BENCH_CHANGES === "1";
 const cli = resolve(process.env.BSK_TEST_CLI ?? "target/release/bsk");
@@ -59,18 +59,18 @@ const server = createServer((req, res) => {
 });
 // Keep both synchronization points outside the timer in paired runs.
 async function rendezvous(message) {
-  const reply = once(parentPort, "message");
-  parentPort.postMessage(message);
+  const reply = once(process, "message", { signal: AbortSignal.timeout(90000) });
+  process.send(message);
   assert.notEqual((await reply)[0], "cancel", "Paired benchmark cancelled");
 }
 
 const samples = {};
 async function measure(key, round, run) {
-  if (workerData?.paired) await rendezvous({ key, round });
+  if (paired) await rendezvous({ key, round });
   const start = performance.now();
   const text = await run();
   const ms = performance.now() - start;
-  if (workerData?.paired) {
+  if (paired) {
     // Ignore the volatile session and viewport header. Compare every rendered
     // layer, control, value and action ref on forced and changed captures.
     const compare = key.startsWith("orders.full") || key.endsWith(".changed");
