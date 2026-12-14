@@ -40,6 +40,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 Chromium 扩展未开启「允许访问文件网址」权限时 `bsk upload` 返回晦涩 CDP `"Not allowed"` 错误的问题：`handleUpload` 现于 Chromium 端前置检测 `chrome.extension.isAllowedFileSchemeAccess()`（Firefox / 内联字节载荷上传自动跳过），并将 CDP `-32000`/`-32602` `"Not allowed"` 拒绝准确归类为 `effect_state: "none"` 并附带可执行的权限开启指引（#849、#851）。
 - 修复在启用了「关闭最后一个标签页时不关闭浏览器窗口」行为的浏览器（如 360 极速浏览器 X）上，执行 `bsk session stop`、`bsk close`、空闲超时回收或 `bsk tab close` 后 Agent 窗口残余为空白「新标签页」窗口的问题：`handleSessionStop` 与 `handleTabClose` 现对所有浏览器统一通过 `chrome.windows.remove` 关闭 Agent 窗口的最后一个标签页，而不再先调用 `chrome.tabs.remove`（将此前仅针对 Yandex 的策略泛化至全浏览器），同时继续完整保留用户自建或同窗观察的标签页（[#826](https://github.com/Tencent/BrowserSkill/issues/826)）。
 - 加固重型 SPA 下的协作状态采集、隐藏帧探测与浮层 IPC（`cooperation-capture.ts`、`hidden-frames.ts`、`browser-bridge.ts`、`controller.ts`、`chromium-cdp.ts`、`capture-coordinator.ts`、`background.ts`、`runtime-content-scripts.ts`、`input-passthrough-bridge.ts`、`dispatcher.ts`）：对共享 `CSSStyleSheet` 去重分析并完善 `<slot>` `:focus-within` 与断连 `ShadowRoot` 清理；改用 `TreeWalker` 遍历隐藏帧宿主；将同步帧默认等待预算调整为 `8s`、在 `1s` 窗口内提前退避已证实隐藏的无响应子帧并仅对已记录的隐藏 gap URL 收紧 `2s` OOPIF 读取超时（避免连坐慢加载可见子帧）；缓存未变化的动态脚本注册状态，合并同标签页并发浮层推送且不延迟 `state.revision` 同步，并将顶帧浮层/旁路/穿透消息收口至 `1s` 超时（同时保持 `input-passthrough-bridge.ts` 无外部导入）。
+- 为单个已连接浏览器的高开销 RPC 增加并发限流与预扣预算机制（`browsers.rs`、`queue.rs`，支持环境变量 `BSK_BROWSER_MAX_HEAVY_CONCURRENCY`，默认 `2`、最小 `2`）：排队等待并发槽位的耗时会从下游 `timeout_ms` 中扣除并在剩余预算不足时派发前失败退出，交互弹窗暂停期间自动释放槽位；同步在扩展工具链的 attach/滚动/等待/导航及 `detachSession` 清理流程全链路透传并响应 `AbortSignal`（#868）。
 
 ## [0.6.0] - 2026-11-30
 

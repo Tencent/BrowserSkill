@@ -2210,6 +2210,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(crate::daemon::browsers::BrowserEnhanceRuntime {
                 state: bsk_protocol::enhance::EnhanceState::Enhanced,
                 enhanced: true,

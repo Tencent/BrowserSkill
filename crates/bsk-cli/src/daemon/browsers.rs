@@ -33,6 +33,20 @@ use bsk_protocol::system::{BrowserEngine, BrowserStatusEntry};
 /// pass their own, shorter wait instead of this constant.
 pub const EXTENSION_CONNECT_WAIT: Duration = Duration::from_secs(35);
 
+pub const DEFAULT_BROWSER_MAX_HEAVY_CONCURRENCY: usize = 2;
+
+pub fn browser_heavy_concurrency() -> usize {
+    std::env::var("BSK_BROWSER_MAX_HEAVY_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(DEFAULT_BROWSER_MAX_HEAVY_CONCURRENCY)
+}
+
+pub fn default_heavy_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(browser_heavy_concurrency()))
+}
+
 const EXTENSION_CONNECT_POLL: Duration = Duration::from_millis(50);
 
 /// A connected browser is considered dead if no frame (including the
@@ -365,6 +379,8 @@ pub struct BrowserClient {
     /// reaper to drop a silently-dead connection, and by the CLI to tell a
     /// registered browser apart from a browser that still answers.
     pub liveness: Liveness,
+    /// Per-browser concurrency pacing for heavy page-inspection/navigation RPCs.
+    pub heavy_permits: std::sync::Arc<tokio::sync::Semaphore>,
     /// Mutable Firefox enhanced-mode state reflected in status snapshots.
     pub enhance: Mutex<BrowserEnhanceRuntime>,
 }
@@ -776,6 +792,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: default_heavy_permits(),
             enhance: Mutex::new(BrowserEnhanceRuntime::default()),
         });
         (client, rx)
@@ -798,6 +815,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: default_heavy_permits(),
             enhance: Mutex::new(BrowserEnhanceRuntime::default()),
         })
     }

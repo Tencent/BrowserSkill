@@ -252,6 +252,7 @@ async fn status_surfaces_version_skew_for_skewed_browser() {
         connected_at_ms: 0,
         version_skew: true,
         liveness: bsk::daemon::browsers::Liveness::default(),
+        heavy_permits: bsk::daemon::browsers::default_heavy_permits(),
         enhance: Mutex::new(Default::default()),
     });
     state.browsers.insert(client);
