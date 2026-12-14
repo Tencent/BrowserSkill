@@ -15,6 +15,12 @@ pub struct UploadFile {
     pub name: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_path: Option<String>,
+    /// Inline base64 payload injected by the daemon only for Firefox extensions
+    /// (which cannot read local filesystem paths directly via CDP).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bytes_base64: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mime_type: Option<String>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -226,6 +232,8 @@ mod tests {
                 transfer_id: "tr_1".into(),
                 name: "image.png".into(),
                 staged_path: None,
+                bytes_base64: None,
+                mime_type: None,
             }],
             mode: UploadMode::Input,
             timeout_ms: None,
@@ -251,6 +259,8 @@ mod tests {
                 transfer_id: "tr_1".into(),
                 name: "image.png".into(),
                 staged_path: None,
+                bytes_base64: None,
+                mime_type: None,
             }],
             mode: UploadMode::Drop,
             timeout_ms: None,

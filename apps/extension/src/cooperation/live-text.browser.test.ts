@@ -40,6 +40,23 @@ const collector = `<script>
 </script>`;
 
 const pages: Record<string, string> = {
+  // Fields whose values are masked, inside containers Chrome names from their content.
+  "sensitive-cells": `<main>
+    <table><tr><th>Field</th><th>Value</th></tr>
+      <tr><td>User</td><td><input id="user" aria-label="User"></td></tr>
+      <tr><td>Card</td><td><input id="card" aria-label="Card" autocomplete="cc-number">
+        <button type="button">Show</button></td></tr>
+      <tr><td>Code</td><td><div><input id="code" aria-label="Code" autocomplete="one-time-code"></div>
+        <button type="button">Show</button></td></tr>
+      <tr><td>Old password</td><td><input id="old" aria-label="Old password" type="password"></td></tr>
+    </table>
+    <div role="grid" aria-label="Accounts"><div role="row">
+      <div role="gridcell">New password</div>
+      <div role="gridcell"><input id="new" aria-label="New password" autocomplete="new-password"></div>
+    </div></div>
+    <fieldset><legend>Recovery</legend>
+      <label>Backup code <input id="backup" autocomplete="one-time-code"></label></fieldset>
+    </main>`,
   // Continue in form A; a plain clock in form B.
   clock: `<main><form aria-label="A"><button id="continue" type="button">Continue</button></form>
     <form aria-label="B"><span id="clock">10:00:00</span></form></main>`,
@@ -594,6 +611,38 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("shared control with self-updating
       });
     });
   }, 120_000);
+
+  it("keeps a masked field's value out of the names of the cells and rows around it", async () => {
+    const secrets = {
+      card: "4111111111111111",
+      code: "482913",
+      new: "BSK_SYNTHETIC_NEW",
+      backup: "915203",
+      old: "BSK_SYNTHETIC_OLD",
+    };
+    await withCooperation(async (page) => {
+      await page.open("sensitive-cells");
+      await page.mutate(
+        `(() => { for (const [id, value] of Object.entries(${JSON.stringify({ user: "alice", ...secrets })})) {
+          const field = document.getElementById(id); field.value = value; field.setAttribute("data-filled", ""); } })()`,
+      );
+      for (const visual of [true, false]) {
+        const { text } = await page.observe(visual);
+        for (const secret of Object.values(secrets)) expect(text).not.toContain(secret);
+        // A password field reports bullets; a cell named by them would give away its length.
+        expect(text).not.toMatch(/(cell|row) "[^"]*•/);
+        for (const name of ["Card", "Code", "Old password", "New password"])
+          expect(text).toContain(`textbox "${name}" [filled] ="•••"`);
+        // An ordinary field still names its cell, and the label cells keep their text.
+        expect(text).toContain('cell "alice"');
+        expect(text).toMatch(/textbox "User" \[filled\] ="alice"/);
+        for (const label of ["Card", "Code", "Old password"])
+          expect(text).toContain(`cell "${label}"`);
+        // Two buttons share a name, so each is told apart by its row.
+        expect(text.match(/button "Show"/g)).toHaveLength(2);
+      }
+    });
+  });
 
   it("keeps declared dependencies working while unrelated text ticks", async () => {
     await withCooperation(async (page) => {

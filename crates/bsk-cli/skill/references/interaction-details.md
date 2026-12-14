@@ -1,5 +1,9 @@
 # Interaction details
 
+- For a known in-page action, `click` and `press` accept `--no-popup-tracking`
+  (MCP `params.no_popup_tracking: true`). This skips the wait for new tabs
+  and gives up automatic control of any popup from that input. Keep the default
+  for links, sign-in, payment flows and any action that might open a tab.
 - Hover markers such as `[hover first: Shoes | Bags]`, `[has-submenu]`, or
   `[expanded]` identify triggers. Hover the trigger, observe, then use the revealed
   item's ref. Listed labels are not refs; do not click the trigger unless its own
@@ -11,6 +15,12 @@
   occlusion. `wheel` sends signed deltas (at least one nonzero), not a guaranteed
   scroll distance. An optional target is scrolled into view first; without one,
   input lands at the viewport centre. Observe to check the page's response.
+- **Firefox input fidelity**: On Firefox, `click`, `hover`, `press`, `drag`, `wheel`,
+  and `fill` dispatch synthetic DOM events by default and return
+  `input_fidelity: "synthetic"`. If a site checks `event.isTrusted` or CSS `:hover`,
+  retry with `--trusted` (or MCP `params.trusted: true`), which uses WebDriver BiDi
+  in Firefox enhanced mode (`bsk browser enhance --wait`). `--trusted` is ignored on
+  Chromium where input is always browser-trusted.
 
 ### Dragging
 

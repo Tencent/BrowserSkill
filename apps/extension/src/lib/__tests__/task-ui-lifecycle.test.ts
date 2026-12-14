@@ -24,13 +24,14 @@ function event() {
 }
 async function fixture() {
   let next = 10;
+  const agentWindow = {
+    create: async () => ({ windowId: next++, initialTabIds: [] }),
+    remove: vi.fn(async () => {}),
+    ensureActiveTab: async (id: number) => id,
+  };
   const manager = new SessionManager({
     remote: () => true,
-    agentWindow: {
-      create: async () => ({ windowId: next++, initialTabIds: [] }),
-      remove: vi.fn(async () => {}),
-      ensureActiveTab: async (id) => id,
-    },
+    agentWindow,
   });
   const task = await manager.start("one");
   task.borrowedTabs.set(5, { tabId: 5, originalWindowId: 500, originalIndex: 0 });
@@ -105,6 +106,7 @@ async function fixture() {
   };
   const stopDeps = { cdp, tabManagement, tabsQuery: tabApi };
   return {
+    agentWindow,
     manager,
     task,
     tabs,
@@ -272,9 +274,9 @@ it("refuses focus during session stop and when ownership is lost during activati
   await expect(focusTask(f.manager, "one")).rejects.toMatchObject({ code: "not_found" });
   expect(f.windows.update).not.toHaveBeenCalled();
   const gate = deferred<void>();
-  f.tabApi.remove.mockReturnValueOnce(gate.promise);
+  f.agentWindow.remove.mockReturnValueOnce(gate.promise);
   const stopping = handleSessionStop(f.manager, { session_id: "one" }, f.stopDeps);
-  await vi.waitFor(() => expect(f.tabApi.remove).toHaveBeenCalled());
+  await vi.waitFor(() => expect(f.agentWindow.remove).toHaveBeenCalled());
   await expect(focusTask(f.manager, "one")).rejects.toMatchObject({ code: "cancelled" });
   gate.resolve();
   await stopping;

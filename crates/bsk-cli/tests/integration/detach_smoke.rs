@@ -14,6 +14,8 @@ fn bsk_bin() -> PathBuf {
 fn run(home: &std::path::Path, args: &[&str]) -> std::process::Output {
     Command::new(bsk_bin())
         .env("BSK_HOME", home)
+        // Even with installation off, a manifest fetch can outlive the stop deadline.
+        .env("BSK_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/disabled")
         .env("RUST_LOG", "warn")
         .args(args)
         .output()

@@ -2,6 +2,7 @@
 
 pub mod cancel;
 pub mod catalog;
+pub mod enhance;
 pub mod error;
 pub mod frame;
 pub mod local_auth;
@@ -14,6 +15,17 @@ pub use catalog::{
     DEFAULT_DAEMON_PORT, DEFAULT_DAEMON_WS_URL, EXTENSION_CLIENT_ID, INSTANCE_ID_HEX_LENGTH,
     LOCAL_PAIRING_FRAGMENT_PREFIX, MIN_COMPATIBLE_PROTOCOL, PROTOCOL_VERSION,
     REMOTE_AUTH_SUBPROTOCOL_PREFIX, is_protocol_compatible,
+};
+pub use enhance::{
+    BidiEventPayload, BidiSendParams, BidiSendResult, BrowserEnhanceAwaitParams,
+    BrowserEnhanceAwaitResult, BrowserEnhanceParams, BrowserEnhanceProgressEvent,
+    BrowserEnhanceResult, BrowserEnhanceStatusParams, BrowserEnhanceStatusResult,
+    BrowserRestoreNormalParams, BrowserRestoreNormalResult, EnhanceAffectedSession,
+    EnhanceConsentAction, EnhanceConsentRequestParams, EnhanceConsentResult, EnhancePrepareParams,
+    EnhancePrepareResult, EnhancePrivacyWarning, EnhanceProbeWindowAction,
+    EnhanceProbeWindowParams, EnhanceProbeWindowResult, EnhanceRecoverParams, EnhanceRecoverResult,
+    EnhanceRecoveredSession, EnhanceState, EnhanceTabIdMapping, EnhanceTabManifest,
+    EnhanceTabRecord, EnhanceWindowRecord,
 };
 pub use error::{
     DecodeError, ErrorCode, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
@@ -35,7 +47,7 @@ pub use local_auth::{
 };
 pub use method::{ActionMetadataPolicy, DeadlineKind, Method, OutcomeKind, RecipeStepKind};
 pub use system::{
-    AuditEvent, AuditRequestParams, AuditRequestResult, AuditRun, BrowserListParams,
+    AuditEvent, AuditRequestParams, AuditRequestResult, AuditRun, BrowserEngine, BrowserListParams,
     BrowserListResult, BrowserPeerInfo, BrowserStatusEntry, DaemonSessionStartParams,
     DaemonSessionStartResult, DaemonSessionStartTrackedParams, DaemonSessionStopAllParams,
     DaemonSessionStopFailure, DaemonSessionStopParams, DaemonSessionStopResult, HandshakeCompat,

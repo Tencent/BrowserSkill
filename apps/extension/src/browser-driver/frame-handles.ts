@@ -61,8 +61,9 @@ export interface FrameDocumentGraphOptions {
   childReadTimeoutMs?: number;
   /** When set with `childReadTimeoutMs`, apply the shorter timeout only to matching normalized gap URLs. */
   hiddenGapUrls?: ReadonlySet<string>;
-  /** Skip the trailing auto-attach quiet delay when discovery is already active and idle. */
-  skipQuietWaitWhenIdle?: boolean;
+  /** Skip the auto-attach delay when discovery is active and idle. "single-frame"
+   * also requires a fresh root tree with no children or concurrent attachments. */
+  skipQuietWaitWhenIdle?: boolean | "single-frame";
 }
 
 /**

@@ -31,6 +31,45 @@ function captured(frameNodes: Map<string, CapturedNode[]>): FrameDomInput {
 }
 
 describe("buildFrameDocuments", () => {
+  it("keeps unbacked text and forward links but trims missing edges in a single document", async () => {
+    const frame = createFrameDocumentInfo({ tabId: 4, frameId: "main" });
+    const nodes = [
+      { nodeId: "inline", parentId: "text" },
+      { nodeId: "text", childIds: ["inline", "absent"], parentId: "missing" },
+    ];
+    const [doc] = await buildFrameDocuments(null, [{ frame, nodes }], { nodes: [] });
+    expect(doc.axNodes).toEqual([
+      { frameId: "main", nodeId: "inline", parentId: "text" },
+      { frameId: "main", nodeId: "text", childIds: ["inline"], parentId: undefined },
+    ]);
+    expect(nodes[1].childIds).toEqual(["inline", "absent"]);
+    expect(nodes[0]).not.toHaveProperty("frameId");
+  });
+
+  it("routes duplicate IDs and conflicting single-document claims through ownership resolution", async () => {
+    const frame = createFrameDocumentInfo({ tabId: 4, frameId: "main" });
+    const report = vi.fn();
+    const [doc] = await buildFrameDocuments(
+      null,
+      [
+        {
+          frame,
+          nodes: [
+            { nodeId: "a" },
+            { nodeId: "a" },
+            { nodeId: "other", frameId: "stale" },
+            { nodeId: "desc", parentId: "other" },
+          ],
+        },
+      ],
+      { nodes: [] },
+      undefined,
+      report,
+    );
+    expect(report).toHaveBeenCalledTimes(1);
+    expect(doc.axNodes.map((n) => n.nodeId)).toEqual(["a"]);
+  });
+
   it("partitions mixed AX results by node ownership and cuts cross-frame parent edges", async () => {
     const graph: { rootFrameId: string; frames: FrameDocumentInfo[] } = {
       rootFrameId: "main",

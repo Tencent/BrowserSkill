@@ -3617,6 +3617,57 @@ describe("idle soft-detach and immediate close/return detach", () => {
     }
   });
 
+  it("reads a fresh idle root immediately but drains again after navigation or a new child", async () => {
+    vi.useFakeTimers();
+    const { api, onEvent } = fakeApi();
+    let reads = 0;
+    let child = false;
+    let loaderId = "first";
+    vi.mocked(api.sendCommand).mockImplementation(async (_, method) => {
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 42 };
+      if (method !== "Page.getFrameTree") return {};
+      reads++;
+      return {
+        frameTree: {
+          frame: { id: "main", loaderId },
+          childFrames: child ? [{ frame: { id: "child", parentId: "main", loaderId: "sub" } }] : [],
+        },
+      };
+    });
+    const cdp = new ChromiumCdp(api);
+    const collect = () =>
+      cdp.getFrameDocuments(4, undefined, { skipQuietWaitWhenIdle: "single-frame" });
+    try {
+      await cdp.ensureAttached(4);
+      const first = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await first).frames[0].loaderId).toBe("first");
+      await collect();
+      expect(reads).toBe(2);
+      loaderId = "second";
+      onEvent.fire({ tabId: 4 }, "Page.frameNavigated", { frame: { id: "main", loaderId } });
+      const navigated = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await navigated).frames[0].loaderId).toBe("second");
+      child = true;
+      const expanded = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await expanded).frames[1]).toMatchObject({
+        frameId: "child",
+        ownerBackendNodeId: 42,
+      });
+      expect(reads).toBe(5);
+    } finally {
+      cdp.dispose();
+    }
+  });
+
   it("supports fast selector frame graphs: skips owners, skips idle quiet wait, and bounds child OOPIF tree timeouts", async () => {
     vi.useFakeTimers();
     vi.spyOn(console, "warn").mockImplementation(() => {});

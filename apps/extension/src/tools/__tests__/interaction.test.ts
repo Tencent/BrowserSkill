@@ -2215,6 +2215,25 @@ describe("resolveKeyDescriptor", () => {
   it("maps digits", () => {
     expect(resolveKeyDescriptor("3")).toMatchObject({ key: "3", code: "Digit3", text: "3" });
   });
+  it.each([
+    ["a", "A", "KeyA", 65],
+    ["A", "A", "KeyA", 65],
+    ["1", "!", "Digit1", 49],
+    ["0", ")", "Digit0", 48],
+    [";", ":", "Semicolon", 186],
+    ["\\", "|", "Backslash", 220],
+    ["?", "?", "Slash", 191],
+  ])("with shift, %s carries the shifted character %s on the same physical key", (key, typed, code, vk) => {
+    expect(resolveKeyDescriptor(key, true)).toEqual({
+      key: typed,
+      code,
+      text: typed,
+      windowsVirtualKeyCode: vk,
+    });
+  });
+  it("leaves named keys alone with shift", () => {
+    expect(resolveKeyDescriptor("Tab", true)).toEqual(resolveKeyDescriptor("Tab"));
+  });
   it("recognises arrow keys", () => {
     expect(resolveKeyDescriptor("ArrowLeft")).toMatchObject({ code: "ArrowLeft" });
   });

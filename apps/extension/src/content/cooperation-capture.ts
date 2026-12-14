@@ -24,6 +24,7 @@ import {
   isInternalBskMutation,
   isPasswordTypeMutation,
   isSensitiveFormField,
+  isSyntheticAgentInputActive,
   openOrClosedShadowRoot,
   primaryEventTarget,
   rememberFormerPassword,
@@ -61,6 +62,14 @@ const SELF_COSMETIC =
   /^(color|background|outline|box-shadow|cursor|transition|text-decoration|border|caret-color|accent-color)/;
 const cleanText = (value: string) => value.replace(/\s+/g, " ").trim();
 const isText = (node: Node | undefined): node is Text => node?.nodeType === 3;
+
+// Used only to prove absence. A collision costs another exact scan. Never
+// retain other elements' text or attribute values in the index.
+function textHash(value: string): number {
+  let hash = 2166136261;
+  for (let i = 0; i < value.length; i++) hash = Math.imul(hash ^ value.charCodeAt(i), 16777619);
+  return hash;
+}
 
 /** Isolated-world collection also covers frames; no page-world control API is exposed. */
 export function attachCooperationCapture() {
@@ -481,11 +490,16 @@ export function attachCooperationCapture() {
       if (element.id && referenced.has(element.id)) return false;
     return true;
   };
+  type PeerIndex = { parentId: string; hashes: Set<number> };
+  let peers: PeerIndex | undefined;
   /**
    * The replacements a batch made when it changed nothing but visible text.
    * Undefined for every other batch: those keep requiring a fresh observation.
    */
   const textChanges = (records: MutationRecord[]): Omit<TextChange, "sequence">[] | undefined => {
+    // Only a repeat edit of the very same leaf can carry this index forward.
+    const prior = peers;
+    peers = undefined;
     const replaced = new Map<Text, string>();
     const removals = new Map<Node, MutationRecord>();
     const attributeRecords: MutationRecord[] = [];
@@ -551,7 +565,18 @@ export function attachCooperationCapture() {
         value,
       });
     }
-    if (changes.length && !unseenElsewhere(new Set(changes.map((c) => c.previous_value)))) return;
+    if (!changes.length) return changes;
+    const only = replaced.size === 1 ? replaced.keys().next().value : undefined;
+    const leaf =
+      only?.parentElement?.childNodes.length === 1 &&
+      records.every((r) =>
+        r.type === "characterData"
+          ? r.target === only
+          : r.type === "childList" && r.target === only.parentElement,
+      )
+        ? only
+        : undefined;
+    if (!unseenElsewhere(changes, leaf, prior)) return;
     return changes;
   };
   let burstStart = 0;
@@ -560,15 +585,37 @@ export function attachCooperationCapture() {
    * A replaced text is located in the observation by its old value alone, so
    * nothing else in this document may still read the same.
    */
-  const unseenElsewhere = (texts: Set<string>) => {
-    // ponytail: one walk of the document's text per text-only batch, at most ten
-    // a second. Faster tickers re-capture; index text nodes if they need deltas.
+  const unseenElsewhere = (
+    changes: Omit<TextChange, "sequence">[],
+    leaf: Text | undefined,
+    prior: PeerIndex | undefined,
+  ) => {
     const now = Date.now();
     if (now - burstStart > 1000) {
       burstStart = now;
       burst = 0;
+    } else if (
+      leaf &&
+      prior &&
+      prior.parentId === changes[0].id &&
+      !prior.hashes.has(textHash(changes[0].previous_value))
+    ) {
+      peers = prior;
+      return true;
     }
+    // Keep the ten walks/second limit, even on pages that constantly invalidate the index.
     if (++burst > 10) return false;
+    const texts = new Set(changes.map((c) => c.previous_value));
+    let hashes = leaf && burst >= 2 ? new Set<number>() : undefined;
+    const matches = (raw: string) => {
+      const text = cleanText(raw);
+      if (!text || text.length > MAX_TEXT) return false;
+      if (hashes) {
+        hashes.add(textHash(text));
+        if (hashes.size > 8192) hashes = undefined;
+      }
+      return texts.has(text);
+    };
     for (const root of roots) {
       const walker = document.createTreeWalker(
         root,
@@ -577,16 +624,17 @@ export function attachCooperationCapture() {
       );
       for (let current = walker.nextNode(); current; current = walker.nextNode()) {
         if (isText(current)) {
-          if (texts.has(cleanText(current.data))) return false;
+          if (current !== leaf && matches(current.data)) return false;
           continue;
         }
         const element = current as Element;
         for (const name of ["aria-label", "title", "alt", "placeholder", "value"]) {
           const value = element.getAttribute(name);
-          if (value && texts.has(cleanText(value))) return false;
+          if (value && matches(value)) return false;
         }
       }
     }
+    if (hashes) peers = { parentId: changes[0].id, hashes };
     return true;
   };
   const scheduleSubframeNotify = () => {
@@ -664,6 +712,7 @@ export function attachCooperationCapture() {
   const observer = new MutationObserver(mutations);
   const observeRoot = (root: Document | ShadowRoot) => {
     if (roots.has(root)) return;
+    peers = undefined;
     observer.observe(root, {
       subtree: true,
       childList: true,
@@ -713,6 +762,8 @@ export function attachCooperationCapture() {
       if (nested) yield* controls(nested, mediaElements);
     }
   };
+  let overflowOrder: string | undefined;
+  let overflowSample = 0;
   let documentUrl = location.href;
   const read = () => {
     // Child SPA routes rotate `document` so `frameEpoch` invalidates iframe-bound
@@ -752,6 +803,8 @@ export function attachCooperationCapture() {
     }
     for (const element of fields.keys()) if (!element.isConnected) fields.delete(element);
     let fieldCount = 0;
+    let textOnly = true;
+    let overflow: string[] | undefined;
     const mediaByRoot = new Map<Document | ShadowRoot, { id: string }[]>();
     const mediaElements: HTMLMediaElement[] = [];
     state.fieldsComplete = true;
@@ -764,14 +817,22 @@ export function attachCooperationCapture() {
             ? String(target.value)
             : (target.textContent ?? "");
       if (secret(target)) {
+        textOnly = false;
         fields.delete(target);
         if (target instanceof HTMLInputElement && target.type === "file")
           sampledValues.delete(target);
         else sampledValues.set(target, fullValue);
         continue;
       }
-      const value = fullValue.slice(0, 500);
-      const name = label(target);
+      if (
+        textOnly &&
+        !(
+          target instanceof HTMLTextAreaElement ||
+          (target instanceof HTMLInputElement &&
+            ["text", "search", "email", "url", "tel"].includes(target.type))
+        )
+      )
+        textOnly = false;
       let mediaProgress = false;
       if (target instanceof HTMLInputElement && target.type === "range") {
         const root = target.getRootNode() as Document | ShadowRoot;
@@ -801,7 +862,10 @@ export function attachCooperationCapture() {
         );
       }
       fieldCount++;
-      if (fieldCount > MAX_CHANGES || fullValue.length > 500) state.fieldsComplete = false;
+      if (fieldCount > MAX_CHANGES || fullValue.length > 500) {
+        state.fieldsComplete = false;
+        if (textOnly) (overflow ??= []).push(id(target));
+      }
       const sampled = sampledValues.get(target);
       if (sampled !== undefined && sampled !== fullValue) state.revision++;
       sampledValues.set(target, fullValue);
@@ -809,12 +873,20 @@ export function attachCooperationCapture() {
       if (fields.size < MAX_CHANGES || old)
         fields.set(target, {
           id: id(target),
-          label: name,
-          value,
+          label: label(target),
+          value: fullValue.slice(0, 500),
           ...(mediaProgress ? { kind: "media_progress" as const } : {}),
         });
     }
     for (const element of fields.keys()) if (!element.isConnected) fields.delete(element);
+    // Full values stay in sampledValues. Their changes advance revision, even
+    // without an input event. Also distinguish replaced or reordered controls.
+    const order = textOnly ? overflow?.join(",") : undefined;
+    if (order !== overflowOrder) {
+      overflowOrder = order;
+      overflowSample++;
+    }
+    state.overflowSample = order === undefined ? undefined : overflowSample;
     const media = mediaElements
       .filter((element) => !isExtensionOverlayNode(element))
       .map((element) => {
@@ -920,6 +992,19 @@ export function attachCooperationCapture() {
   };
   const onEvent = (event: Event) => {
     if (!enabled) return;
+    const syntheticAgent = isSyntheticAgentInputActive();
+    if (syntheticAgent && eventAgent === undefined) {
+      // Attribute browser-generated trusted side effects of an extension-owned
+      // synthetic input (e.g. checkbox/radio activation input/change, <label>
+      // click forwarding, or execCommand("insertText") on contenteditable) to
+      // the agent within this event task only. Never override an active human
+      // eventAgent === false.
+      eventAgent = true;
+      clearTimeout(eventTimer);
+      eventTimer = setTimeout(() => {
+        eventAgent = undefined;
+      }, 0);
+    }
     const release =
       (dragging && ["dragend", "drop"].includes(event.type)) ||
       (pointer && !pointer.released && ["pointerup", "pointercancel"].includes(event.type)) ||
@@ -942,9 +1027,12 @@ export function attachCooperationCapture() {
       // observation's sampled value remains plain text.
       if (target instanceof HTMLElement && target.isContentEditable) previous = undefined;
       if (inputSource?.target === target) previous = inputSource.before;
-      const source =
-        inputSource?.target === target ? inputSource.agent : (eventAgent ?? pointer?.agent);
-      const agent = eventAgent !== false && source === true;
+      const source = syntheticAgent
+        ? true
+        : inputSource?.target === target
+          ? inputSource.agent
+          : (eventAgent ?? pointer?.agent);
+      const agent = syntheticAgent || (eventAgent !== false && source === true);
       if (target instanceof Element && value !== undefined) {
         const fieldValue =
           target instanceof HTMLElement && target.isContentEditable
@@ -1072,7 +1160,8 @@ export function attachCooperationCapture() {
         input.inputType === "insertText" &&
         input.data === expected.text;
       const human = eventAgent === false || pointer?.agent === false;
-      const agent = !human && (insert || (eventAgent ?? pointer?.agent ?? false));
+      const agent =
+        syntheticAgent || (!human && (insert || (eventAgent ?? pointer?.agent ?? false)));
       if (insert && agent) expectation = undefined;
       inputSource = { target, agent, before: inputValue(target) };
       clearTimeout(inputTimer);
@@ -1172,8 +1261,9 @@ export function attachCooperationCapture() {
       event.type === "dragstart" ||
       event.type === "submit"
     ) {
-      const agent =
-        (event as MouseEvent).detail === 0
+      const agent = syntheticAgent
+        ? true
+        : (event as MouseEvent).detail === 0
           ? (eventAgent ?? pointer?.agent ?? false)
           : (pointer?.agent ?? false);
       if (event.type === "dragstart") dragAgent = agent;
@@ -1347,6 +1437,7 @@ export function attachCooperationCapture() {
       return false;
     }
     if (message.kind === COOPERATION_DISABLE) {
+      peers = undefined;
       enabled = false;
       lease = undefined;
       setListenersAttached(false);
@@ -1397,9 +1488,13 @@ export function attachCooperationCapture() {
             // DOM timestamps add independent precision loss in either direction.
             if (after - before <= 0.5) {
               const offset = expectation.timestamp - wallTime;
+              const forwardWindow =
+                typeof expectation.deliveryWindowMs === "number" && expectation.deliveryWindowMs > 0
+                  ? expectation.deliveryWindowMs
+                  : 0;
               nativeTime = {
                 earliest: before + offset - 1 - INPUT_CLOCK_PRECISION_MS,
-                latest: after + offset + INPUT_CLOCK_PRECISION_MS,
+                latest: after + offset + INPUT_CLOCK_PRECISION_MS + forwardWindow,
               };
               // Native and renderer wall clocks are sampled in different processes.
               // Apply the same clock precision to the epoch projection: native wall-clock

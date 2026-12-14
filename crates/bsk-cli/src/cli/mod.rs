@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 mod atomic_output;
+pub mod browser;
 pub mod browser_wait;
 pub mod browsers;
 pub mod business_rpc;
@@ -191,6 +192,9 @@ pub enum Command {
 
     /// List connected browsers.
     Browsers,
+
+    /// Manage Firefox enhanced mode (enable, status, restore normal mode).
+    Browser(browser::BrowserCmd),
 
     /// Tab management commands.
     Tab(TabCmd),

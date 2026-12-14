@@ -124,7 +124,7 @@ describe("@wxg-prc-cpg/browser-skill-dsh-plugin end-to-end integration", () => {
     // Mount our plugin BEFORE SkillRegistry to verify Cordis `ctx.inject(["skills"])`
     // works regardless of plugin load order in cordis.patch.yml.
     const root = new Context();
-    const pluginFiber = root.plugin(BrowserSkillPlugin);
+    const pluginFiber = root.plugin(BrowserSkillPlugin, { manageDaemon: false });
     const skillFiber = root.plugin(SkillRegistry);
     await pluginFiber;
     await skillFiber;
@@ -225,6 +225,9 @@ describe("@wxg-prc-cpg/browser-skill-dsh-plugin end-to-end integration", () => {
     const skillFiber = root.plugin(SkillRegistry);
     const pluginFiber = root.plugin(BrowserSkillPlugin, {
       bskPath: `~/custom-bsk/${exeName}`,
+      // This case exercises PATH handling only; daemon supervision is covered
+      // by daemon.test.ts and would spawn the fake executable here.
+      manageDaemon: false,
     });
     await skillFiber;
     await pluginFiber;
@@ -238,6 +241,36 @@ describe("@wxg-prc-cpg/browser-skill-dsh-plugin end-to-end integration", () => {
 
     await pluginFiber.dispose();
     expect((process.env[pathKey] ?? "").split(delimiter)).not.toContain(customDir);
+    await skillFiber.dispose();
+  });
+
+  it("restores a pre-existing custom bsk directory to its original PATH position on plugin dispose", async () => {
+    const home = makeTempHome();
+    const customDir = join(home, "custom-bsk");
+    writeExecutableBsk(customDir, "bsk 0.5.0-custom");
+
+    process.env.HOME = home;
+    process.env.USERPROFILE = home;
+    // Keep the default install dir already in PATH so the "heal PATH" append
+    // does not change PATH; only the custom-dir prepend/restore is under test.
+    const installDir = join(home, ".local", "bin");
+    process.env.BSK_INSTALL_DIR = installDir;
+    const originalPath = ["/usr/bin", customDir, installDir, "/usr/local/bin"].join(delimiter);
+    process.env[pathKey] = originalPath;
+
+    const root = new Context();
+    const skillFiber = root.plugin(SkillRegistry);
+    const pluginFiber = root.plugin(BrowserSkillPlugin, {
+      bskPath: `~/custom-bsk/${exeName}`,
+      manageDaemon: false,
+    });
+    await skillFiber;
+    await pluginFiber;
+
+    expect((process.env[pathKey] ?? "").split(delimiter)[0]).toBe(customDir);
+
+    await pluginFiber.dispose();
+    expect(process.env[pathKey]).toBe(originalPath);
     await skillFiber.dispose();
   });
 
