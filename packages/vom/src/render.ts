@@ -459,6 +459,45 @@ function isContentEditable(node: VomNode): boolean {
   );
 }
 
+/**
+ * Ids of nodes inside a contenteditable editing host. Blink reports every node
+ * there as clickable, so the flag is no evidence of a handler: the paragraphs and
+ * inline runs of an editor are text, and the host is the control. A
+ * `contenteditable="false"` island (an attachment card, a mention chip) is not
+ * editable content, so its controls stay recoverable.
+ */
+function editableContentIds(nodes: VomNode[], parentMap: Map<number, number | null>): Set<number> {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const inside = new Map<number, boolean>();
+  const resolve = (nodeId: number): boolean => {
+    const path: number[] = [];
+    let current: number | null = nodeId;
+    let result = false;
+    while (current !== null) {
+      const known = inside.get(current);
+      if (known !== undefined) {
+        result = known;
+        break;
+      }
+      path.push(current);
+      if (byId.get(current)?.attrs?.contenteditable?.toLowerCase() === "false") break;
+      const parentId: number | null = parentMap.get(current) ?? null;
+      const parent = parentId === null ? undefined : byId.get(parentId);
+      if (!parent) break;
+      if (isContentEditable(parent)) {
+        result = true;
+        break;
+      }
+      current = parentId;
+    }
+    for (const id of path) inside.set(id, result);
+    return result;
+  };
+  const ids = new Set<number>();
+  for (const node of nodes) if (resolve(node.id)) ids.add(node.id);
+  return ids;
+}
+
 const ICON_REFERENCE_MARKERS = new Set(["glyph", "icon", "icons", "symbol"]);
 const ICON_REFERENCE_DECORATORS = new Set(["fill", "filled", "line", "outline", "outlined"]);
 
@@ -703,10 +742,18 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
     });
   }
 
+  const parentMap = buildParentMap(nodes);
+  const editableContent = nodes.some(isContentEditable)
+    ? editableContentIds(nodes, parentMap)
+    : new Set<number>();
   const eligible: VomNode[] = [];
   for (const node of nodes) {
     // Drag evidence adds a capability; it must not suppress existing role/name recovery.
-    if (!isSemanticReferenceNode(node) && passesStaticRecoveryGuards(node)) {
+    if (
+      !isSemanticReferenceNode(node) &&
+      passesStaticRecoveryGuards(node) &&
+      !editableContent.has(node.id)
+    ) {
       eligible.push(node);
     }
   }
@@ -750,14 +797,16 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   pruneControlSkinRecoveries(children, recoveredIds);
   if (recoveredIds.size === 0) return nodes;
 
-  const parentMap = buildParentMap(nodes);
+  const byId = new Map(nodes.map((node) => [node.id, node]));
   const prunedAncestors = new Set<number>();
   for (const nodeId of [...recoveredIds]) {
     let current = parentMap.get(nodeId) ?? null;
     let guard = 0;
     while (current !== null && !prunedAncestors.has(current) && guard <= parentMap.size) {
       prunedAncestors.add(current);
-      recoveredIds.delete(current);
+      // An editing host stays the textbox even when a control inside it is recovered.
+      const ancestor = byId.get(current);
+      if (!ancestor || !isContentEditable(ancestor)) recoveredIds.delete(current);
       current = parentMap.get(current) ?? null;
       guard += 1;
     }
