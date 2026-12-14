@@ -233,7 +233,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
   ["expression:document.documentElement", function () { return (document.documentElement); }],
   // tools/interaction.ts:1540
   ["expression:document.querySelector(':hover') === null", function () { return (document.querySelector(':hover') === null); }],
-  // tools/navigation.ts:104
+  // tools/navigation.ts:126
   ["expression:document.readyState", function () { return (document.readyState); }],
   // tools/input-readiness.ts:132
   ["expression:document.visibilityState", function () { return (document.visibilityState); }],

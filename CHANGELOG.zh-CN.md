@@ -36,6 +36,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 本地参数校验失败不再被报告为守护进程故障，也不再触发守护进程启动或技能同步：交互命令缺少或重复指定目标、`bsk extract --json --format csv` 未提供 `--out`、`bsk session start` 只给出 `--width`/`--height` 其中之一时，现在统一以退出码 1 返回 `invalid_params` 与参数提示，不再输出误导性的 "is the daemon running?" 提示与退出码 2（[#794](https://github.com/Tencent/BrowserSkill/issues/794)）。
 - `@wxg-prc-cpg/browser-skill-dsh-plugin` 在 Windows 上现在自行托管 `bsk daemon start --foreground` 子进程：DSH Desktop 的 Job Object 禁止 `bsk` 分离式自启动所需的 breakaway（`os error 5`），因此首个浏览器命令无需手动启动守护进程即可工作。插件会复用已能响应 `BSK_AUTO_START=0 bsk status --json` 的守护进程，绝不停止非自己启动的进程，并由新增的 `manageDaemon` 设置控制（Windows 默认开启，其它平台默认关闭）（#816）。
 - 修复 `@wxg-prc-cpg/browser-skill-dsh-plugin` 中 `ensureBskInPath` 卸载时误删用户原有 `PATH` 内自定义 `bsk` 目录的问题：现仅移除插件启动时前置的那一项，并将原有条目按原始位置恢复（#865、#866）。
+- 修复 `bsk navigate`、`reload` 及历史前进/后退在导航 CDP 命令响应滞后（如 Windows 下明文 HTTP 页面加载）时挂死并触发 `cancel_cleanup_timeout` 的问题：导航命令现通过 `onDispatch` 与有界生命周期等待并行竞速，并将 `AbortSignal` 完整透传至前置探活与标签页 URL 读取（#842、#853）。
 
 ## [0.6.0] - 2026-11-30
 
