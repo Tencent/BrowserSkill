@@ -2307,4 +2307,42 @@ describe("file transfer tools", () => {
     });
     expect(detach).not.toHaveBeenCalled();
   });
+
+  it("skips Chrome file-URL access preflight when staged files carry inline base64 payloads (Firefox)", async () => {
+    const prevChrome = globalThis.chrome;
+    const isAllowedFileSchemeAccess = vi.fn(async () => false);
+    vi.stubGlobal("chrome", {
+      extension: { isAllowedFileSchemeAccess },
+    });
+    try {
+      const manager = sessions();
+      const ctx = await manager.start("s1");
+      ctx.refStore.set("e3", 123, { tabId: 4 });
+      const { cdp, calls } = uploadCdp();
+
+      const result = await handleUpload(
+        manager,
+        {
+          session_id: "s1",
+          ref: "@e3",
+          files: [
+            {
+              transfer_id: "tr_1",
+              name: "one.png",
+              staged_path: "/stage/one.png",
+              bytes_base64: "AQID",
+              mime_type: "image/png",
+            },
+          ],
+        },
+        { cdp, tabsApi: tabsApi() },
+      );
+
+      expect(result).toMatchObject({ tab_id: 4, file_names: ["one.png"] });
+      expect(isAllowedFileSchemeAccess).not.toHaveBeenCalled();
+      expect(calls.length).toBeGreaterThan(0);
+    } finally {
+      vi.stubGlobal("chrome", prevChrome);
+    }
+  });
 });

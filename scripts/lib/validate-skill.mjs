@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+export const CANONICAL_SKILL_MAX_ENTRY_BYTES = 2_000;
+
 export function validateSkillDirectory(directory, { maxEntryBytes } = {}) {
   const root = resolve(directory);
   const files = new Map();

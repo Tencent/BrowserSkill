@@ -3,7 +3,7 @@
 //!   preserved across `unchanged`, truncated cache never pollutes unbounded `bsk sync`),
 //!   `target`-policy text `delta` line patching (`bsk sync --match` hits updated full-page cache
 //!   with `presentation` preserved), and form `field` `delta` safety invalidation (`last_vom`
-//!   cleared so stale `value="..."` is never matched).
+//!   cleared so stale `="..."` is never matched).
 //! - Counterexample B: `--max-tokens` + `--wait-for` below-cutoff full-page `tool.snapshot`
 //!   fallback succeeds on the first poll with `refs_replaced: true` instead of timing out (exit 4).
 //! - Counterexample C: `DialogPending` -> `bsk dialog accept` + `bsk operation await` full
@@ -401,7 +401,7 @@ impl McpProcess {
 ///    `last_vom` in-place -> `bsk sync --match` hits the updated full-page cache and preserves
 ///    `presentation` metadata in both JSON and Human modes.
 /// 3) Form `field` `delta` without `observation_patch` clears `last_vom` so `bsk sync --match`
-///    never matches a stale `value="Alice"`.
+///    never matches a stale `="Alice"`.
 #[tokio::test]
 async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_delta_invalidation() {
     let step = Arc::new(Mutex::new(0u32));
@@ -445,7 +445,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
                         "tab_id": 7,
                         "url": "https://app.test/dashboard",
                         "title": "Dashboard",
-                        "text": "@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" value=\"Alice\"",
+                        "text": "@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" [filled] =\"Alice\"",
                         "ref_count": 3,
                         "truncated": false
                     },
@@ -528,7 +528,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
                             "tab_id": 7,
                             "url": "https://app.test/dashboard",
                             "title": "Dashboard",
-                            "text": "@vom 1\n@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" value=\"Alice\"\n@e4 button \"item 1\"\n@e5 button \"item 2\"\n@e6 button \"item 3\"\n@e7 button \"item 4\"\n@e8 button \"item 5\"\n@e9 button \"item 6\"",
+                            "text": "@vom 1\n@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" [filled] =\"Alice\"\n@e4 button \"item 1\"\n@e5 button \"item 2\"\n@e6 button \"item 3\"\n@e7 button \"item 4\"\n@e8 button \"item 5\"\n@e9 button \"item 6\"",
                             "ref_count": 9,
                             "truncated": false
                         },
@@ -595,7 +595,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
                     ],
                     "state": { "mode": "ready", "revision": 5 }
                 })),
-                // Step 11: Subsequent `unchanged` must NOT hydrate stale `value="Alice"` because
+                // Step 11: Subsequent `unchanged` must NOT hydrate stale `="Alice"` because
                 // Step 10 cleared `last_vom`!
                 11 => ResponseBody::Ok(json!({
                     "tab_id": 7,
@@ -675,7 +675,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
         full_json["vom"]
             .as_str()
             .unwrap()
-            .contains("@e3 textbox \"Owner\" value=\"Alice\"")
+            .contains("@e3 textbox \"Owner\" [filled] =\"Alice\"")
     );
 
     // Step 7: Plain `bsk sync` on `target` text `delta` stays slim while patching `last_vom` in-place.
@@ -740,7 +740,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert!(match_human.contains("@e2 button \"Count: 2\""));
 
     // Step 10 & 11: Form `field` delta without `observation_patch` invalidates `last_vom`, so
-    // `bsk sync --match-text Alice --json` cannot falsely match stale `value="Alice"`.
+    // `bsk sync --match-text Alice --json` cannot falsely match stale `="Alice"`.
     let field_delta_out = env.run_bsk(&["sync"], &[]).await;
     assert!(field_delta_out.status.success());
     let stale_match_out = env
@@ -753,7 +753,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
             .as_str()
             .unwrap_or("")
             .contains("Alice"),
-        "stale form value=\"Alice\" must never survive unpatched field delta: {stale_match_json}"
+        "stale form =\"Alice\" must never survive unpatched field delta: {stale_match_json}"
     );
 
     env.shutdown().await;

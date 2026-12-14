@@ -119,6 +119,8 @@ async function readTabMeta(
   }
 }
 
+const RECORDING_CHILD_READ_TIMEOUT_MS = 1_500;
+
 export async function captureRecordingObservation(input: {
   cdp: CdpRunner;
   tabsApi: ChromeTabsApi;
@@ -133,6 +135,7 @@ export async function captureRecordingObservation(input: {
     redactValues: input.redactValues,
     redactUnverifiedAxValues: true,
     conditionalSurfaceProbe: false,
+    childReadTimeoutMs: RECORDING_CHILD_READ_TIMEOUT_MS,
     signal: input.signal,
   });
   return {

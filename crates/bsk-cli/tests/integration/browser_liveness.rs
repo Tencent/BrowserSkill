@@ -28,6 +28,8 @@ fn fake_client(id: &str, heartbeat_seen: bool, idle_secs: u64) -> std::sync::Arc
     liveness.__backdate_for_tests(Duration::from_secs(idle_secs));
     std::sync::Arc::new(BrowserClient {
         id: BrowserId(id.into()),
+        origin: String::new(),
+        engine: bsk_protocol::BrowserEngine::Chromium,
         browser_name: "chrome".into(),
         browser_version: "131.0".into(),
         extension_version: "0.1.4".into(),
@@ -39,6 +41,7 @@ fn fake_client(id: &str, heartbeat_seen: bool, idle_secs: u64) -> std::sync::Arc
         connected_at_ms: 0,
         version_skew: false,
         liveness,
+        enhance: Mutex::new(Default::default()),
     })
 }
 

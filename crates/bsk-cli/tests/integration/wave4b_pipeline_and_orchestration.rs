@@ -1492,7 +1492,7 @@ async fn canvas_click_validation_and_mcp_browser_conflict_and_graceful_cancel_pa
                             "title": "Canvas Studio"
                         },
                         "observation": {
-                            "text": "@vom 1\ncanvas Board [ref=@e1] [visual:screenshot]\nheading Ready [ref=@e2]"
+                            "text": "@vom 1\n  @e1 canvas \"Board\" [visual:screenshot]\n  @e2 heading \"Ready\""
                         }
                     })),
                     Method::Cancel => {
