@@ -482,11 +482,18 @@ def init(args):
         "site_urls": [
             "https://www.oceanengine.com/",
             "https://www.taobao.com/",
+            "https://www.jd.com/",
+            "https://www.1688.com/",
             "https://www.bilibili.com/",
             "https://www.v2ex.com/",
+            "https://x.com/",
+            "https://www.xiaohongshu.com/",
+            "https://www.zhihu.com/",
+            "https://www.reddit.com/",
             "https://developer.mozilla.org/zh-CN/",
             "https://github.com/Tencent/BrowserSkill",
             "https://books.toscrape.com/",
+            "https://www.openstreetmap.org/",
             "https://news.ycombinator.com/",
         ],
     }
@@ -1819,7 +1826,14 @@ def gate(root):
             if not set(c.get("required_commands", [])).issubset(actual):
                 raise ValueError("Required commands not executed")
             for cmd, minimum in c.get("required_command_counts", {}).items():
-                count = sum(m["command"] == cmd and m["exit_code"] == 0 for m in metas)
+                if c.get("negative") and not c.get("allow_zero_rejection"):
+                    count = sum(
+                        m["command"] == cmd and m["exit_code"] != 0 for m in metas
+                    )
+                else:
+                    count = sum(
+                        m["command"] == cmd and m["exit_code"] == 0 for m in metas
+                    )
                 if count < minimum:
                     raise ValueError(
                         "Insufficient actual calls for "

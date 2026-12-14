@@ -39,6 +39,31 @@ export function cdpError(error: unknown): RpcError {
   if (isStaleFrameHandleError(error)) {
     return rpcError("not_found", "ref_not_found", error.message);
   }
+  if (error instanceof Error) {
+    const tagged = error as Error & {
+      code?: ErrorCode;
+      reason?: RpcErrorReason;
+      data?: RpcErrorData;
+    };
+    if (tagged.code === "enhanced_mode_required") {
+      return {
+        code: "enhanced_mode_required",
+        message: error.message,
+        ...(tagged.data ? { data: tagged.data } : {}),
+      };
+    }
+    if (tagged.code === "unsupported") {
+      return {
+        code: "unsupported",
+        message: error.message,
+        ...(tagged.reason
+          ? { data: { reason: tagged.reason, ...tagged.data } }
+          : tagged.data
+            ? { data: tagged.data }
+            : {}),
+      };
+    }
+  }
   return classifyCdpError({
     code: "cdp_failed",
     message: error instanceof Error ? error.message : String(error),

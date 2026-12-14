@@ -1,6 +1,10 @@
 import { provenHiddenFrames } from "@/cooperation/hidden-frames";
 import { createRandomUuid } from "../random-uuid";
-import { injectRecordFrameAllFrames } from "../runtime-content-scripts";
+import {
+  awaitChildTasksOrRetireHidden,
+  injectRecordFrameAllFrames,
+  type PendingChildFrameTask,
+} from "../runtime-content-scripts";
 import {
   RECORD_FRAME_PORT,
   RECORD_FRAME_START,
@@ -174,13 +178,53 @@ export class RecordFrameCoordinator {
     }
     if (!frames.some((frame) => frame.frameId === 0)) frames.unshift({ frameId: 0 });
 
-    const results = await Promise.all(
-      frames.map(async (frame) => {
+    const topFrames = frames.filter((frame) => frame.frameId === 0);
+    const childFrames = frames.filter((frame) => frame.frameId !== 0);
+    const topResultsPromise = Promise.all(
+      topFrames.map(async (frame) => {
         const started = await this.#startFrame(recording, tabId, frame);
         return { frameId: frame.frameId, started };
       }),
     );
-    return results.some((result) => result.frameId === 0 && result.started);
+
+    const isDetailedInventory =
+      frames.length > 0 &&
+      frames.every(
+        (frame) =>
+          typeof (frame as chrome.webNavigation.GetAllFrameResultDetails).parentFrameId ===
+            "number" &&
+          typeof (frame as chrome.webNavigation.GetAllFrameResultDetails).url === "string",
+      );
+
+    if (isDetailedInventory && childFrames.length > 0) {
+      const childTasks: PendingChildFrameTask[] = childFrames.map((frame) => {
+        const entry: PendingChildFrameTask = {
+          frame: frame as chrome.webNavigation.GetAllFrameResultDetails,
+          promise: Promise.resolve(),
+          settled: false,
+        };
+        entry.promise = this.#startFrame(recording, tabId, frame).finally(() => {
+          entry.settled = true;
+        });
+        return entry;
+      });
+      const topResults = await topResultsPromise;
+      await awaitChildTasksOrRetireHidden(
+        tabId,
+        frames as chrome.webNavigation.GetAllFrameResultDetails[],
+        childTasks,
+        {
+          isActive: () => !recording.finishing && this.#recordings.get(requestId) === recording,
+        },
+      );
+      return topResults.some((result) => result.frameId === 0 && result.started);
+    }
+
+    const [topResults] = await Promise.all([
+      topResultsPromise,
+      Promise.all(childFrames.map((frame) => this.#startFrame(recording, tabId, frame))),
+    ]);
+    return topResults.some((result) => result.frameId === 0 && result.started);
   }
 
   sourceFor(

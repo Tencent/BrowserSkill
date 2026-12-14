@@ -185,6 +185,7 @@ interface NetworkRequestMeta {
 interface FrameDiscoveryState {
   rootFrameId?: string;
   rootNavigationEpoch: number;
+  quietRootEpoch?: number;
   sessions: Set<string>;
   pending: Set<Promise<void>>;
   generation: number;
@@ -1710,17 +1711,32 @@ export class ChromiumCdp {
     };
     check();
     const entryBeforeDiscovery = this.tabs.get(tabId);
+    const singleFrame = options?.skipQuietWaitWhenIdle === "single-frame";
+    const discovery = isActiveAttachment(entryBeforeDiscovery)
+      ? entryBeforeDiscovery.frameDiscovery
+      : undefined;
+    const generation = discovery?.generation;
+    const rootEpoch = discovery?.rootNavigationEpoch;
     const discoveryWasSettled =
-      isActiveAttachment(entryBeforeDiscovery) &&
-      entryBeforeDiscovery.frameDiscovery.settled.has("root");
+      discovery !== undefined &&
+      discovery.settled.has("root") &&
+      (!singleFrame ||
+        (discovery.quietRootEpoch === rootEpoch &&
+          !discovery.pending.size &&
+          !discovery.sessions.size));
     await this.enableFrameDiscovery({ tabId }).catch(rethrowReadTimeout);
     check();
     this.retryChildFrameDiscovery(tabId);
     const entryAfterRetry = this.tabs.get(tabId);
     const skipDrain =
-      options?.skipQuietWaitWhenIdle === true &&
+      options?.skipQuietWaitWhenIdle &&
       discoveryWasSettled &&
-      (!isActiveAttachment(entryAfterRetry) || entryAfterRetry.frameDiscovery.pending.size === 0);
+      isActiveAttachment(entryAfterRetry) &&
+      entryAfterRetry.frameDiscovery.pending.size === 0 &&
+      (!singleFrame ||
+        (entryAfterRetry.frames.size <= 1 &&
+          discovery.generation === generation &&
+          discovery.rootNavigationEpoch === rootEpoch));
     if (!skipDrain) {
       await this.drainFrameAttachTasks(tabId);
       check();
@@ -1748,12 +1764,23 @@ export class ChromiumCdp {
         throw error;
       unavailable.set(frameId, target);
     };
-    const root = await read<{ frameTree?: CdpFrameTreeNode }>(
-      { tabId },
-      "Page.getFrameTree",
-      {},
-      READ_TIMEOUT_MS,
-    );
+    const readRoot = () =>
+      read<{ frameTree?: CdpFrameTreeNode }>({ tabId }, "Page.getFrameTree", {}, READ_TIMEOUT_MS);
+    let root = await readRoot();
+    // An iframe can appear while the root read is in flight, even before
+    // Target.attachedToTarget arrives. Drain and re-read before routing any
+    // document to a renderer. Never reuse a tree from a previous command.
+    if (
+      singleFrame &&
+      skipDrain &&
+      (root.frameTree?.childFrames?.length ||
+        discovery.generation !== generation ||
+        discovery.pending.size ||
+        discovery.rootNavigationEpoch !== rootEpoch)
+    ) {
+      await this.drainFrameAttachTasks(tabId);
+      root = await readRoot();
+    }
     if (root.frameTree) {
       sources.push({ target: { tabId }, tree: root.frameTree });
     }
@@ -3112,6 +3139,7 @@ export class ChromiumCdp {
       const entry = this.tabs.get(tabId);
       const state = isActiveAttachment(entry) ? entry.frameDiscovery : undefined;
       const generation = state?.generation ?? 0;
+      const rootEpoch = state?.rootNavigationEpoch;
       if (state?.pending.size && !(await settleBeforeDeadline([...state.pending], deadline))) break;
 
       const quietTime = Math.min(FRAME_DISCOVERY_QUIET_MS, deadline - Date.now());
@@ -3124,6 +3152,8 @@ export class ChromiumCdp {
         (current?.generation ?? 0) === generation &&
         !current?.pending.size
       ) {
+        if (current && current.rootNavigationEpoch === rootEpoch)
+          current.quietRootEpoch = rootEpoch;
         return;
       }
     }

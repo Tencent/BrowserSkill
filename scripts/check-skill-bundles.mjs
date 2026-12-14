@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { validateSkillDirectory } from "./lib/validate-skill.mjs";
+import { CANONICAL_SKILL_MAX_ENTRY_BYTES, validateSkillDirectory } from "./lib/validate-skill.mjs";
 
 const root = new URL("../", import.meta.url);
 assert(
@@ -10,7 +10,7 @@ assert(
 );
 const path = "crates/bsk-cli/skill";
 const { files } = validateSkillDirectory(fileURLToPath(new URL(path, root)), {
-  maxEntryBytes: 2_000,
+  maxEntryBytes: CANONICAL_SKILL_MAX_ENTRY_BYTES,
 });
 console.log(
   `${path}: valid (${files.size} files, ${Buffer.byteLength(files.get("SKILL.md"))} entry bytes)`,
