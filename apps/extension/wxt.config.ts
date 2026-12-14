@@ -14,15 +14,18 @@ import { DEFAULT_DAEMON_WS_URL } from "./src/transport/generated/methods";
 const here = dirname(fileURLToPath(import.meta.url));
 const pkg = JSON.parse(readFileSync(resolve(here, "package.json"), "utf8")) as { version: string };
 const EXTENSION_VERSION = pkg.version;
-let EXTENSION_BUILD = "unknown";
-try {
-  EXTENSION_BUILD = execFileSync("git", ["describe", "--always", "--dirty"], {
-    cwd: here,
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-  }).trim();
-} catch {
-  /* Source archives need not contain Git metadata. */
+const ENV_EXTENSION_BUILD = process.env.BSK_EXT_BUILD?.trim();
+let EXTENSION_BUILD = ENV_EXTENSION_BUILD || "unknown";
+if (!ENV_EXTENSION_BUILD) {
+  try {
+    EXTENSION_BUILD = execFileSync("git", ["describe", "--always", "--dirty"], {
+      cwd: here,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    /* Source archives need not contain Git metadata. */
+  }
 }
 const LOGO_PATH = resolve(here, "assets/logo.png");
 
