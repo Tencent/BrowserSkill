@@ -128,6 +128,7 @@ impl DaemonStatus {
             browsers: Vec::new(),
             sessions: Vec::new(),
             version_skew_browsers: Vec::new(),
+            last_protocol_mismatch: None,
             ipc_envelope: true,
         }
     }
@@ -172,6 +173,7 @@ impl DaemonStatus {
             browsers,
             sessions,
             version_skew_browsers,
+            last_protocol_mismatch: state.recent_protocol_mismatch(),
             ipc_envelope: true,
         }
     }

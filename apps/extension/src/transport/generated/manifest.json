@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "525ccbacc619e1d5224b543aa039406a1dc8cf35c62b639f9d5e062c07457c8c",
+  "fingerprint": "3cb315d365d3c6fae25d09a4d830d758658fb7aeca2e2ed405622f6554bdcb81",
   "protocol_version": "2.1",
   "min_compatible_protocol": "2.0",
   "events": [
@@ -315,6 +315,7 @@
     "RecordStopParams",
     "RecordStopResult",
     "RecorderInfo",
+    "RejectedHandshake",
     "ReloadParams",
     "ReloadResult",
     "RequestHelpParams",

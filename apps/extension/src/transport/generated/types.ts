@@ -242,6 +242,7 @@ export type { RecordStartResult } from './output';
 export type { RecordStopParams } from './input';
 export type { RecordStopResult } from './output';
 export type { RecorderInfo } from './output';
+export type { RejectedHandshake } from './output';
 export type { ReloadParams } from './input';
 export type { ReloadResult } from './output';
 export type { RequestHelpParams } from './input';

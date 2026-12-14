@@ -53,9 +53,9 @@ pub use system::{
     DaemonSessionStopFailure, DaemonSessionStopParams, DaemonSessionStopResult, HandshakeCompat,
     HandshakeParams, HandshakeResult, IntentState, LedgerEntry, LedgerRequestParams,
     LedgerRequestResult, LedgerResolveReply, LedgerStatusReply, LoggedStep, LoggedTarget,
-    PingParams, PingResult, RunLog, SessionListParams, SessionListResult, SessionRequestAction,
-    SessionRequestParams, SessionRequestResult, SessionRequestState, SessionRunLogParams,
-    SessionStatusEntry, StatusParams, StatusResult, VersionSkewEntry, compare_protocol,
-    evaluate_handshake_compat,
+    PingParams, PingResult, RejectedHandshake, RunLog, SessionListParams, SessionListResult,
+    SessionRequestAction, SessionRequestParams, SessionRequestResult, SessionRequestState,
+    SessionRunLogParams, SessionStatusEntry, StatusParams, StatusResult, VersionSkewEntry,
+    compare_protocol, evaluate_handshake_compat,
 };
 pub use tools::*;
