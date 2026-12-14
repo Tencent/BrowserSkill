@@ -290,7 +290,12 @@ describe("handleNavigate", () => {
       return result;
     });
     await vi.waitFor(() =>
-      expect(fake.cdp.send).toHaveBeenCalledWith(4, "Page.navigate", expect.anything()),
+      expect(fake.cdp.send).toHaveBeenCalledWith(
+        4,
+        "Page.navigate",
+        expect.anything(),
+        expect.any(AbortSignal),
+      ),
     );
     expect(finished).toBe(false);
     for (const listener of [...fake.listeners])
@@ -1119,8 +1124,10 @@ describe("beforeunload dismissal handling across sibling navigation commands", (
       { cdp: fake.cdp, tabsApi: fake.tabsApi, signal: abort.signal },
     );
 
-    await vi.waitFor(() => expect(forwardedSignal).toBe(abort.signal));
+    await vi.waitFor(() => expect(forwardedSignal).toBeDefined());
+    expect(forwardedSignal?.aborted).toBe(false);
     abort.abort();
+    expect(forwardedSignal?.aborted).toBe(true);
     const res = await pending;
     expect(res).toMatchObject({ code: "cancelled" });
   });

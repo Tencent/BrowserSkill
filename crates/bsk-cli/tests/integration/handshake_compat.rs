@@ -239,6 +239,8 @@ async fn status_surfaces_version_skew_for_skewed_browser() {
     let (tx, _rx) = mpsc::unbounded_channel::<bsk_protocol::Frame>();
     let client = std::sync::Arc::new(bsk::daemon::browsers::BrowserClient {
         id: bsk::daemon::browsers::BrowserId("skew-only-test".into()),
+        origin: String::new(),
+        engine: bsk_protocol::BrowserEngine::Chromium,
         browser_name: "chrome".into(),
         browser_version: "131.0".into(),
         extension_version: "9.9.9".into(),
@@ -251,6 +253,7 @@ async fn status_surfaces_version_skew_for_skewed_browser() {
         version_skew: true,
         liveness: bsk::daemon::browsers::Liveness::default(),
         heavy_permits: bsk::daemon::browsers::default_heavy_permits(),
+        enhance: Mutex::new(Default::default()),
     });
     state.browsers.insert(client);
 

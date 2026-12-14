@@ -11,6 +11,7 @@ import {
 } from "@/cooperation/types";
 import { createStubCdpRunner } from "@/tools/shared";
 import { attachCooperationCapture } from "../cooperation-capture";
+import { withSyntheticAgentInput } from "../dom-primitives";
 
 let dispose: (() => void) | undefined;
 afterEach(() => {
@@ -768,6 +769,26 @@ it("attributes a keyless caret command to the Agent while preserving subsequent 
   expect(read()).toMatchObject({ human: 1, editing: true, busy: true });
 });
 
+it("samples text overflow locally without publishing full values or a value digest", () => {
+  document.body.innerHTML = "<input>".repeat(65) + "<textarea></textarea>";
+  const tail = document.querySelector("textarea")!;
+  tail.value = "a".repeat(500) + "private-tail";
+  const read = collector();
+  const first = read()!;
+  expect(first.fieldsComplete).toBe(false);
+  expect(first.overflowSample).toBeDefined();
+  expect(read()).toMatchObject({ overflowSample: first.overflowSample, revision: first.revision });
+  expect(JSON.stringify(first)).not.toContain("private-tail");
+  tail.value += "!";
+  const next = read()!;
+  expect(next.revision).toBeGreaterThan(first.revision);
+  expect(next.overflowSample).toBe(first.overflowSample);
+  tail.replaceWith(tail.cloneNode(true));
+  expect(read()!.overflowSample).not.toBe(first.overflowSample);
+  document.body.append(document.createElement("select"));
+  expect(read()!.overflowSample).toBeUndefined();
+});
+
 it("detects silent value changes beyond the bounded delta and excludes password values", () => {
   document.body.innerHTML =
     Array.from(
@@ -778,6 +799,7 @@ it("detects silent value changes beyond the bounded delta and excludes password 
   const first = read()!;
   expect(first.fieldsComplete).toBe(false);
   expect(first.fields).toHaveLength(64);
+  expect(first.overflowSample).toBeUndefined();
   document.querySelectorAll("input")[64].value = "new";
   const second = read()!;
   expect(second.revision).toBeGreaterThan(first.revision);
@@ -1340,7 +1362,7 @@ it("marks the log incomplete once it drops a replacement", () => {
   const cell = document.querySelector("#cell")!;
   read();
   for (let version = 1; version <= 70; version++) {
-    // Reads are spaced out: the collector refuses to index a text ticker.
+    // Exercise multiple scan windows.
     vi.setSystemTime(Date.now() + 200);
     cell.textContent = `Version: rev-${version}`;
     read();
@@ -1352,13 +1374,52 @@ it("marks the log incomplete once it drops a replacement", () => {
   expect(state.textFloor).toBe(6);
 });
 
-it("stops logging text that changes more than ten times a second", () => {
+it("keeps a single fast ticker patchable and still detects a duplicate in another attribute", () => {
+  document.body.innerHTML = page;
+  const cell = document.querySelector("#cell")!;
+  document.querySelector("#other")!.setAttribute("title", "Tick 24");
+  const read = collector();
+  read();
+  for (let i = 1; i <= 24; i++) {
+    if (i % 2) cell.textContent = `Tick ${i}`;
+    else (cell.firstChild as Text).data = `Tick ${i}`;
+    read();
+  }
+  expect(read()).toMatchObject({ structure: 24, textual: 24 });
+  expect(
+    across(read, () => {
+      cell.textContent = "Tick 25";
+    }),
+  ).toMatchObject({ textual: 0, texts: [] });
+});
+
+it("drops ticker evidence after another mutation, including an edit in a shadow tree", () => {
+  document.body.innerHTML = page;
+  const shadow = document.querySelector("#other")!.attachShadow({ mode: "open" });
+  shadow.innerHTML = "<span>Other</span>";
+  const cell = document.querySelector("#cell")!;
+  const read = collector();
+  read();
+  for (let i = 1; i <= 3; i++) {
+    cell.textContent = `Tick ${i}`;
+    read();
+  }
+  shadow.querySelector("span")!.textContent = "Tick 3";
+  read();
+  expect(
+    across(read, () => {
+      cell.textContent = "Tick 4";
+    }),
+  ).toMatchObject({ textual: 0, texts: [] });
+});
+
+it("still limits document scans to ten per second when alternating text targets", () => {
   document.body.innerHTML = page;
   const read = collector();
-  const cell = document.querySelector("#cell")!;
+  const cells = document.querySelectorAll("#cell, #other");
   read();
   for (let version = 1; version <= 12; version++) {
-    cell.textContent = `Version: rev-${version}`;
+    cells[version % 2].textContent = `Version: rev-${version}`;
     read();
   }
   expect(read()).toMatchObject({ structure: 12, textual: 10 });
@@ -1377,4 +1438,227 @@ it("reports whether a style tied to focus could show or hide content", () => {
   expect(read()).toMatchObject({ focusNeutral: true });
   document.querySelector<HTMLElement>("#menu-button")!.focus();
   expect(read()).toMatchObject({ focusNeutral: false });
+});
+
+it("deduplicates shared shadow stylesheets, limits focus queries to active focus paths, and prunes detached shadow roots without dropping live ones", () => {
+  let cssRulesAccesses = 0;
+  const sharedRules = [
+    {
+      type: 1,
+      selectorText: "button:focus + .panel",
+      style: {
+        length: 1,
+        item: () => "display",
+        getPropertyValue: () => "",
+      },
+    },
+  ];
+  const sharedSheet = {
+    get cssRules() {
+      cssRulesAccesses += 1;
+      return sharedRules;
+    },
+  } as unknown as CSSStyleSheet;
+
+  const hosts: HTMLElement[] = [];
+  const rootsList: ShadowRoot[] = [];
+  for (let i = 0; i < 6; i++) {
+    const host = document.createElement("x-widget");
+    const sr = host.attachShadow({ mode: "open" });
+    sr.innerHTML = `<button>Open ${i}</button><div class="panel">Panel ${i}</div><input value="v${i}">`;
+    Object.defineProperty(sr, "adoptedStyleSheets", {
+      configurable: true,
+      get: () => [sharedSheet],
+    });
+    document.body.append(host);
+    hosts.push(host);
+    rootsList.push(sr);
+  }
+  const read = collector((el) => el.shadowRoot);
+  expect(read()).toMatchObject({ focusNeutral: true });
+  // Shared CSSStyleSheet must only have its rules walked once despite 6 ShadowRoots.
+  const initialRuleReads = cssRulesAccesses;
+  expect(initialRuleReads).toBeLessThanOrEqual(2);
+
+  // Focusing inside shadow root 2 should avoid querying unfocused shadow roots (0, 1, 3, 4, 5).
+  const querySpies = rootsList.map((sr) => vi.spyOn(sr, "querySelector"));
+  const btn2 = rootsList[2]!.querySelector("button")!;
+  btn2.focus();
+  for (const spy of querySpies) spy.mockClear();
+  read();
+  expect(querySpies[2]).toHaveBeenCalled();
+  expect(querySpies[0]).not.toHaveBeenCalled();
+  expect(querySpies[4]).not.toHaveBeenCalled();
+
+  // Removing one shadow host must prune only that detached root without breaking observation of live ones.
+  const detachedInput = rootsList[5]!.querySelector("input")!;
+  const liveInput = rootsList[0]!.querySelector("input")!;
+  hosts[5]!.remove();
+  read();
+  const baselineRev = read()!.revision;
+  // Mutations inside the already-detached ShadowRoot must be ignored.
+  detachedInput.setAttribute("data-after-detach", "1");
+  expect(read()!.revision).toBe(baselineRev);
+  // Mutations in remaining live ShadowRoots must still advance revision without re-disconnecting everything.
+  liveInput.setAttribute("data-live", "1");
+  expect(read()!.revision).toBeGreaterThan(baselineRev);
+});
+
+it("recovers after pending @import stylesheet finishes loading, invalidates constructed stylesheet replaceSync, and checks slotted :focus-within", () => {
+  let importLoaded = false;
+  const pendingSheet = {
+    ownerNode: document.body,
+    get cssRules() {
+      return [
+        {
+          type: 3,
+          get styleSheet() {
+            return importLoaded
+              ? {
+                  cssRules: [
+                    {
+                      type: 1,
+                      selectorText: "[data-late]",
+                      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+                    },
+                  ],
+                }
+              : null;
+          },
+        },
+      ];
+    },
+  } as unknown as CSSStyleSheet;
+
+  let constructedRules = [
+    {
+      type: 1,
+      selectorText: "[data-first]",
+      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+    },
+  ];
+  const constructedSheet = {
+    ownerNode: null,
+    get cssRules() {
+      return constructedRules;
+    },
+  } as unknown as CSSStyleSheet;
+
+  const slotHost = document.createElement("x-slotted");
+  const slotSr = slotHost.attachShadow({ mode: "open" });
+  const slotStyleRules = [
+    {
+      type: 1,
+      selectorText: ".wrap:focus-within .menu",
+      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+    },
+  ];
+  Object.defineProperty(slotSr, "adoptedStyleSheets", {
+    configurable: true,
+    get: () => [
+      {
+        ownerNode: null,
+        get cssRules() {
+          return slotStyleRules;
+        },
+      } as unknown as CSSStyleSheet,
+      constructedSheet,
+    ],
+  });
+  slotSr.innerHTML = `<div class="wrap"><slot></slot><div class="menu">Menu</div></div>`;
+  const slottedInput = document.createElement("input");
+  slotHost.append(slottedInput);
+  document.body.append(slotHost);
+
+  const origStyleSheets = Object.getOwnPropertyDescriptor(Document.prototype, "styleSheets");
+  Object.defineProperty(document, "styleSheets", {
+    configurable: true,
+    get: () => [pendingSheet],
+  });
+  try {
+    const read = collector((el) => el.shadowRoot);
+    // While @import.styleSheet is null, styleFacts is unreadable -> focusNeutral false.
+    expect(read()).toMatchObject({ focusNeutral: false });
+
+    // Once @import loads (top-level cssRules.length stays 1), sheetFactsCache must NOT pin readable:false.
+    importLoaded = true;
+    const afterImport = read()!;
+    expect(afterImport.focusNeutral).toBe(true);
+
+    // Same rule-count constructed replaceSync (different selector length) must invalidate styles.key.
+    constructedRules = [
+      {
+        type: 1,
+        selectorText: "[data-second-longer-attr]",
+        style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+      },
+    ];
+    const revBefore = read()!.revision;
+    slottedInput.setAttribute("data-second-longer-attr", "on");
+    expect(read()!.revision).toBeGreaterThan(revBefore);
+
+    // Focusing slotted light-DOM input must include host ShadowRoot so :focus-within is detected.
+    if (!slottedInput.assignedSlot) {
+      Object.defineProperty(slottedInput, "assignedSlot", {
+        configurable: true,
+        get: () => slotSr.querySelector("slot"),
+      });
+    }
+    const origQuerySelector = slotSr.querySelector.bind(slotSr);
+    const slotQuerySpy = vi.spyOn(slotSr, "querySelector").mockImplementation((sel: string) => {
+      if (sel === ".wrap:focus-within .menu" && document.activeElement === slottedInput) {
+        return origQuerySelector(".menu");
+      }
+      return origQuerySelector(sel);
+    });
+    slottedInput.focus();
+    const focused = read()!;
+    expect(slotQuerySpy).toHaveBeenCalledWith(".wrap:focus-within .menu");
+    expect(focused.focusNeutral).toBe(false);
+  } finally {
+    if (origStyleSheets) Object.defineProperty(document, "styleSheets", origStyleSheets);
+  }
+});
+
+it("attributes trusted side effects of Firefox synthetic agent input without masking real human input", async () => {
+  document.body.innerHTML = `
+    <label for="confirm">Confirm</label>
+    <input id="confirm" type="checkbox" name="confirm" />
+    <div id="editor" contenteditable="true" aria-label="Editor"></div>
+  `;
+  const read = collector();
+  read();
+  const checkbox = document.querySelector<HTMLInputElement>("#confirm")!;
+  const editor = document.querySelector<HTMLElement>("#editor")!;
+
+  // 1. Synthetic click on checkbox causes browser-native trusted input/change.
+  withSyntheticAgentInput(() => {
+    checkbox.checked = true;
+    const inputEvt = new Event("input", { bubbles: true, composed: true });
+    Object.defineProperty(inputEvt, "isTrusted", { value: true });
+    checkbox.dispatchEvent(inputEvt);
+    const changeEvt = new Event("change", { bubbles: true });
+    Object.defineProperty(changeEvt, "isTrusted", { value: true });
+    checkbox.dispatchEvent(changeEvt);
+  });
+  expect(read()).toMatchObject({ human: 0, editing: false });
+
+  // 2. Synthetic execCommand("insertText") on contenteditable emits trusted input without matching beforeinput.
+  Object.defineProperty(editor, "isContentEditable", { configurable: true, get: () => true });
+  editor.focus();
+  withSyntheticAgentInput(() => {
+    editor.textContent = "第一段";
+    const inputEvt = new Event("input", { bubbles: true, composed: true });
+    Object.defineProperty(inputEvt, "isTrusted", { value: true });
+    editor.dispatchEvent(inputEvt);
+  });
+  expect(read()).toMatchObject({ human: 0, editing: false });
+
+  // 3. After synthetic task ends, real human trusted input still revokes authority immediately.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  editor.textContent = "真人修改";
+  const humanEvt = new Event("input", { bubbles: true, composed: true });
+  Object.defineProperty(humanEvt, "isTrusted", { value: true });
+  editor.dispatchEvent(humanEvt);
+  expect(read()).toMatchObject({ human: 1, editing: true });
 });

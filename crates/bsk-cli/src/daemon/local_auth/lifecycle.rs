@@ -252,6 +252,8 @@ mod tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         let client = Arc::new(BrowserClient {
             id: BrowserId("a1b2c3d4".into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "Chrome".into(),
             browser_version: "130".into(),
             extension_version: "0.4.0".into(),
@@ -264,6 +266,7 @@ mod tests {
             version_skew: false,
             liveness: Liveness::default(),
             heavy_permits: crate::daemon::browsers::default_heavy_permits(),
+            enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(client.clone());
         peer.register(&client);

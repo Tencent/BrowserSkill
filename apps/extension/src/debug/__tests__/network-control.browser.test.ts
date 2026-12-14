@@ -247,6 +247,32 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser network controls", (
             expect(await fetch("/blocked")).toEqual({ error: true });
             expect(hits.some((hit) => hit.url === "/blocked")).toBe(false);
 
+            // A cross-origin mock answers the CORS preflight itself, which is not a rule hit,
+            // and the page can read the mocked response and its headers.
+            const crossOrigin = url.replace("127.0.0.1", "localhost");
+            await add({
+              match: { url: `${crossOrigin}/cross` },
+              effect: {
+                type: "mock",
+                status: 201,
+                headers: { "content-type": "application/json", "x-mock": "yes" },
+                body: '{"source":"cross-mock"}',
+              },
+            });
+            expect(
+              await evaluate(`fetch(${JSON.stringify(`${crossOrigin}/cross`)}, {
+                method: "POST", credentials: "include",
+                headers: {"content-type": "application/json", "x-trace": "1"}, body: "{}"
+              }).then(async r => ({status: r.status, mock: r.headers.get("x-mock"), data: await r.json()}))
+                .catch(error => String(error))`),
+            ).toEqual({ status: 201, mock: "yes", data: { source: "cross-mock" } });
+            expect(hits.some((hit) => hit.url === "/cross")).toBe(false);
+            expect((await read("rules")).rules?.at(-1)).toMatchObject({
+              state: "exhausted",
+              hits: 1,
+              failures: 0,
+            });
+
             const beforeReplay = hits.filter((hit) => hit.url === "/save").length;
             const replayParams = {
               session_id: "network-controls",

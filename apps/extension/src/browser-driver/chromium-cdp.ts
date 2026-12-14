@@ -185,12 +185,14 @@ interface NetworkRequestMeta {
 interface FrameDiscoveryState {
   rootFrameId?: string;
   rootNavigationEpoch: number;
+  quietRootEpoch?: number;
   sessions: Set<string>;
   pending: Set<Promise<void>>;
   generation: number;
   enabled: Map<string, Promise<void>>;
   settled: Set<string>;
   frameIds: Map<string, string>;
+  targetUrls: Map<string, string>;
   targetKeys: Map<string, string>;
   sessionsByTargetKey: Map<string, string>;
   nextTargetSeq: number;
@@ -337,6 +339,18 @@ export type TabAttachment =
 
 type ActiveTabAttachment = Extract<TabAttachment, { kind: "attaching" | "attached" }>;
 
+function normalizeFrameIdentityUrl(raw: string | undefined): string | null {
+  if (!raw) return null;
+  try {
+    const parsed = new URL(raw);
+    return ["http:", "https:"].includes(parsed.protocol)
+      ? `${parsed.origin}${parsed.pathname}`
+      : parsed.protocol;
+  } catch {
+    return null;
+  }
+}
+
 function createFrameDiscoveryState(): FrameDiscoveryState {
   return {
     rootNavigationEpoch: 0,
@@ -346,6 +360,7 @@ function createFrameDiscoveryState(): FrameDiscoveryState {
     enabled: new Map(),
     settled: new Set(),
     frameIds: new Map(),
+    targetUrls: new Map(),
     targetKeys: new Map(),
     sessionsByTargetKey: new Map(),
     nextTargetSeq: 0,
@@ -1714,26 +1729,41 @@ export class ChromiumCdp {
     };
     check();
     const entryBeforeDiscovery = this.tabs.get(tabId);
+    const singleFrame = options?.skipQuietWaitWhenIdle === "single-frame";
+    const discovery = isActiveAttachment(entryBeforeDiscovery)
+      ? entryBeforeDiscovery.frameDiscovery
+      : undefined;
+    const generation = discovery?.generation;
+    const rootEpoch = discovery?.rootNavigationEpoch;
     const discoveryWasSettled =
-      isActiveAttachment(entryBeforeDiscovery) &&
-      entryBeforeDiscovery.frameDiscovery.settled.has("root");
+      discovery !== undefined &&
+      discovery.settled.has("root") &&
+      (!singleFrame ||
+        (discovery.quietRootEpoch === rootEpoch &&
+          !discovery.pending.size &&
+          !discovery.sessions.size));
     await this.enableFrameDiscovery({ tabId }).catch(rethrowReadTimeout);
     check();
     this.retryChildFrameDiscovery(tabId);
     const entryAfterRetry = this.tabs.get(tabId);
     const skipDrain =
-      options?.skipQuietWaitWhenIdle === true &&
+      options?.skipQuietWaitWhenIdle &&
       discoveryWasSettled &&
-      (!isActiveAttachment(entryAfterRetry) || entryAfterRetry.frameDiscovery.pending.size === 0);
+      isActiveAttachment(entryAfterRetry) &&
+      entryAfterRetry.frameDiscovery.pending.size === 0 &&
+      (!singleFrame ||
+        (entryAfterRetry.frames.size <= 1 &&
+          discovery.generation === generation &&
+          discovery.rootNavigationEpoch === rootEpoch));
     if (!skipDrain) {
       await this.drainFrameAttachTasks(tabId);
       check();
     }
 
-    const childReadTimeoutMs =
+    const childTimeoutOverride =
       options?.childReadTimeoutMs !== undefined && options.childReadTimeoutMs > 0
         ? options.childReadTimeoutMs
-        : READ_TIMEOUT_MS;
+        : undefined;
     const sources: CdpFrameTreeSource[] = [];
     const unavailable = new Map<string, CdpTarget>();
     const isolateChildTimeout = (error: unknown, target: CdpTarget) => {
@@ -1752,17 +1782,55 @@ export class ChromiumCdp {
         throw error;
       unavailable.set(frameId, target);
     };
-    const root = await read<{ frameTree?: CdpFrameTreeNode }>(
-      { tabId },
-      "Page.getFrameTree",
-      {},
-      READ_TIMEOUT_MS,
-    );
+    const readRoot = () =>
+      read<{ frameTree?: CdpFrameTreeNode }>({ tabId }, "Page.getFrameTree", {}, READ_TIMEOUT_MS);
+    let root = await readRoot();
+    // An iframe can appear while the root read is in flight, even before
+    // Target.attachedToTarget arrives. Drain and re-read before routing any
+    // document to a renderer. Never reuse a tree from a previous command.
+    if (
+      singleFrame &&
+      skipDrain &&
+      (root.frameTree?.childFrames?.length ||
+        discovery.generation !== generation ||
+        discovery.pending.size ||
+        discovery.rootNavigationEpoch !== rootEpoch)
+    ) {
+      await this.drainFrameAttachTasks(tabId);
+      root = await readRoot();
+    }
+    const rootFrameUrls = new Map<string, string>();
+    const indexFrameUrls = (node: CdpFrameTreeNode | undefined) => {
+      if (!node) return;
+      if (node.frame.id && node.frame.url) {
+        rootFrameUrls.set(node.frame.id, node.frame.url);
+      }
+      for (const child of node.childFrames ?? []) indexFrameUrls(child);
+    };
     if (root.frameTree) {
       sources.push({ target: { tabId }, tree: root.frameTree });
+      indexFrameUrls(root.frameTree);
     }
 
     const activeEntry = this.tabs.get(tabId);
+    const timeoutForChildSession = (sessionId: string): number => {
+      if (childTimeoutOverride === undefined) return READ_TIMEOUT_MS;
+      if (!options?.hiddenGapUrls) return childTimeoutOverride;
+      const targetUrls = isActiveAttachment(activeEntry)
+        ? activeEntry.frameDiscovery.targetUrls
+        : undefined;
+      const frameIds = isActiveAttachment(activeEntry)
+        ? activeEntry.frameDiscovery.frameIds
+        : undefined;
+      const mappedFrameId = frameIds?.get(sessionId);
+      const rawUrl =
+        targetUrls?.get(sessionId) ??
+        (mappedFrameId ? rootFrameUrls.get(mappedFrameId) : undefined);
+      const normalized = normalizeFrameIdentityUrl(rawUrl);
+      return normalized && options.hiddenGapUrls.has(normalized)
+        ? childTimeoutOverride
+        : READ_TIMEOUT_MS;
+    };
     const sessions = isActiveAttachment(activeEntry)
       ? [...activeEntry.frameDiscovery.sessions]
       : [];
@@ -1774,11 +1842,14 @@ export class ChromiumCdp {
             target,
             "Page.getFrameTree",
             {},
-            childReadTimeoutMs,
+            timeoutForChildSession(sessionId),
           );
           const current = this.tabs.get(tabId);
           if (reply.frameTree && isActiveAttachment(current)) {
             current.frameDiscovery.frameIds.set(sessionId, reply.frameTree.frame.id);
+            if (reply.frameTree.frame.url) {
+              current.frameDiscovery.targetUrls.set(sessionId, reply.frameTree.frame.url);
+            }
           }
           return reply.frameTree ? { target, tree: reply.frameTree } : null;
         } catch (err) {
@@ -1812,7 +1883,9 @@ export class ChromiumCdp {
             parent.target,
             "DOM.getFrameOwner",
             { frameId: frame.frameId },
-            parent.target.sessionId ? childReadTimeoutMs : READ_TIMEOUT_MS,
+            parent.target.sessionId
+              ? timeoutForChildSession(parent.target.sessionId)
+              : READ_TIMEOUT_MS,
           );
           if (owner.backendNodeId !== undefined) frame.ownerBackendNodeId = owner.backendNodeId;
         } catch (err) {
@@ -3031,6 +3104,7 @@ export class ChromiumCdp {
       state.enabled.delete(sessionId);
       state.settled.delete(sessionId);
       state.frameIds.delete(sessionId);
+      state.targetUrls.delete(sessionId);
       const targetKey = state.targetKeys.get(sessionId);
       if (targetKey) {
         state.targetKeys.delete(sessionId);
@@ -3048,11 +3122,16 @@ export class ChromiumCdp {
         : null;
     }
     if (method !== "Target.attachedToTarget") return null;
-    const targetInfo = raw.targetInfo as { type?: string; targetId?: string } | undefined;
+    const targetInfo = raw.targetInfo as
+      | { type?: string; targetId?: string; url?: string }
+      | undefined;
     if (targetInfo?.type && targetInfo.type !== "iframe") return null;
 
     const state = entry.frameDiscovery;
     const targetKey = this.targetKeyForSession(state, sessionId);
+    if (typeof targetInfo?.url === "string" && targetInfo.url) {
+      state.targetUrls.set(sessionId, targetInfo.url);
+    }
     if (targetInfo?.type === "iframe" && typeof targetInfo.targetId === "string") {
       state.frameIds.set(sessionId, targetInfo.targetId);
       const existing = entry.frames.get(targetInfo.targetId);
@@ -3116,6 +3195,7 @@ export class ChromiumCdp {
       const entry = this.tabs.get(tabId);
       const state = isActiveAttachment(entry) ? entry.frameDiscovery : undefined;
       const generation = state?.generation ?? 0;
+      const rootEpoch = state?.rootNavigationEpoch;
       if (state?.pending.size && !(await settleBeforeDeadline([...state.pending], deadline))) break;
 
       const quietTime = Math.min(FRAME_DISCOVERY_QUIET_MS, deadline - Date.now());
@@ -3128,6 +3208,8 @@ export class ChromiumCdp {
         (current?.generation ?? 0) === generation &&
         !current?.pending.size
       ) {
+        if (current && current.rootNavigationEpoch === rootEpoch)
+          current.quietRootEpoch = rootEpoch;
         return;
       }
     }
