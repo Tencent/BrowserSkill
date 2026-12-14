@@ -511,6 +511,48 @@ describe.each(["strict", "target"] as const)("completed action receipts (%s)", (
 });
 
 describe("negotiated target control", () => {
+  it("reuses identical sampled text overflow only while the entire frame is unchanged", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    const first = await f.sync();
+    expect(first).toMatchObject({ kind: "baseline", baseline_reason: "fields_incomplete" });
+    const second = await f.sync();
+    expect(second).toMatchObject({
+      kind: "unchanged",
+      previous_observation_id: first.observation_id,
+      changes: [],
+    });
+    expect(second.observation_id).not.toBe(first.observation_id);
+    expect(handleSnapshot).toHaveBeenCalledTimes(2);
+    f.change({ overflowSample: 2, revision: 1 });
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({});
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({ fieldsComplete: true, overflowSample: undefined, revision: 2 });
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it.each([
+    "target",
+    "strict",
+  ] as const)("does not reuse unsupported incomplete fields in %s", async (policy) => {
+    const f = await fixture(policy);
+    f.change({ fieldsComplete: false, overflowSample: policy === "strict" ? 1 : undefined });
+    await f.sync();
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it("does not publish an unchanged receipt if text overflow changes during the second read", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    await f.sync();
+    const { frames } = await f.readFrames.mock.results.at(-1)!.value;
+    f.readFrames.mockResolvedValueOnce({ frames, gaps: [] });
+    f.change({}, false);
+    expect((await f.sync()).message).toContain("Page changed while synchronizing");
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
   it("allows repeated actions beside live fields without any private VOM captures", async () => {
     const f = await fixture();
     for (let tick = 1; tick <= 3; tick++) {
@@ -535,6 +577,25 @@ describe("negotiated target control", () => {
     expect(second.context_id).toBe(f.first.context_id);
     expect(second.observation_id).not.toBe(f.first.observation_id);
     expect(await f.run()).toEqual({});
+  });
+
+  it("keeps the control context after a hover but not the observation it predates", async () => {
+    const f = await fixture();
+    expect(
+      await f.run({ ref: "e1" }, "tool.hover", (runner) =>
+        runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 }),
+      ),
+    ).toEqual({});
+    // A targeted action carries its own checks, so the same context still serves it.
+    expect(await f.run()).toEqual({});
+    // An untargeted one relies on the whole page as observed, which the hover may have restyled.
+    expect(
+      await f.run(
+        { key: "Enter", observation_id: f.first.observation_id },
+        "tool.press",
+        (runner) => runner.send(7, "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" }),
+      ),
+    ).toMatchObject({ code: "permission_denied", data: { effect_state: "none" } });
   });
 
   it("publishes main-document control when a carousel frame navigates during sync", async () => {
@@ -930,6 +991,56 @@ describe("negotiated target control", () => {
     expect(f.send).toHaveBeenCalledTimes(1);
     // Collect once at entry and once at dispatch, independently of readiness retries.
     expect(f.readFrames).toHaveBeenCalledTimes(2);
+  });
+
+  it("caps pre-action target readiness waiting at 5s for default 30s and long transfer timeouts", async () => {
+    const f = await fixture();
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const disabled = {
+        code: "permission_denied" as const,
+        message: "Target is disabled",
+        data: { reason: "target_disabled" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return disabled;
+        })
+        .mockImplementationOnce(async () => {
+          // Past the capped 5s readiness budget (far below the 120s download timeout).
+          now += 100;
+          return disabled;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 120_000 }, "tool.download")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_disabled", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+
+      const readonly = {
+        code: "permission_denied" as const,
+        message: "The fill target is read-only",
+        data: { reason: "target_readonly" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return readonly;
+        })
+        .mockImplementationOnce(async () => {
+          now += 100;
+          return readonly;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 30_000 }, "tool.fill")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_readonly", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
   });
 
   it("blocks entry preconditions before running any scroll fallback", async () => {

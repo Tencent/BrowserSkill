@@ -138,6 +138,39 @@ pub fn validate_open_timeout_ms(timeout_ms: u64) -> Result<u32, String> {
     Ok(timeout_ms as u32)
 }
 
+/// Build a consistent timeout [`RpcError`] when `open`'s initial `tool.navigate`
+/// reports `reached: "timeout"`, preserving the opened `session_id` and `tab_id`
+/// so CLI and MCP callers fail closed (exit 4 / `isError: true`) instead of
+/// silently returning success on a half-loaded page.
+pub fn open_navigation_timeout_error(
+    session_id: &str,
+    tab_id: Option<i64>,
+    url: &str,
+    error_text: Option<&str>,
+    timeout_ms: u32,
+) -> RpcError {
+    let message = error_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("navigation to {url} timed out after {timeout_ms}ms"));
+    let tab_hint = tab_id.map_or_else(String::new, |tid| format!(" --tab-id {tid}"));
+    RpcError {
+        code: ErrorCode::Timeout,
+        message,
+        data: Some(json!({
+            "session_id": session_id,
+            "tab_id": tab_id,
+            "url": url,
+            "reached": "timeout",
+            "timeout_ms": timeout_ms,
+            "recovery": format!(
+                "navigation timed out while session {session_id} stayed open; inspect the page via `bsk sync --session {session_id}{tab_hint}` (or bsk_session action='sync'), or retry `open` with wait_until='domcontentloaded' or a larger timeout_ms"
+            ),
+        })),
+    }
+}
+
 /// Validate `sync` `timeout_ms`:
 /// - With `wait_for` or `wait_not`: `1..=120_000`
 /// - Without wait conditions: `0..=25_000` when `allow_zero_without_wait` is true
@@ -232,6 +265,46 @@ pub fn check_explicit_session_browser_conflict(
     Ok(())
 }
 
+/// Only a caller holding the immediately preceding full observation can
+/// opt out of replay. Waits may advance through unseen intermediate states.
+fn complete_cached_predecessor(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["history_complete"] == true
+        && reply["previous_context_id"].is_string()
+        && (!reply["observation_id"].is_string() || reply["previous_observation_id"].is_string())
+        && reply
+            .get("frame_gaps")
+            .is_none_or(|gaps| gaps.as_array().is_some_and(Vec::is_empty))
+        && reply.get("observation").is_none()
+        && meta.is_some_and(|m| {
+            m.cache_reusable
+                && m.cached_vom.is_some()
+                && !m.cached_vom_truncated
+                && m.cached_vom_next_cursor.is_none()
+        })
+}
+
+pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "unchanged"
+        && reply["changes"].as_array().is_some_and(Vec::is_empty)
+        && reply.get("observation_patch").is_none()
+        && complete_cached_predecessor(reply, meta)
+}
+
+/// The daemon only marks a delta reusable after checking its predecessor,
+/// budget, line numbers and old text against the cached observation.
+pub fn can_return_text_patch(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "delta"
+        && reply["observation_id"].is_string()
+        && reply["previous_observation_id"].is_string()
+        && reply["changes"].as_array().is_some_and(|changes| {
+            !changes.is_empty() && changes.iter().all(|change| change["kind"] == "text")
+        })
+        && reply["observation_patch"]["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty())
+        && complete_cached_predecessor(reply, meta)
+}
+
 /// Hydrate `/observation/*` fields from [`ScopeResultMeta`] when `cache_reusable`
 /// confirms an exact `unchanged` or text-delta-patched predecessor.
 pub fn hydrate_cached_observation(reply: &mut Value, scope_meta: Option<&ScopeResultMeta>) -> bool {
@@ -290,6 +363,7 @@ mod tests {
 
     fn base_click() -> ClickParams {
         ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,
@@ -305,6 +379,7 @@ mod tests {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         }
     }
 
@@ -391,6 +466,10 @@ mod tests {
             version_skew: false,
             extension_protocol_version: "2.0".into(),
             unresponsive: false,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         }];
         assert!(
             check_explicit_session_browser_conflict("s1", "b-chrome", "b-chrome", &browsers)
@@ -426,7 +505,7 @@ mod tests {
             tab_id: Some(7),
             short_ctx: Some("c1".into()),
             short_obs: Some("o1".into()),
-            cached_vom: Some("@vom 1\nbutton Save [ref=@e1]".into()),
+            cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
             cached_vom_truncated: true,
             cached_vom_next_cursor: Some("cur-2".into()),
             cached_url: Some("https://example.test/app".into()),
@@ -436,7 +515,7 @@ mod tests {
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
         assert_eq!(
             reply["observation"]["text"],
-            "@vom 1\nbutton Save [ref=@e1]"
+            "@vom 1\n  @e1 button \"Save\""
         );
         assert_eq!(reply["observation"]["truncated"], true);
         assert_eq!(reply["observation"]["next_cursor"], "cur-2");

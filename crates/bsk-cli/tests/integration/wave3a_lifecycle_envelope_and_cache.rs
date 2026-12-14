@@ -3,7 +3,7 @@
 //!   preserved across `unchanged`, truncated cache never pollutes unbounded `bsk sync`),
 //!   `target`-policy text `delta` line patching (`bsk sync --match` hits updated full-page cache
 //!   with `presentation` preserved), and form `field` `delta` safety invalidation (`last_vom`
-//!   cleared so stale `value="..."` is never matched).
+//!   cleared so stale `="..."` is never matched).
 //! - Counterexample B: `--max-tokens` + `--wait-for` below-cutoff full-page `tool.snapshot`
 //!   fallback succeeds on the first poll with `refs_replaced: true` instead of timing out (exit 4).
 //! - Counterexample C: `DialogPending` -> `bsk dialog accept` + `bsk operation await` full
@@ -401,7 +401,7 @@ impl McpProcess {
 ///    `last_vom` in-place -> `bsk sync --match` hits the updated full-page cache and preserves
 ///    `presentation` metadata in both JSON and Human modes.
 /// 3) Form `field` `delta` without `observation_patch` clears `last_vom` so `bsk sync --match`
-///    never matches a stale `value="Alice"`.
+///    never matches a stale `="Alice"`.
 #[tokio::test]
 async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_delta_invalidation() {
     let step = Arc::new(Mutex::new(0u32));
@@ -445,7 +445,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
                         "tab_id": 7,
                         "url": "https://app.test/dashboard",
                         "title": "Dashboard",
-                        "text": "@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" value=\"Alice\"",
+                        "text": "@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" [filled] =\"Alice\"",
                         "ref_count": 3,
                         "truncated": false
                     },
@@ -528,7 +528,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
                             "tab_id": 7,
                             "url": "https://app.test/dashboard",
                             "title": "Dashboard",
-                            "text": "@vom 1\n@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" value=\"Alice\"\n@e4 button \"item 1\"\n@e5 button \"item 2\"\n@e6 button \"item 3\"\n@e7 button \"item 4\"\n@e8 button \"item 5\"\n@e9 button \"item 6\"",
+                            "text": "@vom 1\n@e1 heading \"Top\"\n@e2 button \"Count: 1\"\n@e3 textbox \"Owner\" [filled] =\"Alice\"\n@e4 button \"item 1\"\n@e5 button \"item 2\"\n@e6 button \"item 3\"\n@e7 button \"item 4\"\n@e8 button \"item 5\"\n@e9 button \"item 6\"",
                             "ref_count": 9,
                             "truncated": false
                         },
@@ -595,7 +595,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
                     ],
                     "state": { "mode": "ready", "revision": 5 }
                 })),
-                // Step 11: Subsequent `unchanged` must NOT hydrate stale `value="Alice"` because
+                // Step 11: Subsequent `unchanged` must NOT hydrate stale `="Alice"` because
                 // Step 10 cleared `last_vom`!
                 11 => ResponseBody::Ok(json!({
                     "tab_id": 7,
@@ -675,7 +675,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
         full_json["vom"]
             .as_str()
             .unwrap()
-            .contains("@e3 textbox \"Owner\" value=\"Alice\"")
+            .contains("@e3 textbox \"Owner\" [filled] =\"Alice\"")
     );
 
     // Step 7: Plain `bsk sync` on `target` text `delta` stays slim while patching `last_vom` in-place.
@@ -740,7 +740,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert!(match_human.contains("@e2 button \"Count: 2\""));
 
     // Step 10 & 11: Form `field` delta without `observation_patch` invalidates `last_vom`, so
-    // `bsk sync --match-text Alice --json` cannot falsely match stale `value="Alice"`.
+    // `bsk sync --match-text Alice --json` cannot falsely match stale `="Alice"`.
     let field_delta_out = env.run_bsk(&["sync"], &[]).await;
     assert!(field_delta_out.status.success());
     let stale_match_out = env
@@ -753,7 +753,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
             .as_str()
             .unwrap_or("")
             .contains("Alice"),
-        "stale form value=\"Alice\" must never survive unpatched field delta: {stale_match_json}"
+        "stale form =\"Alice\" must never survive unpatched field delta: {stale_match_json}"
     );
 
     env.shutdown().await;
@@ -3561,4 +3561,191 @@ async fn step_and_plan_forward_max_tokens_and_preserve_delta_budget() {
     assert!(coop_reqs[6].get("max_tokens").is_none());
 
     env.shutdown().await;
+}
+
+#[tokio::test]
+async fn stale_1x_daemon_json_falls_back_to_live_probe_instead_of_blocking_cli() {
+    let run_cli = |home: &Path, args: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bsk"));
+        cmd.env("BSK_HOME", home)
+            .env("BSK_AUTO_START", "0")
+            .env("BSK_AUTO_UPDATE", "off")
+            .env_remove("BSK_CANCEL_ON_STDIN_CLOSE")
+            .env_remove("BSK_SESSION")
+            .env_remove("BSK_SCOPE")
+            .env_remove("CLAUDE_CODE_AGENT_ID")
+            .env_remove("CODEX_THREAD_ID")
+            .env_remove("ANTIGRAVITY_CONVERSATION_ID")
+            .env_remove("CURSOR_TRACE_ID")
+            .env_remove("DSH_SESSION_ID")
+            .args(args)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        async move {
+            let child = cmd.spawn().unwrap();
+            tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+                .await
+                .unwrap()
+                .unwrap()
+        }
+    };
+
+    // 1. Dead leftover 1.9 daemon.json + stale socket inode (or Windows pipe path):
+    //    optimistic fast path must NOT reject with cached "daemon protocol 1.9 is incompatible";
+    //    it must fall through to the live IPC probe and see that no daemon is listening (so
+    //    auto-start can launch a fresh 2.0 daemon when enabled, or report auto-start disabled here).
+    let dead_home = crate::support::short_tempdir();
+    let dead_sock = dead_home.path().join("stale.sock");
+    #[cfg(unix)]
+    {
+        // Bind and drop a real Unix listener to leave a dead socket inode on disk,
+        // matching an uncleanly terminated 0.5.0 daemon (`ConnectionRefused` on connect).
+        let _dead_listener = std::os::unix::net::UnixListener::bind(&dead_sock).unwrap();
+    }
+    let stale_info = DaemonInfo::now(std::process::id(), dead_sock.clone(), 52998, "0.5.0")
+        .with_protocol_version("1.9");
+    bsk::daemon::info::write_to_path(&stale_info, &dead_home.path().join("daemon.json")).unwrap();
+
+    for args in [
+        &["session", "list", "--json"][..],
+        &["open", "https://example.com", "--json"][..],
+        &[
+            "recipe",
+            "draft",
+            "--session",
+            "s-stale",
+            "--name",
+            "demo",
+            "--description",
+            "demo",
+            "--json",
+        ][..],
+    ] {
+        let out = run_cli(dead_home.path(), args).await;
+        assert!(
+            !out.status.success(),
+            "expected failure with BSK_AUTO_START=0 for {args:?}"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !combined.contains("daemon protocol 1.9 is incompatible"),
+            "stale dead 1.9 daemon.json must not short-circuit before live probe ({args:?}): {combined}"
+        );
+        assert!(
+            combined.contains("auto-start") || combined.contains("BSK_AUTO_START"),
+            "live probe should detect absent daemon and hit auto-start gate ({args:?}): {combined}"
+        );
+    }
+
+    // 2. Stale 1.9 daemon.json pointing at an actually live 2.0 daemon: live probe sees 2.0
+    //    and business CLI succeeds instead of trusting the stale 1.9 cache.
+    let live20_home = crate::support::short_tempdir();
+    let live20_sock = live20_home.path().join("live20.sock");
+    let live20 = daemon::run(
+        DaemonConfig::new(0).with_local_auth(bsk::daemon::local_auth::LocalAuthMode::TrustLocal),
+        Some(live20_sock.clone()),
+    )
+    .await
+    .unwrap();
+    let stale_over_20 = DaemonInfo::now(
+        std::process::id(),
+        live20_sock.clone(),
+        live20.ws_addr().port(),
+        "0.5.0",
+    )
+    .with_protocol_version("1.9");
+    bsk::daemon::info::write_to_path(&stale_over_20, &live20_home.path().join("daemon.json"))
+        .unwrap();
+
+    let ok_out = run_cli(live20_home.path(), &["session", "list", "--json"]).await;
+    assert!(
+        ok_out.status.success(),
+        "live probe against real 2.0 daemon must recover from stale 1.9 daemon.json: stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
+    );
+    live20.shutdown().await;
+
+    // 3. Live 1.9 IPC listener: live probe confirms 1.9 and both normal CLI commands and
+    //    `recipe draft` reject with clear restart-or-update guidance.
+    let live19_home = crate::support::short_tempdir();
+    let live19_sock = live19_home.path().join("live19.sock");
+    let live19_daemon = daemon::run(
+        DaemonConfig::new(0).with_local_auth(bsk::daemon::local_auth::LocalAuthMode::TrustLocal),
+        None,
+    )
+    .await
+    .unwrap();
+    let live19_info = DaemonInfo::now(
+        std::process::id(),
+        live19_sock.clone(),
+        live19_daemon.ws_addr().port(),
+        "0.5.0",
+    )
+    .with_protocol_version("1.9");
+    bsk::daemon::info::write_to_path(&live19_info, &live19_home.path().join("daemon.json"))
+        .unwrap();
+
+    let handler19 = daemon::ipc::full_handler(
+        daemon::ipc::DaemonStatus {
+            started_at: std::time::Instant::now(),
+            ws_port: live19_daemon.ws_addr().port(),
+            sock_path: live19_sock.clone(),
+            daemon_version: "0.5.0",
+            protocol_version: "1.9",
+        },
+        live19_daemon.state(),
+    );
+    let listener19 = daemon::ipc::bind(&live19_sock).await.unwrap();
+    let (stop19_tx, stop19_rx) = tokio::sync::oneshot::channel::<()>();
+    let srv19 = tokio::spawn(daemon::ipc::serve(
+        listener19,
+        handler19,
+        || {},
+        || {},
+        || {},
+        async move {
+            let _ = stop19_rx.await;
+        },
+    ));
+
+    for args in [
+        &["session", "list", "--json"][..],
+        &[
+            "recipe",
+            "draft",
+            "--session",
+            "s-19",
+            "--name",
+            "demo",
+            "--description",
+            "demo",
+            "--json",
+        ][..],
+    ] {
+        let out = run_cli(live19_home.path(), args).await;
+        assert!(
+            !out.status.success(),
+            "live 1.9 daemon must be rejected for {args:?}"
+        );
+        let combined = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            combined.contains("daemon protocol 1.9 is incompatible")
+                && combined.contains("bsk daemon restart"),
+            "expected protocol 1.9 incompatibility with restart hint ({args:?}): {combined}"
+        );
+    }
+
+    let _ = stop19_tx.send(());
+    let _ = srv19.await;
+    live19_daemon.shutdown().await;
 }
