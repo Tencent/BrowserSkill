@@ -4484,4 +4484,32 @@ describe("tool.record_start cooperation guard", () => {
       (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
     ).toBe(10);
   });
+
+  it("reports isUserHeld across hold, resume, stopSession, and session release", async () => {
+    const f = await fixture();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    const rev = f.controller.view(7)!.revision;
+    await f.controller.control(7, rev, "hold");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    const heldRev = f.controller.view(7)!.revision;
+    await f.controller.control(7, heldRev, "resume");
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+
+    f.controller.stopSession("unknown");
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    f.controller.stopSession("shared");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    // Closing the stopped controlled tab keeps the session marked user-held until release or syncSessions.
+    f.controller.releaseTab(7);
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    f.sessions.release("shared");
+    f.controller.syncSessions();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+  });
 });

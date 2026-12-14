@@ -5,8 +5,16 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- Chrome 重复采集普通页面时减少 DOM 快照数据量，核对纯文本表单时省去重复传输控件节点，并在少量框架间并行读取完整无障碍树。遇到 Canvas 或需要判断滚动位置的屏外内容时，仍采集完整几何信息。
+- Chrome 在稳定的单框架页面上跳过重复的框架发现等待。同一处普通文本频繁更新时可复用唯一性检查。`sync --compact --json` 可返回已校验的行补丁和前一版标识。确认操作只在当前页生效时，`click` 和 `press` 可加 `--no-popup-tracking`，跳过等待并放弃自动接管新标签页。
+- 新增 `open --compact --json` 和 `sync --compact`，减少重复输出的页面正文。MCP 的 `bsk_session` 同步支持 `compact: true`。扩展在 target 模式下可复用未变化的大型文本表单观察结果，并合并简单表格行中的重复单元格，保留操作引用。在只有一个调试目标的 Chrome 页面上，主框架的全量 DOM 快照和无障碍树改为并行读取，单次采集内复用已解码的样式和节点索引。
+- **Firefox 支持（普通模式 + WebDriver BiDi 增强模式）**：新增 Firefox MV3 扩展构建目标（`pnpm ext:build:firefox`），内置零 `eval` 编译期预注册 CDP 适配层（`firefox-cdp-shim`，符合 AMO 4.2 审核规范）、仅注入受控标签页的按需脚本机制（`registration: "runtime"`，零静态全局内容脚本）、按标签页隔离的网络捕获/拦截、Firefox 下载改道、借用确认弹窗兜底及事件页视频录制宿主；同步在守护进程、CLI 与 MCP 中支持 Firefox 增强模式（`bsk browser enhance` / `restore-normal`、`bsk video start` 自动触发增强、MCP `bsk_browser` 的 `enhance`/`restore_normal` 以及基于 WebDriver BiDi 的可信输入、`evaluate`、模拟、弹窗、控制台与录屏支持），配套用户确认弹窗、跨重启会话与标签页 ID 恢复、崩溃回滚日志与隐私风险提示（#882）。
+
 ### 修复
 
+- 用 `+`、`Ctrl+T` 或 `Cmd+T` 打开的标签页及其在同一窗口打开的子标签页，在导航或浏览器替换标签页后仍会留在代理窗口。你接管、协助或录制时新建或移入的标签页在交还控制权后也会保留。Agent 选择默认目标时会跳过这些标签页，待处理的外部链接会在恢复控制后移回普通窗口。结束会话时，如果浏览器无法列出标签页，BrowserSkill 会保留已知含有用户标签页的窗口。
 - 修复 `x86_64-unknown-linux-musl` CLI 官方发布包在不支持 AVX2/BMI2 的老款 x86-64 CPU（如 Intel Xeon E5-2609）上启动即 `SIGILL` 崩溃的问题：GitHub Actions 的 `ubuntu-latest` 升级至默认开启 `amd64v3` APT 变体的 `ubuntu-26.04` 后，GCC 15 默认以 `-march=x86-64-v3` 编译 C 依赖（`aws-lc-sys`、`ring`，含 `.init_array` 启动构造函数 `OPENSSL_cpuid_setup`）。现将 `.github/workflows/release-cli.yml` 中 Linux x86-64 构建固定为 `ubuntu-24.04`，在 `.cargo/config.toml` 与发版工作流中显式锁定 `-march=x86-64 -mtune=generic` 与 `-C target-cpu=x86-64`，并新增 `scripts/check-x86-64-baseline.py` 在构建前后分别校验 C 工具链与最终 ELF 二进制的基线指令集兼容性。
 - 修复页面存在已卡死的隐藏跨域 iframe 时 `bsk record start` 阻塞 15–30 秒的问题（同时根治 `settlement.browser.test.ts` 的 CI 偶发超时 #832）：将仅由顶层帧消费的录制覆盖层消息（`OVERLAY_AUTOMATION_BYPASS`、`RECORD_START`/`STOP`/`CANCEL`）限定发往 `frameId: 0`；将 `injectRecordFrameAllFrames` 改为按帧注入，并在 `injectRecordFrameAllFrames`、`RecordFrameCoordinator.armTab` 与 `injectCooperationAllFrames` 中对顶层帧就绪后 150ms 仍无响应且经 `provenHiddenFrames` 证隐的子帧及时退场（同时写入 `state.hiddenFrames` 使随后的 `observeTab` 直接跳过）；为录制首帧捕获透传有界子 OOPIF 超时 `childReadTimeoutMs = 1500ms`；并消除 `/record-wedged-child` 夹具的 `setTimeout` 竞态，确保用例每次稳定覆盖子帧先卡死的真实路径。
 - 修复 `bsk hover` 打开仅由 CSS `:hover` 规则显示、不产生任何 DOM 变化的菜单后，`bsk sync` 仍返回 `unchanged` 的问题：此前会回放悬停前的观察结果，菜单项不会出现，也拿不到 ref。现在悬停之后的那次 sync 会重新捕获页面。在目标控制策略下，不带目标的动作需要先完成这次新的 sync 才会被接受，与 `bsk emulate` 之后的现有规则一致；带目标的动作仍可继续使用原有上下文（#856）。
@@ -23,6 +31,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 `bsk extract` 读错由 UI 组件库拆成两个原生表格（仅含表头的表格后紧跟仅含表体的表格）渲染的表格的问题（例如 Element Plus 的表格）：此前 `discover` 会列出两个目标，带列名的那个提取出来是空表且没有任何警告，另一个返回的行使用 `Column 1`、`Column 2` 等生成列名；不带选择器的 `extract table` 报 `extract_target_ambiguous`；`--selector '.el-table'` 报 `extract_structure_invalid`。现在这样的一对表格按一张表读取：`discover` 只列出一个带表头列名的目标，提取该目标、其中任一张表或组件根元素，都会以真实表头名称返回表体各行。选择器或 ref 指向非表格元素时，现在会提取其中唯一的表格。中间有可见内容或列数不同的表格仍各自独立，没有表体行的表头表格仍是有效的空表。
 - 修复 `fill` 处理以 `<body>` 作为编辑宿主的 iframe 富文本编辑器（例如默认 iframe 模式下的 TinyMCE）时的问题：此前它会删除编辑器原有内容，把文字输入到页面上其他获得焦点的字段中，却仍报告成功。原因是未获得焦点的文档仍会把 body 报告为活动元素，`fill` 因此从未让编辑器获得焦点。现在会先让这种 body 获得焦点，再清空和输入。
 - 修复 `bsk press` 在 `Shift` 加字符键时输入未上档字符的问题：此前 `Shift+a` 输入 `a`，`Shift+1` 输入 `1`，页面按键事件报告 `key: "a"` 且 `shiftKey: true`，而回复仍报告成功。原因是 Chromium 按给定的文本插入，不会自行应用修饰键。现在 `press` 会按美式键盘布局发送 Shift 产生的字符（`A`、`!`、`:`），物理键位不变，回复中的 `key` 也报告该字符。
+- 修复 `bsk observe` 及其他返回页面快照的命令把已打码字段的值输出到其所在表格单元格名称中的问题。Chrome 根据内容为单元格以及 ARIA 表格的行命名，其中包含单元格内文本输入框的值，因此在文本输入框（`autocomplete="cc-number"`、`one-time-code`、`new-password`）中输入的银行卡号、一次性验证码或新密码，会以 `cell "4111111111111111"` 的形式出现在它自己已打码的那一行 `textbox "Card" [filled] ="•••"` 上方。现在，重复了这类值的单元格或行名称会被丢弃，改为使用元素自身的标签或文本命名。`type="password"` 字段所在的单元格也不再显示一串与密码等长的圆点。不包含该值的名称、页面标题以及普通字段所在的单元格不受影响。
 - 修复富文本编辑器（未设置 `role="textbox"` 的 `contenteditable` 评论框或回复框）在某段落包含 `<strong>`、`<em>` 等格式化文字后从快照中消失的问题：Chrome 会把编辑器内的所有节点都报告为可点击，导致每个段落和格式化文字都变成 `button` 引用，编辑器本身失去 `textbox` 引用，对这些引用执行 `bsk fill` 会以 `target_not_fillable` 失败。现在编辑器内的文字不再被识别为按钮，编辑器保持为 `textbox`；其中 `contenteditable="false"` 部分里的控件（如附件的移除按钮）仍保留引用。
 
 ## [0.6.0] - 2026-11-30

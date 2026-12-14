@@ -277,8 +277,14 @@ jobs:
       - name: Validate browser evaluation corpus and harness tests
         run: pnpm eval:browser:check
 
+      - name: Verify Firefox precompiled page-code registry
+        run: pnpm firefox:registry:check
+
       - name: Build extension
         run: pnpm ext:build
+
+      - name: Build Firefox extension
+        run: pnpm ext:build:firefox
 
   browser-download:
     name: Browser download cancellation regression

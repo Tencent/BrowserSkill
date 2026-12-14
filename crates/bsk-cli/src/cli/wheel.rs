@@ -46,6 +46,10 @@ pub struct WheelArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch(
@@ -76,6 +80,7 @@ pub fn dispatch(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: WheelResult = op_ctx.call(
         info.sock_path,
@@ -93,8 +98,9 @@ pub fn dispatch(
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = crate::cli::interaction::synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "wheel ok tab={} target={target} at=({}, {}) delta=({}, {})",
+                "wheel ok tab={} target={target} at=({}, {}) delta=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y, reply.delta_x, reply.delta_y
             );
             print_dialog_summaries(&reply.dialogs);

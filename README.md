@@ -168,7 +168,9 @@ Once connected, ask your agent:
 Use browser-skill to open https://example.com, summarize the page, and end the browser session when finished.
 ```
 
-The agent opens its own window in the background, reads the page, returns the summary, and stops its task. External links or manually created tabs that land in the task window are moved to your most recently used normal window; a user window is created if none remain. Routing happens after tab creation, so a tab may briefly appear in the task window. Page-opened tabs and human assistance or recording are preserved. Harnesses that support skill slash commands can also use `/browser-skill`.
+The agent opens its own window in the background, reads the page, returns the summary, and stops its task. Harnesses that support skill slash commands can also use `/browser-skill`.
+
+Links opened by external apps may briefly appear in the task window before moving to your most recently used normal window. If none remains, BrowserSkill creates one. New tabs you open with **+**, **Ctrl+T** or **Cmd+T** stay in the task window as you navigate. Tabs opened by pages or added while you hold control, help or record also stay there. Keeping a tab in the window does not grant the agent control of it.
 
 Moving any controlled tab out of its original Agent Window ends the entire browser session, preserves every page in place, and removes its control indicators. Borrowed tabs also stay where they are. Moving a tab back does not resume the task; starting again requires a user decision. Reordering tabs within the same window is unaffected. Normal session stop still returns borrowed tabs and cleans up task pages.
 
