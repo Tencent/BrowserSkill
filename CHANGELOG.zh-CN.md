@@ -33,6 +33,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 `bsk press` 在 `Shift` 加字符键时输入未上档字符的问题：此前 `Shift+a` 输入 `a`，`Shift+1` 输入 `1`，页面按键事件报告 `key: "a"` 且 `shiftKey: true`，而回复仍报告成功。原因是 Chromium 按给定的文本插入，不会自行应用修饰键。现在 `press` 会按美式键盘布局发送 Shift 产生的字符（`A`、`!`、`:`），物理键位不变，回复中的 `key` 也报告该字符。
 - 修复 `bsk observe` 及其他返回页面快照的命令把已打码字段的值输出到其所在表格单元格名称中的问题。Chrome 根据内容为单元格以及 ARIA 表格的行命名，其中包含单元格内文本输入框的值，因此在文本输入框（`autocomplete="cc-number"`、`one-time-code`、`new-password`）中输入的银行卡号、一次性验证码或新密码，会以 `cell "4111111111111111"` 的形式出现在它自己已打码的那一行 `textbox "Card" [filled] ="•••"` 上方。现在，重复了这类值的单元格或行名称会被丢弃，改为使用元素自身的标签或文本命名。`type="password"` 字段所在的单元格也不再显示一串与密码等长的圆点。不包含该值的名称、页面标题以及普通字段所在的单元格不受影响。
 - 修复富文本编辑器（未设置 `role="textbox"` 的 `contenteditable` 评论框或回复框）在某段落包含 `<strong>`、`<em>` 等格式化文字后从快照中消失的问题：Chrome 会把编辑器内的所有节点都报告为可点击，导致每个段落和格式化文字都变成 `button` 引用，编辑器本身失去 `textbox` 引用，对这些引用执行 `bsk fill` 会以 `target_not_fillable` 失败。现在编辑器内的文字不再被识别为按钮，编辑器保持为 `textbox`；其中 `contenteditable="false"` 部分里的控件（如附件的移除按钮）仍保留引用。
+- 本地参数校验失败不再被报告为守护进程故障，也不再触发守护进程启动或技能同步：交互命令缺少或重复指定目标、`bsk extract --json --format csv` 未提供 `--out`、`bsk session start` 只给出 `--width`/`--height` 其中之一时，现在统一以退出码 1 返回 `invalid_params` 与参数提示，不再输出误导性的 "is the daemon running?" 提示与退出码 2（[#794](https://github.com/Tencent/BrowserSkill/issues/794)）。
 
 ## [0.6.0] - 2026-11-30
 
