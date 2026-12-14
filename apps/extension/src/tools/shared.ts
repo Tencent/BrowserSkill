@@ -119,9 +119,19 @@ export interface CdpRunner {
     documentElementBackendNodeId: number,
   ): void;
   detach(tabId: number, expectedAttachmentId?: string): Promise<void>;
+  /**
+   * Optional driver-native agent tab close (e.g. Firefox BiDi `browsingContext.close`
+   * with `promptUnload: false`) so `session.stop` does not hang on armed `beforeunload`
+   * dialogs. Returns `true` when the tab was closed by the driver.
+   */
+  closeAgentTab?(sessionId: string, tabId: number): Promise<boolean>;
   getAttachmentId(tabId: number): string | undefined;
   retainTabAttachment(tabId: number): () => void;
-  ensureAttachedToUrl(tabId: number, expectedUrl: string | undefined): Promise<void>;
+  ensureAttachedToUrl(
+    tabId: number,
+    expectedUrl: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void>;
   acquireBackgroundExecution?(sessionId: string, tabId: number): Promise<void>;
   /** Whether this session requests the persistent override, regardless of applied CDP state. */
   ownsBackgroundExecution?(sessionId: string, tabId: number): boolean;
@@ -915,7 +925,10 @@ export async function resolveTargetTab(
 
 function isExcludedImplicitTarget(ctx: SessionContext, tabId: number): boolean {
   return (
-    ((ctx.pendingRoutingTabs?.has(tabId) ?? false) && !isAgentControlledTab(ctx, tabId)) ||
+    (((ctx.pendingRoutingTabs?.has(tabId) ?? false) ||
+      (ctx.userAddedTabs?.has(tabId) ?? false) ||
+      Boolean(ctx.remote)) &&
+      !isAgentControlledTab(ctx, tabId)) ||
     (ctx.temporaryInputTabs?.has(tabId) ?? false)
   );
 }

@@ -1,5 +1,5 @@
 import { isAgentControlledTab, type SessionContext, type SessionManager } from "./manager";
-import { waitForTabCreation } from "./tab-creation";
+import { hasPendingTabCreation, waitForTabCreation } from "./tab-creation";
 
 // Allow Chrome's navigation-target event to accompany its tab-created event.
 // Explicit tool creations also have a completion barrier; this delay is never
@@ -7,18 +7,85 @@ import { waitForTabCreation } from "./tab-creation";
 const SOURCE_SETTLE_MS = 100;
 const RETRY_DELAYS = [250, 1000, 3000];
 
+const CHROMIUM_NEW_TAB_PROTOCOLS = new Set([
+  "chrome:",
+  "edge:",
+  "brave:",
+  "vivaldi:",
+  "opera:",
+  "browser:",
+]);
+const CHROMIUM_NEW_TAB_HOSTS = new Set([
+  "newtab",
+  "new-tab-page",
+  "new-tab-page-third-party",
+  "startpage",
+]);
+
+/** Whether `rawUrl` is a browser New Tab page opened via user UI (`+` / Ctrl+T). */
+export function isBrowserNewTabUrl(rawUrl: string | undefined): boolean {
+  if (!rawUrl) return false;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  const protocol = parsed.protocol.toLowerCase();
+  if (protocol === "about:") {
+    const page = parsed.pathname.toLowerCase();
+    return page === "newtab" || page === "home" || page === "privatebrowsing";
+  }
+  if (!CHROMIUM_NEW_TAB_PROTOCOLS.has(protocol)) return false;
+  const host = parsed.hostname.toLowerCase();
+  if (CHROMIUM_NEW_TAB_HOSTS.has(host)) return true;
+  const pathname = parsed.pathname.toLowerCase();
+  return (
+    host === "vivaldi-webui" && (pathname === "/startpage" || pathname.startsWith("/startpage/"))
+  );
+}
+
+type TabArrival = Pick<chrome.tabs.Tab, "id" | "windowId" | "url" | "pendingUrl">;
+
+function isUserNewTab(tab: TabArrival): boolean {
+  return isBrowserNewTabUrl(tab.pendingUrl) || isBrowserNewTabUrl(tab.url);
+}
+
+function isRealDestinationUrl(rawUrl: string | undefined): boolean {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return false;
+  return trimmed.toLowerCase() !== "about:blank";
+}
+
+function hasNonBootstrapUrl(tab: TabArrival): boolean {
+  return isRealDestinationUrl(tab.pendingUrl) || isRealDestinationUrl(tab.url);
+}
+
 type RoutingApi = Pick<typeof chrome, "tabs" | "windows" | "webNavigation">;
+type RouteOutcome = "done" | "deferred";
+// A tool creation may still claim the source. Keep its identity through the
+// creation barrier so that same-window descendants get the same decision.
+interface UserOrigin {
+  tabId: number;
+  assisted: boolean;
+}
+
 interface Candidate {
   task: SessionContext;
   attempt: number;
+  sawNonNewTabUrl: boolean;
+  origin?: UserOrigin;
+  deferred?: boolean;
   timer?: ReturnType<typeof setTimeout>;
 }
 
-/** Keep unrelated tabs out of live task windows without recreating their pages. */
+/** Keep unrelated external links out of live task windows while retaining user-opened tabs. */
 export class AgentWindowRouting {
   private readonly candidates = new Map<number, Candidate>();
   private readonly tabWindows = new Map<number, number>();
   private readonly pageSourceWindows = new Map<number, number>();
+  // Ordinary help/recording tabs can be local defaults during assistance only.
+  private readonly assistedTabs = new Map<number, SessionContext>();
   private readonly userWindows: number[] = [];
   private readonly scanned = new WeakSet<SessionContext>();
   private focusedWindow = -1;
@@ -30,6 +97,7 @@ export class AgentWindowRouting {
     private readonly manager: SessionManager,
     private readonly api: RoutingApi = chrome,
     private readonly userControlled: (sessionId: string) => boolean = () => false,
+    private readonly userHeld: (sessionId: string) => boolean = () => false,
   ) {
     api.tabs.onCreated.addListener(this.created);
     api.tabs.onAttached.addListener(this.attached);
@@ -73,6 +141,20 @@ export class AgentWindowRouting {
     for (const [id, candidate] of this.candidates) {
       if (!this.live(candidate.task)) this.forget(id);
     }
+    this.resumeDeferred();
+  }
+
+  /** Called on control changes, including a hand-back with no more tab events. */
+  resumeDeferred(): void {
+    for (const [id, task] of this.assistedTabs) {
+      if (this.manager.get(task.sessionId) !== task) this.assistedTabs.delete(id);
+      else if (!this.userControlled(task.sessionId)) this.retainUserTab(task, id);
+    }
+    for (const [id, candidate] of this.candidates) {
+      if (candidate.deferred && !this.suspendedByUser(candidate.task.sessionId)) {
+        this.schedule(id, candidate, 0);
+      }
+    }
   }
 
   dispose(): void {
@@ -88,9 +170,13 @@ export class AgentWindowRouting {
     windows.onFocusChanged.removeListener(this.focusChanged);
     windows.onRemoved.removeListener(this.windowRemoved);
     for (const id of this.candidates.keys()) this.forget(id);
-    for (const task of this.manager.list()) task.pendingRoutingTabs?.clear();
+    for (const task of this.manager.list()) {
+      task.pendingRoutingTabs?.clear();
+      task.userAddedTabs?.clear();
+    }
     this.tabWindows.clear();
     this.pageSourceWindows.clear();
+    this.assistedTabs.clear();
   }
 
   private live(task: SessionContext): boolean {
@@ -101,35 +187,94 @@ export class AgentWindowRouting {
     );
   }
 
-  private protected(task: SessionContext, tabId: number): boolean {
-    return (
-      isAgentControlledTab(task, tabId) ||
-      this.pageSourceWindows.get(tabId) === task.agentWindowId ||
-      this.manager.findBorrowingSession(tabId, null) !== null ||
-      this.userControlled(task.sessionId)
-    );
+  private claimed(task: SessionContext, id: number): boolean {
+    return isAgentControlledTab(task, id) || this.manager.findBorrowingSession(id, null) !== null;
   }
 
-  private created = (tab: chrome.tabs.Tab): void => {
-    if (this.disposed || tab.id === undefined) return;
-    // Track location even while human assistance suppresses routing, and
-    // independently of whether an agent has permission to control this tab.
-    this.tabWindows.set(tab.id, tab.windowId);
-    if (this.candidates.has(tab.id)) return;
-    const task = this.manager.findByWindowId(tab.windowId);
-    if (!task || !this.live(task) || this.protected(task, tab.id)) return;
-    const candidate: Candidate = { task, attempt: 0 };
-    this.candidates.set(tab.id, candidate);
-    (task.pendingRoutingTabs ??= new Set()).add(tab.id);
-    this.schedule(tab.id, candidate, SOURCE_SETTLE_MS);
+  private suspendedByUser(sessionId: string): boolean {
+    return this.userControlled(sessionId) || this.userHeld(sessionId);
+  }
+
+  private retainUserTab(task: SessionContext, id: number, assisted = false): void {
+    task.pendingRoutingTabs?.delete(id);
+    this.clearCandidate(id);
+    if (assisted && this.userControlled(task.sessionId)) {
+      this.assistedTabs.set(id, task);
+    } else {
+      this.assistedTabs.delete(id);
+      (task.userAddedTabs ??= new Set()).add(id);
+    }
+  }
+
+  private enqueue(
+    task: SessionContext,
+    id: number,
+    sawNonNewTabUrl: boolean,
+    origin?: UserOrigin,
+  ): void {
+    const candidate: Candidate = { task, attempt: 0, sawNonNewTabUrl, origin };
+    this.candidates.set(id, candidate);
+    (task.pendingRoutingTabs ??= new Set()).add(id);
+    this.schedule(id, candidate, origin ? 0 : SOURCE_SETTLE_MS);
+  }
+
+  private created = (tab: TabArrival): void => {
+    const { id, windowId } = tab;
+    if (this.disposed || id === undefined) return;
+    // A navigation-target event can precede onCreated. Correct a provisional
+    // source window before classifying a popup that opened in a different one.
+    const previous = this.tabWindows.get(id);
+    if (previous !== undefined && previous !== windowId) this.forget(id);
+    this.tabWindows.set(id, windowId);
+    const task = this.manager.findByWindowId(windowId);
+    if (!task || !this.live(task) || task.userAddedTabs?.has(id) || this.claimed(task, id)) return;
+
+    const existing = this.candidates.get(id);
+    if (existing) {
+      if (!existing.sawNonNewTabUrl && isUserNewTab(tab)) {
+        if (!hasPendingTabCreation(task)) return this.retainUserTab(task, id);
+        existing.origin ??= { tabId: id, assisted: false };
+        existing.origin.assisted = false;
+      } else if (hasNonBootstrapUrl(tab)) {
+        existing.sawNonNewTabUrl = true;
+      }
+      if (existing.deferred && !this.suspendedByUser(task.sessionId))
+        this.schedule(id, existing, 0);
+      return;
+    }
+
+    if (this.assistedTabs.has(id)) {
+      if (!this.userControlled(task.sessionId) || isUserNewTab(tab)) this.retainUserTab(task, id);
+      return;
+    }
+    if (this.pageSourceWindows.get(id) === windowId) return;
+
+    // An exhausted external move must not become a user arrival on a later update.
+    const pending = task.pendingRoutingTabs?.has(id) ?? false;
+    const userTab = !pending && (isUserNewTab(tab) || this.userHeld(task.sessionId));
+    const assisted = !pending && !userTab && this.userControlled(task.sessionId);
+    if ((userTab || assisted) && !hasPendingTabCreation(task)) {
+      this.retainUserTab(task, id, assisted);
+      return;
+    }
+    if (pending && this.suspendedByUser(task.sessionId)) return;
+    this.enqueue(
+      task,
+      id,
+      pending || hasNonBootstrapUrl(tab),
+      userTab || assisted ? { tabId: id, assisted } : undefined,
+    );
   };
 
   private attached = (id: number, info: chrome.tabs.TabAttachInfo): void => {
-    this.tabWindows.set(id, info.newWindowId);
+    // Capture the control state synchronously even if an unrelated tab_create
+    // is pending. The lookup supplies URL evidence, never the arrival time.
+    this.created({ id, windowId: info.newWindowId });
     void this.api.tabs
       .get(id)
       .then((tab) => {
-        if (this.tabWindows.get(id) === info.newWindowId) this.created(tab);
+        if (this.tabWindows.get(id) === info.newWindowId && tab.windowId === info.newWindowId)
+          this.created(tab);
       })
       .catch(() => {});
   };
@@ -160,15 +305,38 @@ export class AgentWindowRouting {
       this.pageSourceWindows.delete(removedTabId);
       this.pageSourceWindows.set(addedTabId, sourceWindowId);
     }
-    const removedTask = this.candidates.get(removedTabId)?.task;
-    removedTask?.pendingRoutingTabs?.delete(removedTabId);
-    this.clearCandidate(removedTabId);
-    const addedWindowId = this.tabWindows.get(addedTabId);
-    const addedTask =
-      addedWindowId !== undefined ? this.manager.findByWindowId(addedWindowId) : null;
-    if (addedTask && this.protected(addedTask, addedTabId)) {
-      addedTask.pendingRoutingTabs?.delete(addedTabId);
+    const assisted = this.assistedTabs.get(removedTabId);
+    if (assisted) {
+      this.assistedTabs.delete(removedTabId);
+      this.assistedTabs.set(addedTabId, assisted);
+    }
+    const previous = this.candidates.get(removedTabId);
+    const task =
+      previous?.task ?? this.manager.findByWindowId(this.tabWindows.get(addedTabId) ?? -1);
+    if (!task) return;
+    // Chrome can announce the new ID during a hold. Its provisional user
+    // classification must not override an external arrival from before the hold.
+    if (previous || task.pendingRoutingTabs?.has(removedTabId)) {
+      task.userAddedTabs?.delete(addedTabId);
+      this.assistedTabs.delete(addedTabId);
+    }
+    // Our listener can run before or after SessionManager.replaceTab. Transfer
+    // both exclusions before retiring the old candidate in either order.
+    if (task.userAddedTabs?.delete(removedTabId)) task.userAddedTabs.add(addedTabId);
+    if (task.pendingRoutingTabs?.delete(removedTabId)) task.pendingRoutingTabs.add(addedTabId);
+    if (previous) {
+      this.clearCandidate(removedTabId);
+      if (previous.origin?.tabId === removedTabId) previous.origin.tabId = addedTabId;
+    }
+    if (this.claimed(task, addedTabId) || task.userAddedTabs?.has(addedTabId) || assisted) {
+      task.pendingRoutingTabs?.delete(addedTabId);
       this.clearCandidate(addedTabId);
+    } else if (previous) {
+      // A replacement need not fire onCreated or another update. Discard any
+      // speculative classification of the new ID and continue the original job.
+      this.clearCandidate(addedTabId);
+      this.candidates.set(addedTabId, previous);
+      this.schedule(addedTabId, previous, previous.origin ? 0 : SOURCE_SETTLE_MS);
     }
   }
 
@@ -180,6 +348,8 @@ export class AgentWindowRouting {
     const task =
       this.candidates.get(id)?.task ?? this.manager.findByWindowId(this.tabWindows.get(id) ?? -1);
     task?.pendingRoutingTabs?.delete(id);
+    task?.userAddedTabs?.delete(id);
+    this.assistedTabs.delete(id);
     this.clearCandidate(id);
     this.tabWindows.delete(id);
     this.pageSourceWindows.delete(id);
@@ -188,16 +358,34 @@ export class AgentWindowRouting {
   private navigationTarget = (
     details: chrome.webNavigation.WebNavigationSourceCallbackDetails,
   ): void => {
-    // Snapshot provenance when Chrome reports it: the source can close or
-    // move before routing runs. Neither a candidate nor control permission is
-    // required, so multi-level popups opened during human assistance survive.
-    // Chrome assigns openerTabId to native external links too; only this event
-    // establishes page provenance, without granting control or cleanup rights.
-    const windowId = this.tabWindows.get(details.sourceTabId);
-    if (windowId !== undefined) {
-      this.pageSourceWindows.set(details.tabId, windowId);
-      this.manager.findByWindowId(windowId)?.pendingRoutingTabs?.delete(details.tabId);
+    // Chrome also gives native links openers. Only this event establishes
+    // page provenance, which survives source closure without granting control.
+    const { tabId, sourceTabId } = details;
+    const windowId = this.tabWindows.get(sourceTabId);
+    if (windowId === undefined) return;
+    const targetWindow = this.tabWindows.get(tabId);
+    if (targetWindow !== undefined && targetWindow !== windowId) return;
+    this.pageSourceWindows.set(tabId, windowId);
+    const task = this.manager.findByWindowId(windowId);
+    if (!task || !this.live(task)) return;
+    const source = this.candidates.get(sourceTabId)?.origin;
+    if (
+      !this.claimed(task, sourceTabId) &&
+      !this.claimed(task, tabId) &&
+      (task.userAddedTabs?.has(sourceTabId) || this.assistedTabs.has(sourceTabId) || source)
+    ) {
+      // A child can open before the parent's tool-creation barrier settles.
+      // Keep the chain excluded until the root is known to be user- or agent-created.
+      this.tabWindows.set(tabId, windowId);
+      if (source) {
+        this.clearCandidate(tabId);
+        this.enqueue(task, tabId, true, source);
+      } else {
+        this.retainUserTab(task, tabId, this.assistedTabs.has(sourceTabId));
+      }
+      return;
     }
+    task.pendingRoutingTabs?.delete(tabId);
   };
 
   private focusChanged = (id: number): void => {
@@ -230,6 +418,7 @@ export class AgentWindowRouting {
   };
 
   private schedule(id: number, candidate: Candidate, delay: number): void {
+    candidate.deferred = false;
     candidate.timer = setTimeout(() => {
       void waitForTabCreation(candidate.task).then(() => {
         // Serialize destination selection and moves, so concurrent external
@@ -241,11 +430,16 @@ export class AgentWindowRouting {
             return;
           }
           try {
-            await this.route(id, candidate.task);
-            if (this.candidates.get(id) === candidate) {
-              this.clearCandidate(id);
-              candidate.task.pendingRoutingTabs?.delete(id);
+            const outcome = await this.route(id, candidate);
+            if (this.candidates.get(id) !== candidate) return;
+            if (outcome === "deferred") {
+              // Keep the job and its exclusion, but do not poll during a hold.
+              candidate.deferred = true;
+              if (!this.suspendedByUser(candidate.task.sessionId)) this.schedule(id, candidate, 0);
+              return;
             }
+            this.clearCandidate(id);
+            candidate.task.pendingRoutingTabs?.delete(id);
           } catch (error) {
             if (this.candidates.get(id) !== candidate) return;
             if (!this.live(candidate.task)) {
@@ -266,10 +460,33 @@ export class AgentWindowRouting {
     }, delay);
   }
 
-  private async route(id: number, task: SessionContext): Promise<void> {
+  private shouldKeep(id: number, candidate: Candidate, tab: chrome.tabs.Tab): boolean {
+    const { task, origin } = candidate;
+    if (
+      this.candidates.get(id) !== candidate ||
+      tab.windowId !== task.agentWindowId ||
+      !this.live(task) ||
+      this.claimed(task, id)
+    )
+      return true;
+    if (origin && !this.claimed(task, origin.tabId)) {
+      this.retainUserTab(task, id, origin.assisted && !isUserNewTab(tab));
+      return true;
+    }
+    if (this.pageSourceWindows.get(id) === task.agentWindowId) return true;
+    if (!candidate.sawNonNewTabUrl && isUserNewTab(tab)) {
+      this.retainUserTab(task, id);
+      return true;
+    }
+    return false;
+  }
+
+  private async route(id: number, candidate: Candidate): Promise<RouteOutcome> {
+    const { task } = candidate;
     const tab = await this.api.tabs.get(id).catch(() => undefined);
-    if (!tab || tab.windowId !== task.agentWindowId || !this.live(task) || this.protected(task, id))
-      return;
+    if (!tab || this.shouldKeep(id, candidate, tab)) return "done";
+    if (this.suspendedByUser(task.sessionId)) return "deferred";
+
     const windowSnapshotRevision = this.focusRevision;
     const windows = await this.api.windows.getAll({ windowTypes: ["normal"] });
     const available = windows.filter(
@@ -286,13 +503,9 @@ export class AgentWindowRouting {
       available[0];
     // Recheck after lookups: the user can move the tab or a borrow can begin.
     const current = await this.api.tabs.get(id).catch(() => undefined);
-    if (
-      !current ||
-      current.windowId !== task.agentWindowId ||
-      !this.live(task) ||
-      this.protected(task, id)
-    )
-      return;
+    if (!current || this.shouldKeep(id, candidate, current)) return "done";
+    if (this.suspendedByUser(task.sessionId)) return "deferred";
+
     const focusRevision = this.focusRevision;
     // X11 can report WINDOW_ID_NONE during a transition that leaves the task focused.
     const taskFocused =
@@ -327,5 +540,6 @@ export class AgentWindowRouting {
       if (focusRevision === this.focusRevision)
         await this.api.windows.update(destinationId, { focused: true });
     }
+    return "done";
   }
 }

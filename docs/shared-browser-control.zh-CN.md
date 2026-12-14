@@ -36,7 +36,7 @@ bsk click @e8 --session SID --context CONTEXT_ID \
 
 MCP 使用 `bsk_session` 的 `sync`、`wait`、`status`。页面操作显式传 `context`、需要时传 `observation`，业务条件使用 `expect` 数组。客户端不会替 Agent 自动填入最新 ID。
 
-新策略和条件要求兼容的 1.x 协议且版本不低于 1.8；旧版本返回能力不支持，不能静默丢弃条件。旧客户端省略策略时继续使用 `strict`。新版 CLI 可在首次同步指定 `--policy strict`，MCP 对应 `policy: "strict"`；扩展支持新协议时，后续普通同步和 step 自动保持已选策略。旧扩展须在每次 sync/enable 和 step 显式指定 strict，且仍不能使用 `expect`。显式选择其他策略会报错，不会中途改变会话语义。严格策略保留一次动作一次同步、最新观察引用和 `depends_on` 范围检查。目标策略不接受 `depends_on`，应根据原决策声明明确事实，例如 `expect: [{target: "#row", field: "attribute", attribute: "data-record-id", equals: "42"}]`，不能仅把区域列表自动转换成条件。
+目标策略与条件校验要求 CLI、daemon 与扩展均使用兼容的协议 `2.0`（低于 `2.0` 的旧端在握手或派发前会被明确拒绝，不能静默丢弃条件）。CLI 可在首次同步指定 `--policy strict`（MCP 对应 `policy: "strict"`），后续普通同步与 `step` 会自动保持该会话已选策略；中途显式切换到另一种策略会报错，不会静默改变会话语义。严格策略保留一次动作一次同步、最新观察引用和 `depends_on` 范围检查。目标策略不接受 `depends_on`，应根据原决策声明明确事实，例如 `expect: [{target: "#row", field: "attribute", attribute: "data-record-id", equals: "42"}]`，不能仅把区域列表自动转换成条件。
 
 ## 用户交互
 
@@ -113,7 +113,7 @@ BSK_TEST_CHROME='/path/to/Chromium' pnpm eval:browser:cooperation
 
 人工介入会撤销动作的上下文并取消可取消的等待。上传拦截器、私有探测监听器和已按下的输入仍要在原连接上清理；取消不允许补发文件设置、脚本或点击。已发送的异步脚本不能被回滚，未决结果标记 unknown，Agent 必须核对业务状态后选择下一步，不自动重放。
 
-MCP 的 `bsk_interact` 同样支持 `evaluate` 及全部受守卫 DOM/输入操作，复用同一套守护进程会话、取消和观察约束（文件 `upload`、`download` 与全页截图导出通过 CLI 执行）。CLI 既有命令不变。远程连接的文件传输限制等既有约束保持原语义。
+MCP 与 CLI 保持完整能力对等：`bsk_interact` 同样支持 `evaluate`、`upload`、`download` 及全部受守卫 DOM/输入操作，`bsk_inspect` 支持 `full_page` 全页截图导出，均复用同一套守护进程会话、取消和观察约束。CLI 既有命令不变。远程连接的文件传输限制等既有约束保持原语义。
 
 已经交给 Chrome 的命令无法撤回。人工输入与 Agent 输入在浏览器中都可能是可信事件，因此通过原生事件时间和具体输入识别 Agent 输入；预期不会因渲染超过 200 毫秒就过期，也不扩大接受人工事件的时间窗口。原生时间用于跨 iframe 坐标系归因。它不构成完整的用户操作审计，也不能证明极近时刻、同一位置的输入来源。检测到变化后，系统保证不继续使用已失效的计划；已产生的外部副作用只能核对或补偿。
 

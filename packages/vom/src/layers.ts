@@ -7,6 +7,14 @@ const POSITIONED = new Set(["fixed", "absolute", "sticky"]);
 const FORM_TAGS = new Set(["input", "textarea", "select"]);
 const ROOT_DOCUMENT_TAGS = new Set(["html", "body"]);
 const ROOT_DOCUMENT_ROLES = new Set(["rootwebarea", "webarea"]);
+const APP_SHELL_LANDMARK_TAGS = new Set(["header", "nav", "aside", "footer", "article", "h1"]);
+const APP_SHELL_LANDMARK_ROLES = new Set([
+  "banner",
+  "navigation",
+  "complementary",
+  "contentinfo",
+  "article",
+]);
 
 function normalizedRole(node: VomNode): string {
   return node.role?.toLowerCase() ?? "";
@@ -29,18 +37,22 @@ export function isNonBlockingPageStructure(node: VomNode): boolean {
   );
 }
 
-/** Ancestors (DOM or semantic) in the same frame that wrap a `<main>` landmark act as app layout shells. */
+/**
+ * Ancestors (DOM or semantic) in the same frame that wrap a `<main>` landmark —
+ * or, when the document omits `<main>`, a non-dialog layout shell wrapping the
+ * page's primary landmarks without covering lower-paintOrder base-page content.
+ */
 export function collectMainShellAncestorIds(nodes: VomNode[], rootFrameId?: string): Set<number> {
+  const inRootFrame = (node: VomNode): boolean =>
+    rootFrameId === undefined || node.frameId === rootFrameId;
   const mainNodes = nodes.filter(
     (node) =>
-      (rootFrameId === undefined || node.frameId === rootFrameId) &&
-      (normalizedTag(node) === "main" || normalizedRole(node) === "main"),
+      inRootFrame(node) && (normalizedTag(node) === "main" || normalizedRole(node) === "main"),
   );
   const shellIds = new Set<number>();
-  if (mainNodes.length === 0) return shellIds;
-
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  for (const node of mainNodes) {
+
+  const addSameFrameAncestors = (node: VomNode): void => {
     for (const ancestorId of node.domAncestorIds ?? []) {
       const anc = byId.get(ancestorId);
       if (!anc || anc.frameId !== node.frameId) continue;
@@ -56,7 +68,156 @@ export function collectMainShellAncestorIds(nodes: VomNode[], rootFrameId?: stri
       currentId = anc.parentId;
       guard += 1;
     }
+  };
+
+  if (mainNodes.length > 0) {
+    for (const node of mainNodes) addSameFrameAncestors(node);
+    return shellIds;
   }
+
+  const dialogMemo = new Map<number, boolean>();
+  const visitingDialog = new Set<number>();
+  const hasDialogAncestor = (node: VomNode): boolean => {
+    const cached = dialogMemo.get(node.id);
+    if (cached !== undefined) return cached;
+    if (visitingDialog.has(node.id)) return false;
+    visitingDialog.add(node.id);
+    let result = looksLikeDialog(node);
+    if (!result && node.parentId !== null) {
+      const parent = byId.get(node.parentId);
+      if (parent && parent.frameId === node.frameId && hasDialogAncestor(parent)) {
+        result = true;
+      }
+    }
+    if (!result && node.domAncestorIds) {
+      for (const ancestorId of node.domAncestorIds) {
+        const anc = byId.get(ancestorId);
+        if (anc && anc.frameId === node.frameId && looksLikeDialog(anc)) {
+          result = true;
+          break;
+        }
+      }
+    }
+    visitingDialog.delete(node.id);
+    dialogMemo.set(node.id, result);
+    return result;
+  };
+
+  const nonDialogLandmarks: VomNode[] = [];
+  for (const node of nodes) {
+    if (!inRootFrame(node)) continue;
+    const tag = normalizedTag(node);
+    const role = normalizedRole(node);
+    if (!APP_SHELL_LANDMARK_TAGS.has(tag) && !APP_SHELL_LANDMARK_ROLES.has(role)) continue;
+    if (hasDialogAncestor(node)) continue;
+    nonDialogLandmarks.push(node);
+  }
+  if (nonDialogLandmarks.length === 0) return shellIds;
+
+  const candidateShells = new Set<number>();
+  const walked = new Set<number>();
+  for (const landmark of nonDialogLandmarks) {
+    for (const ancestorId of landmark.domAncestorIds ?? []) {
+      const anc = byId.get(ancestorId);
+      if (
+        anc &&
+        anc.frameId === landmark.frameId &&
+        isBlockingCandidate(anc) &&
+        !looksLikeDialog(anc)
+      ) {
+        candidateShells.add(ancestorId);
+      }
+    }
+    let cur = landmark.parentId;
+    let guard = 0;
+    while (cur !== null && guard <= nodes.length) {
+      if (walked.has(cur)) break;
+      walked.add(cur);
+      const anc = byId.get(cur);
+      if (!anc || anc.frameId !== landmark.frameId) break;
+      if (isBlockingCandidate(anc) && !looksLikeDialog(anc)) candidateShells.add(cur);
+      cur = anc.parentId;
+      guard += 1;
+    }
+  }
+  if (candidateShells.size === 0) return shellIds;
+
+  const effectivePaintOrder = (node: VomNode): number => {
+    if (node.rect !== null || node.domParentId !== undefined) return node.paintOrder;
+    let cur = node.parentId;
+    let guard = 0;
+    while (cur !== null && guard <= nodes.length) {
+      const anc = byId.get(cur);
+      if (!anc || anc.frameId !== node.frameId) break;
+      if (anc.rect !== null || anc.domParentId !== undefined) return anc.paintOrder;
+      cur = anc.parentId;
+      guard += 1;
+    }
+    return node.paintOrder;
+  };
+
+  const sameFrameChildren = new Map<number, number[]>();
+  const foregroundNodes: Array<{ node: VomNode; paintOrder: number }> = [];
+  for (const node of nodes) {
+    if (!inRootFrame(node)) continue;
+    if (node.parentId !== null) {
+      const parent = byId.get(node.parentId);
+      if (parent && parent.frameId === node.frameId) {
+        const list = sameFrameChildren.get(node.parentId) ?? [];
+        list.push(node.id);
+        sameFrameChildren.set(node.parentId, list);
+      }
+    }
+    if (!isRootDocumentShell(node) && !isBehindPageNormalFlow(node, byId)) {
+      foregroundNodes.push({ node, paintOrder: effectivePaintOrder(node) });
+    }
+  }
+
+  for (const candId of candidateShells) {
+    const cand = byId.get(candId);
+    if (!cand) continue;
+
+    // Collect semantic + DOM subtree of `cand` and pure wrapper ancestors of `cand`.
+    const subtree = new Set<number>([candId]);
+    const queue = [candId];
+    for (let idx = 0; idx < queue.length; idx += 1) {
+      for (const childId of sameFrameChildren.get(queue[idx]) ?? []) {
+        if (subtree.has(childId)) continue;
+        subtree.add(childId);
+        queue.push(childId);
+      }
+    }
+
+    const pureWrapperAncestors = new Set<number>();
+    for (const ancestorId of cand.domAncestorIds ?? []) {
+      const anc = byId.get(ancestorId);
+      if (anc && anc.frameId === cand.frameId && !anc.text && !anc.name && !anc.clickable) {
+        pureWrapperAncestors.add(ancestorId);
+      }
+    }
+    let cur = cand.parentId;
+    let guard = 0;
+    while (cur !== null && guard <= nodes.length) {
+      const anc = byId.get(cur);
+      if (!anc || anc.frameId !== cand.frameId) break;
+      if (!anc.text && !anc.name && !anc.clickable) pureWrapperAncestors.add(cur);
+      cur = anc.parentId;
+      guard += 1;
+    }
+
+    // Any lower-paintOrder foreground node outside `cand` (div-soup controls, sticky headers,
+    // base-page text) means `cand` is covering an underlying page and must remain a blocker.
+    const occludesOutsideNode = foregroundNodes.some(({ node: other, paintOrder }) => {
+      if (paintOrder >= cand.paintOrder) return false;
+      if (subtree.has(other.id) || pureWrapperAncestors.has(other.id)) return false;
+      if (other.domAncestorIds?.some((ancId) => subtree.has(ancId))) return false;
+      return true;
+    });
+    if (!occludesOutsideNode) {
+      shellIds.add(candId);
+    }
+  }
+
   return shellIds;
 }
 
@@ -172,8 +333,8 @@ export function detectBlockingLayer(
   vp: Viewport,
   rootFrameId?: string,
 ): BlockingLayer | null {
-  const mainShellAncestors = collectMainShellAncestorIds(nodes, rootFrameId);
-  const nodesById = new Map(nodes.map((node) => [node.id, node]));
+  let mainShellAncestors: Set<number> | undefined;
+  let nodesById: Map<number, VomNode> | undefined;
   let blocker: { node: VomNode; coverage: number } | null = null;
 
   for (const node of nodes) {
@@ -182,17 +343,19 @@ export function detectBlockingLayer(
     // documents are constrained by their iframe owner in the parent document.
     if (rootFrameId !== undefined && node.frameId !== rootFrameId) continue;
     if (!isBlockingCandidate(node)) continue;
-    if (!looksLikeDialog(node)) {
-      if (mainShellAncestors.has(node.id)) continue;
-      // Decorative negative-z-index backgrounds paint behind root normal flow even
-      // when Chromium's DOMSnapshot assigns their PaintLayer a positive paintOrder.
-      if (isBehindPageNormalFlow(node, nodesById)) continue;
-    }
     const cov = coverage(node.rect, vp);
     // A large sidebar can leave usable page content beside it. Only actual
     // modality or a cover spanning the whole viewport can fold the base page.
     const qualifies = spansViewport(node.rect, vp) || (node.modal === true && cov > 0);
     if (!qualifies) continue;
+    if (!looksLikeDialog(node)) {
+      mainShellAncestors ??= collectMainShellAncestorIds(nodes, rootFrameId);
+      if (mainShellAncestors.has(node.id)) continue;
+      // Decorative negative-z-index backgrounds paint behind root normal flow even
+      // when Chromium's DOMSnapshot assigns their PaintLayer a positive paintOrder.
+      nodesById ??= new Map(nodes.map((item) => [item.id, item]));
+      if (isBehindPageNormalFlow(node, nodesById)) continue;
+    }
     if (
       blocker === null ||
       cov > blocker.coverage ||

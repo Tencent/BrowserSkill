@@ -53,7 +53,16 @@ export const BASIC_SNAPSHOT = {
   computedStyles: REQUESTED_STYLES,
 } as const;
 export const VISUAL_SNAPSHOT = { includeVisualFacts: true, computedStyles: VISUAL_STYLES } as const;
-export type SnapshotProfile = typeof BASIC_SNAPSHOT | typeof VISUAL_SNAPSHOT;
+/** The ordinary scene still needs display for semantic and visibility checks.
+ * The remaining visual columns and client boxes are consumed by canvas clipping. */
+export const SCENE_SNAPSHOT = {
+  includeVisualFacts: true,
+  computedStyles: [...REQUESTED_STYLES, "display"],
+} as const;
+export type SnapshotProfile =
+  | typeof BASIC_SNAPSHOT
+  | typeof VISUAL_SNAPSHOT
+  | typeof SCENE_SNAPSHOT;
 const EMPTY_STYLES: Readonly<Record<string, string>> = Object.freeze({});
 /** Sparse array format Chrome uses for infrequently-set per-node fields. */
 interface SparseArray {
@@ -110,6 +119,42 @@ export function snapshotFrameId(document: SnapshotDocument, strings: string[]): 
 export interface SnapshotReply {
   strings?: string[];
   documents?: SnapshotDocument[];
+}
+
+/** Prove this reply needs neither canvas clipping nor inner-scroll evidence.
+ * Check the raw bounds before filtering nodes, including text in shadow trees.
+ * The hidden-text policy consults scroll offsets only for boxes wholly above
+ * or left of the origin. Use zero here to cover every positive layout scale. */
+export function canUseSceneSnapshot(snapshot: SnapshotReply, frameCount = 1): boolean {
+  const strings = snapshot.strings;
+  const docs = snapshot.documents;
+  if (!strings || !docs?.length || docs.length !== frameCount) return false;
+  // Only local documents can be checked together. Every frame owner must
+  // point at a child in this reply, including frames inside shadow trees.
+  const seen = docs.length > 1 ? new Set([0]) : undefined;
+  for (let d = 0; d < docs.length; d++) {
+    if (seen && !seen.has(d)) return false;
+    const { nodes, layout } = docs[d];
+    if (!nodes?.nodeName?.length || !layout?.bounds) return false;
+    const edges = nodes.contentDocumentIndex;
+    let edge = 0;
+    for (let i = 0; i < nodes.nodeName.length; i++) {
+      const tag = strings[nodes.nodeName[i]]?.toLowerCase();
+      if (!tag || tag === "canvas") return false;
+      if (tag === "iframe" || tag === "frame") {
+        if (!seen || edges?.index[edge] !== i) return false;
+        const child = edges.value[edge++];
+        if (!Number.isInteger(child) || child <= d || child >= docs.length || seen.has(child))
+          return false;
+        seen.add(child);
+      }
+    }
+    if (edge !== (edges?.index.length ?? 0)) return false;
+    for (const box of layout.bounds) {
+      if (box?.length === 4 && (box[0] + box[2] < 0 || box[1] + box[3] < 0)) return false;
+    }
+  }
+  return true;
 }
 
 function parseZIndex(value: string | undefined): number | undefined {
@@ -174,13 +219,15 @@ export async function decodeDocument(
   }
 
   const count = dn.backendNodeId.length;
-  const layoutByNode = new Map<number, number>();
+  // Layout indices are dense offsets into this document. Zero means absent.
+  const layoutByNode = new Uint32Array(count);
+  const lastStyleByTag = new Map<string, { row: number[]; styles: Record<string, string> }>();
   for (let i = 0; i < (dl?.nodeIndex?.length ?? 0); i++) {
     if (i % 256 === 0) {
       const pending = checkpoint();
       if (pending) await pending;
     }
-    layoutByNode.set(dl!.nodeIndex![i], i);
+    layoutByNode[dl!.nodeIndex![i]] = i + 1;
   }
 
   const inputValues = sparseIndexMap(dn.inputValue);
@@ -278,14 +325,26 @@ export async function decodeDocument(
       attrs[str(strings, pairs[a]).toLowerCase()] = str(strings, pairs[a + 1]);
     }
 
-    const li = layoutByNode.get(n);
+    const li = layoutByNode[n] ? layoutByNode[n] - 1 : undefined;
     let styles: Record<string, string> | undefined;
     let layout: DecodedNode["layout"];
     if (li !== undefined && tag !== "#text" && tag !== "#cdata-section") {
       const styleRow = dl?.styles?.[li] ?? [];
-      styles = {};
-      for (let i = 0; i < profile.computedStyles.length; i++)
-        styles[profile.computedStyles[i]] = str(strings, styleRow[i]);
+      // Share the read-only record only for identical string-table indices.
+      // Retain just one row per tag, even on pages with unique inline styles.
+      const last = lastStyleByTag.get(tag);
+      if (
+        last &&
+        last.row.length === styleRow.length &&
+        styleRow.every((value, i) => last.row[i] === value)
+      ) {
+        styles = last.styles;
+      } else {
+        styles = {};
+        for (let i = 0; i < profile.computedStyles.length; i++)
+          styles[profile.computedStyles[i]] = str(strings, styleRow[i]);
+        lastStyleByTag.set(tag, { row: styleRow, styles });
+      }
       layout = {
         boundsSpace: "snapshot-document-layout" as const,
         bounds: dl?.bounds?.[li],
@@ -340,42 +399,35 @@ export async function decodeDocument(
       shadowRootTypeIdx !== undefined ? str(strings, shadowRootTypeIdx) || undefined : undefined;
     const hiddenVisibility = styles?.visibility === "hidden" || styles?.visibility === "collapse";
 
-    nodes.push({
+    const node: DecodedNode = {
       backendNodeId,
       nodeType: dn.nodeType?.[n],
       parentBackendNodeId,
-      ...(dn.parentIndex?.[n] === undefined || (parentIdx >= 0 && parentBackendNodeId === null)
-        ? { parentMissing: true }
-        : {}),
-      ...(shadowRootType ? { shadowRootType } : {}),
-
       tag,
       attrs,
       layout,
       paintOrder: li === undefined ? 0 : (dl?.paintOrders?.[li] ?? 0),
-      ...(zIndex !== undefined ? { zIndex } : {}),
       position: styles?.position || "static",
-      // CSS visibility:hidden/collapse boxes never receive hit-testing; any
-      // visibility:visible descendant carries its own computed styles in DOMSnapshot.
+      // Descendants of a visibility:hidden box can restore their own visibility.
       pointerEvents: hiddenVisibility ? "none" : styles?.["pointer-events"] || "auto",
       cursor: styles?.cursor || "auto",
-      ...(!hiddenVisibility && clickableNodes.has(n) ? { clickable: true } : {}),
-
       textContent,
-      ...(formValue !== undefined ? { formValue } : {}),
-      ...(tag === "input" || tag === "textarea"
-        ? {
-            formPlaceholder: attrs.placeholder ?? "",
-            ...(!sensitive ? { formDefaultValue } : {}),
-            ...(formState ? { formState } : {}),
-          }
-        : {}),
-      ...(isCheckable ? { checked: isChecked } : {}),
-      ...(tag === "option" && dn.optionSelected !== undefined
-        ? { checked: selectedOptions.has(n) }
-        : {}),
-      ...(selectedOptions.has(n) ? { formValue: attrs.value ?? textContent ?? "" } : {}),
-    });
+    };
+    if (dn.parentIndex?.[n] === undefined || (parentIdx >= 0 && parentBackendNodeId === null))
+      node.parentMissing = true;
+    if (shadowRootType) node.shadowRootType = shadowRootType;
+    if (zIndex !== undefined) node.zIndex = zIndex;
+    if (!hiddenVisibility && clickableNodes.has(n)) node.clickable = true;
+    if (formValue !== undefined) node.formValue = formValue;
+    if (tag === "input" || tag === "textarea") {
+      node.formPlaceholder = attrs.placeholder ?? "";
+      if (!sensitive) node.formDefaultValue = formDefaultValue;
+      if (formState) node.formState = formState;
+    }
+    if (isCheckable) node.checked = isChecked;
+    if (tag === "option" && dn.optionSelected !== undefined) node.checked = selectedOptions.has(n);
+    if (selectedOptions.has(n)) node.formValue = attrs.value ?? textContent ?? "";
+    nodes.push(node);
   }
   return { nodes };
 }

@@ -196,4 +196,45 @@ describe("remote tab ownership", () => {
       code: "permission_denied",
     });
   });
+
+  it("falls back to an owned tab for remote default targeting when an unowned tab is active", async () => {
+    const manager = new SessionManager({ agentWindow: fakeAgentWindow(), remote: () => true });
+    const context = await manager.start("remote");
+    const tabs = {
+      get: vi.fn(
+        async (id: number) => ({ id, windowId: 100, active: id === 9 }) as chrome.tabs.Tab,
+      ),
+      query: vi.fn(async (query: chrome.tabs.QueryInfo) =>
+        query.active
+          ? [
+              {
+                id: 9,
+                windowId: 100,
+                active: true,
+                url: "https://private.example",
+              } as chrome.tabs.Tab,
+            ]
+          : [
+              {
+                id: 1,
+                windowId: 100,
+                active: false,
+                url: "https://task.example",
+                lastAccessed: 10,
+              } as chrome.tabs.Tab,
+              {
+                id: 9,
+                windowId: 100,
+                active: true,
+                url: "https://private.example",
+                lastAccessed: 20,
+              } as chrome.tabs.Tab,
+            ],
+      ),
+    };
+    expect(await resolveTargetTab(manager, context, undefined, tabs)).toMatchObject({ tabId: 1 });
+    expect(await resolveTargetTab(manager, context, 9, tabs)).toMatchObject({
+      code: "permission_denied",
+    });
+  });
 });

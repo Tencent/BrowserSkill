@@ -32,6 +32,7 @@ fn daemon_writes_log_and_bsk_logs_prints_them() {
     let out = Command::new(bsk_bin())
         .args(["daemon", "start", "--port", "0", "--daemon-idle", "60s"])
         .env("BSK_HOME", &home)
+        .env("BSK_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/disabled")
         .env("RUST_LOG", "info")
         .output()
         .unwrap();

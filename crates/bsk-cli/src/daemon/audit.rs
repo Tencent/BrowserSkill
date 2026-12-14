@@ -649,6 +649,40 @@ impl AuditStore {
         }
     }
 
+    /// R-14: Record a browser-scoped lifecycle audit event (e.g. Firefox enhanced-mode
+    /// consent, decline, restart, rollback, restore_normal, unexpected_enhanced) into
+    /// every active audit run owned by `browser_id` when local audit is enabled.
+    pub fn browser_event(&self, browser_id: &str, kind: &str, data: Value) {
+        let targets: Vec<String> = {
+            let inner = self.inner.lock().unwrap();
+            if !inner.enabled.contains(browser_id) {
+                return;
+            }
+            inner
+                .sessions
+                .values()
+                .filter(|live| live.session.browser_id.0 == browser_id)
+                .filter_map(|live| live.run_id.clone())
+                .collect()
+        };
+        if targets.is_empty() {
+            return;
+        }
+        let _io = self.io_lock.lock().unwrap();
+        for run_id in targets {
+            if self
+                .append_unlocked(&run_id, event(kind, None, data.clone()))
+                .is_err()
+            {
+                self.inner
+                    .lock()
+                    .unwrap()
+                    .last_error
+                    .insert(browser_id.to_owned(), "write_failed".into());
+            }
+        }
+    }
+
     pub fn list(&self, browser: &str, offset: usize, limit: usize) -> Result<Value> {
         let _io = self.io_lock.lock().unwrap();
         self.ensure_loaded_unlocked()?;

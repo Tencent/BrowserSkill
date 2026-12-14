@@ -44,7 +44,7 @@ pub struct ExtractArgs {
     #[arg(long, conflicts_with_all = ["target", "ref_"])]
     pub selector: Option<String>,
     /// A session/document-bound target_id returned by extract discover.
-    #[arg(long, conflicts_with_all = ["selector", "ref_"])]
+    #[arg(long, alias = "target-id", conflicts_with_all = ["selector", "ref_"])]
     pub target: Option<String>,
     /// Fresh DOM reference from observe/snapshot.
     #[arg(long = "ref", conflicts_with_all = ["selector", "target"])]
@@ -532,5 +532,19 @@ mod tests {
             meta["escaped_cells"][0],
             json!({"header":0,"original":"=title"})
         );
+    }
+
+    #[test]
+    fn extract_accepts_target_and_target_id_alias() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ExtractArgs,
+        }
+        let by_target = Wrapper::try_parse_from(["bsk", "list", "--target", "xt_1"]).unwrap();
+        assert_eq!(by_target.args.target.as_deref(), Some("xt_1"));
+        let by_alias = Wrapper::try_parse_from(["bsk", "list", "--target-id", "xt_1"]).unwrap();
+        assert_eq!(by_alias.args.target.as_deref(), Some("xt_1"));
     }
 }

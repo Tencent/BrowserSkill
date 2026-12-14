@@ -21,12 +21,14 @@
  *   --no-commit    Write files but skip git commit and tagging
  */
 
-import { execSync } from "node:child_process";
-import { readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, execSync } from "node:child_process";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const TAG_PREFIX = { cli: "cli-v", ext: "ext-v", dsh: "dsh-plugin-v" };
 const ALL_COMPONENTS = ["cli", "ext", "dsh"];
+const CHANGELOG_SYNC_SCRIPT = fileURLToPath(new URL("./check-changelog-sync.py", import.meta.url));
 
 const VERSION_FILES = {
   cargo: "Cargo.toml",
@@ -82,7 +84,7 @@ if (pushTagsOnly) {
     const tag = `${TAG_PREFIX[c]}${ver}`;
     console.log(`  pushing tag ${tag}`);
     if (!dryRun) {
-      run(`git push origin ${tag}`);
+      runFile("git", ["push", "origin", tag]);
     }
   }
   console.log("\nDone.");
@@ -238,12 +240,18 @@ for (const w of writes) {
 }
 
 // ---------------------------------------------------------------------------
-// Update Cargo.lock (cargo check triggers it)
+// Verify bilingual changelog sync & update Cargo.lock
 // ---------------------------------------------------------------------------
 
 if (!dryRun) {
+  if (CHANGELOG_FILES.every((file) => existsSync(file))) {
+    console.log("\n  Verifying bilingual changelog synchronization...");
+    const pythonBin = process.platform === "win32" ? "python" : "python3";
+    runFile(pythonBin, [CHANGELOG_SYNC_SCRIPT]);
+  }
+
   console.log("\n  Updating Cargo.lock...");
-  run("cargo check --workspace 2>&1 || true");
+  run("cargo check --workspace");
 }
 
 // ---------------------------------------------------------------------------
@@ -263,15 +271,20 @@ if (noCommit || dryRun) {
 }
 
 console.log("\nCommitting...");
-run(
-  "git add Cargo.toml Cargo.lock apps/extension/package.json packages/dsh-plugin-browserskill/package.json CHANGELOG.md CHANGELOG.zh-CN.md 2>/dev/null || true",
-);
-run(`git commit -m "chore(release): ${newVersion}"`);
+const filesToStage = [
+  VERSION_FILES.cargo,
+  "Cargo.lock",
+  VERSION_FILES.extension,
+  VERSION_FILES.dshPlugin,
+  ...CHANGELOG_FILES,
+].filter((file) => existsSync(file));
+runFile("git", ["add", "--", ...filesToStage]);
+runFile("git", ["commit", "-m", `chore(release): ${newVersion}`]);
 
 console.log("Tagging...");
 for (const c of components) {
   const tag = `${TAG_PREFIX[c]}${newVersion}`;
-  run(`git tag ${tag}`);
+  runFile("git", ["tag", tag]);
   console.log(`  ✓ ${tag}`);
 }
 
@@ -281,11 +294,11 @@ for (const c of components) {
 
 if (pushAfter) {
   console.log("\nPushing...");
-  run("git push origin HEAD");
+  runFile("git", ["push", "origin", "HEAD"]);
   for (const c of components) {
     const tag = `${TAG_PREFIX[c]}${newVersion}`;
     console.log(`  pushing tag ${tag}`);
-    run(`git push origin ${tag}`);
+    runFile("git", ["push", "origin", tag]);
   }
 }
 
@@ -309,4 +322,8 @@ if (!pushAfter) {
 
 function run(cmd) {
   execSync(cmd, { stdio: "inherit" });
+}
+
+function runFile(cmd, args) {
+  execFileSync(cmd, args, { stdio: "inherit" });
 }

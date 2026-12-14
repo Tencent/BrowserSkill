@@ -30,6 +30,8 @@ export interface SessionContext {
   observedTabs?: Set<number>;
   /** Unclassified arrivals and failed external moves must not become implicit tool targets. */
   pendingRoutingTabs?: Set<number>;
+  /** User-opened tabs retained in this Agent Window; excluded from implicit tool targeting. */
+  userAddedTabs?: Set<number>;
   /** Temporary deselection tabs used to preserve Linux window focus during native pointer input. */
   temporaryInputTabs?: Set<number>;
   createdAtMs: number;
@@ -306,6 +308,8 @@ export class SessionManager {
       const removedCreated = ctx.agentCreatedTabs.delete(tabId);
       const removedObserved = ctx.observedTabs?.delete(tabId) ?? false;
       const removedTemp = ctx.temporaryInputTabs?.delete(tabId) ?? false;
+      ctx.pendingRoutingTabs?.delete(tabId);
+      ctx.userAddedTabs?.delete(tabId);
       const removedBorrowed = !isWindowClosing && ctx.borrowedTabs.delete(tabId);
       if (removedCreated || removedObserved || removedTemp || removedBorrowed) {
         affected.push(ctx.sessionId);
@@ -370,6 +374,10 @@ export class SessionManager {
       if (ctx.pendingRoutingTabs?.has(removedTabId)) {
         ctx.pendingRoutingTabs.add(addedTabId);
         ctx.pendingRoutingTabs.delete(removedTabId);
+      }
+      if (ctx.userAddedTabs?.has(removedTabId)) {
+        ctx.userAddedTabs.add(addedTabId);
+        ctx.userAddedTabs.delete(removedTabId);
       }
       if (ctx.temporaryInputTabs?.has(removedTabId)) {
         ctx.temporaryInputTabs.add(addedTabId);
@@ -623,6 +631,71 @@ export class SessionManager {
       }
       throw startupError;
     }
+  }
+
+  /**
+   * Reclaim an existing Agent Window and its tabs after a Firefox enhanced-mode
+   * restart (R-08 / 7.4). Idempotent if `sessionId` is already registered.
+   */
+  restoreSession(spec: {
+    sessionId: string;
+    agentWindowId: number;
+    agentCreatedTabIds: number[];
+    borrowedTabs?: Array<{ tabId: number; originalWindowId: number; originalIndex?: number }>;
+    incognito?: boolean;
+  }): SessionContext {
+    const existing = this.sessions.get(spec.sessionId);
+    if (existing) return existing;
+
+    let ledgerSyncEnabled = false;
+    const syncLedger = () => {
+      if (!ledgerSyncEnabled) return;
+      const merged = new Map<number, BorrowedTab>();
+      const staged = this.stagedBorrowedTabs.get(spec.sessionId);
+      if (staged) {
+        for (const [id, entry] of staged) merged.set(id, entry);
+      }
+      for (const [id, entry] of borrowedTabs) merged.set(id, entry);
+      void this.orphanLedger.upsertWindow(spec.agentWindowId, agentCreatedTabs, {
+        borrowedTabs: merged.values(),
+        sessionId: spec.sessionId,
+      });
+    };
+    const agentCreatedTabs = createLedgerBackedTabSet(syncLedger);
+    const borrowedTabs = createLedgerBackedBorrowedMap(syncLedger);
+    for (const tabId of spec.agentCreatedTabIds) agentCreatedTabs.add(tabId);
+    for (const entry of spec.borrowedTabs ?? []) {
+      borrowedTabs.set(entry.tabId, {
+        tabId: entry.tabId,
+        originalWindowId: entry.originalWindowId,
+        originalIndex: entry.originalIndex ?? 0,
+      });
+    }
+    ledgerSyncEnabled = true;
+
+    const ctx: SessionContext = {
+      incognito: spec.incognito ?? false,
+      ...(this.remote() ? { remote: true } : {}),
+      sessionId: spec.sessionId,
+      agentWindowId: spec.agentWindowId,
+      refStore: new RefStore(),
+      borrowedTabs,
+      agentCreatedTabs,
+      createdAtMs: this.now(),
+    };
+    this.detachLedgerWatchers.set(ctx, () => {
+      ledgerSyncEnabled = false;
+    });
+    this.activeAgentWindowIds.add(spec.agentWindowId);
+    this.sessions.set(spec.sessionId, ctx);
+    this.windowIndex.set(spec.agentWindowId, spec.sessionId);
+    if (this.orphanLedger.isAvailable()) {
+      void this.orphanLedger.upsertWindow(spec.agentWindowId, agentCreatedTabs, {
+        borrowedTabs: borrowedTabs.values(),
+        sessionId: spec.sessionId,
+      });
+    }
+    return ctx;
   }
 
   private controllerFor(

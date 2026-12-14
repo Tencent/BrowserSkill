@@ -29,7 +29,7 @@ const SESSION_STOP_IPC_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 /// window plus scheduling slack — otherwise the CLI would give up and
 /// surface a spurious timeout before the daemon ever answers.
 const SESSION_START_IPC_TIMEOUT: Duration =
-    EXTENSION_CONNECT_WAIT.saturating_add(Duration::from_secs(10));
+    EXTENSION_CONNECT_WAIT.saturating_add(Duration::from_secs(35));
 
 /// `bsk session …` subcommand tree.
 #[derive(Debug, Clone, Args)]

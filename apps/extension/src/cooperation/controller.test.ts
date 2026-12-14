@@ -2292,6 +2292,18 @@ describe("legacy capabilities under default cooperation", () => {
     expect(f.native).toHaveBeenCalledTimes(3);
   });
 
+  it("recaptures after a hover, whose CSS-only effects mutate no DOM", async () => {
+    const f = await fixture();
+    const move = (cdp: CdpRunner) =>
+      cdp.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 5 });
+    // Control: nothing was done, so the held observation still stands.
+    const held = await f.command("sync");
+    expect(held).toMatchObject({ kind: "unchanged" });
+    expect(await f.act(held.context_id, move, "tool.hover")).toEqual({});
+    // No frame reported a change, yet a `:hover` rule may have opened a menu.
+    expect(await f.command("sync")).toMatchObject({ kind: "baseline" });
+  });
+
   it("allows explicit hover observation with fresh context, and blocks stale probes", async () => {
     const f = await fixture();
     const run = (context: string) =>
@@ -4471,5 +4483,33 @@ describe("tool.record_start cooperation guard", () => {
     expect(
       (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
     ).toBe(10);
+  });
+
+  it("reports isUserHeld across hold, resume, stopSession, and session release", async () => {
+    const f = await fixture();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    const rev = f.controller.view(7)!.revision;
+    await f.controller.control(7, rev, "hold");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    const heldRev = f.controller.view(7)!.revision;
+    await f.controller.control(7, heldRev, "resume");
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+
+    f.controller.stopSession("unknown");
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    f.controller.stopSession("shared");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    // Closing the stopped controlled tab keeps the session marked user-held until release or syncSessions.
+    f.controller.releaseTab(7);
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    f.sessions.release("shared");
+    f.controller.syncSessions();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
   });
 });
