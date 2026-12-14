@@ -7,7 +7,7 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
-## [Unreleased]
+## [0.7.0] - 2026-12-14
 
 ### Added
 
