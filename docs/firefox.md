@@ -1,4 +1,4 @@
-# BrowserSkill on Firefox (v0.5.0)
+# BrowserSkill on Firefox
 
 BrowserSkill supports **Firefox 153+** (including Firefox ESR 153, Release, Developer Edition, and Nightly) on macOS, Windows, and Linux.
 
