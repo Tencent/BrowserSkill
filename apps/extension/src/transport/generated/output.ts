@@ -1370,6 +1370,7 @@ export interface ProtocolTypes {
   RecordStopParams: RecordStopParams;
   RecordStopResult: RecordStopResult;
   RecorderInfo: RecorderInfo;
+  RejectedHandshake: RejectedHandshake;
   ReloadParams: ReloadParams;
   ReloadResult: ReloadResult;
   RequestHelpParams: RequestHelpParams;
@@ -4920,6 +4921,20 @@ export interface RecordStopResult {
   trace: TraceV3;
 }
 /**
+ * Extension handshake rejected by the daemon for protocol incompatibility.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "RejectedHandshake".
+ */
+export interface RejectedHandshake {
+  at: string;
+  daemon_protocol_version: string;
+  daemon_version: string;
+  peer_protocol_version: string;
+  peer_version: string;
+  reason: string;
+}
+/**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
  * via the `definition` "ReloadParams".
  */
@@ -5523,6 +5538,13 @@ export interface StatusResult {
    * deserialize as `false` without bumping `PROTOCOL_VERSION`.
    */
   ipc_envelope?: boolean;
+  /**
+   * Most recent extension handshake rejected due to protocol
+   * incompatibility (within the last 5 minutes, cleared once a compatible
+   * browser connects). Omitted when absent so older CLIs ignore it without
+   * bumping `PROTOCOL_VERSION`.
+   */
+  last_protocol_mismatch?: RejectedHandshake;
   local_auth?: LocalAuthStatus;
   /**
    * Daemon process id.

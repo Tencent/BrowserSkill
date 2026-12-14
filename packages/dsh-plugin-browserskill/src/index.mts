@@ -14,7 +14,17 @@ import type { Context } from "@deepseek-ai/cordis";
 import Schema from "@deepseek-ai/schemastery";
 import { type DaemonHandle, ensureManagedDaemon } from "./daemon.mjs";
 import { ensureBskInPath, resolveBskExecutable } from "./env.mjs";
-import { armAgentScopedBskSkill, buildDshSkillContent, registerBskSkill } from "./skill.mjs";
+import {
+  armAgentScopedBskSkill,
+  buildDshSkillContent,
+  INSTALLER_SCRIPT,
+  registerBskSkill,
+} from "./skill.mjs";
+import {
+  type BskInstallationStatus,
+  EXPECTED_BSK_VERSION,
+  inspectBskInstallation,
+} from "./version.mjs";
 
 export const name = "@wxg-prc-cpg/browser-skill-dsh-plugin";
 
@@ -52,11 +62,24 @@ export type Config = PluginConfig;
  * Supervision is best effort: a missing binary or a failed start only logs, and
  * disposal stops only a child this plugin started.
  */
-function superviseManagedDaemon(ctx: Context, bskPath: string, enabled: boolean): () => void {
+function logWarning(ctx: Context, message: string): void {
+  const logger = ctx.logger as { warn?: (msg: string) => void; info?: (msg: string) => void };
+  if (typeof logger.warn === "function") {
+    logger.warn(message);
+  } else {
+    logger.info?.(message);
+  }
+}
+
+function superviseManagedDaemon(
+  ctx: Context,
+  inspection: BskInstallationStatus,
+  enabled: boolean,
+): () => void {
   if (!enabled) {
     return () => {};
   }
-  const executable = resolveBskExecutable(bskPath);
+  const executable = inspection.executable;
   if (executable === null) {
     ctx.logger.info("browser-skill: bsk not found; foreground daemon supervision skipped");
     return () => {};
@@ -66,7 +89,10 @@ function superviseManagedDaemon(ctx: Context, bskPath: string, enabled: boolean)
   let handle: DaemonHandle | null = null;
   void ensureManagedDaemon({
     executable,
+    cliVersion: inspection.installedVersion,
+    installerScript: INSTALLER_SCRIPT,
     log: (message) => ctx.logger.info(message),
+    warn: (message) => logWarning(ctx, message),
   })
     .then((started) => {
       // The plugin may be disposed while the daemon is still starting up.
@@ -106,6 +132,17 @@ export function apply(ctx: Context, config: Partial<PluginConfig> = {}): void {
     });
   }
 
+  const cliInspection = inspectBskInstallation(bskPath);
+  if (cliInspection.status === "outdated") {
+    logWarning(
+      ctx,
+      `browser-skill: installed bsk CLI is ${cliInspection.installedVersion} (${cliInspection.executable}), ` +
+        `older than plugin ${cliInspection.expectedVersion}. ` +
+        `Run \`node ${JSON.stringify(INSTALLER_SCRIPT)}\` (or \`bsk update -y\`), ` +
+        "then restart the daemon (or restart DSH if it manages the foreground daemon on Windows).",
+    );
+  }
+
   if (typeof (ctx as { inject?: unknown }).inject === "function") {
     ctx.inject(["skills"], (injected) => {
       injected.effect(() => registerBskSkill(injected, bskPath));
@@ -115,13 +152,15 @@ export function apply(ctx: Context, config: Partial<PluginConfig> = {}): void {
   }
 
   disposers.push(armAgentScopedBskSkill(ctx, bskPath));
-  disposers.push(superviseManagedDaemon(ctx, bskPath, manageDaemon));
+  disposers.push(superviseManagedDaemon(ctx, cliInspection, manageDaemon));
 }
 
 export {
   armAgentScopedBskSkill,
   buildDshSkillContent,
+  EXPECTED_BSK_VERSION,
   ensureBskInPath,
+  inspectBskInstallation,
   registerBskSkill,
   resolveBskExecutable,
 };
