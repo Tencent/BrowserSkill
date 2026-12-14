@@ -19,6 +19,7 @@ import {
   subscribeActiveRecordings,
 } from "@/tools/record";
 import { handleTabCreate } from "@/tools/tabs";
+import { WSTransport } from "@/transport/ws-transport";
 import { VideoManager } from "@/video/manager";
 
 vi.hoisted(() => {
@@ -90,6 +91,8 @@ async function fixture() {
   const onDetached = event<[number]>();
   const onAttached = event<[number, chrome.tabs.TabAttachInfo]>();
   const onCreated = event<[chrome.tabs.Tab]>();
+  const onRemoved = event<[number, chrome.tabs.TabRemoveInfo]>();
+  const onReplaced = event<[number, number]>();
   const onCommitted = event<[chrome.webNavigation.WebNavigationTransitionCallbackDetails]>();
   const onCreatedNavigationTarget = event<[{ tabId: number; sourceTabId: number }]>();
   let registeredScripts: chrome.scripting.RegisteredContentScript[] = [];
@@ -132,7 +135,8 @@ async function fixture() {
       onUpdated: event(),
       onCreated,
       onAttached,
-      onRemoved: event(),
+      onRemoved,
+      onReplaced,
     },
     tabGroups: {
       query: vi.fn(async () => []),
@@ -167,6 +171,8 @@ async function fixture() {
     onDetached,
     onAttached,
     onCreated,
+    onRemoved,
+    onReplaced,
     onCommitted,
     onCreatedNavigationTarget,
     executeScript,
@@ -334,6 +340,7 @@ it("accepts an absent video listener but preserves real overlay replies and erro
 // routing controllers. Module-only routing tests cannot catch wiring regressions.
 it.each([
   "cooperation",
+  "held",
   "help",
   "recording",
 ])("respects external-tab routing and task pages during %s", async (mode) => {
@@ -342,8 +349,14 @@ it.each([
   vi.mocked(hasActiveHelp).mockReturnValue(mode === "help");
   vi.mocked(hasActiveRecording).mockReturnValue(mode === "recording");
   const tabs = new Map<number, chrome.tabs.Tab>();
-  const add = (id: number) => {
-    const tab = { id, windowId: 10, active: false, incognito: false } as chrome.tabs.Tab;
+  const add = (id: number, props: Partial<chrome.tabs.Tab> = {}) => {
+    const tab = {
+      id,
+      windowId: 10,
+      active: false,
+      incognito: false,
+      ...props,
+    } as chrome.tabs.Tab;
     tabs.set(id, tab);
     return tab;
   };
@@ -376,18 +389,28 @@ it.each([
     typeof import("@/session-manager/window-routing")
   >("@/session-manager/window-routing");
   const router = new RealRouting(...vi.mocked(AgentWindowRouting).mock.calls.at(-1)!);
+  const backgroundRouter = vi.mocked(AgentWindowRouting).mock.instances.at(-1)!;
+  vi.mocked(backgroundRouter.resumeDeferred).mockImplementation(() => router.resumeDeferred());
   try {
     f.deps.cooperation!.startSession(f.task.sessionId);
     expect(f.deps.cooperation!.hasSession(f.task.sessionId)).toBe(true);
+    if (mode === "held") {
+      const rev = f.deps.cooperation!.view(10)!.revision;
+      await f.deps.cooperation!.control(10, rev, "hold");
+      expect(f.deps.cooperation!.isUserHeld(f.task.sessionId)).toBe(true);
+    }
     router.sync();
     await vi.advanceTimersByTimeAsync(0);
     f.onCreated.emit(add(20));
     f.onCreatedNavigationTarget.emit({ tabId: 20, sourceTabId: 10 });
+    f.onCreated.emit(add(25, { pendingUrl: "chrome://newtab/" }));
     f.onCreated.emit(add(30));
     await vi.advanceTimersByTimeAsync(150);
     expect(tabs.get(10)!.windowId).toBe(10);
     expect(tabs.get(20)!.windowId).toBe(10);
+    expect(tabs.get(25)!.windowId).toBe(10);
     expect(isAgentControlledTab(f.task, 20)).toBe(false);
+    expect(isAgentControlledTab(f.task, 25)).toBe(false);
     expect(isAgentControlledTab(f.task, 30)).toBe(false);
     if (mode === "cooperation") {
       expect(chrome.tabs.move).toHaveBeenCalledExactlyOnceWith(30, { windowId: 1, index: -1 });
@@ -395,6 +418,12 @@ it.each([
     } else {
       expect(chrome.tabs.move).not.toHaveBeenCalled();
       expect(tabs.get(30)!.windowId).toBe(10);
+    }
+    if (mode === "recording") {
+      vi.mocked(hasActiveRecording).mockReturnValue(false);
+      await vi.mocked(subscribeActiveRecordings).mock.calls.at(-1)![0]();
+      // No onUpdated is needed to exclude a finished recording's pages.
+      expect(f.task.userAddedTabs?.has(30)).toBe(true);
     }
     expect(chrome.windows.update).not.toHaveBeenCalled();
     expect(chrome.tabs.update).not.toHaveBeenCalled();
@@ -584,4 +613,47 @@ it("arms already-loaded cooperation frames in place and injects cooperation.js o
       files: [OVERLAY_CONTENT_SCRIPT_FILE],
     },
   ]);
+});
+
+it("emits session.tab_closed and session.tab_replaced over WS for tracked tabs only", async () => {
+  const f = await fixture();
+  const sendMock = vi.mocked(WSTransport.prototype.send);
+  sendMock.mockClear();
+
+  f.task.agentCreatedTabs.add(31);
+  f.task.agentCreatedTabs.add(32);
+
+  // Untracked tab removal must not emit session.tab_closed.
+  f.onRemoved.emit(999, { windowId: 10, isWindowClosing: false });
+  expect(sendMock).not.toHaveBeenCalledWith(
+    expect.objectContaining({ event: "session.tab_closed" }),
+  );
+
+  // Single tracked tab removal (isWindowClosing: false) emits session.tab_closed.
+  f.onRemoved.emit(31, { windowId: 10, isWindowClosing: false });
+  expect(sendMock).toHaveBeenCalledWith({
+    event: "session.tab_closed",
+    payload: { session_id: f.task.sessionId, tab_id: 31 },
+  });
+
+  // Whole-window closure suppresses per-tab session.tab_closed (session.window_closed covers teardown).
+  sendMock.mockClear();
+  f.onRemoved.emit(32, { windowId: 10, isWindowClosing: true });
+  expect(sendMock).not.toHaveBeenCalledWith(
+    expect.objectContaining({ event: "session.tab_closed" }),
+  );
+
+  // Chrome tab replacement (prerender / Memory Saver) emits session.tab_replaced and migrates ownership.
+  sendMock.mockClear();
+  f.onReplaced.emit(44, 10);
+  expect(sendMock).toHaveBeenCalledWith({
+    event: "session.tab_replaced",
+    payload: {
+      session_id: f.task.sessionId,
+      removed_tab_id: 10,
+      added_tab_id: 44,
+    },
+  });
+  expect(f.task.agentCreatedTabs.has(44)).toBe(true);
+  expect(f.task.agentCreatedTabs.has(10)).toBe(false);
 });

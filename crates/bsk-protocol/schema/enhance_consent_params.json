@@ -1,0 +1,106 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "EnhanceAffectedSession": {
+      "description": "Summary of an active BrowserSkill session affected by a Firefox restart.",
+      "properties": {
+        "agent": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "session_id": {
+          "type": "string"
+        },
+        "task_name": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "session_id"
+      ],
+      "type": "object"
+    },
+    "EnhanceConsentAction": {
+      "description": "Kind of user-facing consent dialog requested by the daemon.",
+      "enum": [
+        "enhance",
+        "restore_normal",
+        "degraded_recovery",
+        "unexpected_enhanced"
+      ],
+      "type": "string"
+    },
+    "EnhancePrivacyWarning": {
+      "description": "Privacy / profile warning surfaced in the consent window before restarting Firefox.",
+      "properties": {
+        "code": {
+          "type": "string"
+        },
+        "message": {
+          "type": "string"
+        },
+        "severity": {
+          "default": "",
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "action": {
+      "$ref": "#/definitions/EnhanceConsentAction"
+    },
+    "affected_sessions": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/EnhanceAffectedSession"
+      },
+      "type": "array"
+    },
+    "capability": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "enhance_id": {
+      "type": "string"
+    },
+    "privacy_warnings": {
+      "default": [],
+      "items": {
+        "$ref": "#/definitions/EnhancePrivacyWarning"
+      },
+      "type": "array"
+    },
+    "reason": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "timeout_ms": {
+      "format": "uint32",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "enhance_id",
+    "action",
+    "timeout_ms"
+  ],
+  "title": "EnhanceConsentRequestParams",
+  "type": "object"
+}

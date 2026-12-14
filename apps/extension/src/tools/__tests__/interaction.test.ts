@@ -709,6 +709,27 @@ describe("handleClick", () => {
     expect(res).toMatchObject({ code: "not_found", data: { reason: "selector_not_found" } });
   });
 
+  it("reports a selector Chrome cannot parse as invalid_params, not a CDP failure", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const fake = makeFakeCdp({
+      "DOM.getDocument": () => ({ root: { nodeId: 1 } }),
+      "DOM.querySelector": () => {
+        // The text chrome.debugger reports for a selector syntax error.
+        throw new Error('{"code":-32000,"message":"DOM Error while querying"}');
+      },
+    });
+    const res = await handleClick(
+      sm,
+      { session_id: "aa11", selector: 'button:has-text("Go")' },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    expect(res).toMatchObject({
+      code: "invalid_params",
+      message: 'Invalid CSS selector: button:has-text("Go")',
+    });
+  });
+
   it("respects the AbortSignal", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     const ctx = await sm.start("aa11");
@@ -2194,6 +2215,25 @@ describe("resolveKeyDescriptor", () => {
   it("maps digits", () => {
     expect(resolveKeyDescriptor("3")).toMatchObject({ key: "3", code: "Digit3", text: "3" });
   });
+  it.each([
+    ["a", "A", "KeyA", 65],
+    ["A", "A", "KeyA", 65],
+    ["1", "!", "Digit1", 49],
+    ["0", ")", "Digit0", 48],
+    [";", ":", "Semicolon", 186],
+    ["\\", "|", "Backslash", 220],
+    ["?", "?", "Slash", 191],
+  ])("with shift, %s carries the shifted character %s on the same physical key", (key, typed, code, vk) => {
+    expect(resolveKeyDescriptor(key, true)).toEqual({
+      key: typed,
+      code,
+      text: typed,
+      windowsVirtualKeyCode: vk,
+    });
+  });
+  it("leaves named keys alone with shift", () => {
+    expect(resolveKeyDescriptor("Tab", true)).toEqual(resolveKeyDescriptor("Tab"));
+  });
   it("recognises arrow keys", () => {
     expect(resolveKeyDescriptor("ArrowLeft")).toMatchObject({ code: "ArrowLeft" });
   });
@@ -2536,6 +2576,27 @@ describe("handlePress", () => {
     expectPressOk(res);
     expect(elapsed).toBeGreaterThanOrEqual(40); // generous lower bound
   });
+
+  it("stops holding at the command deadline instead of reporting success late", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const fake = makeFakeCdp({ "Input.dispatchKeyEvent": () => ({}) });
+    const start = Date.now();
+    const res = await handlePress(
+      sm,
+      { session_id: "aa11", key: "Enter", hold_ms: 5_000, timeout_ms: 150 },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    const elapsed = Date.now() - start;
+    // A hold that outlives `--timeout` must not answer 5s later with success.
+    expect(res).toMatchObject({ code: "timeout" });
+    expect(elapsed).toBeLessThan(2_000);
+    expect(
+      fake.sent
+        .filter((c) => c.method === "Input.dispatchKeyEvent")
+        .map((c) => (c.params as { type?: string }).type),
+    ).toEqual(["keyDown", "keyUp"]);
+  }, 8_000);
 
   it("returns cancelled after hold_ms abort while still sending keyUp", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });

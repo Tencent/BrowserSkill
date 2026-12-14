@@ -47,6 +47,7 @@ jobs:
       - uses: actions/checkout@v6
       - run: python3 scripts/windows-release.test.py
       - run: python3 scripts/macos-release.test.py
+      - run: python3 scripts/check-x86-64-baseline.test.py
       - run: python3 evals/browser/skills/browserskill-release-test/scripts/test_release_audit.py
       - run: node --test scripts/render-version-json.test.mjs
 
@@ -276,8 +277,14 @@ jobs:
       - name: Validate browser evaluation corpus and harness tests
         run: pnpm eval:browser:check
 
+      - name: Verify Firefox precompiled page-code registry
+        run: pnpm firefox:registry:check
+
       - name: Build extension
         run: pnpm ext:build
+
+      - name: Build Firefox extension
+        run: pnpm ext:build:firefox
 
   browser-download:
     name: Browser download cancellation regression
@@ -395,7 +402,9 @@ jobs:
       - name: Run geometry, scroll, wheel, focus, select and button-recording regressions
         run: >-
           node scripts/run-browser-tests.mjs
+          src/content/__tests__/record-capture.browser.test.ts
           src/content/__tests__/record-input-buttons.browser.test.ts
+          src/content/__tests__/record-editor-value.browser.test.ts
           src/tools/__tests__/record-password-redaction.browser.test.ts
           src/tools/__tests__/focus.browser.test.ts
           src/tools/__tests__/scroll.browser.test.ts

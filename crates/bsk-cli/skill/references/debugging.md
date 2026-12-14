@@ -122,6 +122,8 @@ Effects are `block`, `modify` or `mock`. Modify supports same-origin URL, method
 headers (`null` removes), complete text body, or top-level JSON set/remove/rename.
 Use exact text body replacement for unsafe numeric values; never guess field mappings.
 Mock supplies status/body and optional headers/delay; it does not call the endpoint.
+For a cross-origin request, mock and block answer the CORS preflight, and mock adds
+headers allowing the page's origin unless the rule sets `access-control-allow-origin`.
 Use `capabilities` and the rule schema for limits and unsupported options.
 
 Read `rules` for hit counts/state; `rule_enable`, `rule_disable`, `rule_remove`

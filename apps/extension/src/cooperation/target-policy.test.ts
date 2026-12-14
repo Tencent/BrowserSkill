@@ -1,5 +1,6 @@
 import type { VomScene } from "@browser-skill/vom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { NativeInputClockError } from "@/browser-driver/native-input-clock";
 import { SessionManager } from "@/session-manager/manager";
 import { scrollNodeIntoView } from "@/tools/element-geometry";
 import { handleSelect, resolveActionTarget } from "@/tools/interaction";
@@ -510,6 +511,48 @@ describe.each(["strict", "target"] as const)("completed action receipts (%s)", (
 });
 
 describe("negotiated target control", () => {
+  it("reuses identical sampled text overflow only while the entire frame is unchanged", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    const first = await f.sync();
+    expect(first).toMatchObject({ kind: "baseline", baseline_reason: "fields_incomplete" });
+    const second = await f.sync();
+    expect(second).toMatchObject({
+      kind: "unchanged",
+      previous_observation_id: first.observation_id,
+      changes: [],
+    });
+    expect(second.observation_id).not.toBe(first.observation_id);
+    expect(handleSnapshot).toHaveBeenCalledTimes(2);
+    f.change({ overflowSample: 2, revision: 1 });
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({});
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({ fieldsComplete: true, overflowSample: undefined, revision: 2 });
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it.each([
+    "target",
+    "strict",
+  ] as const)("does not reuse unsupported incomplete fields in %s", async (policy) => {
+    const f = await fixture(policy);
+    f.change({ fieldsComplete: false, overflowSample: policy === "strict" ? 1 : undefined });
+    await f.sync();
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it("does not publish an unchanged receipt if text overflow changes during the second read", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    await f.sync();
+    const { frames } = await f.readFrames.mock.results.at(-1)!.value;
+    f.readFrames.mockResolvedValueOnce({ frames, gaps: [] });
+    f.change({}, false);
+    expect((await f.sync()).message).toContain("Page changed while synchronizing");
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
   it("allows repeated actions beside live fields without any private VOM captures", async () => {
     const f = await fixture();
     for (let tick = 1; tick <= 3; tick++) {
@@ -534,6 +577,25 @@ describe("negotiated target control", () => {
     expect(second.context_id).toBe(f.first.context_id);
     expect(second.observation_id).not.toBe(f.first.observation_id);
     expect(await f.run()).toEqual({});
+  });
+
+  it("keeps the control context after a hover but not the observation it predates", async () => {
+    const f = await fixture();
+    expect(
+      await f.run({ ref: "e1" }, "tool.hover", (runner) =>
+        runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 }),
+      ),
+    ).toEqual({});
+    // A targeted action carries its own checks, so the same context still serves it.
+    expect(await f.run()).toEqual({});
+    // An untargeted one relies on the whole page as observed, which the hover may have restyled.
+    expect(
+      await f.run(
+        { key: "Enter", observation_id: f.first.observation_id },
+        "tool.press",
+        (runner) => runner.send(7, "Input.dispatchKeyEvent", { type: "keyDown", key: "Enter" }),
+      ),
+    ).toMatchObject({ code: "permission_denied", data: { effect_state: "none" } });
   });
 
   it("publishes main-document control when a carousel frame navigates during sync", async () => {
@@ -931,6 +993,56 @@ describe("negotiated target control", () => {
     expect(f.readFrames).toHaveBeenCalledTimes(2);
   });
 
+  it("caps pre-action target readiness waiting at 5s for default 30s and long transfer timeouts", async () => {
+    const f = await fixture();
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const disabled = {
+        code: "permission_denied" as const,
+        message: "Target is disabled",
+        data: { reason: "target_disabled" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return disabled;
+        })
+        .mockImplementationOnce(async () => {
+          // Past the capped 5s readiness budget (far below the 120s download timeout).
+          now += 100;
+          return disabled;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 120_000 }, "tool.download")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_disabled", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+
+      const readonly = {
+        code: "permission_denied" as const,
+        message: "The fill target is read-only",
+        data: { reason: "target_readonly" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return readonly;
+        })
+        .mockImplementationOnce(async () => {
+          now += 100;
+          return readonly;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 30_000 }, "tool.fill")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_readonly", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it("blocks entry preconditions before running any scroll fallback", async () => {
     const f = await fixture();
     f.send.mockResolvedValue({ object: { objectId: "button" } });
@@ -1221,6 +1333,154 @@ describe("whether a click was pressed", () => {
     })) as { data: Record<string, unknown> };
     expect(result.data.effect_state).toBe("unknown");
     expect(result.data).not.toHaveProperty("press_sent");
+    expect(result.data).not.toHaveProperty("dispatched");
+  });
+
+  it("marks wheel, drag, unfocused press, download and upload as dispatched: false when refused before native input", async () => {
+    for (const method of [
+      "tool.wheel",
+      "tool.drag",
+      "tool.press",
+      "tool.download",
+      "tool.upload",
+    ] as const) {
+      const f = await fixture();
+      const result = (await f.run(
+        method === "tool.drag"
+          ? { source: { ref: "e1" }, target: { ref: "e2" } }
+          : method === "tool.press"
+            ? { key: "PageDown", observation_id: f.first.observation_id }
+            : method === "tool.wheel"
+              ? { ref: "e1", delta_y: 400 }
+              : { ref: "e1" },
+        method,
+        async (runner) => {
+          await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+          throw covered();
+        },
+      )) as { data: Record<string, unknown> };
+      expect(result.data).toMatchObject({
+        reason: "target_covered",
+        effect_state: "unknown",
+        dispatched: false,
+      });
+      expect(result.data).not.toHaveProperty("press_sent");
+    }
+  });
+
+  it("omits dispatched: false once native input starts or DOM.focus runs on press", async () => {
+    const fWheel = await fixture();
+    const afterWheel = (await fWheel.run(
+      { ref: "e1", delta_y: 400 },
+      "tool.wheel",
+      async (runner) => {
+        await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+        await runner.send(7, "Input.dispatchMouseEvent", {
+          type: "mouseWheel",
+          x: 10,
+          y: 20,
+          deltaX: 0,
+          deltaY: 400,
+        });
+        throw covered();
+      },
+    )) as { data: Record<string, unknown> };
+    expect(afterWheel.data.effect_state).toBe("unknown");
+    expect(afterWheel.data).not.toHaveProperty("dispatched");
+
+    const fPressFocus = await fixture();
+    const afterFocus = (await fPressFocus.run(
+      { ref: "e1", key: "Enter" },
+      "tool.press",
+      async (runner) => {
+        await runner.send(7, "DOM.focus", { backendNodeId: 4 });
+        throw covered();
+      },
+    )) as { data: Record<string, unknown> };
+    expect(afterFocus.data.effect_state).toBe("unknown");
+    expect(afterFocus.data).not.toHaveProperty("dispatched");
+  });
+
+  it("treats focus-emulation-only preparation failures as effect_state: none", async () => {
+    const f = await fixture();
+    const result = (await f.run({ ref: "e1", delta_y: 400 }, "tool.wheel", async (runner) => {
+      await runner.send(7, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      try {
+        throw covered();
+      } finally {
+        await runner.send(7, "Emulation.setFocusEmulationEnabled", { enabled: false });
+      }
+    })) as { data: Record<string, unknown> };
+    expect(result.data).toMatchObject({
+      reason: "target_covered",
+      effect_state: "none",
+    });
+    expect(result.data).not.toHaveProperty("dispatched");
+  });
+
+  it("marks wheel input_clock_unavailable after mouseMoved as dispatched: false", async () => {
+    const f = await fixture();
+    f.cdp.prepareInputTimestamp = async () => {
+      throw new NativeInputClockError("native input clock unavailable");
+    };
+    const result = (await f.run({ ref: "e1", delta_y: 400 }, "tool.wheel", async (runner) => {
+      await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+      await runner.send(7, "Input.dispatchMouseEvent", {
+        type: "mouseWheel",
+        x: 10,
+        y: 20,
+        deltaX: 0,
+        deltaY: 400,
+      });
+      return { tab_id: 7 };
+    })) as { data: Record<string, unknown> };
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      data: {
+        reason: "input_clock_unavailable",
+        effect_state: "unknown",
+        dispatched: false,
+      },
+    });
+  });
+
+  it("preserves effect_state: none when full-page screenshot rejects before begin mutates the page", async () => {
+    const f = await fixture("strict");
+    const result = await f.run({}, "tool.screenshot_full_page", async (runner) => {
+      try {
+        await runner.runBrowserMutation?.(async () => {
+          throw new Error("page_hidden");
+        });
+      } catch {
+        return {
+          code: "cdp_failed",
+          message: "Full-page screenshot stopped because the page became hidden",
+          data: { reason: "page_hidden", effect_state: "none", frames: 0 },
+        };
+      }
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      data: { reason: "page_hidden", effect_state: "none", frames: 0 },
+    });
+  });
+
+  it("preserves effect_state: unknown on cancellation when focus-emulation cleanup fails", async () => {
+    const f = await fixture("strict");
+    const result = await f.run({}, "tool.screenshot_full_page", async (runner) => {
+      await runner.send(7, "Emulation.setFocusEmulationEnabled", { enabled: true });
+      f.abort.abort();
+      return {
+        code: "cancelled",
+        message: "Full-page screenshot cancelled; no image was saved",
+        data: { effect_state: "unknown" },
+      };
+    });
+    expect(result).toMatchObject({
+      code: "cancelled",
+      data: { effect_state: "unknown", phase: "execution" },
+    });
   });
 });
 

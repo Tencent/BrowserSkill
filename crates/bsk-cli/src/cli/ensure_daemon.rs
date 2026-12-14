@@ -5,8 +5,8 @@
 //! 1. Verify the daemon over IPC and return its discovery info.
 //! 2. Only if no endpoint is listening and auto-start is enabled, spawn
 //!    the daemon directly through the shared background startup path,
-//!    inheriting `BSK_HOME` if set, and poll for verified IPC readiness until
-//!    [`SPAWN_DEADLINE`] elapses.
+//!    inheriting `BSK_HOME`, `BSK_SESSION_IDLE`, and `BSK_DAEMON_IDLE` if set,
+//!    and poll for verified IPC readiness until [`SPAWN_DEADLINE`] elapses.
 //! 3. If polling times out, return an error with hints.
 
 use std::path::{Path, PathBuf};
@@ -85,12 +85,16 @@ fn optimistic_endpoint_present(sock_path: &Path) -> bool {
 }
 
 /// Optimistic single-UDS fast path for business CLI commands:
-/// When `daemon.json` exists, carries `protocol_version`, and its `sock_path`
-/// exists on disk, validate protocol compatibility directly from `daemon.json`
-/// without opening a separate `system.status` probe socket. If the subsequent
-/// first `connect()` in `business_rpc` fails with `NotFound` /
-/// `ConnectionRefused` (before writing any bytes), `business_rpc` falls back
-/// to [`ensure_daemon_with_protocol`].
+/// When `daemon.json` exists, carries a compatible `protocol_version`, and its
+/// `sock_path` exists on disk, trust the cached discovery info without opening
+/// a separate `system.status` probe socket. If the cached protocol is
+/// incompatible (for example a stale `1.x` `daemon.json` left by an unclean
+/// shutdown or on Windows where named-pipe presence is not checked on disk),
+/// fall through to [`ensure_daemon_with_protocol`] so a live probe either
+/// auto-starts a fresh daemon or rejects a genuinely running incompatible one.
+/// If the subsequent first `connect()` in `business_rpc` fails with
+/// `NotFound` / `ConnectionRefused` (before writing any bytes), `business_rpc`
+/// falls back to [`ensure_daemon_with_protocol`].
 pub fn ensure_daemon_optimistic() -> Result<DaemonInfo> {
     let (info, protocol) = ensure_daemon_optimistic_with_protocol()?;
     super::business_rpc::check_daemon_protocol(&protocol)?;
@@ -100,6 +104,7 @@ pub fn ensure_daemon_optimistic() -> Result<DaemonInfo> {
 pub(crate) fn ensure_daemon_optimistic_with_protocol() -> Result<(DaemonInfo, String)> {
     if let Ok(Some(info)) = daemon_info::read()
         && let Some(protocol) = info.protocol_version.clone()
+        && bsk_protocol::catalog::is_protocol_compatible(&protocol)
         && optimistic_endpoint_present(&info.sock_path)
     {
         crate::ipc_client::record_endpoint_ipc_envelope(&info.sock_path, info.ipc_envelope);
@@ -130,7 +135,8 @@ pub(crate) fn ensure_daemon_with_protocol() -> Result<(DaemonInfo, String)> {
     // `start_background` waits via `probe::wait_for_ready`, which records the
     // winning daemon's `status.ipc_envelope` and returns its live `protocol_version`
     // even if a concurrent starter won `daemon.lock`.
-    start_background(&StartArgs::default(), deadline).context("automatic daemon startup failed")
+    let args = StartArgs::default().with_env_idle()?;
+    start_background(&args, deadline).context("automatic daemon startup failed")
 }
 
 #[cfg(test)]

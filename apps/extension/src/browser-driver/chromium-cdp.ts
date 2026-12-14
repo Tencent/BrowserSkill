@@ -159,6 +159,8 @@ const MAX_NETWORK_FIELD_LENGTH = 4096;
 const MAX_NETWORK_REQUEST_META = 1024;
 const FRAME_DISCOVERY_TIMEOUT_MS = 1000;
 const FRAME_DISCOVERY_QUIET_MS = 20;
+export const DEBUGGER_ATTACH_TIMEOUT_MS = 10_000;
+export const DEBUGGER_ATTACH_FENCE_WAIT_MS = 1_000;
 
 interface ParsedDialogOpening {
   type: JavaScriptDialogType;
@@ -183,6 +185,7 @@ interface NetworkRequestMeta {
 interface FrameDiscoveryState {
   rootFrameId?: string;
   rootNavigationEpoch: number;
+  quietRootEpoch?: number;
   sessions: Set<string>;
   pending: Set<Promise<void>>;
   generation: number;
@@ -327,6 +330,7 @@ export type TabAttachment =
       version: number;
       snapshot: SoftDetachSnapshot;
       detachInFlight?: Promise<void>;
+      fencedAttach?: Promise<void>;
       leases: Set<TabLease>;
       eventListeners: Set<TabEventListener>;
       history: TabHistoryState;
@@ -725,9 +729,19 @@ export class ChromiumCdp {
       await entry.detachInFlight;
       entry = this.tabs.get(tabId);
     }
-    if (entry?.kind === "detached" && entry.fencedAttach) {
-      await entry.fencedAttach;
-      return;
+    if ((entry?.kind === "detached" || entry?.kind === "soft_detached") && entry.fencedAttach) {
+      const fencedAttach = entry.fencedAttach;
+      if (!(await cleanupWait(fencedAttach, DEBUGGER_ATTACH_FENCE_WAIT_MS))) {
+        throw new Error(
+          `A previous debugger attachment to tab ${tabId} is still settling. Wait for the browser to reconnect and retry.`,
+        );
+      }
+      entry = this.tabs.get(tabId);
+      if (entry?.kind === "attached") {
+        await this.verifyRootDocumentAfterDialog(tabId);
+        this.touchTabActivity(tabId);
+        return;
+      }
     }
     if (entry?.kind === "attaching") {
       await entry.attachInFlight;
@@ -776,8 +790,53 @@ export class ChromiumCdp {
       }
     };
 
+    let attachTimedOut = false;
+    let lateAttachCleanupSettled = false;
+    let lateAttachCleanup: Promise<void> | undefined;
     try {
-      await this.api.attach({ tabId }, CDP_PROTOCOL_VERSION);
+      const rawAttach = this.api.attach({ tabId }, CDP_PROTOCOL_VERSION);
+      lateAttachCleanup = rawAttach
+        .then(
+          async () => {
+            if (!attachTimedOut) return;
+            try {
+              await this.api.detach({ tabId });
+            } catch (detachErr) {
+              console.debug("[bsk cdp] late attach rollback failed", { tabId, detachErr });
+            }
+          },
+          () => {},
+        )
+        .then(() => {
+          lateAttachCleanupSettled = true;
+          const current = this.tabs.get(tabId);
+          if (
+            (current?.kind === "detached" || current?.kind === "soft_detached") &&
+            current.fencedAttach === lateAttachCleanup
+          ) {
+            current.fencedAttach = undefined;
+            this.maybePruneDetachedEntry(tabId);
+          }
+        });
+
+      let attachTimer: ReturnType<typeof setTimeout> | undefined;
+      try {
+        await Promise.race([
+          rawAttach,
+          new Promise<never>((_, reject) => {
+            attachTimer = setTimeout(() => {
+              attachTimedOut = true;
+              reject(
+                new Error(
+                  `Chrome did not respond to debugger.attach within ${DEBUGGER_ATTACH_TIMEOUT_MS}ms.`,
+                ),
+              );
+            }, DEBUGGER_ATTACH_TIMEOUT_MS);
+          }),
+        ]);
+      } finally {
+        clearTimeout(attachTimer);
+      }
       attachingEntry.rawAttached = true;
       try {
         check();
@@ -949,6 +1008,9 @@ export class ChromiumCdp {
                 kind: "soft_detached",
                 version: attachingEntry.version,
                 snapshot: previousSoftDetach,
+                ...(attachTimedOut && lateAttachCleanup && !lateAttachCleanupSettled
+                  ? { fencedAttach: lateAttachCleanup }
+                  : {}),
                 leases: attachingEntry.leases,
                 eventListeners: attachingEntry.eventListeners,
                 history: attachingEntry.history,
@@ -956,14 +1018,23 @@ export class ChromiumCdp {
             : {
                 kind: "detached",
                 version: attachingEntry.version,
+                ...(attachTimedOut && lateAttachCleanup && !lateAttachCleanupSettled
+                  ? { fencedAttach: lateAttachCleanup }
+                  : {}),
                 leases: attachingEntry.leases,
                 eventListeners: attachingEntry.eventListeners,
                 history: attachingEntry.history,
               },
         );
         this.maybePruneDetachedEntry(tabId);
-      } else if (latest?.kind === "detached" && latest.fencedAttach === attachInFlight) {
-        latest.fencedAttach = undefined;
+      } else if (
+        (latest?.kind === "detached" || latest?.kind === "soft_detached") &&
+        latest.fencedAttach === attachInFlight
+      ) {
+        latest.fencedAttach =
+          attachTimedOut && lateAttachCleanup && !lateAttachCleanupSettled
+            ? lateAttachCleanup
+            : undefined;
         this.maybePruneDetachedEntry(tabId);
       }
       void attachInFlight.catch(() => {});
@@ -987,6 +1058,15 @@ export class ChromiumCdp {
     signal?.throwIfAborted();
     await this.waitForAttach(tabId, signal);
     signal?.throwIfAborted();
+    // Do not let an ad-hoc focus-emulation teardown (e.g. from guarded input or
+    // full-page screenshot) disable a tab's active persistent lease (e.g. video).
+    if (
+      method === "Emulation.setFocusEmulationEnabled" &&
+      (params as { enabled?: boolean } | undefined)?.enabled === false &&
+      this.backgroundExecution.hasAny(tabId)
+    ) {
+      return {} as T;
+    }
     try {
       const result = await this.command(
         { tabId },
@@ -1109,6 +1189,14 @@ export class ChromiumCdp {
 
     // Root shorthand (`frameId === ""` and `loaderId === ""`) routes directly to `{ tabId }`.
     if (!handle.frameId && !handle.loaderId) {
+      if (
+        method === "Emulation.setFocusEmulationEnabled" &&
+        (params as { enabled?: boolean } | undefined)?.enabled === false &&
+        this.backgroundExecution.hasAny(tabId)
+      ) {
+        guard?.onDispatch?.();
+        return {} as T;
+      }
       if (guard) {
         return this.sendGuarded<T>({ tabId }, method, params, guard);
       }
@@ -1623,17 +1711,32 @@ export class ChromiumCdp {
     };
     check();
     const entryBeforeDiscovery = this.tabs.get(tabId);
+    const singleFrame = options?.skipQuietWaitWhenIdle === "single-frame";
+    const discovery = isActiveAttachment(entryBeforeDiscovery)
+      ? entryBeforeDiscovery.frameDiscovery
+      : undefined;
+    const generation = discovery?.generation;
+    const rootEpoch = discovery?.rootNavigationEpoch;
     const discoveryWasSettled =
-      isActiveAttachment(entryBeforeDiscovery) &&
-      entryBeforeDiscovery.frameDiscovery.settled.has("root");
+      discovery !== undefined &&
+      discovery.settled.has("root") &&
+      (!singleFrame ||
+        (discovery.quietRootEpoch === rootEpoch &&
+          !discovery.pending.size &&
+          !discovery.sessions.size));
     await this.enableFrameDiscovery({ tabId }).catch(rethrowReadTimeout);
     check();
     this.retryChildFrameDiscovery(tabId);
     const entryAfterRetry = this.tabs.get(tabId);
     const skipDrain =
-      options?.skipQuietWaitWhenIdle === true &&
+      options?.skipQuietWaitWhenIdle &&
       discoveryWasSettled &&
-      (!isActiveAttachment(entryAfterRetry) || entryAfterRetry.frameDiscovery.pending.size === 0);
+      isActiveAttachment(entryAfterRetry) &&
+      entryAfterRetry.frameDiscovery.pending.size === 0 &&
+      (!singleFrame ||
+        (entryAfterRetry.frames.size <= 1 &&
+          discovery.generation === generation &&
+          discovery.rootNavigationEpoch === rootEpoch));
     if (!skipDrain) {
       await this.drainFrameAttachTasks(tabId);
       check();
@@ -1661,12 +1764,23 @@ export class ChromiumCdp {
         throw error;
       unavailable.set(frameId, target);
     };
-    const root = await read<{ frameTree?: CdpFrameTreeNode }>(
-      { tabId },
-      "Page.getFrameTree",
-      {},
-      READ_TIMEOUT_MS,
-    );
+    const readRoot = () =>
+      read<{ frameTree?: CdpFrameTreeNode }>({ tabId }, "Page.getFrameTree", {}, READ_TIMEOUT_MS);
+    let root = await readRoot();
+    // An iframe can appear while the root read is in flight, even before
+    // Target.attachedToTarget arrives. Drain and re-read before routing any
+    // document to a renderer. Never reuse a tree from a previous command.
+    if (
+      singleFrame &&
+      skipDrain &&
+      (root.frameTree?.childFrames?.length ||
+        discovery.generation !== generation ||
+        discovery.pending.size ||
+        discovery.rootNavigationEpoch !== rootEpoch)
+    ) {
+      await this.drainFrameAttachTasks(tabId);
+      root = await readRoot();
+    }
     if (root.frameTree) {
       sources.push({ target: { tabId }, tree: root.frameTree });
     }
@@ -1888,7 +2002,7 @@ export class ChromiumCdp {
     const existingFencedAttach =
       entry.kind === "attaching"
         ? entry.attachInFlight
-        : entry.kind === "detached"
+        : entry.kind === "detached" || entry.kind === "soft_detached"
           ? entry.fencedAttach
           : undefined;
 
@@ -2082,7 +2196,7 @@ export class ChromiumCdp {
         fencedAttach:
           entry.kind === "attaching"
             ? entry.attachInFlight
-            : entry.kind === "detached"
+            : entry.kind === "detached" || entry.kind === "soft_detached"
               ? entry.fencedAttach
               : undefined,
         leases: entry.leases,
@@ -3025,6 +3139,7 @@ export class ChromiumCdp {
       const entry = this.tabs.get(tabId);
       const state = isActiveAttachment(entry) ? entry.frameDiscovery : undefined;
       const generation = state?.generation ?? 0;
+      const rootEpoch = state?.rootNavigationEpoch;
       if (state?.pending.size && !(await settleBeforeDeadline([...state.pending], deadline))) break;
 
       const quietTime = Math.min(FRAME_DISCOVERY_QUIET_MS, deadline - Date.now());
@@ -3037,6 +3152,8 @@ export class ChromiumCdp {
         (current?.generation ?? 0) === generation &&
         !current?.pending.size
       ) {
+        if (current && current.rootNavigationEpoch === rootEpoch)
+          current.quietRootEpoch = rootEpoch;
         return;
       }
     }
@@ -3427,7 +3544,7 @@ export class ChromiumCdp {
           fencedAttach:
             entry.kind === "attaching"
               ? entry.attachInFlight
-              : entry.kind === "detached"
+              : entry.kind === "detached" || entry.kind === "soft_detached"
                 ? entry.fencedAttach
                 : undefined,
           leases: entry.leases,

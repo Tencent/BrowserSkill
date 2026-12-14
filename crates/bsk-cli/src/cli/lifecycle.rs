@@ -11,7 +11,7 @@ use anyhow::Context;
 use bsk_protocol::system::{BrowserListResult, SessionListResult};
 use bsk_protocol::tools::{
     ControlPolicy, CooperateAction, CooperateParams, NavigateParams, NavigateResult,
-    SnapshotParams, SnapshotResult, WaitUntil,
+    SnapshotParams, SnapshotResult,
 };
 use bsk_protocol::{ErrorCode, Method, RpcError};
 use clap::Args;
@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 use super::cooperate::{self, Policy};
 use super::ensure_daemon::ensure_daemon_optimistic as ensure_daemon;
 use super::error::{CliError, Format};
+use super::navigate::CliWaitUntil;
 use super::session::{StartReply, StopReply, handle_start_error, window_size};
 use super::{TOOL_IPC_TIMEOUT, business_rpc};
 use crate::ipc_client::{IpcRequestMeta, IpcResponseMeta, ScopeResultMeta};
@@ -39,6 +40,10 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Args)]
 pub struct OpenArgs {
+    /// In JSON, emit the VOM once in observation.text and omit the duplicate vom field.
+    #[arg(long)]
+    pub compact: bool,
+
     /// Destination URL to open.
     pub url: String,
 
@@ -74,13 +79,17 @@ pub struct OpenArgs {
     #[arg(long, value_parser = window_size)]
     pub height: Option<u32>,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
+
+    /// Lifecycle phase to wait for during navigation. Defaults to `load`.
+    #[arg(long = "wait-until", value_enum, default_value_t = CliWaitUntil::Load)]
+    pub wait_until: CliWaitUntil,
 
     /// Bounded readiness / navigation timeout in milliseconds (default 5000ms for wait checks).
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
@@ -93,6 +102,11 @@ pub struct OpenArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct SyncArgs {
+    /// Reuse the preceding complete VOM. JSON returns verified text patches
+    /// for eligible changes and omits unchanged pages.
+    #[arg(long)]
+    pub compact: bool,
+
     /// Explicit session ID (omit to resolve via caller scope).
     #[arg(long)]
     pub session: Option<String>,
@@ -109,11 +123,11 @@ pub struct SyncArgs {
     #[arg(long, value_enum, default_value_t = Policy::Auto)]
     pub policy: Policy,
 
-    /// Wait until the rendered VOM contains this substring (bounded polling).
+    /// Wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-for")]
     pub wait_for: Option<String>,
 
-    /// Wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// Wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     #[arg(long = "wait-not")]
     pub wait_not: Option<String>,
 
@@ -160,6 +174,24 @@ fn nonempty_single_line(value: &str) -> Result<String, String> {
     Ok(value.to_owned())
 }
 
+fn open_navigate_params(
+    session_id: String,
+    args: &OpenArgs,
+    nav_timeout_ms: u32,
+) -> NavigateParams {
+    NavigateParams {
+        session_id,
+        url: args.url.clone(),
+        tab_id: None,
+        wait_until: Some(args.wait_until.into()),
+        timeout_ms: Some(nav_timeout_ms),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+    }
+}
+
 pub fn dispatch_open(
     args: OpenArgs,
     ctx: &business_rpc::ClientContext,
@@ -181,26 +213,33 @@ pub fn dispatch_open(
     let info = ensure_daemon().context("ensure daemon is running")?;
     let session_id = resolve_or_start_open_session(&info.sock_path, &aux_ctx, &args, format)?;
 
-    let nav_timeout_ms = args
-        .timeout_ms
-        .map_or(DEFAULT_NAV_TIMEOUT_MS, |ms| ms.max(DEFAULT_NAV_TIMEOUT_MS));
+    let nav_timeout_ms = args.timeout_ms.unwrap_or(DEFAULT_NAV_TIMEOUT_MS);
     let nav_reply: NavigateResult = op_ctx.call(
         info.sock_path.clone(),
         "open-nav",
         Method::ToolNavigate,
-        Some(NavigateParams {
-            session_id: session_id.clone(),
-            url: args.url.clone(),
-            tab_id: None,
-            wait_until: Some(WaitUntil::Load),
-            timeout_ms: Some(nav_timeout_ms),
-            context_id: None,
-            observation_id: None,
-            depends_on: None,
-            expect: None,
-        }),
+        Some(open_navigate_params(
+            session_id.clone(),
+            &args,
+            nav_timeout_ms,
+        )),
         business_rpc::ipc_timeout(nav_timeout_ms),
     )?;
+    if nav_reply.reached == "timeout" {
+        let target_url = nav_reply
+            .final_url
+            .as_deref()
+            .unwrap_or(nav_reply.url.as_str());
+        return Err(CliError::from_rpc(
+            super::orchestration::open_navigation_timeout_error(
+                &session_id,
+                Some(nav_reply.tab_id),
+                target_url,
+                nav_reply.error_text.as_deref(),
+                nav_timeout_ms,
+            ),
+        ));
+    }
 
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(
@@ -225,9 +264,10 @@ pub fn dispatch_open(
             .as_deref()
             .or(Some(nav_reply.url.as_str())),
         None,
-        &[],
-        12,
-        false,
+        ReceiptOptions {
+            compact: args.compact,
+            ..Default::default()
+        },
         format,
     )
 }
@@ -268,9 +308,13 @@ pub fn dispatch_sync(
         args.tab_id,
         None,
         None,
-        &args.match_text,
-        args.context_lines,
-        true,
+        ReceiptOptions {
+            sync: true,
+            compact: args.compact,
+            has_wait_conditions,
+            match_text: &args.match_text,
+            context_lines: args.context_lines,
+        },
         format,
     )
 }
@@ -664,9 +708,10 @@ struct WaitEvaluation {
 
 impl WaitEvaluation {
     fn new(text: &str, truncated: bool, wait_for: Option<&str>, wait_not: Option<&str>) -> Self {
+        use crate::cli::recipe::vom::vom_contains_substring;
         Self {
-            for_ok: wait_for.is_none_or(|needle| text.contains(needle)),
-            not_ok: wait_not.is_none_or(|needle| !text.contains(needle)),
+            for_ok: wait_for.is_none_or(|needle| vom_contains_substring(text, needle)),
+            not_ok: wait_not.is_none_or(|needle| !vom_contains_substring(text, needle)),
             truncated,
         }
     }
@@ -994,16 +1039,22 @@ fn format_activity_lines(reply: &Value) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+#[derive(Default)]
+struct ReceiptOptions<'a> {
+    sync: bool,
+    compact: bool,
+    has_wait_conditions: bool,
+    match_text: &'a [String],
+    context_lines: u32,
+}
+
 fn render_state_receipt(
     state: SyncedState,
     fallback_session: Option<&str>,
     fallback_tab_id: Option<i64>,
     fallback_url: Option<&str>,
     fallback_title: Option<&str>,
-    match_text: &[String],
-    context_lines: u32,
-    emit_unchanged_flag: bool,
+    options: ReceiptOptions<'_>,
     format: Format,
 ) -> Result<(), CliError> {
     let rendered = format_state_receipt(
@@ -1012,27 +1063,29 @@ fn render_state_receipt(
         fallback_tab_id,
         fallback_url,
         fallback_title,
-        match_text,
-        context_lines,
-        emit_unchanged_flag,
+        options,
         format,
     )?;
     print!("{rendered}");
     Ok(())
 }
 
-#[allow(clippy::too_many_arguments)]
 fn format_state_receipt(
     mut state: SyncedState,
     fallback_session: Option<&str>,
     fallback_tab_id: Option<i64>,
     fallback_url: Option<&str>,
     fallback_title: Option<&str>,
-    match_text: &[String],
-    context_lines: u32,
-    emit_unchanged_flag: bool,
+    options: ReceiptOptions<'_>,
     format: Format,
 ) -> Result<String, CliError> {
+    let ReceiptOptions {
+        sync,
+        compact,
+        has_wait_conditions,
+        match_text,
+        context_lines,
+    } = options;
     let SyncedState {
         ref mut reply,
         ref scope_meta,
@@ -1053,10 +1106,15 @@ fn format_state_receipt(
     // `delta` (without `--match-text` or `--json`) stays slim; unpatched field
     // deltas set `cache_reusable = false` and `cached_vom = None`, so stale VOM
     // is never resurrected.
-    let hydrated_from_cache = (!emit_unchanged_flag
-        || unchanged
-        || !match_text.is_empty()
-        || matches!(format, Format::Json))
+    let reuse =
+        compact && sync && !has_wait_conditions && match_text.is_empty() && !carried_activity;
+    let omit = reuse && super::orchestration::can_omit_cached_vom(reply, meta);
+    let patch = reuse
+        && matches!(format, Format::Json)
+        && super::orchestration::can_return_text_patch(reply, meta);
+    let hydrated_from_cache = !omit
+        && !patch
+        && (!sync || unchanged || !match_text.is_empty() || matches!(format, Format::Json))
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
 
@@ -1133,8 +1191,21 @@ fn format_state_receipt(
                 "observation_id": observation_id,
                 "url": url,
                 "title": title,
-                "vom": vom,
             });
+            if !compact {
+                out["vom"] = Value::String(vom.to_owned());
+            }
+            if omit || patch {
+                if patch {
+                    out["observation_patch"] = reply["observation_patch"].clone();
+                } else {
+                    out["vom_omitted"] = Value::Bool(true);
+                }
+                out["previous_context_id"] = reply["previous_context_id"].clone();
+                if let Some(id) = reply.get("previous_observation_id") {
+                    out["previous_observation_id"] = id.clone();
+                }
+            }
             if let Some(obs) = short_obs {
                 out["obs"] = Value::String(obs.to_string());
             }
@@ -1158,7 +1229,7 @@ fn format_state_receipt(
                         Value::String(if is_delta { "merged" } else { "reused" }.into());
                 }
             }
-            if emit_unchanged_flag || unchanged {
+            if sync || unchanged {
                 out["unchanged"] = Value::Bool(unchanged);
             }
             if is_delta {
@@ -1177,8 +1248,12 @@ fn format_state_receipt(
             if history_incomplete {
                 out["history_complete"] = Value::Bool(false);
             }
-            let mut rendered =
-                serde_json::to_string_pretty(&out).map_err(|e| CliError::Local(e.into()))?;
+            let mut rendered = if compact {
+                serde_json::to_string(&out)
+            } else {
+                serde_json::to_string_pretty(&out)
+            }
+            .map_err(|e| CliError::Local(e.into()))?;
             rendered.push('\n');
             Ok(rendered)
         }
@@ -1187,10 +1262,16 @@ fn format_state_receipt(
             let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
             let quoted_title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
             let mut extra_flags = String::new();
-            if emit_unchanged_flag && unchanged {
+            if sync && unchanged {
                 extra_flags.push_str(" unchanged=true");
             } else if is_delta {
                 extra_flags.push_str(" delta=true");
+            }
+            if compact && let Some(obs) = short_obs.or(observation_id) {
+                let _ = write!(extra_flags, " obs={obs}");
+            }
+            if omit {
+                extra_flags.push_str(" vom_omitted=true");
             }
             if obs_truncated == Some(true) {
                 extra_flags.push_str(" truncated=true");
@@ -1276,6 +1357,185 @@ mod tests {
                 scope_meta: Some(meta),
             },
         )
+    }
+
+    fn compact_receipt(state: SyncedState, opts: ReceiptOptions<'_>, format: Format) -> String {
+        format_state_receipt(
+            state,
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                compact: true,
+                sync: true,
+                ..opts
+            },
+            format,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn compact_sync_omits_only_an_exact_complete_replay() {
+        let state = SyncedState {
+            reply: json!({
+                "kind":"unchanged", "tab_id":7, "context_id":"ctx2",
+                "observation_id":"obs2", "previous_observation_id":"obs1",
+                "previous_context_id":"ctx1", "history_complete":true, "changes":[],
+            }),
+            scope_meta: Some(ScopeResultMeta {
+                cache_reusable: true,
+                session_id: "one".into(),
+                cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
+                short_obs: Some("o2".into()),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        let human = compact_receipt(state.clone(), Default::default(), Format::Human);
+        assert!(human.contains("unchanged=true obs=o2 vom_omitted=true"));
+        assert!(!human.contains("@vom"));
+        let slim: Value = serde_json::from_str(&compact_receipt(
+            state.clone(),
+            Default::default(),
+            Format::Json,
+        ))
+        .unwrap();
+        assert_eq!(slim["previous_observation_id"], "obs1");
+        assert_eq!(slim["observation_id"], "obs2");
+        assert_eq!(slim["vom_omitted"], true);
+        assert!(slim.get("observation").is_none() && slim.get("vom").is_none());
+
+        for options in [
+            ReceiptOptions {
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                match_text: &["Save".into()],
+                ..Default::default()
+            },
+        ] {
+            let out = compact_receipt(state.clone(), options, Format::Json);
+            assert!(!out.contains("vom_omitted"));
+            assert_eq!(out.matches("@vom").count(), 1);
+            assert!(out.contains("observation_origin"));
+        }
+        let mut truncated = state.clone();
+        let meta = truncated.scope_meta.as_mut().unwrap();
+        meta.cached_vom_truncated = true;
+        meta.cached_vom_next_cursor = Some("next".into());
+        let out = compact_receipt(truncated, Default::default(), Format::Human);
+        assert!(out.contains("next_cursor=") && out.contains("Save"));
+        for change in [
+            json!({"history_complete":false}),
+            json!({"previous_observation_id":null}),
+            json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"changes":[{"value":"new"}]}),
+            json!({"kind":"delta","observation_patch":{"lines":[]}}),
+            json!({"kind":"baseline","observation":{"text":"new"}}),
+        ] {
+            let mut changed = state.clone();
+            changed
+                .reply
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(!super::super::orchestration::can_omit_cached_vom(
+                &changed.reply,
+                changed.scope_meta.as_ref()
+            ));
+        }
+        let mut uncached = state;
+        uncached.scope_meta.as_mut().unwrap().cache_reusable = false;
+        let out = compact_receipt(uncached, Default::default(), Format::Human);
+        assert!(!out.contains("vom_omitted") && !out.contains("Save"));
+    }
+
+    #[test]
+    fn compact_json_returns_only_a_verified_text_patch_with_both_predecessor_ids() {
+        let scopes = ImplicitScopeRegistry::new();
+        let sid = SessionId("one".into());
+        scopes.record_cooperate_result(
+            &sid,
+            &json!({
+                "kind":"baseline", "tab_id":7, "context_id":"ctx", "observation_id":"obs1",
+                "observation":{"text":"@vom 1\n  status \"Pending\"\n  @e1 button \"Details\""}
+            }),
+        );
+        let reply = json!({
+            "kind":"delta", "tab_id":7, "context_id":"ctx", "previous_context_id":"ctx",
+            "observation_id":"obs2", "previous_observation_id":"obs1", "history_complete":true,
+            "changes":[{"kind":"text","previous_value":"Pending","value":"Ready","lines":[2]}],
+            "observation_patch":{"lines":[{"line":2,"previous":"  status \"Pending\"","text":"  status \"Ready\""}]}
+        });
+        let state = SyncedState {
+            scope_meta: Some(scopes.record_cooperate_result(&sid, &reply)),
+            reply,
+            ..Default::default()
+        };
+        let render = |s| compact_receipt(s, Default::default(), Format::Json);
+        let slim: Value = serde_json::from_str(&render(state.clone())).unwrap();
+        assert_eq!(slim["kind"], "delta");
+        assert_eq!(slim["unchanged"], false);
+        assert_eq!(slim["previous_context_id"], "ctx");
+        assert_eq!(slim["previous_observation_id"], "obs1");
+        assert_eq!(slim["observation_id"], "obs2");
+        assert_eq!(slim["observation_patch"], state.reply["observation_patch"]);
+        assert_eq!(slim["changes"], state.reply["changes"]);
+        assert!(slim.get("observation").is_none() && slim.get("vom_omitted").is_none());
+        let full = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
+            Format::Json,
+        )
+        .unwrap();
+        assert!(full.contains("Ready") && full.contains("Details"));
+        for opts in [
+            ReceiptOptions {
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                match_text: &["Ready".into()],
+                ..Default::default()
+            },
+        ] {
+            let out = compact_receipt(state.clone(), opts, Format::Json);
+            assert!(out.contains("Details") && !out.contains("observation_patch"));
+        }
+        for change in [
+            json!({"previous_observation_id":null}),
+            json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"history_complete":false}),
+            json!({"changes":[{"kind":"field"}]}),
+            json!({"observation_patch":{"lines":[]}}),
+        ] {
+            let mut incomplete = state.clone();
+            incomplete
+                .reply
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(render(incomplete).contains("Details"));
+        }
+        let mut truncated = state.clone();
+        truncated.scope_meta.as_mut().unwrap().cached_vom_truncated = true;
+        assert!(render(truncated).contains("Details"));
+        let mut carried = state.clone();
+        carried.carried_activity = true;
+        assert!(render(carried).contains("Details"));
+        let mut rejected = state;
+        rejected.scope_meta.as_mut().unwrap().cache_reusable = false;
+        assert!(!render(rejected).contains("observation_patch"));
     }
 
     #[test]
@@ -1366,7 +1626,7 @@ mod tests {
                 "observation": {
                     "url": "https://app.test/search",
                     "title": "Search",
-                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"\""
+                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [empty]"
                 }
             }),
         );
@@ -1388,7 +1648,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\"",
+                            "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\"",
                             "ref_count": 1,
                             "tab_id": 7,
                             "truncated": false
@@ -1425,7 +1685,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Loading...\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Loading...\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1450,7 +1710,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/search",
                                     "title": "Search",
-                                    "text": "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+                                    "text": "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
                                 },
                                 "state": { "mode": "ready", "revision": 3 }
                             }),
@@ -1496,7 +1756,7 @@ mod tests {
         assert_eq!(state.reply["context_id"], "ctx-4-done");
         assert_eq!(
             state.reply["observation"]["text"],
-            "Status: Results ready\n@e1 textbox \"Query\" value=\"foo\""
+            "@vom 1\n  status \"Results ready\"\n  @e1 textbox \"Query\" [filled] =\"foo\""
         );
         assert!(state.reply.get("settle").is_none());
     }
@@ -1598,7 +1858,7 @@ mod tests {
                 match method {
                     Method::ToolSnapshot => Ok((
                         json!({
-                            "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\"",
+                            "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\"",
                             "ref_count": 1,
                             "tab_id": 4,
                             "truncated": false
@@ -1630,7 +1890,7 @@ mod tests {
                                 "observation": {
                                     "url": "https://app.test/note",
                                     "title": "Note",
-                                    "text": "Heading: Ready\n@e1 textbox \"Note\" value=\"typed\""
+                                    "text": "@vom 1\n  heading \"Ready\"\n  @e1 textbox \"Note\" [filled] =\"typed\""
                                 },
                                 "state": { "mode": "ready", "revision": 2 }
                             }),
@@ -1700,9 +1960,19 @@ mod tests {
         assert_eq!(state.reply["kind"], "delta");
         assert!(state.reply.pointer("/observation/text").is_none());
 
-        let human =
-            format_state_receipt(state, None, None, None, None, &[], 12, true, Format::Human)
-                .unwrap();
+        let human = format_state_receipt(
+            state,
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
+            Format::Human,
+        )
+        .unwrap();
         assert_eq!(
             human,
             "[state session=s1 tab=7 ctx=c2 delta=true url=\"https://app.test/form\" title=\"Form\"]\n[change label=\"Email\" previous=\"old@app.test\" value=\"new@app.test\"]\n"
@@ -1758,9 +2028,10 @@ mod tests {
             None,
             None,
             None,
-            &[],
-            12,
-            true,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
             Format::Human,
         )
         .unwrap();
@@ -1770,8 +2041,19 @@ mod tests {
         );
 
         let json_out: Value = serde_json::from_str(
-            &format_state_receipt(state, None, None, None, None, &[], 12, true, Format::Json)
-                .unwrap(),
+            &format_state_receipt(
+                state,
+                None,
+                None,
+                None,
+                None,
+                ReceiptOptions {
+                    sync: true,
+                    ..Default::default()
+                },
+                Format::Json,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(json_out["unchanged"], true);
@@ -1799,7 +2081,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"",
+                        "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"",
                         "ref_count": 1,
                         "tab_id": 5,
                         "truncated": false
@@ -1826,7 +2108,7 @@ mod tests {
                             "context_id": "ctx-3",
                             "control_policy": "strict",
                             "kind": "baseline",
-                            "observation": { "text": "Banner: Ready\n@e1 textbox \"Field\" value=\"v2\"" },
+                            "observation": { "text": "@vom 1\n  banner \"Ready\"\n  @e1 textbox \"Field\" [filled] =\"v2\"" },
                         }),
                         IpcResponseMeta::default(),
                     ))
@@ -1863,7 +2145,7 @@ mod tests {
             |_prefix, method, _req, _meta| match method {
                 Method::ToolSnapshot => Ok((
                     json!({
-                        "text": "Total 10\n@e1 textbox \"Amount\" value=\"1000\"",
+                        "text": "@vom 1\n  status \"Total 10\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"",
                         "ref_count": 1,
                         "tab_id": 7,
                         "truncated": false
@@ -1906,7 +2188,7 @@ mod tests {
                                 "kind": "baseline",
                                 "history_complete": true,
                                 "activity": [],
-                                "observation": { "text": "Total 1000\n@e1 textbox \"Amount\" value=\"1000\"" },
+                                "observation": { "text": "@vom 1\n  status \"Total 1000\"\n  @e1 textbox \"Amount\" [filled] =\"1000\"" },
                             }),
                         },
                         IpcResponseMeta::default(),
@@ -1950,9 +2232,10 @@ mod tests {
             None,
             None,
             None,
-            &[],
-            12,
-            true,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
             Format::Human,
         )
         .unwrap();
@@ -1962,8 +2245,19 @@ mod tests {
             "{human}"
         );
         let json_out: Value = serde_json::from_str(
-            &format_state_receipt(state, None, None, None, None, &[], 12, true, Format::Json)
-                .unwrap(),
+            &format_state_receipt(
+                state,
+                None,
+                None,
+                None,
+                None,
+                ReceiptOptions {
+                    sync: true,
+                    ..Default::default()
+                },
+                Format::Json,
+            )
+            .unwrap(),
         )
         .unwrap();
         assert_eq!(json_out["activity"][0]["type"], "pointerdown");
@@ -2252,9 +2546,12 @@ mod tests {
                 None,
                 None,
                 None,
-                &["Checkout".into()],
-                1,
-                true,
+                ReceiptOptions {
+                    sync: true,
+                    match_text: &["Checkout".into()],
+                    context_lines: 1,
+                    ..Default::default()
+                },
                 Format::Json,
             )
             .unwrap(),
@@ -2273,9 +2570,12 @@ mod tests {
             None,
             None,
             None,
-            &["Checkout".into()],
-            1,
-            true,
+            ReceiptOptions {
+                sync: true,
+                match_text: &["Checkout".into()],
+                context_lines: 1,
+                ..Default::default()
+            },
             Format::Human,
         )
         .unwrap();
@@ -2488,5 +2788,64 @@ mod tests {
             "expected forwarded timeout_ms in 19000..=20000, got {forwarded}"
         );
         assert_eq!(state.reply["context_id"], "ctx-heavy");
+    }
+
+    #[test]
+    fn open_defaults_and_forwards_wait_until_into_navigate_params() {
+        use bsk_protocol::tools::WaitUntil;
+        use clap::Parser;
+
+        let default_cli = crate::cli::Cli::try_parse_from(["bsk", "open", "https://example.com"])
+            .expect("open without --wait-until should parse");
+        let crate::cli::Command::Open(default_args) = default_cli.command else {
+            panic!("expected Command::Open");
+        };
+        assert_eq!(default_args.wait_until, CliWaitUntil::Load);
+        let default_params =
+            open_navigate_params("s-open".into(), &default_args, DEFAULT_NAV_TIMEOUT_MS);
+        assert_eq!(default_params.wait_until, Some(WaitUntil::Load));
+        assert_eq!(default_params.timeout_ms, Some(DEFAULT_NAV_TIMEOUT_MS));
+
+        for (flag, expected_cli, expected_proto) in [
+            ("load", CliWaitUntil::Load, WaitUntil::Load),
+            (
+                "domcontentloaded",
+                CliWaitUntil::DomContentLoaded,
+                WaitUntil::DomContentLoaded,
+            ),
+            (
+                "networkidle",
+                CliWaitUntil::NetworkIdle,
+                WaitUntil::NetworkIdle,
+            ),
+            ("commit", CliWaitUntil::Commit, WaitUntil::Commit),
+        ] {
+            let parsed = crate::cli::Cli::try_parse_from([
+                "bsk",
+                "open",
+                "https://example.com",
+                "--wait-until",
+                flag,
+            ])
+            .expect("open with valid --wait-until should parse");
+            let crate::cli::Command::Open(args) = parsed.command else {
+                panic!("expected Command::Open");
+            };
+            assert_eq!(args.wait_until, expected_cli);
+            let params = open_navigate_params("s-open".into(), &args, 15_000);
+            assert_eq!(params.wait_until, Some(expected_proto));
+            assert_eq!(params.timeout_ms, Some(15_000));
+        }
+
+        assert!(
+            crate::cli::Cli::try_parse_from([
+                "bsk",
+                "open",
+                "https://example.com",
+                "--wait-until",
+                "invalid-phase",
+            ])
+            .is_err()
+        );
     }
 }

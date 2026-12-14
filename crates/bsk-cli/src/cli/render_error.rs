@@ -61,6 +61,56 @@ const fn info(
     }
 }
 
+/// Longest quoted value kept on the `observed:` diagnostic line, so a derived
+/// name from a whole subtree cannot flood the human error output.
+const OBSERVED_VALUE_LIMIT: usize = 160;
+
+/// One-line human diagnostic for the structured difference an evidence refusal
+/// carries as `data.observed_change` / `data.observed_changes`. JSON and MCP
+/// callers already receive those fields; the human renderer prints this line so
+/// the agent can see which part, node or field changed instead of only the
+/// generic "observed content changed" sentence.
+pub fn observed_change_line(data: &serde_json::Value) -> Option<String> {
+    let change = data.get("observed_change")?.as_object()?;
+    let mut fields = Vec::new();
+    for key in ["part", "change", "scope", "phase"] {
+        if let Some(value) = change.get(key).and_then(serde_json::Value::as_str) {
+            fields.push(format!("{key}={value}"));
+        }
+    }
+    for key in ["role", "name", "field", "before", "after"] {
+        if let Some(value) = change.get(key).and_then(serde_json::Value::as_str)
+            && !value.is_empty()
+        {
+            fields.push(format!("{key}={}", quote_observed(value)));
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let mut line = format!("observed: {}", fields.join(" "));
+    if let Some(summary) = data.get("observed_changes") {
+        let mut counts = Vec::new();
+        for key in ["changed", "added", "removed"] {
+            if let Some(count) = summary.get(key).and_then(serde_json::Value::as_u64) {
+                counts.push(format!("{key}={count}"));
+            }
+        }
+        if !counts.is_empty() {
+            line.push_str(&format!(" ({})", counts.join(" ")));
+        }
+    }
+    Some(line)
+}
+
+fn quote_observed(value: &str) -> String {
+    let mut shown: String = value.chars().take(OBSERVED_VALUE_LIMIT).collect();
+    if value.chars().count() > OBSERVED_VALUE_LIMIT {
+        shown.push('…');
+    }
+    serde_json::to_string(&shown).unwrap_or_else(|_| "\"\"".to_string())
+}
+
 /// Look up the rendering info for a given error code.
 pub fn info_for(code: ErrorCode) -> RenderInfo {
     match code {
@@ -83,6 +133,46 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "local browser pairing is required; ask the user to run `bsk daemon pair` in a terminal and paste the pairing link into the extension's connection settings",
             ),
             1,
+        ),
+        ErrorCode::EnhancedModeRequired => info(
+            "this operation requires Firefox enhanced mode (WebDriver BiDi)",
+            Some(
+                "run `bsk browser enhance --wait` (or wait for the pending confirmation prompt) and then re-observe before retrying",
+            ),
+            Some(
+                "this capability requires Firefox enhanced mode; call bsk_session(action='browser_enhance', wait=true) or ask the user to approve the restart prompt, then re-observe before retrying",
+            ),
+            1,
+        ),
+        ErrorCode::RestartBlocked => info(
+            "Firefox did not exit cleanly before entering enhanced mode",
+            Some(
+                "dismiss any open leave-page or download confirmation dialog in Firefox and retry `bsk browser enhance --wait`",
+            ),
+            Some(
+                "Firefox exit was blocked by an open dialog; ask the user to save/dismiss prompts in Firefox and retry",
+            ),
+            3,
+        ),
+        ErrorCode::EnhanceUnsupported => info(
+            "Firefox enhanced mode is not supported in this environment",
+            Some(
+                "check error data.reason (e.g. permanent private browsing, Snap/Flatpak sandbox, or enterprise RemoteAgent policy)",
+            ),
+            Some(
+                "Firefox enhanced mode is unavailable in this environment; inspect data.reason and continue with standard extension capabilities",
+            ),
+            1,
+        ),
+        ErrorCode::EnhanceFailed => info(
+            "Firefox enhanced mode restart or BiDi connection failed",
+            Some(
+                "check `bsk browser status` and retry `bsk browser enhance --wait`, or restore normal mode with `bsk browser restore-normal`",
+            ),
+            Some(
+                "Firefox enhanced mode failed and rolled back; check browser status before retrying",
+            ),
+            3,
         ),
         ErrorCode::UnknownMethod => info(
             "daemon does not recognise this RPC method",
@@ -393,6 +483,56 @@ pub fn reason_info_for_error(
             Some(
                 "start a new session with bsk_session(action='open'|'start'); for longer tasks, ask the user to start the daemon with a larger `--session-idle` (default 5m); the Agent Window and any tab it opened were closed with the session",
             ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::EnhanceDeclined) => info(
+            "the user declined restarting Firefox into enhanced mode",
+            Some(
+                "continue with standard extension mode, or ask the user before requesting enhanced mode again",
+            ),
+            Some(
+                "the user declined Firefox enhanced mode; continue with standard extension capabilities",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BrowserRestarted) => info(
+            "element reference or cache expired because Firefox restarted",
+            Some("run `bsk observe` (or `bsk snapshot`) to obtain fresh refs before retrying"),
+            Some(
+                "Firefox restarted and invalidated previous refs; call bsk_observe before retrying",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BrowserRestarting) => info(
+            "operation ended because Firefox is restarting",
+            Some("wait for `bsk browser enhance --wait` to complete, then re-observe"),
+            Some("Firefox is restarting; wait for enhancement to finish and re-observe"),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::DialogBeforeHook) => info(
+            "a JavaScript dialog opened before the page hook attached and blocked the tab",
+            Some(
+                "dismiss the dialog manually in Firefox or switch to enhanced mode via `bsk browser enhance --wait`",
+            ),
+            Some(
+                "an early dialog blocked the page before the hook attached; ask the user to dismiss it or enable Firefox enhanced mode",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BidiSessionOrphaned) => info(
+            "Firefox enhanced mode BiDi session is orphaned and cannot be reclaimed",
+            Some(
+                "restart Firefox via `bsk browser restore-normal` or `bsk browser enhance --wait`",
+            ),
+            Some(
+                "the previous BiDi session is orphaned; ask the user to restart Firefox via restore-normal or enhance",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::TouchUnsupported) => info(
+            "touch emulation is not supported on Firefox",
+            Some("omit --touch / --max-touch-points when targeting Firefox"),
+            Some("touch emulation is unsupported on Firefox; omit touch overrides"),
             base.exit_code,
         ),
         (_, RpcErrorReason::UserMovedTab) => info(
@@ -1054,6 +1194,16 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
+        (ErrorCode::ProtocolError, RpcErrorReason::WindowResizeConstrained) => info(
+            "window resize was constrained by the browser or window manager",
+            Some(
+                "the window was resized to the largest size the OS work area allows; inspect the actual window size and retry with dimensions inside the work area",
+            ),
+            Some(
+                "the window was resized to the largest size the OS work area allows; call bsk_inspect(action='observe') to confirm the actual window size and retry with dimensions inside the work area",
+            ),
+            base.exit_code,
+        ),
         (
             _,
             RpcErrorReason::ReadParamsInvalid
@@ -1182,6 +1332,10 @@ mod tests {
 
         assert_eq!(exit_code_for(ErrorCode::DialogPending), 6);
         assert_eq!(exit_code_for(ErrorCode::PairingRequired), 1);
+        assert_eq!(exit_code_for(ErrorCode::EnhancedModeRequired), 1);
+        assert_eq!(exit_code_for(ErrorCode::RestartBlocked), 3);
+        assert_eq!(exit_code_for(ErrorCode::EnhanceUnsupported), 1);
+        assert_eq!(exit_code_for(ErrorCode::EnhanceFailed), 3);
     }
 
     /// Every code must carry a non-empty summary; an empty `summary`
@@ -1269,6 +1423,31 @@ mod tests {
             "expected geometry-specific hint"
         );
         assert!(!info.summary.contains("sandbox"));
+    }
+
+    #[test]
+    fn window_resize_constrained_no_longer_reports_a_protocol_error() {
+        let data =
+            serde_json::json!({ "reason": RpcErrorReason::WindowResizeConstrained.as_str() });
+        let info = info_for_error(ErrorCode::ProtocolError, Some(&data));
+        assert_eq!(
+            info.summary,
+            "window resize was constrained by the browser or window manager"
+        );
+        assert!(
+            info.hint
+                .unwrap()
+                .contains("largest size the OS work area allows")
+        );
+        assert!(
+            info.mcp_hint
+                .unwrap()
+                .contains("bsk_inspect(action='observe')")
+        );
+        // Still a failure: the exit code stays in the ProtocolError
+        // bucket (2) and the daemon is no longer implicated.
+        assert_eq!(info.exit_code, 2);
+        assert!(!info.summary.contains("protocol error"));
     }
 
     #[test]
@@ -2002,5 +2181,52 @@ mod tests {
             assert!(!info.hint.unwrap().contains("cooperate wait"));
             assert_ne!(info.exit_code, 0);
         }
+    }
+
+    #[test]
+    fn observed_change_line_names_the_first_difference() {
+        let data = serde_json::json!({
+            "reason": "cooperation_sync_required",
+            "observed_change": {
+                "part": "region",
+                "change": "changed",
+                "scope": "dialog",
+                "phase": "preparation",
+                "role": "StaticText",
+                "name": "6/30",
+                "field": "text",
+                "before": "6/30",
+                "after": "5/30"
+            },
+            "observed_changes": {"changed": 3, "added": 1, "removed": 0}
+        });
+        assert_eq!(
+            observed_change_line(&data).unwrap(),
+            "observed: part=region change=changed scope=dialog phase=preparation \
+             role=\"StaticText\" name=\"6/30\" field=\"text\" before=\"6/30\" after=\"5/30\" \
+             (changed=3 added=1 removed=0)"
+        );
+    }
+
+    #[test]
+    fn observed_change_line_omits_absent_fields_and_elides_long_values() {
+        assert!(
+            observed_change_line(&serde_json::json!({"reason": "cooperation_sync_required"}))
+                .is_none()
+        );
+        assert!(observed_change_line(&serde_json::json!({"observed_change": {}})).is_none());
+        assert!(
+            observed_change_line(&serde_json::json!({"observed_change": {"part": "scope"}}))
+                .unwrap()
+                .starts_with("observed: part=scope")
+        );
+
+        let long_name = "x".repeat(400);
+        let line = observed_change_line(&serde_json::json!({
+            "observed_change": {"part": "target", "change": "changed", "name": long_name}
+        }))
+        .unwrap();
+        assert!(line.contains('…'), "{line}");
+        assert!(line.chars().count() < 250, "{line}");
     }
 }

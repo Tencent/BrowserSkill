@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prepareObservationRender, renderVom } from "../render";
+import { applyVomInteractionRecovery, prepareObservationRender, renderVom } from "../render";
 import type { VomNode, VomScene } from "../types";
 
 function node(p: Partial<VomNode> & { id: number }): VomNode {
@@ -121,6 +121,66 @@ describe("renderVom single-layer page", () => {
     );
     expect(out.text).toContain('@e1 textbox "Message editor"');
     expect(coreRefs(out.refs)).toEqual([{ ref: "e1", backendNodeId: 42 }]);
+  });
+
+  it("keeps a rich-text editor as one textbox when its paragraphs hold formatted words", () => {
+    // Blink reports every node inside an editing host as clickable.
+    const editor = [
+      node({
+        id: 1,
+        backendNodeId: 40,
+        name: "Comment",
+        attrs: { contenteditable: "true" },
+        rect: { x: 0, y: 0, w: 400, h: 120 },
+      }),
+      node({
+        id: 2,
+        parentId: 1,
+        backendNodeId: 41,
+        tag: "p",
+        text: "Thanks for the review.",
+        clickable: true,
+        rect: { x: 0, y: 0, w: 400, h: 20 },
+      }),
+      node({
+        id: 3,
+        parentId: 1,
+        backendNodeId: 42,
+        tag: "p",
+        text: "I'll ",
+        clickable: true,
+        rect: { x: 0, y: 24, w: 400, h: 20 },
+      }),
+      node({
+        id: 5,
+        parentId: 3,
+        backendNodeId: 43,
+        tag: "strong",
+        text: "update",
+        clickable: true,
+        rect: { x: 30, y: 24, w: 50, h: 20 },
+      }),
+      node({
+        id: 6,
+        parentId: 1,
+        backendNodeId: 44,
+        tag: "span",
+        name: "Remove attachment",
+        attrs: { contenteditable: "false" },
+        clickable: true,
+        rect: { x: 0, y: 60, w: 120, h: 20 },
+      }),
+    ];
+    // Recovery runs once while the graph is built and again at render time.
+    const out = renderVom(scene(applyVomInteractionRecovery(editor)));
+    expect(out.text).toContain('@e1 textbox "Comment"');
+    expect(out.text).not.toContain('button "Thanks for the review."');
+    expect(out.text).not.toContain('button "update"');
+    expect(out.text).toContain('button "Remove attachment"');
+    expect(coreRefs(out.refs)).toEqual([
+      { ref: "e1", backendNodeId: 40 },
+      { ref: "e2", backendNodeId: 44 },
+    ]);
   });
   it.each([
     { checked: true, marker: " [checked]" },
@@ -742,6 +802,33 @@ describe("renderVom single-layer page", () => {
 
     expect(out.text).toContain('@e1 button "更多"');
     expect(out.text).not.toContain("[ctx:");
+  });
+
+  it("preserves ordinary Chinese/English form labels and URL contexts", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Filter" }),
+        node({ id: 2, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 3, parentId: 2, role: "StaticText", tag: "span", name: "开始" }),
+        node({ id: 4, parentId: 2, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 5, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 6, parentId: 5, role: "StaticText", tag: "span", name: "结束" }),
+        node({ id: 7, parentId: 5, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 8, parentId: 1, role: "group", tag: "div" }),
+        node({ id: 9, parentId: 8, role: "StaticText", tag: "span", name: "登录" }),
+        node({ id: 10, parentId: 8, role: "textbox", tag: "input", inputState: "empty" }),
+        node({ id: 11, parentId: 1, role: "row", tag: "tr", name: "https://hooks.example.com/a" }),
+        node({ id: 12, parentId: 11, role: "button", tag: "button", name: "Delete" }),
+        node({ id: 13, parentId: 1, role: "row", tag: "tr", name: "https://hooks.example.com/b" }),
+        node({ id: 14, parentId: 13, role: "button", tag: "button", name: "Delete" }),
+      ]),
+    );
+
+    expect(out.text).toContain('@e1 textbox [field: "开始"] [empty]');
+    expect(out.text).toContain('@e2 textbox [field: "结束"] [empty]');
+    expect(out.text).toContain('@e3 textbox [field: "登录"] [empty]');
+    expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/a]');
+    expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/b]');
   });
 
   it("keeps active-region filtering disabled by default", () => {
@@ -1462,6 +1549,39 @@ describe("disabled form state", () => {
     expect(out.text).toContain('checkbox "Terms" [disabled] [unchecked] ="payload"');
     expect(out.text).not.toContain('button "Cancel" [disabled]');
   });
+
+  it("renders [readonly] on readonly textboxes without polluting custom combobox triggers", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "form", rect: { x: 0, y: 0, w: 400, h: 120 } }),
+        node({
+          id: 2,
+          parentId: 1,
+          backendNodeId: 201,
+          tag: "input",
+          role: "textbox",
+          name: "Code",
+          value: "LOCKED-01",
+          readonly: true,
+          rect: { x: 10, y: 10, w: 180, h: 28 },
+        }),
+        node({
+          id: 3,
+          parentId: 1,
+          backendNodeId: 202,
+          tag: "input",
+          role: "combobox",
+          name: "Currency",
+          readonly: true,
+          attrs: { type: "text", readonly: "" },
+          rect: { x: 10, y: 50, w: 180, h: 28 },
+        }),
+      ]),
+    );
+    expect(out.text).toContain('textbox "Code" [readonly] [filled] ="LOCKED-01"');
+    expect(out.text).toContain('combobox "Currency" [custom-dropdown: click to open]');
+    expect(out.text).not.toContain('combobox "Currency" [readonly]');
+  });
 });
 
 describe("drag affordances", () => {
@@ -2004,6 +2124,53 @@ describe("selection evidence", () => {
       expect(unitAndErrorForm.text).not.toContain('[field: "邮箱格式不正确"]');
       expect(unitAndErrorForm.text).toContain("邮箱格式不正确");
       expect(unitAndErrorForm.text).toContain(`[options: clause_1="${"甲".repeat(48)}…"*]`);
+    });
+
+    it("folds only exact cell echoes and keeps the real action, row anchor and continuation context", () => {
+      const input = scene([
+        node({ id: 1, role: "table" }),
+        node({ id: 2, parentId: 1, tag: "tr", role: "row", name: "ORD-1 处理中" }),
+        node({ id: 3, parentId: 2, tag: "td", role: "cell", name: "ORD-1" }),
+        node({ id: 4, parentId: 3, role: "StaticText", name: "ORD-1" }),
+        node({ id: 8, parentId: 4, role: "InlineTextBox", name: "ORD-1" }),
+        node({ id: 5, parentId: 2, tag: "td", role: "cell", name: "处理中" }),
+        node({ id: 6, parentId: 2, tag: "td", role: "cell", name: "查看" }),
+        node({
+          id: 7,
+          parentId: 6,
+          tag: "button",
+          role: "button",
+          name: "查看",
+          backendNodeId: 37,
+          rowAnchor: "ORD-1",
+          disabled: true,
+        }),
+      ]);
+      const full = renderVom(input);
+      expect(full.text).toContain('row "ORD-1 | 处理中"\n      @e1 button "查看" [disabled]');
+      expect(full.text).not.toContain('cell "');
+      const implicit = structuredClone(input);
+      Object.assign(implicit.nodes[0], { tag: "tbody", role: "none" });
+      expect(renderVom(implicit).text).toContain('row "ORD-1 | 处理中"');
+      expect(full.refs).toMatchObject([{ backendNodeId: 37, rowAnchor: "ORD-1" }]);
+      const prepared = prepareObservationRender(input);
+      const rows = Array.from({ [Symbol.iterator]: () => prepared.rows });
+      expect(rows.at(-1)).toMatchObject({
+        context: '@context row "ORD-1 处理中"',
+        ref: { backendNodeId: 37 },
+      });
+      expect(renderVom(input, { maxDepth: 3 }).text).toContain('cell "ORD-1"');
+      for (const [index, patch] of [
+        [1, { attrs: { "aria-label": "ORD-1 处理中" } }],
+        [2, { attrs: { colspan: "2" } }],
+        [3, { name: "extra detail" }],
+        [5, { readonly: true }],
+        [6, { name: "Actions" }],
+      ] as const) {
+        const custom = structuredClone(input);
+        Object.assign(custom.nodes[index], patch);
+        expect(renderVom(custom).text).toContain('cell "ORD-1"');
+      }
     });
 
     it("keeps 1-2 row tables and interactive rows expanded, and folds >= 3 consecutive pure read-only rows", () => {

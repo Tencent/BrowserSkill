@@ -356,3 +356,203 @@ fn version_flag_prints_semver_and_exits_zero() {
         "expected `bsk <version>` line, got: {body:?}"
     );
 }
+
+#[test]
+fn output_commands_reject_an_unusable_destination_before_reaching_the_daemon() {
+    let home = tempfile::tempdir().unwrap();
+    let missing_out = home.path().join("no-such-dir").join("artifact");
+    let existing_dir = home.path().join("existing-dir");
+    std::fs::create_dir(&existing_dir).unwrap();
+    let missing_str = missing_out.to_str().unwrap();
+    let dir_str = existing_dir.to_str().unwrap();
+
+    let invocations: [(&str, Vec<&str>); 8] = [
+        (
+            "screenshot",
+            vec!["--json", "screenshot", "--session", "s1", "--out"],
+        ),
+        (
+            "get-html",
+            vec!["--json", "get-html", "--session", "s1", "--out"],
+        ),
+        (
+            "download",
+            vec!["--json", "download", "@e1", "--session", "s1", "--out"],
+        ),
+        (
+            "extract",
+            vec![
+                "--json",
+                "extract",
+                "table",
+                "--session",
+                "s1",
+                "--selector",
+                "table",
+                "--out",
+            ],
+        ),
+        (
+            "video stop",
+            vec![
+                "--json",
+                "video",
+                "stop",
+                "--recording",
+                "vid_0123456789abcdef0123456789abcdef",
+                "--out",
+            ],
+        ),
+        (
+            "video save",
+            vec![
+                "--json",
+                "video",
+                "save",
+                "--recording",
+                "vid_0123456789abcdef0123456789abcdef",
+                "--out",
+            ],
+        ),
+        (
+            "operation await",
+            vec![
+                "--json",
+                "operation",
+                "await",
+                "op-1",
+                "--session",
+                "s1",
+                "--out",
+            ],
+        ),
+        (
+            "recipe draft",
+            vec![
+                "--json",
+                "recipe",
+                "draft",
+                "--session",
+                "s1",
+                "--name",
+                "demo",
+                "--out",
+            ],
+        ),
+    ];
+
+    for (label, base_args) in &invocations {
+        for (target, expected_code, expected_prefix) in [
+            (missing_str, "not_found", "output directory is not usable:"),
+            (
+                dir_str,
+                "invalid_params",
+                "output path is a directory, not a file:",
+            ),
+        ] {
+            let mut args = base_args.clone();
+            args.push(target);
+            let output = Command::new(env!("CARGO_BIN_EXE_bsk"))
+                .args(&args)
+                .env("BSK_HOME", home.path())
+                .env("BSK_AUTO_UPDATE", "off")
+                // Any daemon probe would fail with a different error, so this
+                // also proves the destination is checked first.
+                .env("BSK_AUTO_START", "0")
+                .env("NO_COLOR", "1")
+                .output()
+                .unwrap();
+            assert_eq!(
+                output.status.code(),
+                Some(1),
+                "{label} ({target}): {output:?}"
+            );
+            assert!(output.stderr.is_empty(), "{label} ({target}): {output:?}");
+            let error: Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(error["code"], expected_code, "{label} ({target}): {error}");
+            assert_eq!(error["exit_code"], 1, "{label} ({target}): {error}");
+            assert!(
+                error["message"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with(expected_prefix),
+                "{label} ({target}): {error}"
+            );
+            assert_eq!(error["data"]["reason"], "local_file_error");
+            let hint = error["hint"].as_str().unwrap();
+            assert!(hint.contains("--out"), "{label} ({target}): {hint}");
+            assert!(!hint.contains("daemon"), "{label} ({target}): {hint}");
+        }
+    }
+    assert!(!home.path().join("daemon.json").exists());
+}
+
+/// Local argument validation must never be reported as a daemon failure: exit
+/// code 1, `invalid_params`, an argument hint, and no daemon reachability hint
+/// or daemon side effect.
+fn assert_local_argument_error(output: &Output) -> Value {
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let error: Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|err| {
+        panic!(
+            "expected JSON error: {err}; stdout: {}",
+            String::from_utf8_lossy(&output.stdout)
+        )
+    });
+    assert_eq!(error["code"], "invalid_params", "{error}");
+    assert_eq!(error["exit_code"], 1, "{error}");
+    let hint = error["hint"].as_str().unwrap();
+    assert!(hint.contains("check your command arguments"), "{hint}");
+    assert!(!hint.contains("daemon"), "{hint}");
+    error
+}
+
+#[test]
+fn local_argument_errors_are_caller_side_and_never_touch_the_daemon() {
+    for args in [
+        vec!["click", "--json"],
+        vec!["--json", "click"],
+        vec!["click", "--ref", "@e1", "--selector", "#submit", "--json"],
+        vec![
+            "extract",
+            "table",
+            "--format",
+            "csv",
+            "--json",
+            "--selector",
+            "a",
+        ],
+        vec![
+            "session",
+            "start",
+            "--browser",
+            "chrome-1",
+            "--width",
+            "1280",
+            "--json",
+        ],
+    ] {
+        let label = args.join(" ");
+        let home = tempfile::tempdir().unwrap();
+        let output = Command::new(env!("CARGO_BIN_EXE_bsk"))
+            .args(&args)
+            .env("BSK_HOME", home.path())
+            .env("BSK_AUTO_UPDATE", "off")
+            // A daemon probe or an auto-start would produce a different error
+            // or a daemon.json, so this also proves the argument check runs
+            // before any daemon discovery.
+            .env("BSK_AUTO_START", "0")
+            .env("NO_COLOR", "1")
+            .output()
+            .expect("run bsk");
+        let error = assert_local_argument_error(&output);
+        assert!(
+            error["message"].as_str().unwrap().len() > 5,
+            "{label}: {error}"
+        );
+        assert!(
+            !home.path().join("daemon.json").exists(),
+            "{label} contacted the daemon"
+        );
+    }
+}

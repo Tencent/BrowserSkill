@@ -316,7 +316,7 @@ function getDefaultDeps(): RecordDeps {
   if (!defaultDeps) {
     defaultDeps = {
       tabsApi: chromeTabsApi,
-      sendToTab: (tabId, msg) => sendTabMessageBounded(tabId, msg),
+      sendToTab: (tabId, msg) => sendTabMessageBounded(tabId, msg, undefined, { frameId: 0 }),
       frameCoordinator: recordFrameCoordinator,
     };
   }

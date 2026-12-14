@@ -44,7 +44,7 @@ pub struct ExtractArgs {
     #[arg(long, conflicts_with_all = ["target", "ref_"])]
     pub selector: Option<String>,
     /// A session/document-bound target_id returned by extract discover.
-    #[arg(long, conflicts_with_all = ["selector", "ref_"])]
+    #[arg(long, alias = "target-id", conflicts_with_all = ["selector", "ref_"])]
     pub target: Option<String>,
     /// Fresh DOM reference from observe/snapshot.
     #[arg(long = "ref", conflicts_with_all = ["selector", "target"])]
@@ -153,12 +153,13 @@ pub fn dispatch(
         && args.out.is_none()
         && matches!(format, Format::Json)
     {
-        return Err(CliError::Local(anyhow::anyhow!(
+        return Err(CliError::invalid_params(anyhow::anyhow!(
             "--json with --format csv requires --out; otherwise stdout is CSV"
         )));
     }
-    let params = params(&args).map_err(CliError::Local)?;
+    let params = params(&args).map_err(CliError::invalid_params)?;
     if let Some(path) = &args.out {
+        atomic_output::preflight_destination(path)?;
         preflight(path, args.overwrite).map_err(CliError::Local)?;
         if args.output_format == OutputFormat::Csv {
             preflight(&metadata_path(path), args.overwrite).map_err(CliError::Local)?;
@@ -259,7 +260,7 @@ fn order_rows(reply: &mut ExtractResult) {
         row.sort_by_cached_key(|key, _| order.get(key.as_str()).copied().unwrap_or(usize::MAX));
     }
 }
-fn metadata_path(path: &Path) -> PathBuf {
+pub(crate) fn metadata_path(path: &Path) -> PathBuf {
     let mut name = path.as_os_str().to_os_string();
     name.push(".meta.json");
     name.into()
@@ -531,5 +532,19 @@ mod tests {
             meta["escaped_cells"][0],
             json!({"header":0,"original":"=title"})
         );
+    }
+
+    #[test]
+    fn extract_accepts_target_and_target_id_alias() {
+        use clap::Parser;
+        #[derive(Parser)]
+        struct Wrapper {
+            #[command(flatten)]
+            args: ExtractArgs,
+        }
+        let by_target = Wrapper::try_parse_from(["bsk", "list", "--target", "xt_1"]).unwrap();
+        assert_eq!(by_target.args.target.as_deref(), Some("xt_1"));
+        let by_alias = Wrapper::try_parse_from(["bsk", "list", "--target-id", "xt_1"]).unwrap();
+        assert_eq!(by_alias.args.target.as_deref(), Some("xt_1"));
     }
 }

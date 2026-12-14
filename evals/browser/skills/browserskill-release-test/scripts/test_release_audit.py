@@ -50,7 +50,7 @@ class AuditTests(unittest.TestCase):
         self.patch.stop()
         self.tmp.cleanup()
 
-    def init(self, extra=None):
+    def init(self, extra=None, *, root=None, port=4567):
         cases = [
             {"id": "FLOW", "kind": "workflow", "required_commands": ["status"]}
         ] + (extra or [])
@@ -58,12 +58,12 @@ class AuditTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             audit.init(
                 NS(
-                    out=str(self.root),
+                    out=str(root or self.root),
                     bsk=str(self.binary),
                     binary=str(self.binary),
                     browser="synthetic-browser",
                     candidate="synthetic-build",
-                    port=4567,
+                    port=port,
                 )
             )
 
@@ -318,6 +318,53 @@ class AuditTests(unittest.TestCase):
         report = self.gate()[1]
         self.assertFalse(report["release_ready"])
         self.assertTrue(any("Duplicate command record" in e for e in report["errors"]))
+
+    def test_negative_required_call_count_counts_rejected_invocations(self):
+        self.init(
+            [
+                {
+                    "id": "NEG-COUNT",
+                    "kind": "workflow",
+                    "required_commands": ["status"],
+                    "required_command_counts": {"status": 2},
+                    "negative": True,
+                }
+            ]
+        )
+        ok_rec = self.execute()
+        fail1 = self.execute(["status", "--fail"], "NEG-COUNT")
+        fail2 = self.execute(["status", "--fail"], "NEG-COUNT")
+        # Only one rejected invocation should fail the minimum count of 2 even with an exit-0 call.
+        r_short = {
+            "id": "NEG-COUNT",
+            "status": "passed",
+            "records": [ok_rec, fail1],
+            "checks": [
+                {
+                    "record": fail1,
+                    "pointer": "/json/code",
+                    "op": "eq",
+                    "value": "synthetic_rejection",
+                },
+                {
+                    "record": fail1,
+                    "pointer": "/json/data/effect_state",
+                    "op": "eq",
+                    "value": "none",
+                },
+            ],
+            "oracle_summary": "only one rejected",
+        }
+        self.fill(ok_rec, [r_short])
+        report = self.gate()[1]
+        self.assertFalse(report["release_ready"])
+        self.assertTrue(
+            any("Insufficient actual calls for status: 1/2" in e for e in report["errors"])
+        )
+        # Two distinct rejected invocations satisfy the negative call count.
+        r_ok = dict(r_short, records=[fail1, fail2], oracle_summary="two rejected")
+        self.fill(ok_rec, [r_ok])
+        self.assertEqual(self.gate()[0], 0)
 
     def test_strict_types_and_path_boundary(self):
         self.init()
@@ -601,14 +648,106 @@ else:
             )
         )
 
-        # Multi-run aggregation
-        agg = audit.aggregate_multi_run_benchmarks([self.root, self.root])
-        self.assertEqual(agg["runs_count"], 2)
-        self.assertEqual(agg["summary"]["full_pass_runs"], 2)
-        self.assertEqual(agg["summary"]["mean_success_rate"], 1.0)
-        md = audit.render_multi_run_markdown(agg)
-        self.assertIn("PLAN-FLOW", md)
-        self.assertIn("RECIPE-FLOW", md)
+    def test_benchmark_reports_empirical_stability_for_independent_runs(self):
+        roots = [self.root, self.base / "second", self.base / "third"]
+        scenarios = [{"id": "ALWAYS"}, {"id": "NEVER"}]
+        for i, root in enumerate(roots):
+            self.init(scenarios, root=root, port=4567 + i)
+            audit.write(root / "benchmark.json", audit.compute_run_benchmark(root))
+            audit.write(
+                root / "results.json",
+                {
+                    "cases": [
+                        {"id": "FLOW", "status": "passed"},
+                        {"id": "ALWAYS", "status": "passed"},
+                        {"id": "CMD-status", "status": "passed"},
+                    ]
+                },
+            )
+            if i == 1:
+                audit.write(root / "gate.json", {"passed_ids": ["ALWAYS", "CMD-status"]})
+
+        out = self.base / "benchmark-multi.json"
+        markdown = self.base / "benchmark-multi.md"
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                audit.benchmark_cmd(NS(run=roots, runs_dir=None, out=out, markdown=markdown)),
+                0,
+            )
+        agg = audit.load(out)
+        self.assertEqual(agg["runs_count"], 3)
+        self.assertEqual(agg["summary"]["mean_success_rate"], 0.5333)
+        self.assertEqual(agg["summary"]["pass_at_k_overall"], 0.6)
+        self.assertEqual(agg["summary"]["pass_all_k_overall"], 0.4)
+        self.assertEqual(agg["summary"]["flaky_ids"], ["FLOW"])
+        cases = {c["id"]: c for c in agg["cases"]}
+        for case_id, passes, pass_all, flaky in [
+            ("FLOW", 2, False, True),
+            ("ALWAYS", 3, True, False),
+            ("NEVER", 0, False, False),
+        ]:
+            with self.subTest(case=case_id):
+                case = cases[case_id]
+                self.assertEqual(case["runs"], 3)
+                self.assertEqual(case["passes"], passes)
+                self.assertEqual(case["pass_at_k"], passes > 0)
+                self.assertEqual(case["pass_all_k"], pass_all)
+                self.assertEqual(case["flaky"], flaky)
+        md = markdown.read_text(encoding="utf-8")
+        self.assertIn("Flaky cases: `FLOW`", md)
+        self.assertIn("| `FLOW` | 3 | 2 | 66.7% | Yes | No | Yes |", md)
+        self.assertIn("| `CMD-status` | 3 | 3 | 100.0% | Yes | Yes | No |", md)
+
+    def test_benchmark_rejects_mixed_candidates_and_plans(self):
+        self.init()
+        second = self.base / "second"
+        self.init(root=second)
+        cfg_path = second / "run.json"
+        cfg = audit.load(cfg_path)
+        for field, value in [
+            ("candidate", "different-build"),
+            ("entry_sha256", "1" * 64),
+            ("binary_sha256", "2" * 64),
+        ]:
+            with self.subTest(field=field):
+                audit.write(cfg_path, {**cfg, field: value})
+                with self.assertRaisesRegex(ValueError, f"second.*{field}"):
+                    audit.aggregate_multi_run_benchmarks([self.root, second])
+
+        different_plan = self.base / "different-plan"
+        self.init([{"id": "NEW-SCENARIO"}], root=different_plan)
+        with self.assertRaisesRegex(ValueError, r"different-plan.*plan_sha256"):
+            audit.aggregate_multi_run_benchmarks([self.root, different_plan])
+
+        audit.write(cfg_path, {**cfg, "entry_sha256": "invalid"})
+        with self.assertRaisesRegex(ValueError, r"second.*invalid fields: entry_sha256"):
+            audit.aggregate_multi_run_benchmarks([self.root, second])
+
+    def test_benchmark_rejects_duplicate_runs_and_modified_plans(self):
+        self.init()
+        with self.assertRaisesRegex(ValueError, r"Duplicate benchmark run"):
+            audit.aggregate_multi_run_benchmarks([self.root, self.root / ".." / "run"])
+
+        second = self.base / "second"
+        self.init(root=second)
+        plan_path = second / "plan.json"
+        plan = audit.load(plan_path)
+        plan["cases"].pop()
+        audit.write(plan_path, plan)
+        with self.assertRaisesRegex(ValueError, r"second.*changed plan\.json"):
+            audit.aggregate_multi_run_benchmarks([self.root, second])
+
+    def test_single_run_benchmark_keeps_plain_report(self):
+        self.init()
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(
+                audit.benchmark_cmd(NS(run=[self.root], runs_dir=None, out=None, markdown=None)),
+                0,
+            )
+        bench = audit.load(self.root / "benchmark.json")
+        self.assertNotIn("pass_at_k_overall", bench["summary"])
+        self.assertNotIn("flaky", bench["cases"][0])
+        self.assertNotIn("Case Stability", (self.root / "benchmark.md").read_text(encoding="utf-8"))
 
     def test_adversarial_server_routes_bfcache_cors_and_media_mimes(self):
         root = self.skill / "assets/fixtures"
@@ -930,7 +1069,7 @@ else:
 
         real_skill = Path(__file__).resolve().parents[1]
         scenarios = audit.load(real_skill / "references/scenarios.json")
-        self.assertEqual(len(scenarios), 113)
+        self.assertEqual(len(scenarios), 145)
         ids = [s["id"] for s in scenarios]
         self.assertEqual(len(ids), len(set(ids)))
         for required_id in [
@@ -950,6 +1089,39 @@ else:
             "PUBLIC-BILIBILI-PLAYER",
             "PUBLIC-FORUM-TOPICS",
             "PUBLIC-FORUM-THREAD",
+            "LOCAL-THREAD-REPLY-PARENT",
+            "PUBLIC-X-REPLY-PARENT",
+            "LOCAL-ANSWER-COMMENTS",
+            "PUBLIC-ZHIHU-ANSWER-COMMENTS",
+            "LOCAL-NESTED-COMMENT-BODY",
+            "PUBLIC-REDDIT-COMMENT-BODY",
+            "LOCAL-VIDEO-SEGMENT-CONTENT",
+            "PUBLIC-BILIBILI-SEGMENT-CONTENT",
+            "LOCAL-VIDEO-CAPTION-SEEK",
+            "LOCAL-VIDEO-HISTORY-RECALL",
+            "PUBLIC-BILIBILI-CAPTION-SEEK",
+            "LOCAL-VIDEO-PART-PERMALINK",
+            "PUBLIC-BILIBILI-PART-PERMALINK",
+            "LOCAL-MAP-VIEWPORT-ZOOM",
+            "PUBLIC-MAP-VIEWPORT-ZOOM",
+            "LOCAL-MAP-POINT-SELECTION",
+            "PUBLIC-MAP-POINT-SELECTION",
+            "LOCAL-MAP-OBJECT-LINK",
+            "PUBLIC-MAP-OBJECT-LINK",
+            "LOCAL-RETAIL-SKU-QUOTE",
+            "PUBLIC-RETAIL-SKU-QUOTE",
+            "LOCAL-WHOLESALE-ONE-UNIT",
+            "PUBLIC-1688-ONE-UNIT",
+            "LOCAL-SOCIAL-CARD-LINKS",
+            "PUBLIC-SOCIAL-CARD-LINKS",
+            "LOCAL-QUOTED-POST",
+            "PUBLIC-X-QUOTED-POST",
+            "LOCAL-OFFER-POLICY",
+            "PUBLIC-RETAIL-POLICY",
+            "LOCAL-CHART-POINT-TOOLTIP",
+            "LOCAL-RUN-RECEIPT",
+            "PUBLIC-GITHUB-RUN-RECEIPT",
+            "FILE-UPLOAD",
         ]:
             self.assertIn(required_id, ids)
         arena_ids = [i for i in ids if i.startswith("ARENA-")]
