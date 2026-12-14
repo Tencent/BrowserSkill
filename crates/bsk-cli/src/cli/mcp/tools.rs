@@ -46,7 +46,7 @@ use crate::cli::{
 use crate::ipc_client::IpcClient;
 
 const SESSION_START_TIMEOUT: Duration =
-    crate::daemon::browsers::EXTENSION_CONNECT_WAIT.saturating_add(Duration::from_secs(10));
+    crate::daemon::browsers::EXTENSION_CONNECT_WAIT.saturating_add(Duration::from_secs(35));
 const SESSION_STOP_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const DIALOG_TIMEOUT: Duration = Duration::from_secs(10);
 const LEDGER_RPC_TIMEOUT: Duration = Duration::from_secs(10);
@@ -118,8 +118,11 @@ fn base_definitions() -> Vec<Value> {
              @eN refs, plus context_id for bsk_interact, bsk_page and bsk_tabs, and observation_id. \
              wait waits for the user to hand back control; status reports ownership. Always stop \
              the session when the task ends, also after a failure. browsers lists connected \
-             browser profiles. A tracked start can be prepared, inspected, claimed or cancelled \
-             using request_id.",
+             browser profiles (with engine and enhanced status). On Firefox, browser_enhance \
+             (with optional wait=true) requests user-confirmed restart into WebDriver BiDi enhanced \
+             mode, browser_enhance_status inspects enhanced state/BiDi port, and \
+             browser_restore_normal prompts to restart back to normal mode. A tracked start can be \
+             prepared, inspected, claimed or cancelled using request_id.",
             Hints {
                 destructive: true,
                 ..Hints::default()
@@ -163,9 +166,12 @@ fn base_definitions() -> Vec<Value> {
              expect. Set sync_after (optionally with until_visible) to get the synchronized state \
              in the same call. Never repeat an action whose effect_state is unknown or that \
              reported dialog_pending. For reading use bsk_inspect action=read or extract, not \
-             evaluate/sync retries on dynamic pages. evaluate {expression} executes JavaScript in \
-             the page and may change it. Under shared target control it needs context plus expect, \
-             observation, or params.unverified=true.",
+             evaluate/sync retries on dynamic pages. On Firefox, interactions return \
+             input_fidelity (synthetic by default; pass params.trusted=true to require \
+             browser-level BiDi input in enhanced mode). evaluate {expression} executes \
+             JavaScript in the page and may change it (requires Firefox enhanced mode). Under \
+             shared target control it needs context plus expect, observation, or \
+             params.unverified=true.",
             Hints {
                 destructive: true,
                 ..Hints::default()
@@ -804,6 +810,9 @@ fn timeout_of(params: &Value, default_ms: u32) -> Duration {
 #[serde(rename_all = "snake_case")]
 enum SessionAction {
     Browsers,
+    BrowserEnhance,
+    BrowserEnhanceStatus,
+    BrowserRestoreNormal,
     Start,
     Open,
     Stop,
@@ -879,20 +888,31 @@ struct SessionArgs {
     /// sync: recover transient read-only refusals by waiting and syncing again, at most 3
     /// attempts. Never repeats an action.
     settle: Option<bool>,
-    /// open, sync: wait until the rendered VOM contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_for: Option<String>,
-    /// open, sync: wait until the rendered VOM no longer contains this substring (bounded polling).
+    /// open, sync: wait until the rendered VOM no longer contains this substring, ignoring `@vom`/`@view`/`@layers`/`Lx` framing lines unless queried directly (bounded polling).
     wait_not: Option<String>,
     /// open: lifecycle phase to wait for during navigation (load, domcontentloaded, networkidle,
     /// commit). Defaults to load.
     wait_until: Option<WaitUntil>,
+    /// sync: omit a fully cached unchanged VOM if you hold the previous observation.
+    compact: Option<bool>,
     /// sync: filter VOM lines to snippets containing any of these literal substrings.
     match_text: Option<Vec<String>>,
     /// sync: context lines around each match_text hit (default 12).
     context_lines: Option<usize>,
     /// wait: how long to wait for the user to hand back control, 0-25000 ms.
     /// open, sync with wait_for/wait_not: bounded wait budget in ms (1-120000 ms).
+    /// browser_enhance with wait=true: wait budget in ms (1-180000 ms).
     timeout_ms: Option<u64>,
+    /// browser_enhance: wait until consent + Firefox restart + recovery completes.
+    wait: Option<bool>,
+    /// browser_enhance: existing enhance_id to await (when daemon auto-initiated consent).
+    enhance_id: Option<String>,
+    /// browser_enhance: capability triggering enhanced mode (e.g. trusted_input, evaluate, emulate).
+    capability: Option<String>,
+    /// browser_enhance / browser_restore_normal: human-readable reason shown in consent UI & audit.
+    reason: Option<String>,
     /// open: context_id from the latest sync when navigating an already-synchronized session.
     context: Option<String>,
     /// open: observation_id from the latest sync when navigating an already-synchronized session.
@@ -931,6 +951,113 @@ async fn session(
 ) -> Result<Reply, CliError> {
     let session_or_implicit = || args.session.clone().unwrap_or_default();
     match args.action {
+        SessionAction::BrowserEnhance => {
+            only(
+                arguments,
+                "browser_enhance",
+                &[
+                    "browser",
+                    "session",
+                    "capability",
+                    "reason",
+                    "wait",
+                    "timeout_ms",
+                    "enhance_id",
+                ],
+            )?;
+            let ctx = build_ctx(conn_scope, None, None, None, None, None)?;
+            let client = connect(daemon, control).await?;
+            let wait_flag = args.wait.unwrap_or(false);
+            let timeout_ms = args.timeout_ms.unwrap_or(180_000).min(180_000);
+            let enhance_id = if let Some(existing) = args.enhance_id {
+                existing
+            } else {
+                let start_params = bsk_protocol::enhance::BrowserEnhanceParams {
+                    browser_instance_id: args.browser.clone(),
+                    session_id: args.session.clone(),
+                    capability: args.capability.clone(),
+                    reason: args.reason.clone(),
+                };
+                let started = client
+                    .rpc(
+                        &ctx,
+                        Method::BrowserEnhance,
+                        serde_json::to_value(&start_params).unwrap_or(Value::Null),
+                        Duration::from_secs(15),
+                    )
+                    .await?;
+                if !wait_flag {
+                    return Ok(Reply::json(started));
+                }
+                let parsed: bsk_protocol::enhance::BrowserEnhanceResult =
+                    serde_json::from_value(started.clone()).map_err(|err| {
+                        CliError::from_rpc(RpcError {
+                            code: ErrorCode::ProtocolError,
+                            message: format!("invalid browser.enhance result: {err}"),
+                            data: None,
+                        })
+                    })?;
+                if parsed.already_enhanced {
+                    return Ok(Reply::json(started));
+                }
+                parsed.enhance_id
+            };
+            let await_params = bsk_protocol::enhance::BrowserEnhanceAwaitParams {
+                enhance_id,
+                timeout_ms: Some(timeout_ms as u32),
+            };
+            let awaited = client
+                .rpc(
+                    &ctx,
+                    Method::BrowserEnhanceAwait,
+                    serde_json::to_value(&await_params).unwrap_or(Value::Null),
+                    Duration::from_millis(timeout_ms).saturating_add(Duration::from_secs(5)),
+                )
+                .await?;
+            if let Ok(parsed) = serde_json::from_value::<
+                bsk_protocol::enhance::BrowserEnhanceAwaitResult,
+            >(awaited.clone())
+                && let Some(err) = parsed.error
+            {
+                return Err(CliError::from_rpc(err));
+            }
+            Ok(Reply::json(awaited))
+        }
+        SessionAction::BrowserEnhanceStatus => {
+            only(arguments, "browser_enhance_status", &["browser"])?;
+            let ctx = build_ctx(conn_scope, None, None, None, None, None)?;
+            let params = bsk_protocol::enhance::BrowserEnhanceStatusParams {
+                browser_instance_id: args.browser.clone(),
+            };
+            let value = connect(daemon, control)
+                .await?
+                .rpc(
+                    &ctx,
+                    Method::BrowserEnhanceStatus,
+                    serde_json::to_value(&params).unwrap_or(Value::Null),
+                    Duration::from_secs(10),
+                )
+                .await?;
+            Ok(Reply::json(value))
+        }
+        SessionAction::BrowserRestoreNormal => {
+            only(arguments, "browser_restore_normal", &["browser", "reason"])?;
+            let ctx = build_ctx(conn_scope, None, None, None, None, None)?;
+            let params = bsk_protocol::enhance::BrowserRestoreNormalParams {
+                browser_instance_id: args.browser.clone(),
+                reason: args.reason.clone(),
+            };
+            let value = connect(daemon, control)
+                .await?
+                .rpc(
+                    &ctx,
+                    Method::BrowserRestoreNormal,
+                    serde_json::to_value(&params).unwrap_or(Value::Null),
+                    Duration::from_secs(160),
+                )
+                .await?;
+            Ok(Reply::json(value))
+        }
         SessionAction::Browsers => {
             only(arguments, "browsers", &[])?;
             let wait = crate::cli::browser_wait::browser_connect_wait();
@@ -1156,14 +1283,14 @@ async fn session(
                     .to_owned()
             };
 
-            let nav_timeout_ms = timeout_ms.map_or(30_000, |ms| ms.max(30_000));
+            let nav_timeout_ms = timeout_ms.unwrap_or(30_000);
             let nav_reply = link
                 .rpc(
                     &ctx,
                     Method::ToolNavigate,
                     serde_json::to_value(session_open_navigate_params(
                         session_id.clone(),
-                        url,
+                        url.clone(),
                         args.wait_until,
                         nav_timeout_ms,
                     ))
@@ -1172,6 +1299,21 @@ async fn session(
                 )
                 .await?;
             let nav_tab_id = nav_reply["tab_id"].as_i64();
+            if nav_reply["reached"].as_str() == Some("timeout") {
+                let target_url = nav_reply["final_url"]
+                    .as_str()
+                    .or_else(|| nav_reply["url"].as_str())
+                    .unwrap_or(url.as_str());
+                return Err(CliError::from_rpc(
+                    orchestration::open_navigation_timeout_error(
+                        &session_id,
+                        nav_tab_id,
+                        target_url,
+                        nav_reply["error_text"].as_str(),
+                        nav_timeout_ms,
+                    ),
+                ));
+            }
             let wait_budget_ms = timeout_ms.unwrap_or(5_000);
             let sid_for_wait = session_id.clone();
             let max_tokens = args.max_tokens;
@@ -1286,6 +1428,7 @@ async fn session(
                         "wait_for",
                         "wait_not",
                         "timeout_ms",
+                        "compact",
                         "match_text",
                         "context_lines",
                     ],
@@ -1425,7 +1568,13 @@ async fn session(
                 let should_hydrate = reply.get("kind").and_then(Value::as_str) == Some("unchanged")
                     || has_wait_conditions
                     || has_match_text;
-                if should_hydrate {
+                if args.compact == Some(true)
+                    && !has_wait_conditions
+                    && !has_match_text
+                    && orchestration::can_omit_cached_vom(&reply, sync_scope_meta.as_ref())
+                {
+                    reply["vom_omitted"] = Value::Bool(true);
+                } else if should_hydrate {
                     orchestration::hydrate_cached_observation(&mut reply, sync_scope_meta.as_ref());
                 }
                 if let Some(needles) = args.match_text.filter(|v| !v.is_empty()) {
@@ -1670,6 +1819,8 @@ struct InspectArgs {
     max_text_chars: Option<u32>,
     /// console: include stack frames.
     include_stack: Option<bool>,
+    /// console: include browser-level messages (Firefox enhanced mode).
+    include_browser: Option<bool>,
     /// extract: discover, table, or list. Discover first and use a returned target_id.
     extract_action: Option<ExtractAction>,
     /// extract: root selector, target_id or ref; choose at most one.
@@ -2207,7 +2358,9 @@ struct InteractArgs {
     /// delta_x, delta_y. drag: source and target ({ref} or {selector}) or delta ({x, y}), mode,
     /// hold_ms. upload: files (array of paths), optional mode (input|drop; prefer the observed @eN
     /// ref of the visible upload button/trigger, or target input[type=file] directly via selector
-    /// even when hidden). download: out path, optional overwrite. All accept timeout_ms.
+    /// even when hidden). download: out path, optional overwrite. For in-page clicks and
+    /// key presses, no_popup_tracking=true skips waiting for and claiming new tabs.
+    /// All accept timeout_ms.
     #[serde(default)]
     params: Map<String, Value>,
     /// context_id from the latest sync. Required for actions on tabs under shared control.
@@ -2572,6 +2725,8 @@ async fn interact(link: &Link, prepared: Prepared) -> Result<Reply, CliError> {
                         transfer_id: id.clone(),
                         name: name.clone(),
                         staged_path: None,
+                        bytes_base64: None,
+                        mime_type: None,
                     })
                     .collect(),
                 mode,
@@ -3911,8 +4066,13 @@ async fn run_video(
     let (value, failed) = link
         .blocking(move |rpc| {
             video::run_command_with_rpc(command, |params| {
+                let timeout = if matches!(params, bsk_protocol::tools::VideoParams::Start { .. }) {
+                    Duration::from_secs(160)
+                } else {
+                    TOOL_IPC_TIMEOUT
+                };
                 let value = serde_json::to_value(params).map_err(|e| invalid(e.to_string()))?;
-                rpc(&ctx, Method::ToolVideo, value, TOOL_IPC_TIMEOUT)
+                rpc(&ctx, Method::ToolVideo, value, timeout)
             })
         })
         .await??;

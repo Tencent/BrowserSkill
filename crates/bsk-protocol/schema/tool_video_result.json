@@ -167,6 +167,13 @@
           "minimum": 0,
           "type": "integer"
         },
+        "degraded": {
+          "description": "True when recorded via degraded screenshot polling (e.g. Firefox < 154 or user declined enhance).",
+          "type": [
+            "boolean",
+            "null"
+          ]
+        },
         "dropped_frames": {
           "format": "uint64",
           "minimum": 0,
@@ -190,6 +197,13 @@
         },
         "exported": {
           "type": "boolean"
+        },
+        "format": {
+          "description": "Container format when it differs from the default `\"mp4\"` (e.g. `\"webm\"` for Firefox BiDi screencast).",
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "frames": {
           "format": "uint64",

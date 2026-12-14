@@ -537,6 +537,261 @@
           "value": null
         }
       ]
+    },
+    {
+      "name": "v06_annotations",
+      "scene": {
+        "viewport": {
+          "width": 1280,
+          "height": 720
+        },
+        "nodes": [
+          {
+            "id": 1,
+            "parentId": null,
+            "tag": "main",
+            "role": "main"
+          },
+          {
+            "id": 2,
+            "parentId": 1,
+            "tag": "span",
+            "role": "StaticText",
+            "name": "Password"
+          },
+          {
+            "id": 3,
+            "parentId": 1,
+            "tag": "input",
+            "role": "textbox",
+            "sensitive": true,
+            "inputState": "filled",
+            "attrs": {
+              "type": "password"
+            }
+          },
+          {
+            "id": 4,
+            "parentId": 1,
+            "tag": "input",
+            "role": "textbox",
+            "sensitive": true,
+            "inputState": "filled",
+            "attrs": {
+              "type": "password"
+            }
+          },
+          {
+            "id": 5,
+            "parentId": 1,
+            "tag": "div",
+            "role": "group",
+            "name": "ORD-1"
+          },
+          {
+            "id": 20,
+            "parentId": 5,
+            "tag": "span",
+            "role": "StaticText",
+            "name": "Qty [pcs]"
+          },
+          {
+            "id": 6,
+            "parentId": 5,
+            "tag": "input",
+            "role": "textbox",
+            "placeholder": "0",
+            "value": "5",
+            "inputState": "filled",
+            "attrs": {
+              "type": "text"
+            }
+          },
+          {
+            "id": 7,
+            "parentId": 1,
+            "tag": "select",
+            "role": "combobox",
+            "name": "Country",
+            "value": "US",
+            "selectOptions": [
+              { "value": "US", "label": "US", "selected": true },
+              { "value": "UK", "label": "UK" },
+              { "value": "JP", "label": "JP" }
+            ]
+          },
+          {
+            "id": 8,
+            "parentId": 1,
+            "tag": "div",
+            "role": "combobox",
+            "name": "Status",
+            "expanded": false
+          },
+          {
+            "id": 9,
+            "parentId": 1,
+            "tag": "div",
+            "role": "combobox",
+            "name": "Tier",
+            "expanded": true
+          },
+          {
+            "id": 10,
+            "parentId": 1,
+            "tag": "table",
+            "role": "table",
+            "name": "Users"
+          },
+          {
+            "id": 11,
+            "parentId": 10,
+            "tag": "tr",
+            "role": "row"
+          },
+          {
+            "id": 12,
+            "parentId": 11,
+            "tag": "td",
+            "role": "cell",
+            "name": "Alice"
+          },
+          {
+            "id": 13,
+            "parentId": 11,
+            "tag": "td",
+            "role": "cell",
+            "name": "Active"
+          },
+          {
+            "id": 14,
+            "parentId": 10,
+            "tag": "tr",
+            "role": "row"
+          },
+          {
+            "id": 15,
+            "parentId": 14,
+            "tag": "td",
+            "role": "cell",
+            "name": "Bob"
+          },
+          {
+            "id": 16,
+            "parentId": 14,
+            "tag": "td",
+            "role": "cell",
+            "name": "Paused"
+          },
+          {
+            "id": 17,
+            "parentId": 10,
+            "tag": "tr",
+            "role": "row"
+          },
+          {
+            "id": 18,
+            "parentId": 17,
+            "tag": "td",
+            "role": "cell",
+            "name": "Carol"
+          },
+          {
+            "id": 19,
+            "parentId": 17,
+            "tag": "td",
+            "role": "cell",
+            "name": "Active"
+          }
+        ]
+      },
+      "text": "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  main\n    @e1 textbox [field: \"Password\"] [filled] =\"•••\"\n    @e2 textbox [filled] =\"•••\"\n    group \"ORD-1\"\n      @e3 textbox [field: \"Qty [pcs]\"] [filled] placeholder=\"0\" =\"5\"\n    @e4 combobox \"Country\" =\"US\" [options: \"US\"* | \"UK\" | \"JP\"]\n    @e5 combobox \"Status\" [custom-dropdown: click to open]\n    @e6 combobox \"Tier\" [custom-dropdown: expanded]\n    table \"Users\"\n      row \"Alice | Active\"\n      row \"Bob | Paused\"\n      row \"Carol | Active\"",
+      "lines": [
+        {
+          "ref": null,
+          "role": "main",
+          "name": null,
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e1",
+          "role": "textbox",
+          "name": "Password",
+          "ctx": null,
+          "value": "•••"
+        },
+        {
+          "ref": "e2",
+          "role": "textbox",
+          "name": null,
+          "ctx": null,
+          "value": "•••"
+        },
+        {
+          "ref": null,
+          "role": "group",
+          "name": "ORD-1",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e3",
+          "role": "textbox",
+          "name": "Qty [pcs]",
+          "ctx": null,
+          "value": "5"
+        },
+        {
+          "ref": "e4",
+          "role": "combobox",
+          "name": "Country",
+          "ctx": null,
+          "value": "US"
+        },
+        {
+          "ref": "e5",
+          "role": "combobox",
+          "name": "Status",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e6",
+          "role": "combobox",
+          "name": "Tier",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "table",
+          "name": "Users",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "row",
+          "name": "Alice | Active",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "row",
+          "name": "Bob | Paused",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "row",
+          "name": "Carol | Active",
+          "ctx": null,
+          "value": null
+        }
+      ]
     }
   ]
 }

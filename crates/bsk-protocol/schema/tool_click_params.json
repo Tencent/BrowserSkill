@@ -146,6 +146,13 @@
         "null"
       ]
     },
+    "no_popup_tracking": {
+      "description": "Skip popup observation for this input. New tabs will not gain task control.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "observation_id": {
       "description": "Sync's single-use baseline for untargeted/visual actions under target policy,\nincluding untargeted keys and displacement-only drags. Drags with a\ntarget ref/selector need only context_id. A script needs it only when it\nstates no expect facts; passing both checks the whole page as well.\nStrict-policy drag instead accepts its legacy ref-map observation token.",
       "type": [
@@ -182,6 +189,13 @@
       "minimum": 1,
       "type": [
         "integer",
+        "null"
+      ]
+    },
+    "trusted": {
+      "description": "Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).",
+      "type": [
+        "boolean",
         "null"
       ]
     }

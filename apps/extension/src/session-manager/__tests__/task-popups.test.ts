@@ -449,6 +449,28 @@ it("observes late events until 100ms after the last input without extending for 
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it("returns immediately without observing or claiming popups when explicitly opted out", async () => {
+  const f = await fixture();
+  const claimed = vi.fn();
+  const result = await withTaskPopups(
+    f.manager,
+    { session_id: "one", no_popup_tracking: true },
+    async (input) => {
+      input(10);
+      expect(f.targets.listeners.size).toBe(0);
+      f.open(10, 20);
+      return 42;
+    },
+    claimed,
+  );
+  expect(result).toBe(42);
+  f.open(10, 21);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(claimed).not.toHaveBeenCalled();
+  expect(f.task.observedTabs?.size ?? 0).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("does not add a tail when no input was sent", async () => {
   const f = await fixture();
   expect(await withTaskPopups(f.manager, { session_id: "one" }, async () => 42)).toBe(42);

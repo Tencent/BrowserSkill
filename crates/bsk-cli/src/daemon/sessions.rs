@@ -556,6 +556,23 @@ impl SessionRegistry {
         }
     }
 
+    /// Update a recovered session's `agent_window_id` after Firefox restarts.
+    pub fn update_agent_window_id(
+        &self,
+        id: &SessionId,
+        browser: &BrowserId,
+        agent_window_id: i64,
+    ) {
+        let mut guard = self.inner.lock().expect("session registry poisoned");
+        if let Some(session) = guard
+            .sessions
+            .get_mut(id)
+            .filter(|s| &s.browser_id == browser)
+        {
+            session.agent_window_id = Some(agent_window_id);
+        }
+    }
+
     pub fn get(&self, id: &SessionId) -> Option<Session> {
         self.inner
             .lock()
@@ -1204,6 +1221,13 @@ async fn finish_aborted_start(
     outcome
 }
 
+/// Budget for `tool.session_stop` rollback after an aborted/timed-out
+/// `tool.session_start` completed on the extension. Closing an Agent Window
+/// and syncing runtime content scripts (especially on Firefox) can exceed the
+/// general 2s tool-cancel cleanup budget; give rollback enough room so we do
+/// not strand live Agent Windows under `CleanupFailed`.
+const SESSION_START_ROLLBACK_TIMEOUT: Duration = Duration::from_secs(8);
+
 async fn rollback_extension_session(
     client: &Arc<BrowserClient>,
     session_id: &SessionId,
@@ -1230,13 +1254,13 @@ async fn rollback_extension_session(
             return Err("browser disconnected before rollback was queued".into());
         }
     };
-    let response = match timeout(CANCEL_CLEANUP_TIMEOUT, waiter).await {
+    let response = match timeout(SESSION_START_ROLLBACK_TIMEOUT, waiter).await {
         Ok(Ok(response)) => response,
         Ok(Err(_)) => return Err("browser disconnected during rollback".into()),
         Err(_) => {
             client.pending.lock().unwrap().cancel(&rollback_id);
             return Err(format!(
-                "extension did not finish rollback within {CANCEL_CLEANUP_TIMEOUT:?}"
+                "extension did not finish rollback within {SESSION_START_ROLLBACK_TIMEOUT:?}"
             ));
         }
     };
@@ -1435,6 +1459,8 @@ mod link_tests {
             let (tx, rx) = mpsc::unbounded_channel();
             let client = Arc::new(BrowserClient {
                 id: BrowserId("browser".into()),
+                origin: String::new(),
+                engine: bsk_protocol::BrowserEngine::Chromium,
                 browser_name: "chrome".into(),
                 browser_version: "1".into(),
                 extension_version: "0.1.0".into(),
@@ -1446,6 +1472,7 @@ mod link_tests {
                 connected_at_ms: 0,
                 version_skew: false,
                 liveness,
+                enhance: std::sync::Mutex::new(Default::default()),
             });
             self.browsers.insert(Arc::clone(&client));
             (client, rx)

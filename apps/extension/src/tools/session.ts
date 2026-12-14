@@ -75,7 +75,7 @@ export interface SessionStartDeps {
 
 export interface SessionStopDeps {
   signal?: AbortSignal;
-  cdp?: Partial<Pick<CdpRunner, "releaseSessionTab">> &
+  cdp?: Partial<Pick<CdpRunner, "releaseSessionTab" | "closeAgentTab">> &
     DialogCleanupCdp & {
       detachSession(sessionId: string): Promise<void>;
     };
@@ -361,16 +361,19 @@ async function stopSession(
         const ended = interrupted();
         if (ended) return ended;
         try {
-          if (queryApi) {
-            const liveTabs = await queryApi.query({ windowId: ctx.agentWindowId });
-            const ended = interrupted();
-            if (ended) return ended;
-            if (liveTabs.length === 1 && liveTabs[0]?.id === tabId) {
-              deferredAgentTabs.add(tabId);
-              continue;
+          const closedViaDriver = await deps.cdp?.closeAgentTab?.(params.session_id, tabId);
+          if (!closedViaDriver) {
+            if (queryApi) {
+              const liveTabs = await queryApi.query({ windowId: ctx.agentWindowId });
+              const ended = interrupted();
+              if (ended) return ended;
+              if (liveTabs.length === 1 && liveTabs[0]?.id === tabId) {
+                deferredAgentTabs.add(tabId);
+                continue;
+              }
             }
+            await tabsApi.remove(tabId);
           }
-          await tabsApi.remove(tabId);
           ctx.agentCreatedTabs.delete(tabId);
         } catch (err) {
           // Tab may already be gone (closed by the user). Non-fatal.
@@ -383,7 +386,8 @@ async function stopSession(
     if (ended) return ended;
 
     // Step 5: decide whether to release (keep) the window or close it.
-    let shouldRelease = (ctx.observedTabs?.size ?? 0) > 0;
+    // If Chrome cannot enumerate the window, never close known user pages.
+    let shouldRelease = Boolean(ctx.observedTabs?.size || ctx.userAddedTabs?.size);
     if (queryApi) {
       try {
         const liveWindowTabs = await queryApi.query({ windowId: ctx.agentWindowId });
@@ -414,7 +418,10 @@ async function stopSession(
             const ended = interrupted();
             if (ended) return ended;
             try {
-              await tabsApi.remove(tab.id);
+              const closedViaDriver = await deps.cdp?.closeAgentTab?.(params.session_id, tab.id);
+              if (!closedViaDriver) {
+                await tabsApi.remove(tab.id);
+              }
               ctx.agentCreatedTabs.delete(tab.id);
             } catch (err) {
               console.warn(`[bsk session_stop] failed to close deferred agent tab ${tab.id}`, err);
@@ -445,7 +452,7 @@ async function stopSession(
         shouldRelease = userTabs.length > 0;
       } catch {
         // A failed query does not prove the window is gone. Preserve the
-        // release decision when observed tabs are known to require protection.
+        // release decision for observed popups and user-added tabs.
       }
     }
 

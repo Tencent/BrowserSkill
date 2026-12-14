@@ -320,3 +320,33 @@ export function claimIdempotentContentScript(
     }
   };
 }
+
+const SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL = Symbol.for("bsk.cooperation.syntheticAgentInputDepth");
+
+/**
+ * Marks synchronous extension-owned synthetic DOM input (e.g. Firefox CDP shim
+ * mouse/key/insertText/drag dispatch) in the isolated-world global scope so the
+ * cooperation capture content script attributes browser-generated trusted side
+ * effects (such as checkbox/radio activation `input`/`change`, `<label>` click
+ * forwarding, or `execCommand("insertText")` on `contenteditable`) to the agent
+ * rather than to a human user. Main-world page JS cannot observe or forge this
+ * isolated-world symbol.
+ */
+export function withSyntheticAgentInput<T>(fn: () => T): T {
+  const scope = globalThis as Record<symbol, number | undefined>;
+  scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) + 1;
+  try {
+    return fn();
+  } finally {
+    const next = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 1) - 1;
+    if (next <= 0) delete scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL];
+    else scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = next;
+  }
+}
+
+export function isSyntheticAgentInputActive(): boolean {
+  return (
+    ((globalThis as Record<symbol, number | undefined>)[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) >
+    0
+  );
+}

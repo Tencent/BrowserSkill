@@ -310,10 +310,10 @@ function isNoisyText(value: string): boolean {
   if (/\$\(function|document\.|window\.|\.onclick\s*=|function\s*\(|var\s+\w+\s*=/.test(clean)) {
     return true;
   }
-  if (/(https?:\/\/|encodeURIComponent|site_code|target="_blank")/.test(clean)) return true;
+  if (/(encodeURIComponent|site_code|target="_blank")/.test(clean)) return true;
   if (/^\[?if\s+[^\]]+\]?>?$/i.test(clean)) return true;
   if (/^<!\[endif\]?>$/i.test(clean)) return true;
-  if (/^(top|header|footer|nav|bigpic|login|登录|开始|结束)[、,\s]*(开始|结束)?$/i.test(clean)) {
+  if (/^(top|header|footer|nav|bigpic|login|登录)[、,\s]*(开始|结束)$/i.test(clean)) {
     return true;
   }
   if (/(^|[、,\s])(top|bigpic|登录)\s*(开始|结束)($|[、,\s])/.test(key)) return true;
@@ -457,6 +457,45 @@ function isContentEditable(node: VomNode): boolean {
   return (
     contentEditable === "" || contentEditable === "true" || contentEditable === "plaintext-only"
   );
+}
+
+/**
+ * Ids of nodes inside a contenteditable editing host. Blink reports every node
+ * there as clickable, so the flag is no evidence of a handler: the paragraphs and
+ * inline runs of an editor are text, and the host is the control. A
+ * `contenteditable="false"` island (an attachment card, a mention chip) is not
+ * editable content, so its controls stay recoverable.
+ */
+function editableContentIds(nodes: VomNode[], parentMap: Map<number, number | null>): Set<number> {
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  const inside = new Map<number, boolean>();
+  const resolve = (nodeId: number): boolean => {
+    const path: number[] = [];
+    let current: number | null = nodeId;
+    let result = false;
+    while (current !== null) {
+      const known = inside.get(current);
+      if (known !== undefined) {
+        result = known;
+        break;
+      }
+      path.push(current);
+      if (byId.get(current)?.attrs?.contenteditable?.toLowerCase() === "false") break;
+      const parentId: number | null = parentMap.get(current) ?? null;
+      const parent = parentId === null ? undefined : byId.get(parentId);
+      if (!parent) break;
+      if (isContentEditable(parent)) {
+        result = true;
+        break;
+      }
+      current = parentId;
+    }
+    for (const id of path) inside.set(id, result);
+    return result;
+  };
+  const ids = new Set<number>();
+  for (const node of nodes) if (resolve(node.id)) ids.add(node.id);
+  return ids;
 }
 
 const ICON_REFERENCE_MARKERS = new Set(["glyph", "icon", "icons", "symbol"]);
@@ -703,10 +742,18 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
     });
   }
 
+  const parentMap = buildParentMap(nodes);
+  const editableContent = nodes.some(isContentEditable)
+    ? editableContentIds(nodes, parentMap)
+    : new Set<number>();
   const eligible: VomNode[] = [];
   for (const node of nodes) {
     // Drag evidence adds a capability; it must not suppress existing role/name recovery.
-    if (!isSemanticReferenceNode(node) && passesStaticRecoveryGuards(node)) {
+    if (
+      !isSemanticReferenceNode(node) &&
+      passesStaticRecoveryGuards(node) &&
+      !editableContent.has(node.id)
+    ) {
       eligible.push(node);
     }
   }
@@ -750,14 +797,16 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   pruneControlSkinRecoveries(children, recoveredIds);
   if (recoveredIds.size === 0) return nodes;
 
-  const parentMap = buildParentMap(nodes);
+  const byId = new Map(nodes.map((node) => [node.id, node]));
   const prunedAncestors = new Set<number>();
   for (const nodeId of [...recoveredIds]) {
     let current = parentMap.get(nodeId) ?? null;
     let guard = 0;
     while (current !== null && !prunedAncestors.has(current) && guard <= parentMap.size) {
       prunedAncestors.add(current);
-      recoveredIds.delete(current);
+      // An editing host stays the textbox even when a control inside it is recovered.
+      const ancestor = byId.get(current);
+      if (!ancestor || !isContentEditable(ancestor)) recoveredIds.delete(current);
       current = parentMap.get(current) ?? null;
       guard += 1;
     }
@@ -1158,6 +1207,7 @@ function renderNodeLine(
   const role = normalizedRole(node);
   const fillable = ["textbox", "searchbox"].includes(role);
   if (node.disabled) line += " [disabled]";
+  if (node.readonly && role !== "combobox") line += " [readonly]";
   const selection = selectionMarker(node);
   if (selection) line += ` [${selection}]`;
   if (node.checked !== undefined) {
@@ -1308,6 +1358,7 @@ interface RenderStackEntry {
   node: VomNode;
   depth: number;
   onlyInteractive?: boolean;
+  contextParent?: VomNode;
 }
 
 function pushRenderChildren(
@@ -1345,7 +1396,7 @@ function* renderTreeRows(
   pushRenderChildren(stack, children.get(null) ?? [], 1);
 
   while (stack.length > 0) {
-    const { node, depth, onlyInteractive } = stack.pop() as RenderStackEntry;
+    const { node, depth, onlyInteractive, contextParent } = stack.pop() as RenderStackEntry;
 
     if (state.consumedCaptionIds.has(node.id)) {
       continue;
@@ -1394,7 +1445,11 @@ function* renderTreeRows(
       continue;
     }
 
-    const foldedCells = state.foldedRowCells.get(node.id);
+    const actionRow =
+      normalizedRole(node) === "row" && state.hasInteractiveDescendant.has(node.id)
+        ? simpleActionRow(node, rawParent, state)
+        : undefined;
+    const foldedCells = actionRow?.text ?? state.foldedRowCells.get(node.id);
     if (foldedCells !== undefined && node.visualKey === undefined) {
       const parent = observation ? rawParent : undefined;
       const parentLabel = parent ? rawParentLabel : undefined;
@@ -1408,6 +1463,8 @@ function* renderTreeRows(
         frameId: node.frameId,
         text: `${indent}row ${JSON.stringify(foldedCells)}`,
       };
+      // Keep the original semantic tree for handle context and stable refs.
+      if (actionRow) stack.push({ node: actionRow.action, depth: depth + 1, contextParent: node });
       continue;
     }
 
@@ -1428,8 +1485,12 @@ function* renderTreeRows(
         ? `${indent}@${ref} canvas ${JSON.stringify(Array.from(label).slice(0, 160).join(""))} [visual:screenshot]`
         : minimal!
       : renderNodeLine(node, depth, ref, context, surface, state.redactValues, state);
-    const parent = observation ? rawParent : undefined;
-    const parentLabel = parent ? rawParentLabel : undefined;
+    const parent = observation ? (contextParent ?? rawParent) : undefined;
+    const parentLabel = parent
+      ? contextParent
+        ? cleaned(contextParent.name)
+        : rawParentLabel
+      : undefined;
     yield {
       ...(parent
         ? {
@@ -1564,6 +1625,73 @@ function isTrailingSuffixOfPreviousControl(
     if (sameRowAsPrev && curBelowPrev) return true;
   }
   return false;
+}
+
+// A native table often repeats each value in the row name, the cell and
+// its StaticText, then repeats the action label in its enclosing cell.
+function simpleActionRow(row: VomNode, parent: VomNode | undefined, state: RenderState) {
+  if (
+    !parent ||
+    (!["table", "rowgroup"].includes(normalizedRole(parent)) &&
+      !(normalizedTag(parent) === "tbody" && normalizedRole(parent) === "none")) ||
+    normalizedTag(row) !== "tr" ||
+    state.visualAncestors.has(row.id) ||
+    Number.isFinite(state.maxDepth)
+  )
+    return;
+  const cells = state.children.get(row.id);
+  if (!cells || cells.length < 3) return;
+  const plain = (n: VomNode) =>
+    n.visualKey === undefined &&
+    !isVomReferenceNode(n) &&
+    !n.clickable &&
+    !n.focused &&
+    !n.value &&
+    !n.placeholder &&
+    !n.disabled &&
+    !n.readonly &&
+    !n.sensitive &&
+    n.checked === undefined &&
+    !n.hasPopup &&
+    n.expanded === undefined &&
+    !n.inputState &&
+    !state.scopeMap.has(n.id) &&
+    !state.surfaceMap.has(n.id) &&
+    !Object.keys(n.attrs ?? {}).some((key) => !["id", "class", "style"].includes(key));
+  if (!plain(row)) return;
+  const labels: string[] = [];
+  for (let i = 0; i < cells.length; i++) {
+    const cell = cells[i];
+    if (normalizedRole(cell) !== "cell" || normalizedTag(cell) !== "td" || !plain(cell)) return;
+    const name = cleaned(cell.name);
+    const kids = state.children.get(cell.id) ?? [];
+    if (i === cells.length - 1) {
+      const action = kids[0];
+      if (
+        kids.length !== 1 ||
+        !isVomReferenceNode(action) ||
+        !["button", "link"].includes(normalizedRole(action)) ||
+        !name ||
+        cleaned(action.name) !== name ||
+        cleaned(row.name) !== labels.join(" ")
+      )
+        return;
+      return { text: labels.join(" | "), action };
+    }
+    if (!name || name.includes("|") || kids.length > 1) return;
+    const echo = kids[0];
+    if (
+      echo &&
+      (normalizedRole(echo) !== "statictext" ||
+        !plain(echo) ||
+        cleaned(echo.name) !== name ||
+        // Same criterion as the StaticText echo suppression in renderTreeRows.
+        // Chrome may include InlineTextBox descendants.
+        state.hasInteractiveDescendant.has(echo.id))
+    )
+      return;
+    labels.push(name);
+  }
 }
 
 function extractPureReadOnlyRowText(
@@ -2178,8 +2306,9 @@ export function prepareObservationRender(
 } {
   const recovered = applyVomInteractionRecovery(scene.nodes);
   const layer = detectBlockingLayer(recovered, scene.viewport, scene.rootFrameId);
-  const recoveredById = new Map(recovered.map((n) => [n.id, n]));
-  let nextId = recovered.reduce((max, n) => Math.max(max, n.id), 0) + 1;
+  const hasVisuals = Boolean(scene.visuals?.length);
+  const recoveredById = new Map(hasVisuals ? recovered.map((n) => [n.id, n] as const) : []);
+  let nextId = hasVisuals ? recovered.reduce((max, n) => Math.max(max, n.id), 0) + 1 : 0;
   // Scope targets participate in existing filtering, never in blocker detection.
   // Keep the exact source as parent so an excluded source cannot reappear via fallback.
   const visualTargets: VomNode[] = (scene.visuals ?? []).map((v) => ({
@@ -2203,9 +2332,9 @@ export function prepareObservationRender(
     const source = sourceId === undefined ? undefined : recoveredById.get(sourceId);
     if (source) visualSources.set(visualTargets[i].id, { ...source, rect: visualTargets[i].rect });
   }
-  const scopeNodes = [...recovered, ...visualTargets];
+  const scopeNodes = hasVisuals ? [...recovered, ...visualTargets] : recovered;
   const members = layer ? new Set(layer.members) : undefined;
-  if (members && layer) {
+  if (hasVisuals && members && layer) {
     const blocker = recoveredById.get(layer.rootId)!;
     for (let i = 0; i < visualTargets.length; i++) {
       const target = visualTargets[i];
@@ -2225,6 +2354,39 @@ export function prepareObservationRender(
     : options.activeRegionPolicy
       ? applyActiveRegionPolicy(scopeNodes, scene, visualSources)
       : scopeNodes;
+  const representedSources = new Set<number>();
+  const nodes = hasVisuals ? placeVisualTargets(scoped, scene, nextId, representedSources) : scoped;
+  const headers = [
+    "@vom 1",
+    `@view ${scene.viewport.width}x${scene.viewport.height}`,
+    `@layers ${layer ? 2 : 1} focus=L1`,
+    layer ? `L1 ${layer.kind} cover=${Math.round(layer.coverage * 100)}%` : "L1 page",
+  ];
+  const state = createRenderState(
+    nodes,
+    options,
+    [],
+    scene.surfaces ?? [],
+    scene.activeScopeBlocks ?? [],
+  );
+  function* rows(): Generator<RenderRow> {
+    yield* renderTreeRows(state.children, state, true, representedSources);
+    if (layer)
+      yield {
+        text: renderPageOcclusionLine(
+          countRenderable(recovered.filter((n) => !included!.has(n.id))),
+        ),
+      };
+  }
+  return { headers, rows: rows(), truncated: () => state.truncated };
+}
+
+function placeVisualTargets(
+  scoped: VomNode[],
+  scene: VomScene,
+  nextId: number,
+  representedSources: Set<number>,
+): VomNode[] {
   const allowedVisualParents = new Map<number, number | null>();
   for (const n of scoped) {
     if (n.visualKey !== undefined) allowedVisualParents.set(n.visualKey, n.parentId);
@@ -2235,7 +2397,6 @@ export function prepareObservationRender(
   const before = new Map<number, VomNode[]>();
   const tail: VomNode[] = [];
   const fallbackGroups = new Map<string, number>();
-  const representedSources = new Set<number>();
   for (const v of scene.visuals ?? []) {
     if (!allowedVisualParents.has(v.key)) continue;
     const source = v.sourceId === undefined ? undefined : byId.get(v.sourceId);
@@ -2310,28 +2471,5 @@ export function prepareObservationRender(
       before.set(v.beforeId, list);
     } else tail.push(node);
   }
-  const nodes = visible.flatMap((n) => [...(before.get(n.id) ?? []), n]).concat(tail);
-  const headers = [
-    "@vom 1",
-    `@view ${scene.viewport.width}x${scene.viewport.height}`,
-    `@layers ${layer ? 2 : 1} focus=L1`,
-    layer ? `L1 ${layer.kind} cover=${Math.round(layer.coverage * 100)}%` : "L1 page",
-  ];
-  const state = createRenderState(
-    nodes,
-    options,
-    [],
-    scene.surfaces ?? [],
-    scene.activeScopeBlocks ?? [],
-  );
-  function* rows(): Generator<RenderRow> {
-    yield* renderTreeRows(state.children, state, true, representedSources);
-    if (layer)
-      yield {
-        text: renderPageOcclusionLine(
-          countRenderable(recovered.filter((n) => !included!.has(n.id))),
-        ),
-      };
-  }
-  return { headers, rows: rows(), truncated: () => state.truncated };
+  return visible.flatMap((n) => [...(before.get(n.id) ?? []), n]).concat(tail);
 }

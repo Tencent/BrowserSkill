@@ -174,9 +174,9 @@ attachment and frame document. See [structured extraction](structured-extraction
 
 | `scope` | Visible tabs |
 | --- | --- |
-| `user` | User profile windows (default) |
+| `user` | User profile windows |
 | `agent` | Current session's Agent Window only |
-| `all` | Agent Window + user windows for this session |
+| `all` | Agent Window + user windows for this session (default) |
 
 ## Concurrency
 
