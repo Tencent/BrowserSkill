@@ -115,6 +115,12 @@ Check the predecessor IDs in JSON when sharing a session. If the predecessor
 doesn't match, or you need the text again, run plain `bsk sync`.
 Waits, filters and truncated observations retain their usual output.
 
+`sync --compact --json` can also return `kind: "delta"` with
+`observation_patch.lines`. Match the previous context and observation IDs,
+check each 1-based line against `previous`, then replace it with `text`.
+Keep the new IDs. If any check fails, get the full page with plain `bsk sync`.
+Only an unchanged receipt sets `vom_omitted`.
+
 With `bsk open --compact --json` and `bsk sync --compact --json` the CLI writes
 one copy of any returned page in `observation.text`. The top-level `vom` alias
 is absent. Save a full response for `bsk view`. A receipt with `vom_omitted`

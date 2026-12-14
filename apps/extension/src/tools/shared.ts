@@ -925,7 +925,10 @@ export async function resolveTargetTab(
 
 function isExcludedImplicitTarget(ctx: SessionContext, tabId: number): boolean {
   return (
-    ((ctx.pendingRoutingTabs?.has(tabId) ?? false) && !isAgentControlledTab(ctx, tabId)) ||
+    (((ctx.pendingRoutingTabs?.has(tabId) ?? false) ||
+      (ctx.userAddedTabs?.has(tabId) ?? false) ||
+      Boolean(ctx.remote)) &&
+      !isAgentControlledTab(ctx, tabId)) ||
     (ctx.temporaryInputTabs?.has(tabId) ?? false)
   );
 }

@@ -79,7 +79,7 @@ pub(crate) fn split_target(
     explicit_selector: Option<String>,
 ) -> Result<(Option<String>, Option<String>), CliError> {
     match (positional, explicit_ref, explicit_selector) {
-        (None, None, None) => Err(CliError::Local(anyhow::anyhow!(
+        (None, None, None) => Err(CliError::invalid_params(anyhow::anyhow!(
             "missing target: pass <ref-or-selector>, --ref @eN, or --selector <css>"
         ))),
         (None, Some(r), None) => Ok((Some(r), None)),
@@ -91,7 +91,7 @@ pub(crate) fn split_target(
                 Ok((None, Some(t)))
             }
         }
-        _ => Err(CliError::Local(anyhow::anyhow!(
+        _ => Err(CliError::invalid_params(anyhow::anyhow!(
             "pass exactly one of: <target>, --ref, or --selector"
         ))),
     }
@@ -103,6 +103,10 @@ pub(crate) fn split_target(
 
 #[derive(Debug, Clone, Args)]
 pub struct ClickArgs {
+    /// Skip the popup observation wait for in-page input. New tabs will not be claimed.
+    #[arg(long)]
+    pub no_popup_tracking: bool,
+
     /// Bind a Canvas point click to the image returned by screenshot --ref.
     #[arg(long = "capture", requires_all = ["image_x", "image_y"], conflicts_with = "selector")]
     pub capture_id: Option<String>,
@@ -170,6 +174,7 @@ pub fn dispatch_click(
         .map_err(|e| CliError::Local(anyhow::anyhow!("--modifiers: {e}")))?;
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = ClickParams {
+        no_popup_tracking: args.no_popup_tracking.then_some(true),
         capture_id: args.capture_id.clone(),
         image_x: args.image_x,
         image_y: args.image_y,
@@ -570,6 +575,10 @@ pub fn dispatch_fill(
 
 #[derive(Debug, Clone, Args)]
 pub struct PressArgs {
+    /// Skip the popup observation wait for in-page input. New tabs will not be claimed.
+    #[arg(long)]
+    pub no_popup_tracking: bool,
+
     /// Key spec (`Enter`, `Ctrl+A`, `ArrowLeft`, `a`).
     pub key: String,
 
@@ -616,6 +625,7 @@ pub fn dispatch_press(
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
     let params = PressParams {
+        no_popup_tracking: args.no_popup_tracking.then_some(true),
         session_id: args.session.clone().unwrap_or_default(),
         key: args.key.clone(),
         modifiers: if modifiers.is_empty() {

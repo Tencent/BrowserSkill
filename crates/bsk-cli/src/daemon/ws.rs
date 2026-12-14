@@ -560,6 +560,13 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     );
     let version_skew = match compat {
         HandshakeCompat::Reject { reason } => {
+            state.record_protocol_mismatch(
+                &params.protocol_version,
+                &params.version.to_string(),
+                PROTOCOL_VERSION,
+                &our_app_version.to_string(),
+                reason.clone(),
+            );
             let resp = ResponseFrame {
                 id: request.id.clone(),
                 body: ResponseBody::Err(RpcError {
@@ -692,6 +699,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
         connected_at_ms,
         version_skew,
         liveness: super::browsers::Liveness::default(),
+        heavy_permits: super::browsers::default_heavy_permits(),
         enhance: std::sync::Mutex::new(super::browsers::BrowserEnhanceRuntime {
             state: if initial_enhanced {
                 bsk_protocol::EnhanceState::Enhanced
@@ -706,6 +714,7 @@ pub(super) async fn drive_connection<S: tokio::io::AsyncRead + tokio::io::AsyncW
     });
     let client_closed = client.closed_token();
     state.browsers.insert(Arc::clone(&client));
+    state.clear_protocol_mismatch();
     authorization.register(&client);
     drop(registration);
     super::enhance::EnhanceCoordinator::on_firefox_connected(
@@ -1843,6 +1852,7 @@ mod session_user_interrupt_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(crate::daemon::browsers::BrowserEnhanceRuntime::default()),
         });
         state.browsers.insert(Arc::clone(&browser));

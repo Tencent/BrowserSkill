@@ -128,6 +128,7 @@ impl DaemonStatus {
             browsers: Vec::new(),
             sessions: Vec::new(),
             version_skew_browsers: Vec::new(),
+            last_protocol_mismatch: None,
             ipc_envelope: true,
         }
     }
@@ -172,6 +173,7 @@ impl DaemonStatus {
             browsers,
             sessions,
             version_skew_browsers,
+            last_protocol_mismatch: state.recent_protocol_mismatch(),
             ipc_envelope: true,
         }
     }
@@ -944,6 +946,7 @@ mod selector_miss_payload_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         })
     }

@@ -170,6 +170,8 @@ export interface CooperationDeps {
   now?: () => number;
 }
 const DEFAULT_FRAME_REPLY_MS = 3_000;
+const DEFAULT_SYNC_FRAME_REPLY_MS = 8_000;
+const HIDDEN_GAP_CHILD_READ_TIMEOUT_MS = 2_000;
 const MAX_FRAME_REPLY_MS = 25_000;
 const QUIET_MS = 2_000;
 /**
@@ -408,6 +410,7 @@ export class CooperationController implements ControlAuthority {
   private readonly tabs = new Map<number, TabState>();
   /** Keep a lost task target until explicit replacement; never fall back to the active tab. */
   private readonly defaultTabs = new Map<string, number>();
+  private readonly stoppedSessions = new Set<string>();
   private readonly sessionCdps = new Map<string, Set<object>>();
   private readonly now: () => number;
   constructor(private readonly deps: CooperationDeps) {
@@ -432,6 +435,22 @@ export class CooperationController implements ControlAuthority {
   }
   hasSession(sessionId: string): boolean {
     return this.defaultTabs.has(sessionId);
+  }
+
+  private hiddenChildReadOptions(state: TabState): {
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  } {
+    const hiddenGapUrls = new Set<string>();
+    for (const gap of state.frameGaps) {
+      if (gap.reason === "hidden_frame" && gap.url) hiddenGapUrls.add(gap.url);
+    }
+    return state.frameGaps.some((gap) => gap.reason === "hidden_frame")
+      ? {
+          childReadTimeoutMs: HIDDEN_GAP_CHILD_READ_TIMEOUT_MS,
+          ...(hiddenGapUrls.size > 0 ? { hiddenGapUrls } : {}),
+        }
+      : {};
   }
 
   private controlError(session: SessionContext, state: TabState): RpcError | undefined {
@@ -607,6 +626,14 @@ export class CooperationController implements ControlAuthority {
   view(tabId: number): CooperationView | undefined {
     const state = this.tabs.get(tabId);
     return state ? this.stateView(state) : undefined;
+  }
+  /** Whether the user has explicitly held or stopped this session. */
+  isUserHeld(sessionId: string): boolean {
+    if (this.stoppedSessions.has(sessionId)) return true;
+    for (const state of this.tabs.values()) {
+      if (state.sessionId === sessionId && (state.held || state.stopped)) return true;
+    }
+    return false;
   }
   private humanBusyOrRecentInput(state: TabState): boolean {
     return [...state.frames.values()].some(
@@ -828,7 +855,17 @@ export class CooperationController implements ControlAuthority {
     }
     state.controlRevision++;
     state.authorityRevision++;
-    if (action === "resume") state.stopped = false;
+    if (action === "resume") {
+      state.stopped = false;
+      let anyStopped = false;
+      for (const candidate of this.tabs.values()) {
+        if (candidate.sessionId === state.sessionId && candidate.stopped) {
+          anyStopped = true;
+          break;
+        }
+      }
+      if (!anyStopped) this.stoppedSessions.delete(state.sessionId);
+    }
     this.sessionActivity(state.sessionId);
     const epoch = state.epoch;
     this.changed(state);
@@ -841,6 +878,7 @@ export class CooperationController implements ControlAuthority {
   release(sessionId: string) {
     for (const [id, state] of this.tabs) if (state.sessionId === sessionId) this.releaseTab(id);
     this.defaultTabs.delete(sessionId);
+    this.stoppedSessions.delete(sessionId);
     const cdps = this.sessionCdps.get(sessionId);
     if (cdps) {
       for (const cdp of cdps) evictSessionCdpRunner(cdp, sessionId);
@@ -874,6 +912,7 @@ export class CooperationController implements ControlAuthority {
     }
   }
   stopSession(sessionId: string) {
+    if (this.deps.sessions.has(sessionId)) this.stoppedSessions.add(sessionId);
     for (const state of this.tabs.values())
       if (state.sessionId === sessionId) {
         this.preserve(state);
@@ -897,6 +936,8 @@ export class CooperationController implements ControlAuthority {
     for (const state of this.tabs.values())
       if (!this.deps.sessions.has(state.sessionId)) stale.add(state.sessionId);
     for (const sessionId of this.sessionCdps.keys())
+      if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
+    for (const sessionId of this.stoppedSessions)
       if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
     for (const sessionId of stale) this.release(sessionId);
   }
@@ -1080,7 +1121,9 @@ export class CooperationController implements ControlAuthority {
           ? params.timeout_ms
           : params.action === "wait"
             ? 15000
-            : undefined;
+            : params.action === "sync" || params.action === "enable"
+              ? DEFAULT_SYNC_FRAME_REPLY_MS
+              : undefined;
       const requestedTimeoutMs =
         rawTimeoutMs !== undefined
           ? Math.min(Math.max(rawTimeoutMs, 0), MAX_FRAME_REPLY_MS)
@@ -1252,12 +1295,14 @@ export class CooperationController implements ControlAuthority {
         if (text && (text.lines.length || text.focusMoved)) evidence = undefined;
         // A delta updates the model's field values. Refresh private semantic
         // evidence too, without replacing refs or repeating page text to the model.
+        const hiddenReadOptions = this.hiddenChildReadOptions(state);
         if (delta && baseline && fieldsComplete && !sameFields(baseline.frames, before))
           await captureVomObservation(guardedRunner(cdp), state.tabId, target.url, {
             signal,
             accessibilityLease: state.accessibilityLease,
             skipRender: true,
             conditionalSurfaceProbe: false,
+            ...hiddenReadOptions,
             onScene: (scene) => {
               evidence = observationEvidence(scene);
             },
@@ -1273,6 +1318,7 @@ export class CooperationController implements ControlAuthority {
                 refStore,
                 accessibilityLease: state.accessibilityLease,
                 includeVisualFacts: true,
+                ...hiddenReadOptions,
                 onScene: (scene) => {
                   evidence = observationEvidence(scene);
                 },
@@ -2331,7 +2377,9 @@ export class CooperationController implements ControlAuthority {
       Number.isFinite(params.timeout_ms) &&
       params.timeout_ms > DEFAULT_FRAME_REPLY_MS
         ? Math.min(params.timeout_ms, MAX_FRAME_REPLY_MS)
-        : undefined;
+        : !isNavigationAction && params.timeout_ms === undefined
+          ? DEFAULT_SYNC_FRAME_REPLY_MS
+          : undefined;
     const verifyEvidence = async () => {
       if (!context || !verifiedFrames) throw new Error((revoked = "Synchronize before acting"));
       if (
@@ -2356,6 +2404,7 @@ export class CooperationController implements ControlAuthority {
         accessibilityLease: state.accessibilityLease,
         skipRender: true,
         conditionalSurfaceProbe: false,
+        ...this.hiddenChildReadOptions(state),
         onScene: (scene) => {
           evidence = observationEvidence(scene);
         },

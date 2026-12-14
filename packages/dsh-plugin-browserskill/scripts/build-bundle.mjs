@@ -1,4 +1,12 @@
-import { chmodSync, copyFileSync, cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  chmodSync,
+  copyFileSync,
+  cpSync,
+  mkdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { validateSkillDirectory } from "../../../scripts/lib/validate-skill.mjs";
@@ -6,6 +14,22 @@ import { validateSkillDirectory } from "../../../scripts/lib/validate-skill.mjs"
 const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = join(pkgRoot, "..", "..");
 const canonicalSkillDir = join(repoRoot, "crates", "bsk-cli", "skill");
+const protocolManifestPath = join(
+  repoRoot,
+  "apps",
+  "extension",
+  "src",
+  "transport",
+  "generated",
+  "manifest.json",
+);
+const protocolManifest = JSON.parse(readFileSync(protocolManifestPath, "utf8"));
+if (
+  typeof protocolManifest.protocol_version !== "string" ||
+  typeof protocolManifest.min_compatible_protocol !== "string"
+) {
+  throw new Error(`Invalid protocol manifest at ${protocolManifestPath}`);
+}
 
 const { name, description, content, files } = validateSkillDirectory(canonicalSkillDir, {
   maxEntryBytes: 2_000,
@@ -31,7 +55,9 @@ writeFileSync(
   join(pkgRoot, "src", "skill-content.generated.mts"),
   `${banner}export const BSK_SKILL_NAME = ${JSON.stringify(name)};\n` +
     `export const BSK_SKILL_DESCRIPTION = ${JSON.stringify(description)};\n` +
-    `export const BSK_SKILL_MARKDOWN = ${JSON.stringify(content)};\n`,
+    `export const BSK_SKILL_MARKDOWN = ${JSON.stringify(content)};\n` +
+    `export const BSK_PROTOCOL_VERSION = ${JSON.stringify(protocolManifest.protocol_version)};\n` +
+    `export const BSK_MIN_COMPATIBLE_PROTOCOL = ${JSON.stringify(protocolManifest.min_compatible_protocol)};\n`,
 );
 
 console.log(

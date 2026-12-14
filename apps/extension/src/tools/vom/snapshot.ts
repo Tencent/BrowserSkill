@@ -53,7 +53,16 @@ export const BASIC_SNAPSHOT = {
   computedStyles: REQUESTED_STYLES,
 } as const;
 export const VISUAL_SNAPSHOT = { includeVisualFacts: true, computedStyles: VISUAL_STYLES } as const;
-export type SnapshotProfile = typeof BASIC_SNAPSHOT | typeof VISUAL_SNAPSHOT;
+/** The ordinary scene still needs display for semantic and visibility checks.
+ * The remaining visual columns and client boxes are consumed by canvas clipping. */
+export const SCENE_SNAPSHOT = {
+  includeVisualFacts: true,
+  computedStyles: [...REQUESTED_STYLES, "display"],
+} as const;
+export type SnapshotProfile =
+  | typeof BASIC_SNAPSHOT
+  | typeof VISUAL_SNAPSHOT
+  | typeof SCENE_SNAPSHOT;
 const EMPTY_STYLES: Readonly<Record<string, string>> = Object.freeze({});
 /** Sparse array format Chrome uses for infrequently-set per-node fields. */
 interface SparseArray {
@@ -110,6 +119,42 @@ export function snapshotFrameId(document: SnapshotDocument, strings: string[]): 
 export interface SnapshotReply {
   strings?: string[];
   documents?: SnapshotDocument[];
+}
+
+/** Prove this reply needs neither canvas clipping nor inner-scroll evidence.
+ * Check the raw bounds before filtering nodes, including text in shadow trees.
+ * The hidden-text policy consults scroll offsets only for boxes wholly above
+ * or left of the origin. Use zero here to cover every positive layout scale. */
+export function canUseSceneSnapshot(snapshot: SnapshotReply, frameCount = 1): boolean {
+  const strings = snapshot.strings;
+  const docs = snapshot.documents;
+  if (!strings || !docs?.length || docs.length !== frameCount) return false;
+  // Only local documents can be checked together. Every frame owner must
+  // point at a child in this reply, including frames inside shadow trees.
+  const seen = docs.length > 1 ? new Set([0]) : undefined;
+  for (let d = 0; d < docs.length; d++) {
+    if (seen && !seen.has(d)) return false;
+    const { nodes, layout } = docs[d];
+    if (!nodes?.nodeName?.length || !layout?.bounds) return false;
+    const edges = nodes.contentDocumentIndex;
+    let edge = 0;
+    for (let i = 0; i < nodes.nodeName.length; i++) {
+      const tag = strings[nodes.nodeName[i]]?.toLowerCase();
+      if (!tag || tag === "canvas") return false;
+      if (tag === "iframe" || tag === "frame") {
+        if (!seen || edges?.index[edge] !== i) return false;
+        const child = edges.value[edge++];
+        if (!Number.isInteger(child) || child <= d || child >= docs.length || seen.has(child))
+          return false;
+        seen.add(child);
+      }
+    }
+    if (edge !== (edges?.index.length ?? 0)) return false;
+    for (const box of layout.bounds) {
+      if (box?.length === 4 && (box[0] + box[2] < 0 || box[1] + box[3] < 0)) return false;
+    }
+  }
+  return true;
 }
 
 function parseZIndex(value: string | undefined): number | undefined {

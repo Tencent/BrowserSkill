@@ -54,9 +54,10 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
     for (const el of Array.from(document.querySelectorAll(selectors))) push(el);
     return items.slice(0, 400);
   })()); }],
-  // tools/vom/form-capture.ts:293
-  ["expression:(() => {\n    const maxControls = 250;\n    let remaining = maxControls;\n    const controlSelector = \"input,textarea,select\";\n    const sensitiveSelector = \"input[type=\\\"password\\\"],[data-bsk-record-password],[autocomplete~=\\\"current-password\\\" i],[autocomplete~=\\\"new-password\\\" i],[autocomplete~=\\\"one-time-code\\\" i],[autocomplete^=\\\"cc-\\\" i],[autocomplete*=\\\" cc-\\\" i]\";\n    const isDefaultSelected = (opt) =>\n      Boolean(opt.defaultSelected) ||\n      (typeof opt.hasAttribute === \"function\" && opt.hasAttribute(\"selected\"));\n    const selectState = (el, rawValue, sensitive) => {\n      const options = Array.from(el.options || []);\n      if (el.multiple) {\n        const selected = options.filter((opt) => opt.selected);\n        if (selected.length === 0) return { state: \"empty\", defaultValue: \"\" };\n        const untouched = options.every((opt) => Boolean(opt.selected) === isDefaultSelected(opt));\n        return { state: !sensitive && untouched ? \"default\" : \"filled\", defaultValue: \"\" };\n      }\n      let defaultOpt = null;\n      for (const opt of options) {\n        if (isDefaultSelected(opt)) defaultOpt = opt;\n      }\n      if (!defaultOpt && (el.size || 0) <= 1) {\n        defaultOpt =\n          options.find(\n            (opt) =>\n              !opt.disabled &&\n              !(opt.parentElement && opt.parentElement.tagName === \"OPTGROUP\" && opt.parentElement.disabled),\n          ) ||\n          options[0] ||\n          null;\n      }\n      const defaultValue = defaultOpt && typeof defaultOpt.value === \"string\" ? defaultOpt.value : \"\";\n      if (rawValue === \"\" || el.selectedIndex < 0) return { state: \"empty\", defaultValue };\n      const isDefault =\n        !sensitive &&\n        ((defaultOpt !== null && options[el.selectedIndex] === defaultOpt) ||\n          rawValue === defaultValue);\n      return { state: isDefault ? \"default\" : \"filled\", defaultValue };\n    };\n    const controlState = (el) => {\n      const tag = el.tagName.toLowerCase();\n      const type = tag === \"input\" ? String(el.type || \"text\").toLowerCase() : tag;\n      const sensitive =\n        type === \"password\" ||\n        type === \"credit-card\" ||\n        (typeof el.matches === \"function\" && el.matches(sensitiveSelector));\n      const rawValue = typeof el.value === \"string\" ? el.value : \"\";\n      const placeholder = typeof el.placeholder === \"string\" ? el.placeholder : \"\";\n      const inForm = el.form !== null;\n      if (tag === \"input\" && (type === \"checkbox\" || type === \"radio\")) {\n        const checked = Boolean(el.checked);\n        const defaultChecked =\n          Boolean(el.defaultChecked) ||\n          (typeof el.hasAttribute === \"function\" && el.hasAttribute(\"checked\"));\n        const hasExplicitValue =\n          typeof el.hasAttribute === \"function\" ? el.hasAttribute(\"value\") : Boolean(el.defaultValue);\n        const state = !checked ? \"empty\" : defaultChecked ? \"default\" : \"filled\";\n        const defaultValue = hasExplicitValue && typeof el.defaultValue === \"string\" ? el.defaultValue : \"\";\n        const omitSyntheticOn = !hasExplicitValue && rawValue === \"on\";\n        return {\n          state,\n          checked,\n          sensitive,\n          placeholder,\n          inForm,\n          ...(sensitive\n            ? {}\n            : {\n                defaultValue,\n                ...(omitSyntheticOn ? {} : { value: rawValue }),\n              }),\n        };\n      }\n      if (tag === \"select\") {\n        const { state, defaultValue } = selectState(el, rawValue, sensitive);\n        return {\n          state,\n          sensitive,\n          placeholder,\n          inForm,\n          ...(sensitive ? {} : { value: rawValue, defaultValue }),\n        };\n      }\n      const defaultValue = typeof el.defaultValue === \"string\" ? el.defaultValue : \"\";\n      const state =\n        rawValue === \"\" ? \"empty\" : !sensitive && rawValue === defaultValue ? \"default\" : \"filled\";\n      return {\n        state,\n        sensitive,\n        placeholder,\n        inForm,\n        ...(sensitive ? {} : { value: rawValue, defaultValue }),\n      };\n    };\n    const controls = [];\n    const seenRoots = new Set();\n    const collect = (root) => {\n      if (!root || seenRoots.has(root) || remaining <= 0) return;\n      seenRoots.add(root);\n      for (const el of Array.from(root.querySelectorAll(controlSelector))) {\n        if (remaining <= 0) break;\n        // Deep serialization supplies the node's backend id. Keep the\n        // state as JSON so decoding needs no general-purpose V8 deserializer.\n        controls.push([el, JSON.stringify(controlState(el))]);\n        remaining -= 1;\n      }\n      if (remaining <= 0) return;\n      for (const el of Array.from(root.querySelectorAll(\"*\"))) {\n        if (remaining <= 0) break;\n        if (el && el.shadowRoot) collect(el.shadowRoot);\n        if (el && el.tagName && el.tagName.toLowerCase() === \"iframe\") {\n          let childDoc = null;\n          try { childDoc = el.contentDocument; } catch { childDoc = null; }\n          if (childDoc) collect(childDoc);\n        }\n      }\n    };\n    collect(document);\n    return controls;\n  })()", function () { return ((() => {
+  // tools/vom/form-capture.ts:343
+  ["expression:(() => {\n    const maxControls = 250;\n    const verifyCount = 0;\n    let remaining = maxControls;\n    const controlSelector = \"input,textarea,select\";\n    const sensitiveSelector = \"input[type=\\\"password\\\"],[data-bsk-record-password],[autocomplete~=\\\"current-password\\\" i],[autocomplete~=\\\"new-password\\\" i],[autocomplete~=\\\"one-time-code\\\" i],[autocomplete^=\\\"cc-\\\" i],[autocomplete*=\\\" cc-\\\" i]\";\n    const isDefaultSelected = (opt) =>\n      Boolean(opt.defaultSelected) ||\n      (typeof opt.hasAttribute === \"function\" && opt.hasAttribute(\"selected\"));\n    const selectState = (el, rawValue, sensitive) => {\n      const options = Array.from(el.options || []);\n      if (el.multiple) {\n        const selected = options.filter((opt) => opt.selected);\n        if (selected.length === 0) return { state: \"empty\", defaultValue: \"\" };\n        const untouched = options.every((opt) => Boolean(opt.selected) === isDefaultSelected(opt));\n        return { state: !sensitive && untouched ? \"default\" : \"filled\", defaultValue: \"\" };\n      }\n      let defaultOpt = null;\n      for (const opt of options) {\n        if (isDefaultSelected(opt)) defaultOpt = opt;\n      }\n      if (!defaultOpt && (el.size || 0) <= 1) {\n        defaultOpt =\n          options.find(\n            (opt) =>\n              !opt.disabled &&\n              !(opt.parentElement && opt.parentElement.tagName === \"OPTGROUP\" && opt.parentElement.disabled),\n          ) ||\n          options[0] ||\n          null;\n      }\n      const defaultValue = defaultOpt && typeof defaultOpt.value === \"string\" ? defaultOpt.value : \"\";\n      if (rawValue === \"\" || el.selectedIndex < 0) return { state: \"empty\", defaultValue };\n      const isDefault =\n        !sensitive &&\n        ((defaultOpt !== null && options[el.selectedIndex] === defaultOpt) ||\n          rawValue === defaultValue);\n      return { state: isDefault ? \"default\" : \"filled\", defaultValue };\n    };\n    const controlState = (el) => {\n      const tag = el.tagName.toLowerCase();\n      const type = tag === \"input\" ? String(el.type || \"text\").toLowerCase() : tag;\n      const sensitive =\n        type === \"password\" ||\n        type === \"credit-card\" ||\n        (typeof el.matches === \"function\" && el.matches(sensitiveSelector));\n      const rawValue = typeof el.value === \"string\" ? el.value : \"\";\n      const placeholder = typeof el.placeholder === \"string\" ? el.placeholder : \"\";\n      const inForm = el.form !== null;\n      if (tag === \"input\" && (type === \"checkbox\" || type === \"radio\")) {\n        const checked = Boolean(el.checked);\n        const defaultChecked =\n          Boolean(el.defaultChecked) ||\n          (typeof el.hasAttribute === \"function\" && el.hasAttribute(\"checked\"));\n        const hasExplicitValue =\n          typeof el.hasAttribute === \"function\" ? el.hasAttribute(\"value\") : Boolean(el.defaultValue);\n        const state = !checked ? \"empty\" : defaultChecked ? \"default\" : \"filled\";\n        const defaultValue = hasExplicitValue && typeof el.defaultValue === \"string\" ? el.defaultValue : \"\";\n        const omitSyntheticOn = !hasExplicitValue && rawValue === \"on\";\n        return {\n          state,\n          checked,\n          sensitive,\n          placeholder,\n          inForm,\n          ...(sensitive\n            ? {}\n            : {\n                defaultValue,\n                ...(omitSyntheticOn ? {} : { value: rawValue }),\n              }),\n        };\n      }\n      if (tag === \"select\") {\n        const { state, defaultValue } = selectState(el, rawValue, sensitive);\n        return {\n          state,\n          sensitive,\n          placeholder,\n          inForm,\n          ...(sensitive ? {} : { value: rawValue, defaultValue }),\n        };\n      }\n      const defaultValue = typeof el.defaultValue === \"string\" ? el.defaultValue : \"\";\n      const state =\n        rawValue === \"\" ? \"empty\" : !sensitive && rawValue === defaultValue ? \"default\" : \"filled\";\n      return {\n        state,\n        sensitive,\n        placeholder,\n        inForm,\n        ...(sensitive ? {} : { value: rawValue, defaultValue }),\n      };\n    };\n    const controls = [];\n    const seenRoots = new Set();\n    const collect = (root) => {\n      if (!root || seenRoots.has(root) || remaining <= 0) return;\n      seenRoots.add(root);\n      for (const el of Array.from(root.querySelectorAll(controlSelector))) {\n        if (remaining <= 0) break;\n        controls.push([el, controlState(el)]);\n        remaining -= 1;\n      }\n      if (remaining <= 0) return;\n      for (const el of Array.from(root.querySelectorAll(\"*\"))) {\n        if (remaining <= 0) break;\n        if (el && el.shadowRoot) collect(el.shadowRoot);\n        if (el && el.tagName && el.tagName.toLowerCase() === \"iframe\") {\n          let childDoc = null;\n          try { childDoc = el.contentDocument; } catch { childDoc = null; }\n          if (childDoc) collect(childDoc);\n        }\n      }\n    };\n    collect(document);\n    if (verifyCount && controls.length === verifyCount && controls.every(([el, state]) =>\n      el.tagName === \"INPUT\" && el.type === \"text\" && !state.sensitive &&\n      state.inForm === controls[0][1].inForm\n    )) return JSON.stringify(controls.map(([, state]) => state));\n    // Deep serialization supplies the backend id for each individual update.\n    return controls.map(([el, state]) => [el, JSON.stringify(state)]);\n  })()", function () { return ((() => {
     const maxControls = 250;
+    const verifyCount = 0;
     let remaining = maxControls;
     const controlSelector = "input,textarea,select";
     const sensitiveSelector = "input[type=\"password\"],[data-bsk-record-password],[autocomplete~=\"current-password\" i],[autocomplete~=\"new-password\" i],[autocomplete~=\"one-time-code\" i],[autocomplete^=\"cc-\" i],[autocomplete*=\" cc-\" i]";
@@ -155,9 +156,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
       seenRoots.add(root);
       for (const el of Array.from(root.querySelectorAll(controlSelector))) {
         if (remaining <= 0) break;
-        // Deep serialization supplies the node's backend id. Keep the
-        // state as JSON so decoding needs no general-purpose V8 deserializer.
-        controls.push([el, JSON.stringify(controlState(el))]);
+        controls.push([el, controlState(el)]);
         remaining -= 1;
       }
       if (remaining <= 0) return;
@@ -172,7 +171,12 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
       }
     };
     collect(document);
-    return controls;
+    if (verifyCount && controls.length === verifyCount && controls.every(([el, state]) =>
+      el.tagName === "INPUT" && el.type === "text" && !state.sensitive &&
+      state.inForm === controls[0][1].inForm
+    )) return JSON.stringify(controls.map(([, state]) => state));
+    // Deep serialization supplies the backend id for each individual update.
+    return controls.map(([el, state]) => [el, JSON.stringify(state)]);
   })()); }],
   // tools/vom/capture.ts:357
   ["expression:(() => {\n    const visibilityProps = [\"display\", \"visibility\", \"opacity\", \"maxHeight\", \"height\", \"overflow\"];\n    const centres = [];\n    const seenRules = new Set();\n    for (const sheet of Array.from(document.styleSheets)) {\n      let rules;\n      try { rules = sheet.cssRules; } catch { continue; }\n      if (!rules) continue;\n      for (const rule of Array.from(rules)) {\n        if (rule.type !== 1 || !rule.selectorText || !rule.style) continue;\n        const selectorText = String(rule.selectorText);\n        if (!selectorText.includes(\":hover\")) continue;\n        if (!visibilityProps.some((prop) => rule.style[prop])) continue;\n        for (const rawPart of selectorText.split(\",\")) {\n          const part = rawPart.trim();\n          const hoverIndex = part.indexOf(\":hover\");\n          if (hoverIndex < 0) continue;\n          const triggerSel = part.slice(0, hoverIndex).trim();\n          if (!triggerSel) continue;\n          if (seenRules.has(triggerSel)) continue;\n          seenRules.add(triggerSel);\n          let elements;\n          try { elements = Array.from(document.querySelectorAll(triggerSel)); } catch { continue; }\n          for (const el of elements) {\n            if (!(el instanceof HTMLElement)) continue;\n            const rect = el.getBoundingClientRect();\n            const style = getComputedStyle(el);\n            if (rect.width <= 0 || rect.height <= 0 || style.visibility === \"hidden\" || style.display === \"none\" || style.pointerEvents === \"none\") continue;\n            centres.push({ x: rect.left + rect.width / 2, y: rect.top + rect.height / 2 });\n            if (centres.length >= 24) return centres;\n          }\n        }\n      }\n    }\n    return centres;\n  })()", function () { return ((() => {
@@ -219,17 +223,17 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
           overlayHostConnected: !!overlayHost?.isConnected,
         };
       })()); }],
-  // tools/geometry/frame-context.ts:209
+  // tools/geometry/frame-context.ts:211
   ["expression:({ width: window.innerWidth, height: window.innerHeight })", function () { return (({ width: window.innerWidth, height: window.innerHeight })); }],
-  // browser-driver/chromium-cdp.ts:2774
+  // browser-driver/chromium-cdp.ts:2851
   ["expression:0", function () { return (0); }],
   // video/browser-fixture.ts:29
   ["expression:chrome.runtime.getManifest().name", function () { return (chrome.runtime.getManifest().name); }],
-  // browser-driver/chromium-cdp.ts:1393
+  // browser-driver/chromium-cdp.ts:1412
   ["expression:document.documentElement", function () { return (document.documentElement); }],
   // tools/interaction.ts:1540
   ["expression:document.querySelector(':hover') === null", function () { return (document.querySelector(':hover') === null); }],
-  // tools/navigation.ts:104
+  // tools/navigation.ts:126
   ["expression:document.readyState", function () { return (document.readyState); }],
   // tools/input-readiness.ts:132
   ["expression:document.visibilityState", function () { return (document.visibilityState); }],
@@ -1119,7 +1123,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
     readyForInsert,
   };
 }) as AnyPageFn],
-  // tools/geometry/frame-context.ts:332
+  // tools/geometry/frame-context.ts:334
   ["function:function() {\n          if (!this.isConnected) return null;\n          const style = getComputedStyle(this);\n          return {\n            width: this.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),\n            height: this.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom)\n          };\n        }", (function() {
           if (!this.isConnected) return null;
           const style = getComputedStyle(this);
@@ -1186,7 +1190,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
     }
     return items.slice(0, 20);
   }) as AnyPageFn],
-  // tools/waits.ts:573
+  // tools/waits.ts:575
   ["function:function() {\n  const element = this;\n  if (!element || !element.isConnected) return { attached: false, visible: false };\n  const visible = typeof element.checkVisibility === 'function'\n    ? element.checkVisibility({\n        checkOpacity: true,\n        checkVisibilityCSS: true,\n        contentVisibilityAuto: true,\n      })\n    : true;\n  if (!visible) return { attached: true, visible: false };\n  const rect = element.getBoundingClientRect();\n  return { attached: true, visible: rect.width > 0 && rect.height > 0 };\n}", (function() {
   const element = this;
   if (!element || !element.isConnected) return { attached: false, visible: false };
@@ -1240,7 +1244,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
 }) as AnyPageFn],
   // tools/interaction.ts:1551
   ["function:function() { return Boolean(this.ownerDocument?.hasFocus?.()); }", (function() { return Boolean(this.ownerDocument?.hasFocus?.()); }) as AnyPageFn],
-  // tools/vom/form-capture.ts:254
+  // tools/vom/form-capture.ts:290
   ["function:function() { return this.form !== null; }", (function() { return this.form !== null; }) as AnyPageFn],
   // tools/drag.ts:236
   ["function:function() { return this.isConnected && !this.matches(':disabled,[aria-disabled=\"true\"]') && !this.closest('[inert]'); }", (function() { return this.isConnected && !this.matches(':disabled,[aria-disabled="true"]') && !this.closest('[inert]'); }) as AnyPageFn],
@@ -1617,7 +1621,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
         }
         return false;
       }) as AnyPageFn],
-  // tools/file-input-transaction.ts:563
+  // tools/file-input-transaction.ts:581
   ["function:function(key) {\n                const owner = this.ownerDocument.defaultView;\n                const state = owner?.[key];\n                if (state?.timer != null) owner.clearTimeout(state.timer);\n                if (state?.listener) this.ownerDocument.removeEventListener(\"click\", state.listener, true);\n                if (owner) delete owner[key];\n              }", (function(key) {
                 const owner = this.ownerDocument.defaultView;
                 const state = owner?.[key];
@@ -1625,16 +1629,16 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
                 if (state?.listener) this.ownerDocument.removeEventListener("click", state.listener, true);
                 if (owner) delete owner[key];
               }) as AnyPageFn],
-  // tools/file-input-transaction.ts:430
+  // tools/file-input-transaction.ts:448
   ["function:function(key) {\n            const state = this.ownerDocument.defaultView?.[key];\n            return state\n              ? { count: state.inputs.length, multiple: state.inputs[0]?.multiple === true }\n              : { count: 0, multiple: false };\n          }", (function(key) {
             const state = this.ownerDocument.defaultView?.[key];
             return state
               ? { count: state.inputs.length, multiple: state.inputs[0]?.multiple === true }
               : { count: 0, multiple: false };
           }) as AnyPageFn],
-  // tools/file-input-transaction.ts:494
+  // tools/file-input-transaction.ts:512
   ["function:function(key) { return this.ownerDocument.defaultView?.[key]?.inputs[0]; }", (function(key) { return this.ownerDocument.defaultView?.[key]?.inputs[0]; }) as AnyPageFn],
-  // tools/file-input-transaction.ts:274
+  // tools/file-input-transaction.ts:292
   ["function:function(key, ttlMs) {\n            if (this.nodeType === 1 && this.localName === \"input\" && this.type === \"file\") {\n              if (!this.isConnected) return { direct: \"detached\" };\n              if (\n                this.matches(\":disabled\") ||\n                this.getAttribute(\"aria-disabled\") === \"true\" ||\n                Boolean(this.closest(\"[inert]\"))\n              ) {\n                return { direct: \"disabled\" };\n              }\n              return { direct: \"ready\", multiple: this.multiple === true };\n            }\n            const doc = this.ownerDocument;\n            const owner = doc.defaultView;\n            if (!owner) return false;\n            const state = { inputs: [], listener: null, timer: null, expiresAt: Date.now() + ttlMs };\n            const cleanup = () => {\n              if (state.timer !== null) {\n                owner.clearTimeout(state.timer);\n                state.timer = null;\n              }\n              if (state.listener) {\n                doc.removeEventListener(\"click\", state.listener, true);\n                state.listener = null;\n              }\n              if (owner[key] === state) delete owner[key];\n            };\n            Object.defineProperty(owner, key, { value: state, configurable: true });\n            state.listener = event => {\n              if (Date.now() > state.expiresAt) {\n                cleanup();\n                return;\n              }\n              const path = typeof event.composedPath === \"function\" ? event.composedPath() : [];\n              const candidate = path[0] || event.target;\n              if (candidate && candidate.nodeType === 1 &&\n                  candidate.localName === \"input\" && candidate.type === \"file\") {\n                if (!state.inputs.includes(candidate)) state.inputs.push(candidate);\n                event.preventDefault();\n              }\n            };\n            state.timer = owner.setTimeout(cleanup, ttlMs);\n            doc.addEventListener(\"click\", state.listener, true);\n            return true;\n          }", (function(key, ttlMs) {
             if (this.nodeType === 1 && this.localName === "input" && this.type === "file") {
               if (!this.isConnected) return { direct: "detached" };
