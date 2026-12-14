@@ -38,6 +38,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 `@wxg-prc-cpg/browser-skill-dsh-plugin` 中 `ensureBskInPath` 卸载时误删用户原有 `PATH` 内自定义 `bsk` 目录的问题：现仅移除插件启动时前置的那一项，并将原有条目按原始位置恢复（#865、#866）。
 - 修复 `bsk navigate`、`reload` 及历史前进/后退在导航 CDP 命令响应滞后（如 Windows 下明文 HTTP 页面加载）时挂死并触发 `cancel_cleanup_timeout` 的问题：导航命令现通过 `onDispatch` 与有界生命周期等待并行竞速，并将 `AbortSignal` 完整透传至前置探活与标签页 URL 读取（#842、#853）。
 - 修复 Chromium 扩展未开启「允许访问文件网址」权限时 `bsk upload` 返回晦涩 CDP `"Not allowed"` 错误的问题：`handleUpload` 现于 Chromium 端前置检测 `chrome.extension.isAllowedFileSchemeAccess()`（Firefox / 内联字节载荷上传自动跳过），并将 CDP `-32000`/`-32602` `"Not allowed"` 拒绝准确归类为 `effect_state: "none"` 并附带可执行的权限开启指引（#849、#851）。
+- 修复在启用了「关闭最后一个标签页时不关闭浏览器窗口」行为的浏览器（如 360 极速浏览器 X）上，执行 `bsk session stop`、`bsk close`、空闲超时回收或 `bsk tab close` 后 Agent 窗口残余为空白「新标签页」窗口的问题：`handleSessionStop` 与 `handleTabClose` 现对所有浏览器统一通过 `chrome.windows.remove` 关闭 Agent 窗口的最后一个标签页，而不再先调用 `chrome.tabs.remove`（将此前仅针对 Yandex 的策略泛化至全浏览器），同时继续完整保留用户自建或同窗观察的标签页（[#826](https://github.com/Tencent/BrowserSkill/issues/826)）。
 
 ## [0.6.0] - 2026-11-30
 
