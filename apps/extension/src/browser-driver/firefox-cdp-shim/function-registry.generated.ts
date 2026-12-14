@@ -225,11 +225,11 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
       })()); }],
   // tools/geometry/frame-context.ts:211
   ["expression:({ width: window.innerWidth, height: window.innerHeight })", function () { return (({ width: window.innerWidth, height: window.innerHeight })); }],
-  // browser-driver/chromium-cdp.ts:2801
+  // browser-driver/chromium-cdp.ts:2847
   ["expression:0", function () { return (0); }],
   // video/browser-fixture.ts:29
   ["expression:chrome.runtime.getManifest().name", function () { return (chrome.runtime.getManifest().name); }],
-  // browser-driver/chromium-cdp.ts:1394
+  // browser-driver/chromium-cdp.ts:1408
   ["expression:document.documentElement", function () { return (document.documentElement); }],
   // tools/interaction.ts:1540
   ["expression:document.querySelector(':hover') === null", function () { return (document.querySelector(':hover') === null); }],

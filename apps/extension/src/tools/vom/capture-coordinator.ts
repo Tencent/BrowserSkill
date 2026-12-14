@@ -342,6 +342,7 @@ export function captureObservationFacts<T extends FrameOwnedAxNode>(
     includeVisualFacts?: boolean;
     accessibilityLease?: AccessibilityLease;
     childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
   } = {},
 ): Promise<ObservationFacts<T>> {
   return withObservationFacts(
@@ -367,6 +368,7 @@ export async function withObservationFacts<T extends FrameOwnedAxNode, R>(
     includeVisualFacts?: boolean;
     accessibilityLease?: AccessibilityLease;
     childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
   } = {},
 ): Promise<R> {
   const axEnabled = new Map<FrameProcessBoundary, string | undefined>();
@@ -416,6 +418,7 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
     includeVisualFacts?: boolean;
     accessibilityLease?: AccessibilityLease;
     childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
   },
 ): Promise<ObservationFacts<T>> {
   const profile = options.includeVisualFacts ? VISUAL_SNAPSHOT : BASIC_SNAPSHOT;
@@ -428,6 +431,7 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
       ...(options.childReadTimeoutMs !== undefined
         ? { childReadTimeoutMs: options.childReadTimeoutMs }
         : {}),
+      ...(options.hiddenGapUrls !== undefined ? { hiddenGapUrls: options.hiddenGapUrls } : {}),
     });
   } catch (error) {
     forgetPendingAccessibility(tabId, axEnabled, error);
