@@ -367,6 +367,41 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
               ).toBe(false);
             }
 
+            // Issue #840 regression: when the user window's active tab is non-injectable
+            // (`about:blank`), borrowing an inactive injectable user tab falls back to
+            // activating that target tab, injecting Tier A on demand, and rendering Allow.
+            const nonInjectableActiveTabId = await swEval<number>(`(async () => {
+              const tab = await chrome.tabs.create({ windowId: ${userWindowId}, url: 'about:blank', active: true });
+              await chrome.windows.update(${userWindowId}, { focused: true });
+              return tab.id;
+            })()`);
+            const borrowInactivePromise = cli(
+              "tab",
+              "borrow",
+              "--session",
+              sessionId,
+              String(postSessionBystanderTabId),
+            );
+            await expect
+              .poll(
+                () =>
+                  tabEval<boolean>(
+                    postSessionBystanderTabId,
+                    `const host = document.querySelector('browser-skill-overlay');
+                     const btn = host?.shadowRoot?.querySelector('[data-slot="borrow-confirmation-allow-button"]');
+                     if (!btn) return false;
+                     btn.click();
+                     return true;`,
+                  ),
+                { timeout: 10_000 },
+              )
+              .toBe(true);
+            const borrowedInactive = await borrowInactivePromise;
+            expect(borrowedInactive.tab_id).toBe(postSessionBystanderTabId);
+            await cli("tab", "return", "--session", sessionId, String(postSessionBystanderTabId));
+            await swEval(`chrome.tabs.remove(${nonInjectableActiveTabId})`);
+            await cli("tab", "select", "--session", sessionId, String(userTabId));
+
             // =========================================================================
             // Counterexample B: Repeated injection idempotency, dynamic about:blank/srcdoc
             //                   50ms coalesced arming, and Speculation Rules prerender

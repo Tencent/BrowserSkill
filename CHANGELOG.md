@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed `bsk tab borrow` failing to display a confirmation prompt and timing out when borrowing pre-existing or background user tabs (#840): `requestBorrowConfirmation` now forces fresh top-frame (`frameId: 0`) overlay content-script injection verification, skips incognito windows while preferring the target tab's non-minimized user window, falls back to activating an injectable target tab when the user window's active tab cannot host an overlay, fails over across candidates when injection fails or returns no overlay response, checks `chrome.notifications.getPermissionLevel` before waiting on OS notifications, and renders `BorrowConfirmationOverlay` on uncontrolled user tabs even if video-overlay discovery retries fail.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added

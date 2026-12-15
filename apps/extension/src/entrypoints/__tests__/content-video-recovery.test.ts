@@ -407,3 +407,66 @@ it("retains post-record control suppression across preference changes and remoun
   expect(f.visible("control-overlay")).toBe(false);
   expect(f.find(".bsk-cooperation-target")).toBeNull();
 });
+
+it("renders borrow-confirmation-modal on an uncontrolled user tab when video discovery exhausts all retries", async () => {
+  const f = await fixture(10);
+  await vi.advanceTimersByTimeAsync(2000);
+  f.send(requests[0][0]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(f.visible("borrow-confirmation-modal")).toBe(true);
+});
+
+it("keeps interactive help gated on a session-controlled tab when video discovery fails all retries", async () => {
+  const f = await fixture(10);
+  await vi.advanceTimersByTimeAsync(2000);
+  f.send(requests[3][0]);
+  f.send(requests[1][0]);
+  await vi.advanceTimersByTimeAsync(2000);
+  expect(f.visible("help-request-banner")).toBe(false);
+});
+
+it("settles sendResponse instead of hanging when shadow-root UI initialization rejects before mount", async () => {
+  preference.hidden = false;
+  vi.useFakeTimers();
+  let receive!: (message: unknown, sender: object, respond: (value?: unknown) => void) => boolean;
+  vi.stubGlobal("chrome", {
+    runtime: {
+      sendMessage: vi.fn(async () => ({ recording_id: null })),
+      onMessage: {
+        addListener: (listener: typeof receive) => {
+          receive = listener;
+        },
+        removeListener: vi.fn(),
+      },
+    },
+    storage: {
+      onChanged: {
+        addListener: vi.fn(),
+        removeListener: vi.fn(),
+      },
+    },
+  });
+  let rejectUi!: (err: Error) => void;
+  vi.stubGlobal(
+    "createShadowRootUi",
+    () =>
+      new Promise((_resolve, reject) => {
+        rejectUi = reject;
+      }),
+  );
+  const mainPromise = (
+    content.main as (ctx: { onInvalidated(fn: () => void): void }) => Promise<void>
+  )({
+    onInvalidated(fn) {
+      dispose = fn;
+    },
+  });
+  const respond = vi.fn();
+  const keptChannelOpen = receive(requests[0][0], {}, respond);
+  expect(keptChannelOpen).toBe(true);
+  await Promise.resolve();
+  rejectUi(new Error("Shadow root init failed"));
+  await expect(mainPromise).resolves.toBeUndefined();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(respond).toHaveBeenCalledWith(undefined);
+});

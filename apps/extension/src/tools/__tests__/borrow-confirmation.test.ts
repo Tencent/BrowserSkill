@@ -1,6 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { InteractionPreferenceStore } from "@/lib/interaction-preferences";
 import {
+  ensureOverlayInjected,
+  resetOverlayInjectionCacheForTests,
+} from "@/lib/runtime-content-scripts";
+import {
   __resetPendingBorrowDecisionsForTest,
   __resetPendingBorrowNotificationsForTest,
   attachBorrowNotificationButtonHandler,
@@ -11,6 +15,8 @@ import {
   type ChromeTabsForBorrow,
   type ChromeWindowsForBorrow,
   CONFIRMATION_TIMEOUT_MS,
+  defaultBorrowChromeNotifications,
+  defaultBorrowChromeTabs,
   isInjectableContentScriptUrl,
   PROGRESS_TRANSITION_MS,
   requestBorrowConfirmation,
@@ -87,6 +93,7 @@ describe("requestBorrowConfirmation", () => {
     vi.useFakeTimers();
     __resetPendingBorrowNotificationsForTest();
     __resetPendingBorrowDecisionsForTest();
+    resetOverlayInjectionCacheForTests();
     tabs = makeTabsMock();
     windows = makeWindowsMock();
     notifications = makeNotificationsMock();
@@ -773,6 +780,258 @@ describe("requestBorrowConfirmation", () => {
       });
       expect(order[0]).toBe("inject");
       expect(order[1]).toBe("send:borrow-request");
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("falls over to the next candidate without hanging or aborting when overlay injection fails or times out", async () => {
+    const executeScript = vi.fn(async (injection: { target: { tabId: number } }) => {
+      if (injection.target.tabId === 300) {
+        throw new Error("Cannot access contents of page");
+      }
+      return [];
+    });
+    vi.stubGlobal("chrome", { scripting: { executeScript } });
+    try {
+      tabs.get.mockResolvedValueOnce({ id: 42, windowId: 31, title: "Target Tab" });
+      windows.getLastFocused.mockResolvedValueOnce(
+        userWindowWithActiveTab({ windowId: 30, tabId: 300, url: "https://restricted.example/" }),
+      );
+      windows.getAll.mockResolvedValueOnce([
+        userWindowWithActiveTab({ windowId: 30, tabId: 300, url: "https://restricted.example/" }),
+        userWindowWithActiveTab({ windowId: 31, tabId: 301, url: "https://ok.example/" }),
+      ]);
+      // Even if Tier B cooperation.js on tab 300 would have resolved sendMessage to undefined,
+      // failed Tier A injection must skip tab 300 and deliver borrow-request to tab 301.
+      tabs.sendMessage.mockImplementation(async (tabId: number, msg: { type?: string }) => {
+        if (tabId === 300) return undefined;
+        if (tabId === 301 && msg.type === "borrow-request") {
+          return { type: "borrow-response", allowed: true };
+        }
+        return undefined;
+      });
+
+      const pending = requestBorrowConfirmation(42, {
+        deps: { tabs, windows, notifications },
+      });
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toBe(true);
+      expect(tabs.sendMessage).not.toHaveBeenCalledWith(
+        300,
+        expect.objectContaining({ type: "borrow-request" }),
+      );
+      expect(windows.update).toHaveBeenCalledWith(31, { focused: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("re-injects Tier A content.js even when the candidate document was previously cached", async () => {
+    let contentMounted = false;
+    const executeScript = vi.fn(async () => {
+      contentMounted = true;
+      return [];
+    });
+    vi.stubGlobal("chrome", {
+      scripting: { executeScript },
+      webNavigation: {
+        getFrame: vi.fn(async () => ({
+          documentId: "doc-cached-1",
+          errorOccurred: false,
+        })),
+      },
+    });
+    try {
+      // Prime the document injection cache, then simulate extension reload / lost listener.
+      await ensureOverlayInjected(77);
+      contentMounted = false;
+
+      windows.getLastFocused.mockResolvedValue(
+        userWindowWithActiveTab({ windowId: 10, tabId: 77, url: "https://cached.example/" }),
+      );
+      tabs.sendMessage.mockImplementation(async (_tabId: number, msg: { type?: string }) => {
+        if (msg.type === "borrow-request") {
+          return contentMounted ? { type: "borrow-response", allowed: true } : undefined;
+        }
+        return undefined;
+      });
+
+      const pending = requestBorrowConfirmation(77, {
+        deps: { tabs, windows, notifications },
+      });
+      await vi.runAllTimersAsync();
+      await expect(pending).resolves.toBe(true);
+      expect(executeScript).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("activates and prompts on the injectable target tab when the user window active tab is non-injectable", async () => {
+    const update = vi.fn(async () => ({}) as chrome.tabs.Tab);
+    const tabsWithUpdate = Object.assign(tabs, { update });
+    tabs.get.mockResolvedValueOnce({
+      id: 42,
+      windowId: 10,
+      active: false,
+      incognito: false,
+      url: "https://target.example/article",
+      title: "Target Article",
+    });
+    const win: chrome.windows.Window = {
+      id: 10,
+      focused: true,
+      incognito: false,
+      alwaysOnTop: false,
+      type: "normal",
+      state: "normal",
+      tabs: [
+        {
+          id: 101,
+          index: 0,
+          windowId: 10,
+          active: true,
+          highlighted: true,
+          pinned: false,
+          url: "chrome://extensions/",
+          title: "Extensions",
+        } as unknown as chrome.tabs.Tab,
+        {
+          id: 42,
+          index: 1,
+          windowId: 10,
+          active: false,
+          highlighted: false,
+          pinned: false,
+          url: "https://target.example/article",
+          title: "Target Article",
+        } as unknown as chrome.tabs.Tab,
+      ],
+    } as unknown as chrome.windows.Window;
+    windows.getLastFocused.mockResolvedValueOnce(win);
+    windows.getAll.mockResolvedValueOnce([win]);
+    tabs.sendMessage.mockResolvedValueOnce({ type: "borrow-response", allowed: true });
+
+    const pending = requestBorrowConfirmation(42, {
+      deps: { tabs: tabsWithUpdate, windows, notifications },
+    });
+    await vi.runAllTimersAsync();
+
+    expect(await pending).toBe(true);
+    expect(update).toHaveBeenCalledWith(42, { active: true });
+    expect(windows.update).toHaveBeenCalledWith(10, { focused: true });
+    expect(tabs.sendMessage).toHaveBeenCalledWith(
+      42,
+      expect.objectContaining({ type: "borrow-request", tabId: 42, isActiveTab: true }),
+    );
+  });
+
+  it("skips incognito windows, deprioritizes minimized windows, and prefers the target tab user window after Agent Window focus", async () => {
+    tabs.get.mockResolvedValueOnce({
+      id: 42,
+      windowId: 40,
+      active: false,
+      incognito: false,
+      url: "https://target.example/",
+      title: "Target",
+    });
+    const incognitoWin = {
+      ...userWindowWithActiveTab({ windowId: 99, tabId: 990, url: "https://secret.example/" }),
+      incognito: true,
+    } as chrome.windows.Window;
+    const agentWin = userWindowWithActiveTab({
+      windowId: 500,
+      tabId: 5001,
+      url: "https://agent.example/",
+    });
+    const minimizedWin = {
+      ...userWindowWithActiveTab({ windowId: 20, tabId: 200, url: "https://min.example/" }),
+      state: "minimized" as const,
+    } as chrome.windows.Window;
+    const otherUserWin = userWindowWithActiveTab({
+      windowId: 30,
+      tabId: 300,
+      url: "https://other.example/",
+    });
+    const targetUserWin = userWindowWithActiveTab({
+      windowId: 40,
+      tabId: 400,
+      url: "https://active-in-target-win.example/",
+    });
+    windows.getLastFocused.mockResolvedValueOnce(agentWin);
+    windows.getAll.mockResolvedValueOnce([
+      incognitoWin,
+      agentWin,
+      minimizedWin,
+      otherUserWin,
+      targetUserWin,
+    ]);
+    tabs.sendMessage.mockResolvedValueOnce({ type: "borrow-response", allowed: true });
+
+    const pending = requestBorrowConfirmation(42, {
+      deps: {
+        tabs,
+        windows,
+        notifications,
+        isAgentWindowId: (id) => id === 500,
+      },
+    });
+    await vi.runAllTimersAsync();
+
+    expect(await pending).toBe(true);
+    expect(tabs.sendMessage.mock.calls[0]?.[0]).toBe(400);
+    expect(windows.update).toHaveBeenCalledWith(40, { focused: true });
+  });
+
+  it("targets frameId 0 in defaultBorrowChromeTabs and fails fast instead of hanging 60s when OS notification permission is denied", async () => {
+    const tabSendMessage = vi.fn(async () => {
+      throw new Error("Could not establish connection. Receiving end does not exist.");
+    });
+    const notifCreate = vi.fn();
+    vi.stubGlobal("chrome", {
+      scripting: {
+        executeScript: vi.fn(async () => {
+          throw new Error("Cannot access contents of page");
+        }),
+      },
+      tabs: {
+        get: vi.fn(async (id: number) => ({ id, title: "Tab" })),
+        sendMessage: tabSendMessage,
+        update: vi.fn(async () => ({})),
+      },
+      runtime: {
+        getURL: (p: string) => `chrome-extension://ext-id/${p}`,
+      },
+      notifications: {
+        getPermissionLevel: (cb: (level: string) => void) => cb("denied"),
+        create: notifCreate,
+        clear: (_id: string, cb: (ok: boolean) => void) => cb(true),
+      },
+    });
+    try {
+      await defaultBorrowChromeTabs
+        .sendMessage(55, { type: "borrow-cancel", requestId: "r1" })
+        .catch(() => {});
+      expect(tabSendMessage).toHaveBeenCalledWith(
+        55,
+        { type: "borrow-cancel", requestId: "r1" },
+        { frameId: 0 },
+      );
+
+      windows.getLastFocused.mockResolvedValueOnce(
+        userWindowWithActiveTab({ windowId: 10, tabId: 42, url: "https://example.com/" }),
+      );
+      const result = await requestBorrowConfirmation(42, {
+        deps: {
+          tabs: defaultBorrowChromeTabs,
+          windows,
+          notifications: defaultBorrowChromeNotifications,
+        },
+      });
+      expect(result).toMatchObject({ data: { reason: "confirmation_ui_unavailable" } });
+      expect(notifCreate).not.toHaveBeenCalled();
+      expect(vi.getTimerCount()).toBe(0);
     } finally {
       vi.unstubAllGlobals();
     }
