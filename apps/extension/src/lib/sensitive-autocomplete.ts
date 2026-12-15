@@ -30,17 +30,18 @@ export function revealedPasswordInput(
   return PASSWORD_LIKE_TOKENS.some((token) => naming.includes(token));
 }
 
-/** The same match as CSS, for probes that run in the page and cannot import this module. */
+/** The same match as CSS, for probes that run in the page and cannot import this module.
+ * Built from `map` and `join` only: the Firefox page-code registry generator evaluates
+ * this at build time and does not understand `flatMap`. */
 export const REVEALED_PASSWORD_SELECTOR = [
   "input:not([type])",
   'input[type=""]',
   'input[type="text" i]',
 ]
-  .flatMap((input) =>
-    PASSWORD_LIKE_TOKENS.flatMap((token) => [
-      `${input}[name*="${token}" i]`,
-      `${input}[id*="${token}" i]`,
-    ]),
+  .map((input) =>
+    PASSWORD_LIKE_TOKENS.map(
+      (token) => `${input}[name*="${token}" i],${input}[id*="${token}" i]`,
+    ).join(","),
   )
   .join(",");
 
