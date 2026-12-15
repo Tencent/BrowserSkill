@@ -60,6 +60,8 @@ export default defineConfig({
         16: "icon/logo.png",
         32: "icon/logo.png",
         48: "icon/logo.png",
+        64: "icon/logo.png",
+        96: "icon/logo.png",
         128: "icon/logo.png",
       },
       action: {
@@ -68,6 +70,7 @@ export default defineConfig({
           16: "icon/logo.png",
           32: "icon/logo.png",
           48: "icon/logo.png",
+          64: "icon/logo.png",
           128: "icon/logo.png",
         },
       },
