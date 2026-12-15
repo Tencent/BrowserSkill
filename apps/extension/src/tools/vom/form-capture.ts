@@ -1,3 +1,4 @@
+import { isFirefoxRuntime } from "@/lib/browser-runtime";
 import {
   RECORD_PASSWORD_ATTRIBUTE,
   REVEALED_PASSWORD_SELECTOR,
@@ -30,9 +31,10 @@ interface DeepSerializedValue {
   value?: unknown;
 }
 
-function formStateBatchExpression(maxControls: number): string {
+function formStateBatchExpression(maxControls: number, verifyCount = 0): string {
   return `(() => {
     const maxControls = ${JSON.stringify(maxControls)};
+    const verifyCount = ${verifyCount};
     let remaining = maxControls;
     const controlSelector = "input,textarea,select";
     const sensitiveSelector = ${JSON.stringify(`input[type="password"],[${RECORD_PASSWORD_ATTRIBUTE}],${SENSITIVE_AUTOCOMPLETE_SELECTOR},${REVEALED_PASSWORD_SELECTOR}`)};
@@ -131,9 +133,7 @@ function formStateBatchExpression(maxControls: number): string {
       seenRoots.add(root);
       for (const el of Array.from(root.querySelectorAll(controlSelector))) {
         if (remaining <= 0) break;
-        // Deep serialization supplies the node's backend id. Keep the
-        // state as JSON so decoding needs no general-purpose V8 deserializer.
-        controls.push([el, JSON.stringify(controlState(el))]);
+        controls.push([el, controlState(el)]);
         remaining -= 1;
       }
       if (remaining <= 0) return;
@@ -148,8 +148,44 @@ function formStateBatchExpression(maxControls: number): string {
       }
     };
     collect(document);
-    return controls;
+    if (verifyCount && controls.length === verifyCount && controls.every(([el, state]) =>
+      el.tagName === "INPUT" && el.type === "text" && !state.sensitive &&
+      state.inForm === controls[0][1].inForm
+    )) return JSON.stringify(controls.map(([, state]) => state));
+    // Deep serialization supplies the backend id for each individual update.
+    return controls.map(([el, state]) => [el, JSON.stringify(state)]);
   })()`;
+}
+
+// For a group of plain text inputs, the native snapshot already owns all
+// per-node values. Validate them against live state. Only a uniform fact may
+// be added without serializing node handles. Never join a value by position.
+function confirmTextInputs(inputs: CapturedNode[], json: unknown): boolean {
+  if (!inputs.length || typeof json !== "string") return false;
+  let live: CapturedFormState[];
+  try {
+    live = JSON.parse(json);
+  } catch {
+    return false;
+  }
+  if (!Array.isArray(live) || live.length !== inputs.length) return false;
+  const inForm = live[0]?.inForm;
+  if (typeof inForm !== "boolean") return false;
+  for (let i = 0; i < inputs.length; i++) {
+    const state = live[i];
+    const node = inputs[i];
+    if (
+      state?.sensitive !== false ||
+      state.inForm !== inForm ||
+      state.state !== node.formState ||
+      state.value !== node.formValue ||
+      state.defaultValue !== node.formDefaultValue ||
+      state.placeholder !== node.formPlaceholder
+    )
+      return false;
+  }
+  for (const node of inputs) node.inForm = inForm;
+  return true;
 }
 
 function formStatesByBackendId(result: RuntimeEvaluateReply): Map<number, CapturedFormState> {
@@ -286,23 +322,44 @@ export async function enrichFormControlStates(
   frameNodeGroups: CapturedNode[][],
   signal?: AbortSignal,
 ): Promise<boolean> {
-  const hasControls = frameNodeGroups.some((nodes) =>
-    nodes.some((node) => ["input", "textarea", "select"].includes(node.tag)),
-  );
-  if (!hasControls) return true;
+  const isControl = (node: CapturedNode) =>
+    node.tag === "input" || node.tag === "textarea" || node.tag === "select";
+  const controlGroups = frameNodeGroups.filter((nodes) => nodes.some(isControl));
+  if (!controlGroups.length) return true;
+  const inputs = controlGroups.length === 1 ? controlGroups[0].filter(isControl) : [];
+  // Firefox's precompiled expression uses the default count of zero.
+  const verify =
+    !isFirefoxRuntime() &&
+    inputs.length > 1 &&
+    inputs.length < MAX_FORM_ENRICH_CONTROLS &&
+    inputs.every(
+      (node) =>
+        node.tag === "input" &&
+        (node.attrs.type ?? "text").toLowerCase() === "text" &&
+        node.formValue !== undefined &&
+        node.formDefaultValue !== undefined,
+    );
   const objectGroup = `bsk-vom-forms-${crypto.randomUUID()}`;
   try {
     throwIfAborted(signal);
-    const result = await cdp.send<RuntimeEvaluateReply>(tabId, "Runtime.evaluate", {
-      expression: formStateBatchExpression(MAX_FORM_ENRICH_CONTROLS),
-      objectGroup,
-      serializationOptions: {
-        serialization: "deep",
-        maxDepth: 3,
-        additionalParameters: { maxNodeDepth: 0, includeShadowTree: "none" },
-      },
-    });
+    const read = (verifyCount: number) =>
+      cdp.send<RuntimeEvaluateReply>(tabId, "Runtime.evaluate", {
+        expression: formStateBatchExpression(MAX_FORM_ENRICH_CONTROLS, verifyCount),
+        objectGroup,
+        serializationOptions: {
+          serialization: "deep",
+          maxDepth: 3,
+          additionalParameters: { maxNodeDepth: 0, includeShadowTree: "none" },
+        },
+      });
+    let result = await read(verify ? inputs.length : 0);
     throwIfAborted(signal);
+    const compact = result.result?.deepSerializedValue;
+    if (verify && compact?.type === "string") {
+      if (confirmTextInputs(inputs, compact.value)) return true;
+      result = await read(0);
+      throwIfAborted(signal);
+    }
     // Backend ids are scoped to this capture's CDP target. OOPIF targets
     // have separate enrichment calls and never share this lookup.
     const states = formStatesByBackendId(result);

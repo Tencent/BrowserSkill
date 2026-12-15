@@ -106,6 +106,102 @@ async function decodeControls(snap: ReturnType<typeof snapshot>) {
 }
 
 describe("form state identity", () => {
+  it("only verifies a single document's text fields even when sibling frames are present", async () => {
+    const fields = [
+      { id: 11, value: "one" },
+      { id: 12, value: "two" },
+    ];
+    const { cdp, nodes } = await fakeCdp([fields, []], (params) => {
+      expect(params.expression).toContain("const verifyCount = 2;");
+      return {
+        result: {
+          deepSerializedValue: {
+            type: "string",
+            value: JSON.stringify(
+              fields.map(({ value }) => ({
+                ...state(value),
+                placeholder: "snapshot placeholder",
+                inForm: false,
+              })),
+            ),
+          },
+        },
+      };
+    });
+    expect(await enrichFormControlStates(cdp, 7, nodes)).toBe(true);
+    expect(nodes[0].filter((n) => n.tag === "input").map((n) => n.inForm)).toEqual([false, false]);
+
+    const split = await fakeCdp([[fields[0]], [fields[1]]], (params) => {
+      expect(params.expression).toContain("const verifyCount = 0;");
+      return reply([
+        [12, { ...state("two"), inForm: false }],
+        [11, { ...state("one"), inForm: true }],
+      ]);
+    });
+    expect(await enrichFormControlStates(split.cdp, 7, split.nodes)).toBe(true);
+    expect(split.nodes.map((group) => group.find((n) => n.tag === "input")?.inForm)).toEqual([
+      true,
+      false,
+    ]);
+  });
+
+  it.each([
+    "match",
+    "reordered",
+    "mixed",
+    "malformed",
+    "sensitive",
+  ])("validates compact text input evidence (%s) before adding form ownership", async (mode) => {
+    const controls = [
+      { id: 11, value: "one" },
+      { id: 12, value: "two" },
+    ];
+    let reads = 0;
+    const { cdp, nodes } = await fakeCdp([controls], (params) => {
+      reads++;
+      if (reads === 2) {
+        expect(params.expression).toContain("const verifyCount = 0;");
+        return reply([
+          [12, { ...state("live two"), inForm: false }],
+          [11, { ...state("live one"), inForm: true }],
+        ]);
+      }
+      expect(params.expression).toContain("const verifyCount = 2;");
+      const live = controls.map((control) => ({
+        ...state(control.value),
+        placeholder: "snapshot placeholder",
+        inForm: true,
+      }));
+      if (mode === "reordered") live.reverse();
+      if (mode === "mixed") live[0].inForm = false;
+      if (mode === "sensitive") live[1].sensitive = true;
+      return {
+        result: {
+          deepSerializedValue: {
+            type: "string",
+            value: mode === "malformed" ? "[" : JSON.stringify(live),
+          },
+        },
+      };
+    });
+    expect(await enrichFormControlStates(cdp, 7, nodes)).toBe(true);
+    const data = nodes[0]
+      .filter((node) => node.tag === "input")
+      .map((node) => [node.formValue, node.inForm]);
+    expect(reads).toBe(mode === "match" ? 1 : 2);
+    expect(data).toEqual(
+      mode === "match"
+        ? [
+            ["one", true],
+            ["two", true],
+          ]
+        : [
+            ["live one", true],
+            ["live two", false],
+          ],
+    );
+  });
+
   it("keeps native checked state separate from explicit values and omits synthetic 'on' on unchecked checkboxes", async () => {
     const { cdp, nodes } = await fakeCdp(
       [

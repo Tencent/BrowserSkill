@@ -224,16 +224,8 @@ function candidates<T extends FrameOwnedAxNode>(
     if (
       node.vom.name ||
       FORM_CONTROL_TAGS.has(node.dom?.tag.toLowerCase() ?? "") ||
-      !node.referenceable ||
       node.backendNodeId === undefined ||
-      !isVomReferenceNode({
-        ...node.vom,
-        id: 0,
-        parentId: null,
-        backendNodeId: node.backendNodeId,
-        frameId: node.frameId,
-        referenceable: true,
-      })
+      !isVomReferenceNode(node.vom)
     ) {
       continue;
     }
