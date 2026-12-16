@@ -24,9 +24,7 @@ export function collectExtractDom(this: Element, options: CollectorOptions): Raw
   const encoder = new TextEncoder();
   const tableSelector = 'table,[role="table"],[role="grid"],[role="treegrid"]';
   const listSelector = 'ul,ol,[role="list"]';
-  const sensitiveInputSelector =
-    options.sensitive ??
-    'input[type="password"],input[type="hidden"],[data-bsk-record-password],[autocomplete~="current-password" i],[autocomplete~="new-password" i],[autocomplete~="one-time-code" i],[autocomplete^="cc-" i],[autocomplete*=" cc-" i]';
+  const sensitiveInputSelector = options.sensitive;
   const overlaySelector =
     options.overlaySelector ?? "[data-bsk-overlay],[data-bsk-overlay-host],browser-skill-overlay";
   const hiddenSubtrees = new WeakMap<Element, boolean>();
