@@ -199,7 +199,12 @@ describe("detectBlockingLayer", () => {
     }
   });
 
-  it.each(["fixed", "absolute"])("recognizes a small explicit %s modal", (position) => {
+  it.each([
+    "fixed",
+    "absolute",
+    "relative",
+    "static",
+  ])("recognizes a small explicit %s modal", (position) => {
     const layer = detectBlockingLayer(
       [
         node({ id: 1, tag: "body", rect: { x: 0, y: 0, w: 1000, h: 800 } }),
@@ -215,6 +220,29 @@ describe("detectBlockingLayer", () => {
       VP,
     );
     expect(layer).toMatchObject({ rootId: 2, kind: "modal" });
+  });
+
+  it.each([
+    "relative",
+    "static",
+  ])("does not treat a non-modal full-viewport %s element as a blocking mask", (position) => {
+    expect(
+      detectBlockingLayer(
+        [
+          node({ id: 1, tag: "body", rect: { x: 0, y: 0, w: 1000, h: 800 } }),
+          node({
+            id: 2,
+            parentId: 1,
+            role: "dialog",
+            modal: false,
+            position,
+            paintOrder: 10,
+            rect: { x: 0, y: 0, w: 1000, h: 800 },
+          }),
+        ],
+        VP,
+      ),
+    ).toBeNull();
   });
 
   it("keeps child-frame modality local and ignores offscreen modal nodes", () => {

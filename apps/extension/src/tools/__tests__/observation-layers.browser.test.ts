@@ -66,6 +66,12 @@ const cases = [
     customModalOverDivSoup: true,
     modal: true,
   },
+  {
+    name: "flex-centered position:relative ARIA modal in pointer-events:none portal",
+    width: 64,
+    flexRelativeAriaModal: true,
+    modal: true,
+  },
 ];
 
 function fixture(c: (typeof cases)[number]): string {
@@ -178,6 +184,23 @@ function fixture(c: (typeof cases)[number]): string {
       </div>
     </div>
     <aside id="sliver-drawer"><button id="hidden-drawer-btn">Collapsed drawer action</button></aside>`;
+  }
+  if (c.flexRelativeAriaModal) {
+    return `<!doctype html><style>
+      * { box-sizing: border-box; } html,body { margin:0; }
+      main { padding:8px; }
+      button { display:block; width:160px; height:32px; margin:0 0 8px; padding:0; }
+      #portal { position:fixed; inset:0; z-index:1000; pointer-events:none; display:flex; align-items:center; justify-content:center; }
+      #panel { position:relative; width:360px; height:160px; background:#fff; padding:8px; pointer-events:auto; }
+      #offscreen { position:absolute; top:150vh; left:8px; width:120px; }
+    </style><main>
+      <button id="main">Main action</button>
+      <canvas aria-label="Main canvas" width="40" height="30"></canvas>
+    </main>
+    <button id="offscreen">Offscreen action</button>
+    <div id="portal">
+      <div id="panel" role="dialog" aria-modal="true"><button id="inside">Panel action</button></div>
+    </div>`;
   }
   if (c.customModalOverDivSoup) {
     return `<!doctype html><style>
@@ -432,6 +455,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
               c.fixedAppShell ||
               c.nonMainAppShellAndSliverAccordion ||
               c.customModalOverDivSoup ||
+              c.flexRelativeAriaModal ||
               c.zeroHeightBodyModal ||
               c.portalNegZBackdrop
             ) {

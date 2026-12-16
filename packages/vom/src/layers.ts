@@ -308,7 +308,7 @@ export function spansViewport(rect: Rect | null, vp: Viewport): boolean {
 function isBlockingCandidate(node: VomNode): boolean {
   if (node.pointerEvents === "none") return false;
   if (isNonBlockingPageStructure(node)) return false;
-  return POSITIONED.has(node.position);
+  return node.modal === true || POSITIONED.has(node.position);
 }
 
 /** Naming only: dialog roles/tags do not determine whether a layer blocks. */
