@@ -368,7 +368,7 @@ fn hint_for<'a>(
                 .and_then(|info| info.hint)
                 .or_else(|| match err {
                     CliError::Local(error) => recovery_hint(error)
-                        .or_else(|| super::update::source_recovery_hint(error))
+                        .or_else(|| super::update::recovery_hint(error))
                         .or(Some(
                             "is the daemon running? try `bsk daemon start` or `bsk status`",
                         )),
@@ -401,7 +401,7 @@ fn mcp_hint_for(err: &CliError) -> Option<&str> {
         .or_else(|| base_info.and_then(|info| info.hint))
         .or_else(|| match err {
             CliError::Local(error) => recovery_hint(error)
-                .or_else(|| super::update::source_recovery_hint(error))
+                .or_else(|| super::update::recovery_hint(error))
                 .or(Some(
                     "is the bsk daemon running? check bsk_session(action='browsers') or ask the user to start the bsk daemon",
                 )),

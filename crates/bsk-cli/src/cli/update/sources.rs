@@ -14,10 +14,21 @@ const RECOVERY_HINT: &str = "Check your network/proxy settings and retry `bsk up
 #[error("{message}")]
 struct SourcesFailed {
     message: String,
+    hint: Option<&'static str>,
 }
 
 pub(crate) fn recovery_hint(error: &anyhow::Error) -> Option<&'static str> {
-    error.downcast_ref::<SourcesFailed>().map(|_| RECOVERY_HINT)
+    error
+        .downcast_ref::<SourcesFailed>()
+        .map(|failed| failed.hint.unwrap_or(RECOVERY_HINT))
+}
+
+/// A platform/release-asset failure that every configured source reported, so
+/// the caller can report `unsupported` rather than a source/network failure.
+pub(crate) fn platform_failure_hint(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<SourcesFailed>()
+        .and_then(|failed| failed.hint)
 }
 
 #[cfg(test)]
@@ -136,19 +147,41 @@ pub(super) fn try_sources<'a, T>(
     mut attempt: impl FnMut(&str) -> Result<T>,
 ) -> Result<T> {
     let mut failures = Vec::new();
+    // A platform/release-asset failure shared by every source is not a network
+    // problem: keep its hint instead of the network fallback.
+    let mut platform_hint: Option<Option<&'static str>> = None;
     for (name, url) in sources {
         match attempt(url) {
             Ok(value) => return Ok(value),
             Err(err) => {
+                let failed_hint = err
+                    .downcast_ref::<UpdateFailure>()
+                    .filter(|failure| failure.is_platform_failure())
+                    .map(UpdateFailure::hint);
+                platform_hint = match (platform_hint, failed_hint) {
+                    (None, failed) => Some(failed),
+                    (Some(Some(previous)), Some(current)) if previous == current => {
+                        Some(Some(current))
+                    }
+                    (Some(_), _) => Some(None),
+                };
                 tracing::warn!(source = name, url, error = %format_args!("{err:#}"), "update source failed");
                 failures.push(format!("{name} ({url}): {err:#}"));
             }
         }
     }
+    let hint = platform_hint.flatten();
     Err(anyhow::Error::new(SourcesFailed {
-        message: format!(
-            "could not {action}; all configured sources failed:\n{}\n{RECOVERY_HINT}",
-            failures.join("\n")
-        ),
+        message: match hint {
+            Some(_) => format!(
+                "could not {action}; all configured sources failed:\n{}",
+                failures.join("\n")
+            ),
+            None => format!(
+                "could not {action}; all configured sources failed:\n{}\n{RECOVERY_HINT}",
+                failures.join("\n")
+            ),
+        },
+        hint,
     }))
 }

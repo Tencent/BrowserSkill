@@ -12,6 +12,7 @@ determines which versions can connect.
 ### Fixed
 
 - Fixed `bsk observe`, `bsk sync`, `bsk read` and `bsk extract` returning a password in clear after the page's "show password" toggle switched the field to `type="text"`: the snapshot showed it as `textbox "Password" [filled] ="<password>"`. #799 fixed this for recordings only. A text input whose `name` or `id` contains `password`, `passwd`, `passcode` or `pwd` now keeps its value hidden (`="•••"`), the same fields `bsk fill` already withholds. The rule also covers the field changes `bsk sync` reports and the fill steps `bsk record` writes. Those hid a password only when they had watched its type change, so one already shown when they started, or one whose toggle replaced the input with a new text input, came through in clear. Email, search and other input types are unaffected.
+- Fixed `bsk update` failures reporting the daemon reachability hint although updating never requires an already-running daemon: a read-only install directory now reports a local file error (exit code 1, `permission_denied`) with the installer/package-manager hint; an unsupported platform or a release manifest without an archive for this platform reports `unsupported` (exit code 1) with a platform hint; and other install, self-check or restart failures carry an update-specific hint instead of "is the daemon running?". Source-fetch failures keep their existing network hint.
 
 ## [0.7.0] - 2026-12-14
 

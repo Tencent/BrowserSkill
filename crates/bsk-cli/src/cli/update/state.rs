@@ -298,7 +298,7 @@ impl UpdateLock {
         match file.try_lock_exclusive() {
             Ok(()) => Ok(Self(file)),
             Err(err) if err.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
-                anyhow::bail!("another bsk update is in progress; retry once it finishes")
+                Err(anyhow::Error::new(super::UpdateFailure::InProgress))
             }
             Err(err) => Err(anyhow::Error::new(err).context(format!("lock {}", path.display()))),
         }

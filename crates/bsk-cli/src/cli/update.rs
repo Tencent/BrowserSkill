@@ -23,7 +23,17 @@ use crate::cli::error::{CliError, Format};
 use crate::daemon::lockfile;
 
 pub use sources::DEFAULT_MANIFEST_URL;
-pub(crate) use sources::recovery_hint as source_recovery_hint;
+
+/// Recovery hint for a failed `bsk update`: release-source failures keep their
+/// network hint, while update-specific failures name the platform, release
+/// asset, or local executable instead of daemon reachability.
+pub(crate) fn recovery_hint(error: &anyhow::Error) -> Option<&'static str> {
+    error
+        .downcast_ref::<UpdateFailure>()
+        .map(UpdateFailure::hint)
+        .or_else(|| sources::recovery_hint(error))
+}
+
 const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 const ARCHIVE_FETCH_TIMEOUT: Duration = Duration::from_secs(60);
 /// A new executable must answer `--version` within this time before any
@@ -74,6 +84,55 @@ pub struct UpdateCandidate {
     pub release_url: Option<String>,
     pub asset: ManifestAsset,
 }
+
+/// Why `bsk update` could not proceed. `bsk update` never needs an already-running
+/// daemon, so its failures must not fall back to the daemon reachability hint.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum UpdateFailure {
+    /// `bsk` has no published auto-update build for this OS/architecture.
+    #[error("unsupported platform for bsk auto-update: {os}-{arch}")]
+    UnsupportedPlatform {
+        os: &'static str,
+        arch: &'static str,
+    },
+    /// The release manifest has no archive for this platform.
+    #[error("no bsk release asset for platform `{platform}`")]
+    MissingPlatformAsset { platform: String },
+    /// Another process holds the update lock for this executable.
+    #[error("another bsk update is in progress; retry once it finishes")]
+    InProgress,
+    /// Any other update failure; `cause` renders its full chain as before.
+    #[error("{cause:#}")]
+    Failed { cause: anyhow::Error },
+}
+
+impl UpdateFailure {
+    fn hint(&self) -> &'static str {
+        match self {
+            Self::UnsupportedPlatform { .. } => {
+                "auto-update supports macOS, Linux and Windows on x86_64/aarch64; install a release build for this platform manually"
+            }
+            Self::MissingPlatformAsset { .. } => {
+                "this release has no bsk build for your platform; check the release assets or install a build for a supported platform manually"
+            }
+            Self::InProgress => {
+                "another bsk update is in progress; wait for it to finish, then retry `bsk update`"
+            }
+            Self::Failed { .. } => UPDATE_FAILED_HINT,
+        }
+    }
+
+    /// Platform and release-asset failures report `unsupported`; failures of an
+    /// attempted update keep the transport-class local exit code.
+    fn is_platform_failure(&self) -> bool {
+        matches!(
+            self,
+            Self::UnsupportedPlatform { .. } | Self::MissingPlatformAsset { .. }
+        )
+    }
+}
+
+const UPDATE_FAILED_HINT: &str = "bsk was not updated; check the release archive for your platform and that bsk can run on this machine, then retry `bsk update`";
 
 #[derive(Debug, Clone, Serialize)]
 struct UpdateReport {
@@ -197,11 +256,11 @@ impl UpdateManifest {
             return Ok(None);
         }
 
-        let asset = self
-            .assets
-            .get(platform_key)
-            .with_context(|| format!("no bsk release asset for platform `{platform_key}`"))?
-            .clone();
+        let asset = self.assets.get(platform_key).cloned().ok_or_else(|| {
+            UpdateFailure::MissingPlatformAsset {
+                platform: platform_key.to_owned(),
+            }
+        })?;
 
         Ok(Some(UpdateCandidate {
             current,
@@ -241,7 +300,58 @@ pub struct UpdateArgs {
 }
 
 pub fn dispatch(args: UpdateArgs, format: Format) -> Result<(), CliError> {
-    run(args, format).map_err(CliError::Local)
+    run(args, format).map_err(classify_error)
+}
+
+/// Present every `bsk update` failure as an update failure: none of them is a
+/// daemon connectivity problem. Source-fetch failures keep their network hint,
+/// local write-permission failures use the caller-side file-validation
+/// contract, platform/release failures report `unsupported`, and other install
+/// failures get an update-specific hint.
+fn classify_error(error: anyhow::Error) -> CliError {
+    if let Some(failure) = error.downcast_ref::<UpdateFailure>() {
+        let hint = failure.hint();
+        if failure.is_platform_failure() {
+            return CliError::Rpc {
+                code: bsk_protocol::ErrorCode::Unsupported,
+                message: format!("{error:#}"),
+                data: Some(serde_json::json!({"recovery": hint})),
+                source: Some(error),
+            };
+        }
+        return CliError::Local(error);
+    }
+    if let Some(hint) = sources::platform_failure_hint(&error) {
+        return CliError::Rpc {
+            code: bsk_protocol::ErrorCode::Unsupported,
+            message: format!("{error:#}"),
+            data: Some(serde_json::json!({"recovery": hint})),
+            source: Some(error),
+        };
+    }
+    if sources::recovery_hint(&error).is_some() {
+        return CliError::Local(error);
+    }
+    if is_local_write_failure(&error) {
+        let target = installed_executable()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|_| PathBuf::from("bsk"));
+        return CliError::file_validation(error, &installer_hint(&target));
+    }
+    CliError::Local(anyhow::Error::new(UpdateFailure::Failed { cause: error }))
+}
+
+/// Whether an update failure came from being unable to write next to the
+/// installed executable, such as a package-manager or system-wide install.
+fn is_local_write_failure(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause.downcast_ref::<std::io::Error>().is_some_and(|io| {
+            matches!(
+                io.kind(),
+                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+            )
+        })
+    })
 }
 
 fn run(args: UpdateArgs, format: Format) -> Result<()> {
@@ -346,7 +456,10 @@ pub fn current_platform_key() -> Result<&'static str> {
         ("linux", "aarch64") => Ok("linux-arm64"),
         ("linux", "x86_64") => Ok("linux-x64"),
         ("windows", "x86_64") => Ok("windows-x64"),
-        (os, arch) => bail!("unsupported platform for bsk auto-update: {os}-{arch}"),
+        (os, arch) => Err(anyhow::Error::new(UpdateFailure::UnsupportedPlatform {
+            os,
+            arch,
+        })),
     }
 }
 
@@ -2294,6 +2407,92 @@ mod tests {
             "rollback must preserve symlink"
         );
         assert_eq!(std::fs::read(&real_target).unwrap(), b"old-binary");
+    }
+
+    #[test]
+    fn update_failures_never_fall_back_to_the_daemon_hint() {
+        let platform = classify_error(anyhow::Error::new(UpdateFailure::UnsupportedPlatform {
+            os: "linux",
+            arch: "riscv64",
+        }));
+        assert_eq!(platform.code(), Some(bsk_protocol::ErrorCode::Unsupported));
+        assert_eq!(platform.exit_code(), 1);
+        let human = crate::cli::error::render_human_to_string(&platform, None);
+        assert!(
+            human.contains("unsupported platform for bsk auto-update: linux-riscv64"),
+            "{human}"
+        );
+        assert!(human.contains("auto-update supports"), "{human}");
+        assert!(!human.contains("is the daemon running?"), "{human}");
+
+        let missing = classify_error(anyhow::Error::new(UpdateFailure::MissingPlatformAsset {
+            platform: "linux-x64".into(),
+        }));
+        assert_eq!(missing.code(), Some(bsk_protocol::ErrorCode::Unsupported));
+        assert_eq!(missing.exit_code(), 1);
+        assert_eq!(
+            missing.data().unwrap()["recovery"],
+            "this release has no bsk build for your platform; check the release assets or install a build for a supported platform manually"
+        );
+        let human = crate::cli::error::render_human_to_string(&missing, None);
+        assert!(
+            human.contains("no bsk release asset for platform `linux-x64`"),
+            "{human}"
+        );
+        assert!(!human.contains("is the daemon running?"), "{human}");
+
+        let install = classify_error(anyhow::anyhow!("the new executable failed its self-check"));
+        assert_eq!(install.code(), None);
+        assert_eq!(install.exit_code(), 2);
+        let human = crate::cli::error::render_human_to_string(&install, None);
+        assert!(
+            human.contains("the new executable failed its self-check"),
+            "{human}"
+        );
+        assert!(human.contains("bsk was not updated"), "{human}");
+        assert!(!human.contains("is the daemon running?"), "{human}");
+
+        let busy = classify_error(anyhow::Error::new(UpdateFailure::InProgress));
+        assert_eq!(busy.code(), None);
+        assert_eq!(busy.exit_code(), 2);
+        let human = crate::cli::error::render_human_to_string(&busy, None);
+        assert!(
+            human.contains("another bsk update is in progress"),
+            "{human}"
+        );
+        assert!(human.contains("wait for it to finish"), "{human}");
+        assert!(!human.contains("is the daemon running?"), "{human}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn local_write_permission_failures_use_the_local_file_error_contract() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = tempfile::TempDir::new().unwrap();
+        let target = tmp.path().join("bsk");
+        std::fs::write(&target, b"old binary").unwrap();
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let writable = std::fs::File::create(tmp.path().join("probe")).is_ok();
+        let result = ensure_replaceable(&target);
+        std::fs::set_permissions(tmp.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+        if writable {
+            // Running as root: permissions do not apply.
+            return;
+        }
+        let error = result.unwrap_err().context(installer_hint(&target));
+        let cli = classify_error(error);
+        assert_eq!(cli.code(), Some(bsk_protocol::ErrorCode::PermissionDenied));
+        assert_eq!(cli.exit_code(), 1);
+        assert_eq!(cli.data().unwrap()["reason"], "local_file_error");
+        let recovery = cli.data().unwrap()["recovery"].as_str().unwrap();
+        assert!(
+            recovery.contains("installer or package manager"),
+            "{recovery}"
+        );
+        let human = crate::cli::error::render_human_to_string(&cli, None);
+        assert!(human.contains("local file validation failed"), "{human}");
+        assert!(human.contains(&format!("hint: {recovery}")), "{human}");
+        assert!(!human.contains("is the daemon running?"), "{human}");
     }
 
     fn tar_gz_with_bsk(binary: &[u8]) -> Vec<u8> {

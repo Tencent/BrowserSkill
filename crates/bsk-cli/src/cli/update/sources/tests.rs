@@ -270,6 +270,41 @@ fn explicit_manifest_override_keeps_its_asset_urls_and_does_not_use_public_sourc
     assert_eq!(server.requests(), ["/custom.json", "/missing.json"]);
 }
 
+#[test]
+fn both_sources_missing_the_platform_asset_report_a_platform_hint() {
+    let mut missing_platform = manifest();
+    missing_platform["assets"] = serde_json::json!({});
+    let body = serde_json::to_vec(&missing_platform).unwrap();
+    let server = Server::new(vec![
+        ("/domestic.json", 200, body.clone()),
+        ("/github.json", 200, body),
+    ]);
+    let failure = fetch(&server, None).unwrap_err();
+    let error = format!("{failure:#}");
+    assert!(
+        error.contains("no bsk release asset for platform `darwin-arm64`"),
+        "{error}"
+    );
+    assert!(
+        !error.contains("network/proxy"),
+        "platform failures must not suggest network troubleshooting: {error}"
+    );
+    assert!(platform_failure_hint(&failure).is_some());
+    let cli_error = super::super::classify_error(failure.context("update failed"));
+    assert_eq!(
+        cli_error.code(),
+        Some(bsk_protocol::ErrorCode::Unsupported),
+        "{cli_error}"
+    );
+    assert_eq!(cli_error.exit_code(), 1);
+    let human = crate::cli::error::render_human_to_string(&cli_error, None);
+    assert!(
+        human.contains("this release has no bsk build for your platform"),
+        "{human}"
+    );
+    assert!(!human.contains("is the daemon running?"), "{human}");
+}
+
 fn archive() -> Vec<u8> {
     let mut tar = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
