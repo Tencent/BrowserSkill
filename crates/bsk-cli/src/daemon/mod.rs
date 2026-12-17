@@ -32,6 +32,7 @@ pub mod sessions;
 pub mod start;
 pub(crate) mod start_error;
 pub mod state;
+pub mod supervisor;
 mod tool_pipeline;
 mod tool_policy;
 pub mod ws;

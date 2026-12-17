@@ -313,3 +313,42 @@ fn bsk_doctor_flags_pid_mismatch_against_running_daemon() {
         .output();
     assert!(wait_for_pid_exit(real_pid, Duration::from_secs(5)));
 }
+
+#[test]
+fn bsk_daemon_supervisor_status_and_install_report_platform_support() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path().join("bsk");
+    std::fs::create_dir_all(&home).unwrap();
+
+    let status = Command::new(bsk_bin())
+        .args(["--json", "daemon", "supervisor", "status"])
+        .env("BSK_HOME", &home)
+        .output()
+        .expect("run bsk daemon supervisor status");
+    assert!(
+        status.status.success(),
+        "supervisor status failed: {}",
+        String::from_utf8_lossy(&status.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&status.stdout).expect("supervisor status JSON");
+    assert_eq!(parsed["task_name"], "BrowserSkill Daemon");
+    if cfg!(windows) {
+        assert!(parsed["state"].as_str().is_some());
+    } else {
+        assert_eq!(parsed["state"], "not_supported");
+        assert_eq!(parsed["daemon_running"], false);
+
+        let install = Command::new(bsk_bin())
+            .args(["daemon", "supervisor", "install"])
+            .env("BSK_HOME", &home)
+            .output()
+            .expect("run bsk daemon supervisor install");
+        assert!(!install.status.success());
+        assert!(
+            String::from_utf8_lossy(&install.stderr).contains("only supported on Windows"),
+            "{}",
+            String::from_utf8_lossy(&install.stderr)
+        );
+    }
+}
