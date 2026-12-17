@@ -119,10 +119,12 @@ CLI `open`, `sync`, `step` and `plan` default to `--compact`. Use `--full`
 write any page once in `observation.text` by default. Their top-level `vom`
 alias requires `--full`. Use `sync --full --json` to save a page for `view`.
 
-Long human `open` and `sync` receipts can fold plain text past a soft 16 KiB
-budget. The presentation marker gives the omitted line count. Keep refs and
-check `bsk sync --full` before drawing conclusions about omitted text.
-An explicit `--max-tokens` overrides this preview and limits capture itself.
+Long pages can fold plain text past a soft 16 KiB display budget. For `step`
+and `plan` a partial page sets `post.presentation.filtered` and
+`post.observation.truncated`. Never use it as a patch baseline. To see omitted
+text, run `bsk sync --full` on the same tab. Use `--json` to keep new
+baselines intact for scripts. An explicit `--max-tokens` overrides this
+preview and limits capture itself.
 
 Inspect action results and `post` separately. Use `post.observation_id` for
 the next untargeted action. A wait, filter, save, supplied baseline or action

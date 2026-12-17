@@ -67,6 +67,9 @@ pub(crate) fn preview(text: &str) -> Option<(String, usize)> {
         excess = excess.saturating_sub(range.len());
         omitted += 1;
     }
+    if omitted == 0 {
+        return None;
+    }
     let mut out = String::new();
     let mut end = 0;
     for range in &candidates[candidates.len() - omitted..] {
@@ -79,6 +82,35 @@ pub(crate) fn preview(text: &str) -> Option<(String, usize)> {
     out.push_str(&text[end..]);
     // Avoid a partial view for marginal savings.
     (out.len() + 1024 < text.len()).then_some((out, omitted))
+}
+
+/// Step/plan always print an envelope. Mark partial display text the same way
+/// as an explicit filter so it cannot be mistaken for a saved predecessor.
+pub(crate) fn preview_post(post: &mut Value) {
+    if post["kind"] != "baseline"
+        || post["history_complete"] == false
+        || post["observation"]["truncated"] == true
+        || post["observation"]["capture_truncated"] == true
+        || post["observation"]["next_cursor"].is_string()
+        || post.get("presentation").is_some()
+    {
+        return;
+    }
+    let Some(text) = post["observation"]["text"].as_str() else {
+        return;
+    };
+    let Some((display, omitted)) = preview(text) else {
+        return;
+    };
+    let total = text.lines().count();
+    post["observation"]["text"] = display.into();
+    post["observation"]["capture_truncated"] = false.into();
+    post["observation"]["truncated"] = true.into();
+    post["presentation"] = json!({
+        "strategy": "long_text_preview", "filtered": true, "complete": false,
+        "capture_truncated": false, "total_lines": total, "shown_lines": total - omitted,
+        "omitted_lines": omitted, "recover": "bsk sync --full",
+    });
 }
 
 pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
@@ -204,6 +236,45 @@ mod tests {
         assert_eq!(view.matches("一条").count() + omitted, 900);
         assert!(preview(&page.replace("@vom 1", "@vom 2")).is_none());
         assert!(preview(&format!("@vom 1\n{}", protected.repeat(100))).is_none());
+    }
+
+    #[test]
+    fn partial_post_is_not_reusable_as_a_page_or_patch_baseline() {
+        use crate::cli::observation_view;
+        let page = format!(
+            "@vom 1\n{}",
+            "paragraph \"Detailed text from a long catalogue page\"\n".repeat(900)
+        );
+        let mut post = json!({
+            "kind":"baseline", "context_id":"c1", "observation_id":"o1", "tab_id":7,
+            "observation":{"text":page,"truncated":false}
+        });
+        for (path, value) in [
+            ("/observation/truncated", json!(true)),
+            ("/observation/next_cursor", json!("more")),
+            ("/observation/capture_truncated", json!(true)),
+            ("/kind", json!("delta")),
+            ("/history_complete", json!(false)),
+        ] {
+            let mut protected = post.clone();
+            let (parent, key) = path.rsplit_once('/').unwrap();
+            protected.pointer_mut(parent).unwrap()[key] = value;
+            let original = protected.clone();
+            preview_post(&mut protected);
+            assert_eq!(protected, original);
+        }
+        observation_view::attach(&mut post, "s", None);
+        preview_post(&mut post);
+        assert_eq!(post["presentation"]["filtered"], true);
+        assert_eq!(post["observation"]["truncated"], true);
+        assert_eq!(post["observation"]["capture_truncated"], false);
+        let mut next = json!({
+            "kind":"unchanged", "changes":[], "tab_id":7, "history_complete":true,
+            "previous_context_id":"c1", "previous_observation_id":"o1"
+        });
+        observation_view::attach(&mut next, "s", Some(&post));
+        assert_eq!(next["cache_reuse"]["used"], false);
+        assert!(next.get("observation").is_none());
     }
 
     fn page() -> Value {

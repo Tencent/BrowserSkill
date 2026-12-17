@@ -492,7 +492,7 @@ pub fn dispatch(
     args: PlanArgs,
     flags: &GlobalFlags,
     ctx: &business_rpc::ClientContext,
-    _format: Format,
+    format: Format,
 ) -> Result<(), CliError> {
     let plan = prepare(&args, flags).map_err(CliError::invalid_params)?;
     let session = args.session.as_deref().unwrap_or_default();
@@ -528,7 +528,12 @@ pub fn dispatch(
     });
     output
         .with_resolved_session(resolved_session.as_deref())
-        .finish(reply, exit, args.output.is_compact())
+        .finish(
+            reply,
+            exit,
+            args.output.is_compact(),
+            matches!(format, Format::Human) && args.max_tokens.is_none() && plan.compact,
+        )
 }
 
 #[cfg(test)]

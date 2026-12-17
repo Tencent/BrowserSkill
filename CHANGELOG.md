@@ -12,7 +12,7 @@ determines which versions can connect.
 ### Changed
 
 - CLI `open`, `sync`, `step` and `plan` now default to `--compact`. Use `--full` or `--no-compact` for expanded JSON. Default `open` and `sync` JSON no longer duplicates `observation.text` in `vom`. Verified unchanged and text-only updates can reuse a preceding complete observation, including in `post`.
-- Long human `open` and `sync` receipts can fold plain text beyond a soft 16 KiB budget. Use `--full` to expand or `--max-tokens` to set a capture budget. Compatible daemons also skip transferring redundant cached text over local IPC. MCP defaults are unchanged.
+- Long CLI receipts can fold plain text beyond a soft 16 KiB budget. A partial `step` or `plan` sets `post.presentation.filtered` and `post.observation.truncated`. Use `--json` for intact baselines, `--full` to expand or `--max-tokens` to set a capture budget. Compatible daemons also skip transferring redundant cached text over local IPC. MCP defaults are unchanged.
 - Human `bsk open` and `bsk sync` headers now show `obs=oN` when available. Pass the current ID with `--observation` for another navigation in a target-policy session.
 - Plain human `bsk sync` skips unchanged cached text. Use `--full` to request the current VOM within the token budget. A cache miss triggers a fresh read and ref synchronization.
 - Updated the agent guide to distinguish initial and subsequent navigation, one action with `step`, and decided batches with `plan`.

@@ -380,6 +380,14 @@ pub(crate) fn run_with_meta(
     )
 }
 
+fn compact_post(args: &StepArgs, compact: bool) -> bool {
+    compact
+        && args.save_full.is_none()
+        && args.baseline.is_none()
+        && args.until_visible.is_none()
+        && args.match_text.is_empty()
+}
+
 fn run_with_output(
     args: &StepArgs,
     method: Method,
@@ -466,11 +474,7 @@ fn run_with_output(
             tab,
             max_tokens: args.max_tokens,
             hydrate_cache,
-            compact: compact
-                && args.save_full.is_none()
-                && args.baseline.is_none()
-                && args.until_visible.is_none()
-                && args.match_text.is_empty(),
+            compact: compact_post(args, compact),
         },
         &mut result,
         &mut exit,
@@ -548,6 +552,7 @@ impl<'a> Output<'a> {
         mut reply: Value,
         mut exit: u8,
         compact: bool,
+        preview: bool,
     ) -> Result<(), CliError> {
         if business_rpc::cancel_requested() {
             reply["ok"] = false.into();
@@ -580,10 +585,12 @@ impl<'a> Output<'a> {
                 }
             }
         }
-        if let Some(post) = reply.get_mut("post")
-            && !self.match_text.is_empty()
-        {
-            cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
+        if let Some(post) = reply.get_mut("post") {
+            if !self.match_text.is_empty() {
+                cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
+            } else if preview && exit == 0 {
+                cooperate::presentation::preview_post(post);
+            }
         }
         let rendered = if compact {
             serde_json::to_string(&reply)
@@ -602,7 +609,7 @@ impl<'a> Output<'a> {
 pub fn dispatch(
     command: StepCommand,
     ctx: &business_rpc::ClientContext,
-    _format: Format,
+    format: Format,
 ) -> Result<(), CliError> {
     let args = command.args;
     let compact = command.output.is_compact();
@@ -651,7 +658,14 @@ pub fn dispatch(
     );
     output
         .with_resolved_session(resolved_session.as_deref())
-        .finish(reply, exit, compact)
+        .finish(
+            reply,
+            exit,
+            compact,
+            matches!(format, Format::Human)
+                && args.max_tokens.is_none()
+                && compact_post(&args, compact),
+        )
 }
 
 #[cfg(test)]

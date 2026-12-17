@@ -225,6 +225,60 @@ async function measureInput(session, sync, skipTracking, evaluate) {
   }
 }
 
+// Adding a row forces a new baseline after each click. A preview must never
+// become a candidate for --baseline or replace the full saved observation.
+async function measureReviewPosts(session, sync) {
+  const saved = join(home, "reviews.json");
+  let count = 250;
+  const modes = defaultCompact
+    ? [
+        [],
+        ["--json"],
+        ["--full"],
+        ["--max-tokens", "100000"],
+        ["--match-text", "Review 249 "],
+        ["--until-visible", "button"],
+        ["--save-full", saved],
+      ]
+    : [[]];
+  for (const flags of modes) {
+    for (const kind of ["step", "plan"]) {
+      const full = JSON.parse(await sync(...pageArgs()));
+      const ref = full.observation.text.match(/@(e\d+) button "See more reviews"/)[1];
+      const args =
+        kind === "step"
+          ? ["--action", "click", "--params", JSON.stringify({ ref })]
+          : ["--steps", JSON.stringify([{ action: "click", ref }])];
+      const run = () => bsk(kind, ...args, "--session", session, ...flags);
+      const result = JSON.parse(
+        flags.length ? await run() : await measure("reviews." + kind, 0, run),
+      );
+      const post = result.post;
+      assert(result.ok);
+      assert.equal(post.kind, "baseline");
+      const last = "Review " + count++ + " ";
+      if (defaultCompact && !flags.length) {
+        assert(post.presentation.filtered && !post.presentation.complete);
+        assert(post.presentation.omitted_lines > 0 && post.observation.truncated);
+        assert.equal(post.observation.capture_truncated, false);
+        assert.equal(post.presentation.recover, "bsk sync --full");
+        assert(!post.observation.text.includes(last));
+        assert(post.observation.text.includes("See more reviews"));
+        const restored = JSON.parse(await sync("--full", "--json"));
+        assert(restored.observation.text.includes(last));
+      } else {
+        assert(post.observation.text.includes(last));
+        assert(!post.observation.truncated);
+        if (flags.includes("--save-full")) {
+          const file = JSON.parse(await readFile(flags[1], "utf8"));
+          assert.equal(file.post.observation.text, post.observation.text);
+          await rm(saved);
+        }
+      }
+    }
+  }
+}
+
 let daemon;
 try {
   server.listen(0, "127.0.0.1");
@@ -437,6 +491,12 @@ try {
                   });
                   const button = document.createElement("button");
                   button.textContent = "See more reviews";
+                  let count = reviews.length;
+                  button.onclick = () => {
+                    const row = document.createElement("p");
+                    row.textContent = "Review " + count++ + " " + "Another detailed product review. ".repeat(4);
+                    button.before(row);
+                  };
                   document.body.replaceChildren(...reviews, button);
                 })()`);
                 const view = await measure("reviews.preview", 0, () => sync());
@@ -448,6 +508,7 @@ try {
                   assert(expanded.includes("Review 249 ") && expanded.includes("Review 0 "));
                   assert(!expanded.includes("omitted_lines="));
                 } else assert(view.includes("Review 249 "));
+                await measureReviewPosts(session, sync);
               }
             }
           } finally {
