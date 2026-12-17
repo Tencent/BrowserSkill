@@ -10,6 +10,8 @@ use crate::daemon;
 pub const DEFAULT_WS_PORT: u16 = bsk_protocol::DEFAULT_DAEMON_PORT;
 /// Default daemon idle timeout (10 minutes per design §3.2).
 pub const DEFAULT_DAEMON_IDLE: Duration = Duration::from_secs(10 * 60);
+/// Sentinel for an explicitly disabled daemon idle timeout.
+pub(crate) const DISABLED_DAEMON_IDLE: Duration = Duration::MAX;
 /// Default session idle timeout (5 minutes per design §5).
 pub const DEFAULT_SESSION_IDLE: Duration = Duration::from_secs(5 * 60);
 /// Environment variable configuring the session idle timeout.
@@ -118,8 +120,8 @@ pub struct StartArgs {
     #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
     pub session_idle: Option<Duration>,
 
-    /// Daemon idle timeout, e.g. `10m`, `2s`. Default 10 minutes. Configurable via `BSK_DAEMON_IDLE`.
-    #[arg(long, value_name = "DURATION", value_parser = parse_duration)]
+    /// Daemon idle timeout, e.g. `10m`, `2s`, or `never`. Default 10 minutes. Configurable via `BSK_DAEMON_IDLE`.
+    #[arg(long, value_name = "DURATION", value_parser = parse_daemon_idle)]
     pub daemon_idle: Option<Duration>,
 }
 
@@ -194,22 +196,33 @@ impl StartArgs {
     ) -> anyhow::Result<Self> {
         let mut next = self.clone();
         if next.session_idle.is_none() {
-            next.session_idle = parse_env_idle(SESSION_IDLE_ENV, session_env)?;
+            next.session_idle = parse_env_idle(SESSION_IDLE_ENV, session_env, parse_duration)?;
         }
         if next.mode == DaemonMode::Local && next.daemon_idle.is_none() {
-            next.daemon_idle = parse_env_idle(DAEMON_IDLE_ENV, daemon_env)?;
+            next.daemon_idle = parse_env_idle(DAEMON_IDLE_ENV, daemon_env, parse_daemon_idle)?;
         }
         Ok(next)
     }
 }
 
-fn parse_env_idle(var_name: &str, raw: Option<&str>) -> anyhow::Result<Option<Duration>> {
+fn parse_env_idle(
+    var_name: &str,
+    raw: Option<&str>,
+    parse: fn(&str) -> Result<Duration, String>,
+) -> anyhow::Result<Option<Duration>> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    parse_duration(raw)
+    parse(raw)
         .map(Some)
         .map_err(|e| anyhow::anyhow!("invalid {var_name}: {e}"))
+}
+
+fn parse_daemon_idle(value: &str) -> Result<Duration, String> {
+    if value.trim() == "never" {
+        return Ok(DISABLED_DAEMON_IDLE);
+    }
+    parse_duration(value)
 }
 
 /// Parse short human durations (`5s`, `30m`, `2h`, `750ms`).
@@ -243,12 +256,7 @@ pub fn dispatch(cmd: DaemonCmd) -> anyhow::Result<()> {
     match cmd {
         DaemonCmd::Start(args) => daemon::start::run_start(args),
         DaemonCmd::Stop => daemon::start::run_stop(),
-        DaemonCmd::Restart(args) => {
-            args.server_config()?;
-            args.with_env_idle()?;
-            daemon::start::run_stop().map_err(|e| e.context("restart failed during stop phase"))?;
-            daemon::start::run_start(args)
-        }
+        DaemonCmd::Restart(args) => daemon::start::run_restart(args),
         DaemonCmd::Pair { replace } => {
             super::ensure_daemon::ensure_daemon()?;
             let value = maintain(

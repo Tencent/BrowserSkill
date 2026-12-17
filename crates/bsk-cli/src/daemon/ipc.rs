@@ -128,6 +128,7 @@ impl DaemonStatus {
             browsers: Vec::new(),
             sessions: Vec::new(),
             version_skew_browsers: Vec::new(),
+            last_protocol_mismatch: None,
             ipc_envelope: true,
         }
     }
@@ -172,6 +173,7 @@ impl DaemonStatus {
             browsers,
             sessions,
             version_skew_browsers,
+            last_protocol_mismatch: state.recent_protocol_mismatch(),
             ipc_envelope: true,
         }
     }
@@ -407,6 +409,64 @@ async fn dispatch_envelope_rpc(
         Method::BrowserList => match handle_browser_list(&state, params).await {
             Ok(v) => ResponseBody::Ok(v),
             Err(e) => ResponseBody::Err(e),
+        },
+        Method::BrowserEnhance => match serde_json::from_value(params) {
+            Ok(parsed) => {
+                match super::enhance::EnhanceCoordinator::handle_enhance(Arc::clone(&state), parsed)
+                    .await
+                {
+                    Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                    Err(e) => ResponseBody::Err(e),
+                }
+            }
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance params: {err}"),
+                data: None,
+            }),
+        },
+        Method::BrowserEnhanceAwait => match serde_json::from_value(params) {
+            Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_enhance_await(
+                Arc::clone(&state),
+                parsed,
+            )
+            .await
+            {
+                Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => ResponseBody::Err(e),
+            },
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance_await params: {err}"),
+                data: None,
+            }),
+        },
+        Method::BrowserEnhanceStatus => match serde_json::from_value(params) {
+            Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_status(&state, parsed) {
+                Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => ResponseBody::Err(e),
+            },
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance_status params: {err}"),
+                data: None,
+            }),
+        },
+        Method::BrowserRestoreNormal => match serde_json::from_value(params) {
+            Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_restore_normal(
+                Arc::clone(&state),
+                parsed,
+            )
+            .await
+            {
+                Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => ResponseBody::Err(e),
+            },
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.restore_normal params: {err}"),
+                data: None,
+            }),
         },
         Method::TransferBegin => handle_transfer_begin(&state, params).await,
         Method::TransferChunk => handle_transfer_chunk(&state, params).await,
@@ -836,6 +896,10 @@ mod selector_miss_payload_tests {
             version_skew: false,
             extension_protocol_version: String::new(),
             unresponsive: false,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         }
     }
 
@@ -869,6 +933,8 @@ mod selector_miss_payload_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(BrowserClient {
             id: BrowserId(instance_id.into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "chrome".into(),
             browser_version: "131".into(),
             extension_version: "0.1.0-dev.0".into(),
@@ -880,6 +946,8 @@ mod selector_miss_payload_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
+            enhance: Mutex::new(Default::default()),
         })
     }
 

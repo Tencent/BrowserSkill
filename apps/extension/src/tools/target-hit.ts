@@ -122,7 +122,7 @@ export async function pointReachesTarget(
       if (target.handle.loaderId && frame.loaderId && frame.loaderId !== target.handle.loaderId) {
         return false;
       }
-      if (frame.isOutOfProcess) {
+      if (frame.isOutOfProcess || frame.processKey !== "root") {
         const ancestry = await context.ancestry(target.handle.frameId);
         const projection = await context.targetProjection(target.handle.frameId);
         if (!ancestry || !projection) return false;

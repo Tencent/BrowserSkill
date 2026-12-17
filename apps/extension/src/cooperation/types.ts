@@ -8,6 +8,8 @@ export interface InputExpectation {
   keypress?: boolean;
   /** Native event time in epoch milliseconds, shared across frame coordinate spaces. */
   timestamp?: number;
+  /** Optional forward delivery window (ms) for non-timestamped native backends (Firefox BiDi). */
+  deliveryWindowMs?: number;
   /** One-shot insertText attribution, cleared when the native command settles. Never logged. */
   text?: string;
   id?: string;
@@ -93,6 +95,8 @@ export interface FrameState {
   lastInput: number;
   fields: FieldChange[];
   fieldsComplete?: boolean;
+  /** Local identity of the ordered text controls omitted from fields. Never a value digest. */
+  overflowSample?: number;
   events: HumanActivity[];
 }
 

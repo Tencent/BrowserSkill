@@ -805,7 +805,7 @@ fn skill_md_budget_and_rt05_safety_invariants_gate() {
         "SKILL.md is {} bytes (must be <= 2,000)",
         content.len()
     );
-    let crlf_len = content.replace('\n', "\r\n").len();
+    let crlf_len = content.replace("\r\n", "\n").replace('\n', "\r\n").len();
     assert!(
         crlf_len <= 2_000,
         "SKILL.md CRLF length is {} bytes (must be <= 2,000)",

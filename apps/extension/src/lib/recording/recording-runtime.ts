@@ -65,9 +65,11 @@ export class RecordingObservationRuntime {
             check(tabId);
             return input.cdp.getMainFrameHandle(tabId, signal);
           },
-          ensureAttachedToUrl: async (tabId, url) => {
+          ensureAttachedToUrl: async (tabId, url, sig) => {
             check(tabId);
-            return input.cdp.ensureAttachedToUrl(tabId, url);
+            return sig !== undefined
+              ? input.cdp.ensureAttachedToUrl(tabId, url, sig)
+              : input.cdp.ensureAttachedToUrl(tabId, url);
           },
         })
       : input.cdp;

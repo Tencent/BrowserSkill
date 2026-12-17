@@ -1,0 +1,137 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EnhanceState": {
+      "description": "Lifecycle state of the per-browser Firefox enhanced-mode state machine.",
+      "enum": [
+        "unavailable",
+        "awaiting_consent",
+        "preflight",
+        "preparing",
+        "quitting",
+        "relaunching",
+        "connecting",
+        "recovering",
+        "enhanced",
+        "degraded",
+        "unexpected_enhanced"
+      ],
+      "type": "string"
+    },
+    "ErrorCode": {
+      "description": "Stable daemon/extension error codes (§4.5).",
+      "oneOf": [
+        {
+          "enum": [
+            "unknown_method",
+            "unsupported",
+            "invalid_params",
+            "not_found",
+            "permission_denied",
+            "timeout",
+            "cdp_failed",
+            "protocol_error",
+            "cancelled",
+            "user_aborted",
+            "version_too_old",
+            "multiple_browsers_online",
+            "no_browser_connected",
+            "pairing_required"
+          ],
+          "type": "string"
+        },
+        {
+          "const": "dialog_pending",
+          "description": "The original operation is still running and needs an agent dialog decision.",
+          "type": "string"
+        },
+        {
+          "const": "enhanced_mode_required",
+          "description": "Requested capability requires Firefox enhanced mode (WebDriver BiDi).",
+          "type": "string"
+        },
+        {
+          "const": "restart_blocked",
+          "description": "Graceful Firefox quit was blocked by an open prompt or timed out.",
+          "type": "string"
+        },
+        {
+          "const": "enhance_unsupported",
+          "description": "Host environment does not support Firefox enhanced mode (e.g. permanent private browsing, Snap/Flatpak).",
+          "type": "string"
+        },
+        {
+          "const": "enhance_failed",
+          "description": "Firefox restart or BiDi connection failed and was rolled back.",
+          "type": "string"
+        }
+      ]
+    },
+    "RpcError": {
+      "description": "Wire-format JSON-RPC error object carried inside [`crate::frame::ResponseFrame`].",
+      "properties": {
+        "code": {
+          "$ref": "#/definitions/ErrorCode"
+        },
+        "data": true,
+        "message": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "code",
+        "message"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "affected_sessions": {
+      "default": [],
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "bidi_port": {
+      "format": "uint16",
+      "maximum": 65535,
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "browser_instance_id": {
+      "type": "string"
+    },
+    "enhance_id": {
+      "type": "string"
+    },
+    "enhanced": {
+      "type": "boolean"
+    },
+    "error": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RpcError"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "state": {
+      "$ref": "#/definitions/EnhanceState"
+    }
+  },
+  "required": [
+    "enhance_id",
+    "browser_instance_id",
+    "state",
+    "enhanced",
+    "affected_sessions"
+  ],
+  "title": "BrowserEnhanceAwaitResult",
+  "type": "object"
+}
