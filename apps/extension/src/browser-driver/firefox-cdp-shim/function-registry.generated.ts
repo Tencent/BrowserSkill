@@ -1609,15 +1609,34 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
   };
 }) as AnyPageFn],
   // tools/target-hit.ts:74
-  ["function:function(hit) {\n        // CDP may resolve ::before/::after as CSSPseudoElement, not Node.\n        // Native input belongs to its originating element, including descendants.\n        const origin = hit instanceof Node ? hit : hit?.element;\n        for (let node = origin; node instanceof Node; ) {\n          if (node === this) return true;\n          if (this.contains?.(node)) return true;\n          const root = node.getRootNode?.();\n          node = node.parentNode || (root && root !== node ? root.host : null);\n        }\n        return false;\n      }", (function(hit) {
+  ["function:function(hit) {\n        // CDP may resolve ::before/::after as CSSPseudoElement, not Node.\n        // Native input belongs to its originating element, including descendants.\n        const origin = hit instanceof Node ? hit : hit?.element;\n        // Walk the composed tree: a shadow root leads to its host, so a hit inside a\n        // component's shadow tree (an icon, an inner button) belongs to its ancestors.\n        const reaches = (belongs) => {\n          for (let node = origin; node instanceof Node; ) {\n            if (belongs(node)) return true;\n            node = node.parentNode || (node instanceof ShadowRoot ? node.host : null);\n          }\n          return false;\n        };\n        if (reaches((node) => node === this || this.contains?.(node))) return true;\n        // Content slotted into the target renders inside it, though its DOM parent is\n        // the component's host. Read from the slots: assignedSlot is hidden for a\n        // closed root.\n        const slotted = new Set();\n        for (const slot of this.querySelectorAll?.('slot') ?? []) {\n          for (const node of slot.assignedNodes({ flatten: true })) slotted.add(node);\n        }\n        if (slotted.size === 0) return false;\n        if (reaches((node) => slotted.has(node))) return true;\n        // Slotted text is reported as its light-DOM parent, usually the host.\n        if (origin instanceof Element) {\n          for (const node of slotted) {\n            if (node.nodeType === Node.TEXT_NODE && node.parentNode === origin) return true;\n          }\n        }\n        return false;\n      }", (function(hit) {
         // CDP may resolve ::before/::after as CSSPseudoElement, not Node.
         // Native input belongs to its originating element, including descendants.
         const origin = hit instanceof Node ? hit : hit?.element;
-        for (let node = origin; node instanceof Node; ) {
-          if (node === this) return true;
-          if (this.contains?.(node)) return true;
-          const root = node.getRootNode?.();
-          node = node.parentNode || (root && root !== node ? root.host : null);
+        // Walk the composed tree: a shadow root leads to its host, so a hit inside a
+        // component's shadow tree (an icon, an inner button) belongs to its ancestors.
+        const reaches = (belongs) => {
+          for (let node = origin; node instanceof Node; ) {
+            if (belongs(node)) return true;
+            node = node.parentNode || (node instanceof ShadowRoot ? node.host : null);
+          }
+          return false;
+        };
+        if (reaches((node) => node === this || this.contains?.(node))) return true;
+        // Content slotted into the target renders inside it, though its DOM parent is
+        // the component's host. Read from the slots: assignedSlot is hidden for a
+        // closed root.
+        const slotted = new Set();
+        for (const slot of this.querySelectorAll?.('slot') ?? []) {
+          for (const node of slot.assignedNodes({ flatten: true })) slotted.add(node);
+        }
+        if (slotted.size === 0) return false;
+        if (reaches((node) => slotted.has(node))) return true;
+        // Slotted text is reported as its light-DOM parent, usually the host.
+        if (origin instanceof Element) {
+          for (const node of slotted) {
+            if (node.nodeType === Node.TEXT_NODE && node.parentNode === origin) return true;
+          }
         }
         return false;
       }) as AnyPageFn],
