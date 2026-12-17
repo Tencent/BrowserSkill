@@ -2,7 +2,7 @@ import { type JsonSource, parseJsonSource } from "./json-source";
 
 /** Redact before retaining evidence, including URLs and JSON/form values. */
 const SECRET =
-  /^(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|pwd|secret|client[_-]?secret|(?:(?:access|refresh|id|auth|csrf|xsrf)[_-]?)?token|api[_-]?key|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|session[_-]?(?:id|key)|credentials?)$/i;
+  /^(?:authorization|proxy-authorization|cookie|set-cookie|password|passwd|pass|pwd|secret|client[_-]?secret|(?:(?:access|refresh|id|auth|csrf|xsrf)[_-]?)?token|api[_-]?key|x-api-key|x-auth-token|x-csrf-token|x-xsrf-token|session[_-]?(?:id|key)|credentials?)$/i;
 // Exact vendor credential names. A generic `*token` suffix would also hide
 // pagination cursors such as pageToken (#555), so each name is listed.
 const VENDOR_SECRET =
@@ -15,11 +15,16 @@ function secretName(name: string): boolean {
   return SECRET.test(name) || VENDOR_SECRET.test(name.replaceAll("_", "-"));
 }
 
+// A password word as one segment of a compound name (`old_password`, `newPassword`),
+// with the digit a confirmation pair carries (`password1`, `pass2`). `pass` counts
+// only as the last segment, so `pass_through` and `passes` are kept.
+const PASSWORD_SEGMENT = /(?:^|[_-])(?:(?:password|passwd|pwd)\d?(?:[_-]|$)|pass\d?$)/i;
+
 function secretField(key: string): boolean {
   return key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .split(/[.[\]]+/)
-    .some((part) => secretName(part) || /(?:^|[_-])(?:password|passwd|pwd)(?:[_-]|$)/i.test(part));
+    .some((part) => secretName(part) || PASSWORD_SEGMENT.test(part));
 }
 
 const HTML_FIELD_SEPARATORS: Record<string, string> = {

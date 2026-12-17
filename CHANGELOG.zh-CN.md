@@ -9,6 +9,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 - 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。
 - 修复 VOM 把只是提到 `document`、`window`、`function` 的普通文字从 `[ctx: …]` 和 `[field: …]` 里去掉的问题：`scan-document.pdf` 这样的文件名、`Job function (optional)` 这样的表单说明、`Delivery window. Mon–Fri` 这样的句子会被当成内联脚本，导致同名的 `Download` / `Edit` 按钮丢掉用来区分它们的行上下文。现在 `packages/vom` 的 `isNoisyText` 只匹配脚本语法（对 `document`/`window` 成员链的调用、赋值或比较，或函数声明）。
+- 修复调试网络证据在表单字段名为 `pass` 时（如 Drupal、Facebook 的登录表单）明文保留登录密码的问题：表单正文、JSON 正文和查询字符串中的 `pass=…` 现在与 `password`、`pwd` 一样被打码。现在，密码词位于组合字段名末尾（`current_pass`、`userPass`、`db-pass`）或带有确认字段的数字后缀（`pass1`、`password1`、`new_password2`）时也会被脱敏，例如 Drupal 的账号表单、WordPress 的重置密码表单以及 Django 的注册和修改密码表单。只是包含该词的字段名（如 `passport`、`bypass`、`pass_through`）保持不变。
 
 ## [0.7.0] - 2026-12-14
 
