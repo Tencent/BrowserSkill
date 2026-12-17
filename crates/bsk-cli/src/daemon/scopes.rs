@@ -144,6 +144,10 @@ struct TabContextCache {
     latest_obs_id: Option<String>,
     latest_short_obs: Option<String>,
     last_vom: Option<String>,
+    /// True only when `last_vom` came from a display-publishing compact sync
+    /// (`open`/`sync`/`step`/`plan` without `--wait-for`/`--wait-not`), so
+    /// unseen wait polls can never become the next diff baseline.
+    last_vom_diff_eligible: bool,
     /// The cached VOM was cut to a `max_tokens` budget.
     last_vom_truncated: bool,
     last_vom_next_cursor: Option<String>,
@@ -167,6 +171,7 @@ struct SessionContextSlot {
     latest_obs_id: Option<String>,
     latest_short_obs: Option<String>,
     last_vom: Option<String>,
+    last_vom_diff_eligible: bool,
     last_vom_truncated: bool,
     last_vom_next_cursor: Option<String>,
     last_vom_max_tokens: Option<u32>,
@@ -280,6 +285,49 @@ fn budget_compatible(
         }
     } else {
         cached_max_tokens == requested_max_tokens
+    }
+}
+
+fn same_page_url(prev: Option<&str>, next: Option<&str>) -> bool {
+    let (Some(a), Some(b)) = (prev, next) else {
+        return false;
+    };
+    let a = a.split('#').next().unwrap_or("").trim();
+    let b = b.split('#').next().unwrap_or("").trim();
+    !a.is_empty() && a == b
+}
+
+fn is_same_document_baseline_for_diff(
+    result: &Value,
+    prev_url: Option<&str>,
+    obs_url: Option<&str>,
+) -> bool {
+    // If both observations report a URL, any page/query navigation disqualifies diffing.
+    if let (Some(a), Some(b)) = (prev_url, obs_url) {
+        let a = a.split('#').next().unwrap_or("").trim();
+        let b = b.split('#').next().unwrap_or("").trim();
+        if !a.is_empty() && !b.is_empty() && a != b {
+            return false;
+        }
+    }
+    match result.get("baseline_reason").and_then(Value::as_str) {
+        Some(
+            "structure_changed"
+            | "focus_changed"
+            | "fields_changed"
+            | "fields_incomplete"
+            | "human_activity"
+            | "text_log_gap"
+            | "unlogged_activity"
+            | "text_outside_observation"
+            | "text_ambiguous"
+            | "text_names_other_content"
+            | "text_cut_by_truncation"
+            | "multiple_frames"
+            | "media_changed",
+        ) => true,
+        Some(_) => false,
+        None => same_page_url(prev_url, obs_url),
     }
 }
 
@@ -767,6 +815,16 @@ impl ImplicitScopeRegistry {
         requested_max_tokens: Option<u32>,
         result: &Value,
     ) -> ScopeResultMeta {
+        self.record_cooperate_result_with_options(session_id, requested_max_tokens, true, result)
+    }
+
+    pub fn record_cooperate_result_with_options(
+        &self,
+        session_id: &SessionId,
+        requested_max_tokens: Option<u32>,
+        diff_eligible: bool,
+        result: &Value,
+    ) -> ScopeResultMeta {
         let mut guard = self.inner.lock().expect("implicit scope registry poisoned");
         let slot = guard.sessions.entry(session_id.clone()).or_default();
 
@@ -912,6 +970,7 @@ impl ImplicitScopeRegistry {
             .and_then(Value::as_str)
             .or_else(|| result.pointer("/state/title").and_then(Value::as_str));
 
+        let target_policy = slot.control_policy.as_deref() == Some("target");
         let (
             cached_vom,
             cached_truncated,
@@ -919,6 +978,7 @@ impl ImplicitScopeRegistry {
             cached_url,
             cached_title,
             cache_reusable,
+            incremental_diff,
         ) = if let Some(tid) = effective_tab_id {
             let tab_cache = slot.tabs.entry(tid).or_default();
             if let Some((ref short, ref uuid)) = minted_ctx {
@@ -930,8 +990,28 @@ impl ImplicitScopeRegistry {
                 tab_cache.latest_short_obs = Some(short.clone());
                 tab_cache.latest_obs_id = Some(uuid.clone());
             }
+            let diff = if let Some(text) = obs_text
+                && diff_eligible
+                && tab_cache.last_vom_diff_eligible
+                && target_policy
+                && !obs_truncated
+                && obs_next_cursor.is_none()
+                && !prior_truncated
+                && prior_max_tokens == requested_max_tokens
+                && is_same_document_baseline_for_diff(
+                    result,
+                    tab_cache.last_url.as_deref(),
+                    obs_url,
+                )
+                && let Some(prev_vom) = tab_cache.last_vom.as_deref()
+            {
+                crate::cli::cooperate::presentation::diff_vom(prev_vom, text, prior_obs_id.clone())
+            } else {
+                None
+            };
             let reusable = if let Some(text) = obs_text {
                 tab_cache.last_vom = Some(text.to_string());
+                tab_cache.last_vom_diff_eligible = diff_eligible;
                 tab_cache.last_vom_truncated = obs_truncated;
                 tab_cache.last_vom_next_cursor = obs_next_cursor.map(str::to_string);
                 tab_cache.last_vom_max_tokens = requested_max_tokens;
@@ -945,9 +1025,11 @@ impl ImplicitScopeRegistry {
                     .and_then(|prev| apply_text_delta_patch(result, prev))
             {
                 tab_cache.last_vom = Some(patched);
+                tab_cache.last_vom_diff_eligible &= diff_eligible;
                 true
             } else {
                 tab_cache.last_vom = None;
+                tab_cache.last_vom_diff_eligible = false;
                 tab_cache.last_vom_truncated = false;
                 tab_cache.last_vom_next_cursor = None;
                 tab_cache.last_vom_max_tokens = None;
@@ -966,10 +1048,27 @@ impl ImplicitScopeRegistry {
                 tab_cache.last_url.clone(),
                 tab_cache.last_title.clone(),
                 reusable,
+                diff,
             )
         } else {
+            let diff = if let Some(text) = obs_text
+                && diff_eligible
+                && slot.last_vom_diff_eligible
+                && target_policy
+                && !obs_truncated
+                && obs_next_cursor.is_none()
+                && !prior_truncated
+                && prior_max_tokens == requested_max_tokens
+                && is_same_document_baseline_for_diff(result, slot.last_url.as_deref(), obs_url)
+                && let Some(prev_vom) = slot.last_vom.as_deref()
+            {
+                crate::cli::cooperate::presentation::diff_vom(prev_vom, text, prior_obs_id.clone())
+            } else {
+                None
+            };
             let reusable = if let Some(text) = obs_text {
                 slot.last_vom = Some(text.to_string());
+                slot.last_vom_diff_eligible = diff_eligible;
                 slot.last_vom_truncated = obs_truncated;
                 slot.last_vom_next_cursor = obs_next_cursor.map(str::to_string);
                 slot.last_vom_max_tokens = requested_max_tokens;
@@ -983,9 +1082,11 @@ impl ImplicitScopeRegistry {
                     .and_then(|prev| apply_text_delta_patch(result, prev))
             {
                 slot.last_vom = Some(patched);
+                slot.last_vom_diff_eligible &= diff_eligible;
                 true
             } else {
                 slot.last_vom = None;
+                slot.last_vom_diff_eligible = false;
                 slot.last_vom_truncated = false;
                 slot.last_vom_next_cursor = None;
                 slot.last_vom_max_tokens = None;
@@ -1004,6 +1105,7 @@ impl ImplicitScopeRegistry {
                 slot.last_url.clone(),
                 slot.last_title.clone(),
                 reusable,
+                diff,
             )
         };
 
@@ -1023,6 +1125,7 @@ impl ImplicitScopeRegistry {
             cached_url,
             cached_title,
             cache_reusable,
+            incremental_diff,
         }
     }
 }
@@ -1584,5 +1687,93 @@ mod tests {
         );
         assert_eq!(scopes.implicit_target_context(&sid, None), None);
         assert_eq!(scopes.implicit_target_context(&sid, Some(7)), None);
+    }
+
+    #[test]
+    fn unseen_non_compact_poll_does_not_become_next_incremental_diff_baseline() {
+        use std::fmt::Write as _;
+
+        let scopes = ImplicitScopeRegistry::new();
+        let sid = SessionId("s-diff-guard".into());
+        let mut base = String::from(
+            "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Shop\"\n    main\n",
+        );
+        for i in 1..=60 {
+            let _ = writeln!(base, "      @e{i} button \"Item {i} heavy duty rack\"");
+        }
+        let state_b = base.replace("Item 1 heavy", "Item 1 UPDATED");
+        let state_c = state_b.replace("Item 2 heavy", "Item 2 UPDATED");
+
+        // 1. Compact baseline A (seen by caller) -> diff-eligible.
+        let a = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            true,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "no_previous_observation",
+                "context_id": "ctx-1",
+                "observation_id": "obs-a",
+                "observation": { "text": base, "truncated": false }
+            }),
+        );
+        assert!(a.incremental_diff.is_none());
+
+        // 2. Non-compact wait poll captures state B (e.g. timed-out --wait-for, unseen by caller).
+        let b = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            false,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "context_id": "ctx-1",
+                "observation_id": "obs-b",
+                "observation": { "text": state_b, "truncated": false }
+            }),
+        );
+        assert!(b.incremental_diff.is_none());
+
+        // 3. Next compact sync captures C -> MUST NOT diff against unseen B!
+        let c = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            true,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "context_id": "ctx-1",
+                "observation_id": "obs-c",
+                "observation": { "text": state_c, "truncated": false }
+            }),
+        );
+        assert!(
+            c.incremental_diff.is_none(),
+            "must never diff against an unseen non-compact poll baseline"
+        );
+
+        // 4. Subsequent compact sync capturing D CAN diff against C (which was displayed).
+        let state_d = state_c.replace("Item 3 heavy", "Item 3 UPDATED");
+        let d = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            true,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "context_id": "ctx-1",
+                "observation_id": "obs-d",
+                "observation": { "text": state_d, "truncated": false }
+            }),
+        );
+        assert!(d.incremental_diff.is_some());
     }
 }

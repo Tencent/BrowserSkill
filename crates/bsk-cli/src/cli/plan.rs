@@ -64,7 +64,7 @@ pub struct PlanArgs {
     /// Readiness budget in milliseconds, independent of the steps' timeouts.
     #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=25000))]
     pub wait_timeout_ms: u32,
-    /// Token budget for the post-plan VOM observation. Keep the same budget across syncs, steps, and plans to preserve cache reuse.
+    /// Token budget for the post-plan VOM observation (0 = unbounded, disables compact preview). Keep the same budget across syncs, steps, and plans to preserve cache reuse.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
     #[command(flatten)]
@@ -464,6 +464,7 @@ pub(crate) fn check_protocol(protocol: &str) -> anyhow::Result<()> {
 
 fn compact_post(args: &PlanArgs) -> bool {
     args.output.is_compact()
+        && args.max_tokens != Some(0)
         && args.baseline.is_none()
         && args.save_full.is_none()
         && args.until_visible.is_none()
@@ -486,7 +487,7 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     plan.tab_id = args.tab_id;
     plan.until_visible = args.until_visible.clone();
     plan.wait_timeout_ms = args.wait_timeout_ms;
-    plan.max_tokens = args.max_tokens;
+    plan.max_tokens = super::effective_max_tokens(args.max_tokens);
     plan.hydrate_cache = args.baseline.is_none();
     plan.compact = compact_post(args) && !plan.steps.iter().any(|step| step.wait);
     Ok(plan)
@@ -514,7 +515,9 @@ pub fn dispatch(
         .context("ensure daemon is running")?;
     check_protocol(&protocol)?;
     let mut resolved_session: Option<String> = None;
+    let mut incremental_diff = None;
     let (reply, exit) = run_with_output(&plan, |method, params, timeout, meta| {
+        let is_cooperate = method == Method::ToolCooperate;
         let (val, resp_meta) = op_ctx.call_envelope(
             daemon.sock_path.clone(),
             "plan",
@@ -523,19 +526,23 @@ pub fn dispatch(
             meta.for_daemon(&daemon),
             timeout,
         )?;
-        if let Some(ref sm) = resp_meta.scope_meta
-            && !sm.session_id.is_empty()
-        {
-            resolved_session = Some(sm.session_id.clone());
+        if let Some(ref sm) = resp_meta.scope_meta {
+            if !sm.session_id.is_empty() {
+                resolved_session = Some(sm.session_id.clone());
+            }
+            if is_cooperate {
+                incremental_diff = sm.incremental_diff.clone();
+            }
         }
         Ok((val, resp_meta.scope_meta))
     });
     output
         .with_resolved_session(resolved_session.as_deref())
+        .with_incremental_diff(incremental_diff)
         .finish(
             reply,
             exit,
-            args.output.is_compact(),
+            args.output.is_compact() && args.max_tokens != Some(0),
             matches!(format, Format::Human) && args.max_tokens.is_none() && compact_post(&args),
         )
 }

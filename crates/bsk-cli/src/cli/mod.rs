@@ -107,6 +107,12 @@ impl PageOutput {
     }
 }
 
+/// Normalize CLI `--max-tokens`: `Some(0)` requests an unbounded observation
+/// (omits `max_tokens` from protocol params and bypasses presentation folding).
+pub(crate) fn effective_max_tokens(raw: Option<u32>) -> Option<u32> {
+    raw.filter(|&n| n > 0)
+}
+
 /// Global flags shared by every subcommand.
 #[derive(Debug, Clone, Args, Default)]
 pub struct GlobalFlags {

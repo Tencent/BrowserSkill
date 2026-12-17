@@ -8,7 +8,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 ### 变更
 
 - CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`。使用 `--full` 或 `--no-compact` 可恢复展开的 JSON。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`。当页面未变或仅有文本变更时，校验通过后可复用上一份完整观察，`post` 同样适用。
-- CLI 对大页面优先按 16 KiB 软预算折叠独立纯文本，超过 32 KiB 的预览会进一步裁剪，导航后采集的新观察也适用。预览优先保留表单、对话框、警告、状态提示和页首页尾，并保留控件的父级上下文。折叠支持行内制表符。`step` 和 `plan` 的部分结果会标记 `post.presentation.filtered` 和 `post.observation.truncated`。使用 `--json` 保留完整基线、`--full` 展开或 `--max-tokens` 指定采集预算。兼容的守护进程也会省去本地 IPC 中重复的缓存正文。MCP 默认行为不变。
+- CLI 对大页面现优先按 8 KiB 软预算折叠独立纯文本与过长导航栏/页脚外壳（保留 `main`、`search`、`form`、`dialog`、`alert`、`status` 区域），超过 12 KiB 的预览会进一步裁剪，适用于导航后新观察以及 `bsk snapshot`、`bsk observe`。人类文本预览会提示 `[presentation truncated=true complete=false ...]`，`step` 和 `plan` 的部分结果继续标记 `post.presentation.filtered` 与 `post.observation.truncated`。传入 `--max-tokens 0` 可显式关闭采集预算与展示折叠；`--full` 与 `--json` 仍保留完整基线，兼容的守护进程继续省去本地 IPC 重复缓存正文。
+- `target` 策略下，`bsk step`、`bsk plan` 和人类文本 `bsk sync` 的同文档 `baseline` 更新现默认输出紧凑增量 VOM 差异（`@vom-diff 1`，`strategy=incremental_diff`），附带祖先上下文并折叠大段删除，同时在守护进程标签页缓存中保留完整新 VOM（可用 `bsk sync --full` 随时取回整页）。`step` 和 `plan` 的 `post` 回执同步暴露短别名 `obs` 与 `ctx`。
+- 从源头降低主流网页的 VOM Token 体积（`packages/vom`、`apps/extension`）：抑制无显式无障碍标签容器（含乱序子节点及 240 字符截断拼接，保留规范 `heading` 名称与 `[ctx: ...]` 以兼容配方匹配）的冗余派生名称，过滤装饰性 `ListMarker` 行，透传单控件纯包裹 `listitem` 与重复 `LabelText` 包装，裁剪空无名被动结构容器，并对无标签原生 `<select>` 下拉框折叠 `<option>` 子行且不再把选项文本拼进名称或误借前序复选框的 `<label>`。
+- 为数据读取与诊断类 CLI 命令增加默认标准输出体量保护及 `--out <file>` / `--full` 选项：`bsk read` 折叠多余 HTML 空白并将人类输出限制在 8 KiB；`bsk extract` 默认以紧凑表格/发现摘要输出（上限 12 KiB，人类默认省略 `row_sources`）；`bsk network` 与 `bsk console` 默认 `--limit` 降至 25，新增 `--failed`/`--url`（`network`）与 `--level`（`console`）过滤，并限制输出体积（人类 8 KiB / JSON 12 KiB）同时将 `next_since` 无损推进至最后输出条目；`bsk get-html` 人类默认上限调整为 16 KiB；`bsk evaluate` 人类标准输出安全上限为 24 KiB。同步更新 `SKILL.md` 及参考文档中的低 Token 列表提取与诊断指引。
 - `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。
 - 普通文本 `bsk sync` 跳过未变的缓存正文。使用 `--full` 可在指定预算内取回当前 VOM，缓存不可用时会重新读取并同步引用。
 - 将主 `SKILL.md` 入口字节上限提升至 3,500 字节，并在其中补齐高频 CLI 速查：`step`/`plan` 核心动作字段（`fill`、`select`、`press`、`wheel`、`wait-for-element`）、`open`/`navigate`/`navigate-back`/`navigate-forward`/`reload` 均需 `--observation oN`、`bsk read`/`extract` 最小示例以及常用 `bsk tab` 子命令；同时 `step`/`plan` 参数校验报错会在发出 RPC 前直接提示预期 JSON 字段格式。

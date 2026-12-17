@@ -14,16 +14,16 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## CLI
 
-1. **Navigate**: `bsk open "<url>"` syncs. Any later navigation (`open`, `navigate`, `navigate-back`, `navigate-forward`, `reload`) requires `--observation oN` (header `obs` or `post.observation_id`).
-2. **Act (`step` / `plan`)**: Both sync; inspect `post` before acting again.
+1. **Navigate**: `bsk open "<url>"` syncs. Later navigations (`open`, `navigate`, `navigate-back`, `navigate-forward`, `reload`) need `--observation oN` (header `obs` or `post.obs`).
+2. **Act (`step` / `plan`)**: Both sync (returning compact `@vom-diff 1` on same-page updates); inspect `post` before acting again.
    - One action: `bsk step --action click --params '{"ref":"eN"}'` (`--expect`, `--until-visible '<css>'`).
-   - Decided batch (forms/login/filters): `bsk plan --steps '[{"action":"fill","ref":"e1","value":"x"},{"action":"click","ref":"e2"}]'` ([ref](references/step-and-cache.md); put `"expect":[...]` on a step, not `--expect`).
-   - `--params` / step fields: `click`/`hover`/`scroll-to` `{"ref":"eN"}`; `fill` `{"ref":"eN","value":"..."}`; `select` `{"ref":"eN","values":["..."]}`; `press` `{"key":"Enter","ref":"eN"}`; `wheel` `{"ref":"eN","delta_y":600}`; `wait-for-element` in a plan `{"selector":"...","state":"visible"}`.
-   - Untargeted `press`/`wheel` needs `--observation oN` and may only be the first step in a plan. For later steps, include a `ref` or `selector`.
-3. **Read & Extract**: Prefer for details or multi-page lists.
-   - `bsk read --selector '<css>' --fields-json '[{"key":"k","read":"text"}]'` (or `--ref @eN`; omit `--fields-json` for `text`; `read`: `text|attribute|value|checked|exists`, optional `"attribute"` or `"selector"` matching <=1 descendant).
-   - Tables/lists: `bsk extract discover`, then `bsk extract table|list --target <id>`.
-4. **Tabs & Sync**: `bsk tab list|create --url "<url>"|select <id>|close <id>|borrow <id>|return <id>`. `bsk sync` after external changes. Compact defaults fold long pages (`--full` restores VOM; `step`/`plan --save-full <path>` + `bsk view <path> --find '...'` reads locally).
+   - Batch (forms/filters): `bsk plan --steps '[{"action":"fill","ref":"e1","value":"x"},{"action":"click","ref":"e2"}]'` ([ref](references/step-and-cache.md); put `"expect":[...]` on a step).
+   - Fields: `click`/`hover`/`scroll-to` `{"ref":"eN"}`; `fill` `{"ref":"eN","value":"..."}`; `select` `{"ref":"eN","values":["..."]}`; `press` `{"key":"Enter","ref":"eN"}`; `wheel` `{"ref":"eN","delta_y":600}`; `wait-for-element` `{"selector":"...","state":"visible"}`.
+   - Untargeted `press`/`wheel` needs `--observation oN` and may only be step 1 of a plan; later steps need `ref` or `selector`.
+3. **Read & Extract**: For multi-page lists/tables/filtering, avoid `open -> full read` loops:
+   - Tables/lists: `bsk extract discover`, then `bsk extract table|list --target <id>` (compact; `--full`/`--out`).
+   - Targeted DOM: `bsk read --selector '<css>' --fields-json '[{"key":"k","read":"text"}]'` (or `--ref @eN`; `text|attribute|value|checked|exists`; capped, `--full`/`--out`). If CSS cannot filter, run one compact `bsk evaluate` returning only matching fields.
+4. **Tabs, Sync & Diagnostics**: `bsk tab list|create --url "<url>"|select|close|borrow|return <id>`. `bsk sync` after external changes. Defaults fold nav/footer/long pages (`truncated=true`; `--full` or `--max-tokens 0` restores VOM; `--save-full <path>` + `bsk view <path> --find '...'`). Use `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25, capped).
 5. **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always `bsk close` (even on error) unless asked to keep open.
 
 ## MCP

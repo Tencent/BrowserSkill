@@ -32,9 +32,13 @@ pub struct SnapshotArgs {
     #[arg(long = "max-depth")]
     pub max_depth: Option<u32>,
 
-    /// Soft cap on rendered tokens (estimated; CJK-aware).
+    /// Soft cap on rendered tokens (estimated; CJK-aware; 0 = unbounded, disables compact preview).
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+
+    /// Disable compact terminal preview and print the full snapshot.
+    #[arg(long)]
+    pub full: bool,
 }
 
 pub fn dispatch(
@@ -57,7 +61,7 @@ fn run(
         session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
         max_depth: args.max_depth,
-        max_tokens: args.max_tokens,
+        max_tokens: crate::cli::effective_max_tokens(args.max_tokens),
         context_id: None,
     };
     let reply: SnapshotResult = call(sock, ctx, params)?;
@@ -70,6 +74,16 @@ fn run(
         Format::Human => {
             if reply.text.is_empty() {
                 println!("(empty snapshot — page may still be loading)");
+            } else if !args.full
+                && args.max_tokens.is_none()
+                && !reply.truncated
+                && let Some(view) = crate::cli::cooperate::presentation::preview(&reply.text)
+            {
+                println!(
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk snapshot --full\"]",
+                    view.strategy, view.omitted_lines
+                );
+                println!("{}", view.text.trim_end_matches('\n'));
             } else {
                 println!("{}", reply.text);
             }

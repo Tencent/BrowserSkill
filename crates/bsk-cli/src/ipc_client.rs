@@ -221,6 +221,9 @@ pub struct ScopeResultMeta {
     pub cached_title: Option<String>,
     #[serde(default)]
     pub cache_reusable: bool,
+    /// Compact presentation-only diff against the prior cached observation on the same page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_diff: Option<crate::cli::cooperate::presentation::IncrementalDiff>,
 }
 
 impl ScopeResultMeta {
@@ -263,6 +266,7 @@ impl ScopeResultMeta {
                 .get("cache_reusable")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
+            incremental_diff: None,
         })
     }
 }

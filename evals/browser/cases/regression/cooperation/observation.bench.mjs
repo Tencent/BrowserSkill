@@ -262,8 +262,14 @@ async function measureReviewPosts(session, sync) {
         assert(post.presentation.omitted_lines > 0 && post.observation.truncated);
         assert.equal(post.observation.capture_truncated, false);
         assert.equal(post.presentation.recover, "bsk sync --full");
-        assert(!post.observation.text.includes(last));
-        assert(post.observation.text.includes("See more reviews"));
+        if (post.presentation.strategy === "incremental_diff") {
+          assert(post.observation.text.includes("@vom-diff 1"));
+          assert(post.observation.text.includes(last));
+          assert(!post.observation.text.includes("Review 10 "));
+        } else {
+          assert(!post.observation.text.includes(last));
+          assert(post.observation.text.includes("See more reviews"));
+        }
         const restored = JSON.parse(await sync("--full", "--json"));
         assert(restored.observation.text.includes(last));
       } else {
@@ -350,12 +356,22 @@ try {
                 );
                 const full = await measure("orders.full", i, () => sync());
                 assert(!capped.includes("unchanged=true") && !full.includes("unchanged=true"));
-                for (const output of [full, capped]) {
-                  assert(output.includes("ORD-2199"));
-                  assert.equal(output.match(/@e\d+ button "View order \d+"/g)?.length, 200);
-                  // Chrome can resize the viewport as the debugger banner appears.
+                assert(capped.includes("ORD-2199"));
+                assert.equal(capped.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                // Chrome can resize the viewport as the debugger banner appears.
+                assert.equal(
+                  capped.slice(capped.indexOf("@layers ")).trimEnd(),
+                  text.slice(text.indexOf("@layers ")).trimEnd(),
+                );
+                assert(full.includes("ORD-2199"));
+                if (full.includes("[presentation truncated=true")) {
+                  assert(full.length <= 13 * 1024);
+                  const restored = await sync("--full");
+                  assert.equal(restored.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                } else {
+                  assert.equal(full.match(/@e\d+ button "View order \d+"/g)?.length, 200);
                   assert.equal(
-                    output.slice(output.indexOf("@layers ")).trimEnd(),
+                    full.slice(full.indexOf("@layers ")).trimEnd(),
                     text.slice(text.indexOf("@layers ")).trimEnd(),
                   );
                 }
@@ -416,12 +432,26 @@ try {
                 if (trace) await readTrace();
                 const output = await measure(page + ".changed", i, () => sync());
                 assert(!output.includes("unchanged=true"));
-                if (withFrame)
+                const isDiff = output.includes("strategy=incremental_diff");
+                if (withFrame && !isDiff)
                   assert.equal(output.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
                 if (page === "orders") {
                   assert(output.includes("Order " + marker) && output.includes("View " + marker));
-                  assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
-                  assert(output.includes("ORD-2199"));
+                  if (isDiff) {
+                    assert(output.includes("@vom-diff 1"));
+                    const restored = await sync("--full");
+                    assert.equal(restored.match(/@e\d+ button "View /g)?.length, 200);
+                    assert(restored.includes("ORD-2199"));
+                    if (withFrame)
+                      assert.equal(restored.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
+                  } else if (output.includes("[presentation truncated=true")) {
+                    assert(output.includes("ORD-2199"));
+                    const restored = await sync("--full");
+                    assert.equal(restored.match(/@e\d+ button "View /g)?.length, 200);
+                  } else {
+                    assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
+                    assert(output.includes("ORD-2199"));
+                  }
                 } else {
                   assert(output.includes("Field " + marker) && output.includes("Tail-" + marker));
                 }

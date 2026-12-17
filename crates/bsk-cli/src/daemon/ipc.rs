@@ -262,6 +262,8 @@ pub fn full_envelope_handler(status: DaemonStatus, state: Arc<DaemonState>) -> E
                 dispatch_envelope_rpc(&status, state, rpc_id, method, params, req_meta).await;
             if compact {
                 compact_scope_reply(&body, &mut resp_meta);
+            } else if let Some(meta) = resp_meta.scope_meta.as_mut() {
+                meta.incremental_diff = None;
             }
             if legacy_inband_scope_meta {
                 attach_legacy_inband_scope_meta(&method_for_post, &mut body, &mut resp_meta);

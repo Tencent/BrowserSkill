@@ -119,16 +119,29 @@ CLI `open`, `sync`, `step` and `plan` default to `--compact`. Use `--full`
 write any page once in `observation.text` by default. Their top-level `vom`
 alias requires `--full`. Use `sync --full --json` to save a page for `view`.
 
-Long pages first fold standalone plain text past a soft 16 KiB display budget;
-if interactive or structural lines still exceed 32 KiB, the preview prioritizes
-forms, dialogs, alerts, status messages, and page head and tail. Kept controls
-retain their parent context. The cap also applies to fresh page observations
-after navigation, including when there is no previous observation history.
-For `step` and `plan` a partial page sets `post.presentation.filtered` and
-`post.observation.truncated`. Never use it as a patch baseline. To see omitted
-content, run `bsk sync --full` on the same tab (or use `bsk read`/`extract`).
-Use `--json` to keep new baselines intact for scripts. An explicit
-`--max-tokens` overrides this preview and limits capture itself.
+Long pages first fold standalone plain text and oversized navigation/footer
+chrome (preserving `main`, `search`, `form`, `dialog`, `alert`, `status`
+regions) past a soft 8 KiB display budget; if interactive or structural lines
+still exceed 12 KiB, the preview prioritizes forms, dialogs, alerts, status
+messages, and page head and tail. Kept controls retain their parent context.
+The cap also applies to fresh page observations after navigation (including
+`bsk snapshot` and `bsk observe`). Human receipts print
+`[presentation truncated=true complete=false ...]` and `step`/`plan` set
+`post.presentation.filtered` and `post.observation.truncated`. Never use a
+partial preview as a patch baseline. To see omitted content, run
+`bsk sync --full` (or `--max-tokens 0`) on the same tab, or use `bsk read`/
+`extract`. Use `--json` to keep new baselines intact for scripts. An explicit
+positive `--max-tokens` overrides this preview and limits capture itself;
+`--max-tokens 0` requests an unbounded capture and disables preview folding.
+
+Under `target` policy, when a same-document `baseline` reply on `bsk step`,
+`bsk plan`, or human `bsk sync` changes only part of the page (for example,
+checking a filter, updating a badge, or appending list items), the daemon
+computes an incremental VOM diff (`@vom-diff 1`, strategy `incremental_diff`)
+against the previous complete observation while keeping the full new VOM in the
+tab cache. `post.obs` and `post.ctx` expose the short aliases alongside
+`post.observation_id` and `post.context_id`. Run `bsk sync --full` whenever you
+need the entire page back.
 
 Inspect action results and `post` separately. Use `post.observation_id` for
 the next untargeted action. `--until-visible`, a filter, save, supplied baseline or action

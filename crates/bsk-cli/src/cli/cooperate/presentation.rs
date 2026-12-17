@@ -8,12 +8,28 @@ pub(crate) struct Preview {
     pub(crate) strategy: &'static str,
 }
 
-const SOFT_PREVIEW_BUDGET: usize = 16 * 1024;
-const HARD_PREVIEW_BUDGET: usize = 32 * 1024;
-const HARD_PREVIEW_EDGE_BUDGET: usize = 4 * 1024;
+const SOFT_PREVIEW_BUDGET: usize = 8 * 1024;
+const HARD_PREVIEW_BUDGET: usize = 12 * 1024;
+const HARD_PREVIEW_EDGE_BUDGET: usize = 2 * 1024;
 const HARD_PREVIEW_MARKER_RESERVE: usize = 128;
-const SOFT_PREVIEW_MIN_SAVINGS: usize = 1024;
+const SOFT_PREVIEW_MIN_SAVINGS: usize = 512;
+const CHROME_SUBTREE_MIN_LINES: usize = 12;
+const CHROME_KEEP_HEAD_LINES: usize = 6;
+const DIFF_MIN_PAGE_BYTES: usize = 2 * 1024;
+const DIFF_COLLAPSE_REMOVED_MIN: usize = 5;
+const DIFF_MAX_DP_CELLS: usize = 200_000;
 const SOFT_GAP_MARKER: &str = "[…]\n";
+
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IncrementalDiff {
+    pub text: String,
+    pub changed_lines: usize,
+    pub total_lines: usize,
+    pub shown_lines: usize,
+    pub omitted_lines: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_observation_id: Option<String>,
+}
 
 fn indentation(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
@@ -37,11 +53,19 @@ fn numbered(line: &str) -> bool {
         .and_then(|s| s.strip_suffix('"'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
+fn role_of(line: &str) -> Option<&str> {
+    body(line).split_whitespace().next()
+}
+
 fn protected(line: &str) -> bool {
     matches!(
-        body(line).split_whitespace().next(),
-        Some("form" | "dialog" | "alertdialog" | "alert" | "status")
+        role_of(line),
+        Some("form" | "dialog" | "alertdialog" | "alert" | "status" | "search")
     )
+}
+
+fn is_chrome_protected_control(line: &str) -> bool {
+    protected(line) || matches!(role_of(line), Some("searchbox" | "textbox" | "combobox"))
 }
 
 fn render_preview(lines: &[&str], keep: &[bool], mut gap_marker: &str) -> String {
@@ -60,9 +84,10 @@ fn render_preview(lines: &[&str], keep: &[bool], mut gap_marker: &str) -> String
     out
 }
 
-/// On long human receipts, first fold standalone plain text toward a soft
-/// 16 KiB budget without dropping refs, states, structural lines or protected
-/// subtrees. If interactive/structural lines still exceed the hard 32 KiB cap,
+/// On long human receipts, first fold standalone plain text and low-priority
+/// chrome (footers and large nav/banner menus outside `main`) toward a soft
+/// 8 KiB budget without dropping refs, states, structural lines or protected
+/// subtrees. If interactive/structural lines still exceed the hard 12 KiB cap,
 /// prioritize protected subtrees and head/tail context, with an explicit recovery note.
 /// Always keeps complete lines so escaped labels and multibyte text cannot be split.
 pub(crate) fn preview(text: &str) -> Option<Preview> {
@@ -73,6 +98,7 @@ pub(crate) fn preview(text: &str) -> Option<Preview> {
     if lines.iter().any(|l| l.starts_with('\t')) {
         return None;
     }
+    let tree = line_tree(&lines);
     let mut keep = vec![true; lines.len()];
     let mut protected_depth = None;
     let mut candidates = Vec::new();
@@ -97,7 +123,7 @@ pub(crate) fn preview(text: &str) -> Option<Preview> {
         }
     }
     // Pass 1: reserve all non-text lines first and fold trailing plain text
-    // toward the soft 16 KiB budget.
+    // toward the soft 8 KiB budget.
     let mut remaining = text.len();
     for &idx in candidates.iter().rev() {
         if remaining <= SOFT_PREVIEW_BUDGET {
@@ -106,18 +132,103 @@ pub(crate) fn preview(text: &str) -> Option<Preview> {
         keep[idx] = false;
         remaining -= lines[idx].len();
     }
-    let pass1_omitted = keep.iter().filter(|&&k| !k).count();
-    let pass1_out = (pass1_omitted > 0).then(|| render_preview(&lines, &keep, SOFT_GAP_MARKER));
-    let pass1_len = pass1_out.as_ref().map_or(text.len(), String::len);
-    if pass1_len <= HARD_PREVIEW_BUDGET {
-        let out = pass1_out?;
+
+    // Pass 2: if still over the soft budget, fold low-priority page chrome
+    // outside `main` (footers first, then oversized nav/banner mega-menus while
+    // retaining search/form controls and leading links).
+    let mut chrome_folded = false;
+    if remaining > SOFT_PREVIEW_BUDGET {
+        let mut inside_main = vec![false; lines.len()];
+        let mut inside_protected = vec![false; lines.len()];
+        for (idx, line) in lines.iter().enumerate() {
+            if role_of(line) == Some("main") {
+                inside_main[idx..tree[idx].subtree_end].fill(true);
+            }
+            if protected(line) {
+                inside_protected[idx..tree[idx].subtree_end].fill(true);
+            }
+        }
+        for pass in 0..2 {
+            if remaining <= SOFT_PREVIEW_BUDGET {
+                break;
+            }
+            for (idx, line) in lines.iter().enumerate() {
+                if remaining <= SOFT_PREVIEW_BUDGET {
+                    break;
+                }
+                if inside_main[idx] || inside_protected[idx] {
+                    continue;
+                }
+                let role = role_of(line);
+                let is_target = match pass {
+                    0 => role == Some("contentinfo"),
+                    _ => matches!(role, Some("navigation" | "banner")),
+                };
+                if !is_target {
+                    continue;
+                }
+                let end = tree[idx].subtree_end;
+                let subtree_len = end - idx;
+                // Do not fold a nav/banner subtree when it IS the majority of the page.
+                if pass == 1
+                    && (subtree_len < CHROME_SUBTREE_MIN_LINES
+                        || subtree_len * 10 >= lines.len() * 6)
+                {
+                    continue;
+                }
+                let keep_head = if pass == 0 { 2 } else { CHROME_KEEP_HEAD_LINES };
+                let mut protected_in_chrome = vec![false; subtree_len];
+                for pos in idx + 1..end {
+                    if is_chrome_protected_control(lines[pos]) {
+                        let sub_end = tree[pos].subtree_end.min(end);
+                        for k in pos..sub_end {
+                            protected_in_chrome[k - idx] = true;
+                        }
+                        let mut anc = tree[pos].parent;
+                        while let Some(a) = anc
+                            && a >= idx
+                        {
+                            protected_in_chrome[a - idx] = true;
+                            anc = tree[a].parent;
+                        }
+                    }
+                }
+                let mut kept_head = 0usize;
+                for pos in idx + 1..end {
+                    if !keep[pos] {
+                        continue;
+                    }
+                    if protected_in_chrome[pos - idx] {
+                        continue;
+                    }
+                    if kept_head < keep_head {
+                        kept_head += 1;
+                        continue;
+                    }
+                    keep[pos] = false;
+                    remaining = remaining.saturating_sub(lines[pos].len());
+                    chrome_folded = true;
+                }
+            }
+        }
+    }
+
+    let pass_omitted = keep.iter().filter(|&&k| !k).count();
+    let pass_out = (pass_omitted > 0).then(|| render_preview(&lines, &keep, SOFT_GAP_MARKER));
+    let pass_len = pass_out.as_ref().map_or(text.len(), String::len);
+    if pass_len <= HARD_PREVIEW_BUDGET {
+        let out = pass_out?;
         // Avoid a partial view for marginal savings unless the original page exceeded the hard cap.
         return (text.len() > HARD_PREVIEW_BUDGET
             || out.len() + SOFT_PREVIEW_MIN_SAVINGS < text.len())
         .then_some(Preview {
             text: out,
-            omitted_lines: pass1_omitted,
-            strategy: "long_text_preview",
+            omitted_lines: pass_omitted,
+            strategy: if chrome_folded {
+                "compact_chrome_preview"
+            } else {
+                "long_text_preview"
+            },
         });
     }
 
@@ -300,6 +411,414 @@ pub(crate) fn preview_post(post: &mut Value) {
     });
 }
 
+/// Apply a precomputed daemon incremental VOM diff onto a `baseline` post reply.
+pub(crate) fn apply_incremental_diff(post: &mut Value, diff: IncrementalDiff) -> bool {
+    if post["kind"] != "baseline"
+        || post["observation"]["truncated"] == true
+        || post["observation"]["capture_truncated"] == true
+        || post["observation"]["next_cursor"].is_string()
+        || post.get("presentation").is_some()
+        || post["observation"]["text"].as_str().is_none()
+    {
+        return false;
+    }
+    post["observation"]["text"] = diff.text.into();
+    post["observation"]["capture_truncated"] = false.into();
+    post["observation"]["truncated"] = true.into();
+    let mut presentation = json!({
+        "strategy": "incremental_diff",
+        "filtered": true,
+        "complete": false,
+        "capture_truncated": false,
+        "changed_lines": diff.changed_lines,
+        "total_lines": diff.total_lines,
+        "shown_lines": diff.shown_lines,
+        "omitted_lines": diff.omitted_lines,
+        "recover": "bsk sync --full",
+    });
+    if let Some(prev_obs) = diff.previous_observation_id {
+        presentation["previous_observation_id"] = prev_obs.into();
+    }
+    post["presentation"] = presentation;
+    true
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DiffOp {
+    Equal(usize),
+    Remove(usize),
+    Insert(usize),
+}
+
+fn is_framing_header(line: &str) -> bool {
+    line.starts_with("@vom ")
+        || line.starts_with("@view ")
+        || line.starts_with("@layers ")
+        || line.starts_with("L1 ")
+}
+
+fn lcs_diff_slice(
+    prev: &[&str],
+    next: &[&str],
+    prev_base: usize,
+    next_base: usize,
+) -> Option<Vec<DiffOp>> {
+    let m = prev.len();
+    let n = next.len();
+    if m == 0 {
+        return Some((0..n).map(|j| DiffOp::Insert(next_base + j)).collect());
+    }
+    if n == 0 {
+        return Some((0..m).map(|i| DiffOp::Remove(prev_base + i)).collect());
+    }
+    if m.checked_mul(n)? > DIFF_MAX_DP_CELLS {
+        return None;
+    }
+    let cols = n + 1;
+    let mut dp = vec![0u32; (m + 1) * cols];
+    for i in (0..m).rev() {
+        for j in (0..n).rev() {
+            dp[i * cols + j] = if prev[i] == next[j] {
+                dp[(i + 1) * cols + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * cols + j].max(dp[i * cols + (j + 1)])
+            };
+        }
+    }
+    let mut ops = Vec::with_capacity(m + n);
+    let (mut i, mut j) = (0, 0);
+    while i < m && j < n {
+        if prev[i] == next[j] {
+            ops.push(DiffOp::Equal(next_base + j));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+            ops.push(DiffOp::Remove(prev_base + i));
+            i += 1;
+        } else {
+            ops.push(DiffOp::Insert(next_base + j));
+            j += 1;
+        }
+    }
+    while i < m {
+        ops.push(DiffOp::Remove(prev_base + i));
+        i += 1;
+    }
+    while j < n {
+        ops.push(DiffOp::Insert(next_base + j));
+        j += 1;
+    }
+    Some(ops)
+}
+
+fn anchored_diff_slice(
+    prev: &[&str],
+    next: &[&str],
+    prev_base: usize,
+    next_base: usize,
+) -> Option<Vec<DiffOp>> {
+    if prev.len().saturating_mul(next.len()) <= DIFF_MAX_DP_CELLS {
+        return lcs_diff_slice(prev, next, prev_base, next_base);
+    }
+    use std::collections::HashMap;
+    // Use lines unique to both windows as anchors so distant small edits on large pages stay fast.
+    let mut prev_pos: HashMap<&str, Option<usize>> = HashMap::new();
+    for (idx, &line) in prev.iter().enumerate() {
+        prev_pos
+            .entry(line)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(idx));
+    }
+    let mut next_pos: HashMap<&str, Option<usize>> = HashMap::new();
+    for (idx, &line) in next.iter().enumerate() {
+        if prev_pos.get(line).is_some_and(Option::is_some) {
+            next_pos
+                .entry(line)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(idx));
+        }
+    }
+    let mut anchors: Vec<(usize, usize)> = next_pos
+        .into_iter()
+        .filter_map(|(line, n_idx)| Some((prev_pos.get(line).copied().flatten()?, n_idx?)))
+        .collect();
+    anchors.sort_unstable_by_key(|&(p, _)| p);
+    // Keep a monotonic subsequence of anchors (greedy on next index).
+    let mut monotonic = Vec::new();
+    let mut last_n = 0usize;
+    for (p, n) in anchors {
+        if monotonic.is_empty() || n > last_n {
+            monotonic.push((p, n));
+            last_n = n;
+        }
+    }
+    if monotonic.is_empty() {
+        return None;
+    }
+    let mut ops = Vec::with_capacity(prev.len() + next.len());
+    let (mut pi, mut ni) = (0usize, 0usize);
+    for (ap, an) in monotonic {
+        let mut sub = lcs_diff_slice(&prev[pi..ap], &next[ni..an], prev_base + pi, next_base + ni)?;
+        ops.append(&mut sub);
+        ops.push(DiffOp::Equal(next_base + an));
+        pi = ap + 1;
+        ni = an + 1;
+    }
+    let mut tail = lcs_diff_slice(&prev[pi..], &next[ni..], prev_base + pi, next_base + ni)?;
+    ops.append(&mut tail);
+    Some(ops)
+}
+
+/// Compute a compact incremental VOM diff between two complete `@vom 1` captures
+/// on the same page under stable refs (`target` policy). Returns `None` when the
+/// page is small, blocking layers changed, or the diff does not substantially beat
+/// returning a fresh preview.
+pub(crate) fn diff_vom(
+    prev: &str,
+    next: &str,
+    previous_observation_id: Option<String>,
+) -> Option<IncrementalDiff> {
+    if next.len() <= DIFF_MIN_PAGE_BYTES
+        || !prev.starts_with("@vom 1\n")
+        || !next.starts_with("@vom 1\n")
+    {
+        return None;
+    }
+    let prev_lines: Vec<&str> = prev.lines().collect();
+    let next_lines: Vec<&str> = next.lines().collect();
+    if prev_lines.iter().any(|l| l.starts_with('\t'))
+        || next_lines.iter().any(|l| l.starts_with('\t'))
+    {
+        return None;
+    }
+
+    let prev_hdr_end = prev_lines
+        .iter()
+        .take_while(|l| is_framing_header(l))
+        .count();
+    let next_hdr_end = next_lines
+        .iter()
+        .take_while(|l| is_framing_header(l))
+        .count();
+    let prev_layers = prev_lines[..prev_hdr_end]
+        .iter()
+        .find(|l| l.starts_with("@layers "));
+    let next_layers = next_lines[..next_hdr_end]
+        .iter()
+        .find(|l| l.starts_with("@layers "));
+    let prev_l1 = prev_lines[..prev_hdr_end]
+        .iter()
+        .find(|l| l.starts_with("L1 "));
+    let next_l1 = next_lines[..next_hdr_end]
+        .iter()
+        .find(|l| l.starts_with("L1 "));
+    if prev_layers != next_layers || prev_l1 != next_l1 {
+        return None;
+    }
+
+    let prev_body = &prev_lines[prev_hdr_end..];
+    let next_body = &next_lines[next_hdr_end..];
+
+    let mut prefix = 0usize;
+    while prefix < prev_body.len()
+        && prefix < next_body.len()
+        && prev_body[prefix] == next_body[prefix]
+    {
+        prefix += 1;
+    }
+    let mut suffix = 0usize;
+    while prefix + suffix < prev_body.len()
+        && prefix + suffix < next_body.len()
+        && prev_body[prev_body.len() - 1 - suffix] == next_body[next_body.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+
+    let total_lines = next_lines.len();
+    let mut out = String::from("@vom-diff 1\n");
+    for &hdr in &next_lines[1..next_hdr_end] {
+        out.push_str(hdr);
+        out.push('\n');
+    }
+
+    if prefix + suffix == prev_body.len() && prefix + suffix == next_body.len() {
+        out.push_str("[no visible VOM changes; refs unchanged]\n");
+        let shown_lines = next_hdr_end.min(total_lines);
+        return Some(IncrementalDiff {
+            text: out,
+            changed_lines: 0,
+            total_lines,
+            shown_lines,
+            omitted_lines: total_lines.saturating_sub(shown_lines),
+            previous_observation_id,
+        });
+    }
+
+    let prev_mid = &prev_body[prefix..prev_body.len() - suffix];
+    let next_mid = &next_body[prefix..next_body.len() - suffix];
+    let ops = anchored_diff_slice(
+        prev_mid,
+        next_mid,
+        prev_hdr_end + prefix,
+        next_hdr_end + prefix,
+    )?;
+
+    let added = ops
+        .iter()
+        .filter(|op| matches!(op, DiffOp::Insert(_)))
+        .count();
+    let removed = ops
+        .iter()
+        .filter(|op| matches!(op, DiffOp::Remove(_)))
+        .count();
+    let changed_lines = added + removed;
+    if added * 100 > next_body.len().max(1) * 45 {
+        return None;
+    }
+
+    let next_tree = line_tree(&next_lines);
+    let mut shown_next = vec![false; total_lines];
+    shown_next[..next_hdr_end].fill(true);
+
+    // Emit compact hunks (split whenever >= 3 equal lines separate edits).
+    let mut idx = 0usize;
+    let mut last_emitted_ancestors: Vec<usize> = Vec::new();
+    while idx < ops.len() {
+        if matches!(ops[idx], DiffOp::Equal(_)) {
+            idx += 1;
+            continue;
+        }
+        // Locate end of this hunk (merge edits bridged by at most 2 equal lines).
+        let hunk_start = idx;
+        let mut hunk_end = idx;
+        let mut equal_run = 0usize;
+        while hunk_end < ops.len() {
+            match ops[hunk_end] {
+                DiffOp::Equal(_) => {
+                    equal_run += 1;
+                    if equal_run > 2 {
+                        break;
+                    }
+                }
+                _ => {
+                    equal_run = 0;
+                }
+            }
+            hunk_end += 1;
+        }
+        while hunk_end > hunk_start && matches!(ops[hunk_end - 1], DiffOp::Equal(_)) {
+            hunk_end -= 1;
+        }
+
+        // Find the best anchor line in `next_lines` for structural ancestor context.
+        let anchor_next = ops[hunk_start..hunk_end]
+            .iter()
+            .find_map(|op| match *op {
+                DiffOp::Insert(n) | DiffOp::Equal(n) => Some(n),
+                DiffOp::Remove(_) => None,
+            })
+            .or_else(|| {
+                ops[hunk_end..]
+                    .iter()
+                    .find_map(|op| match *op {
+                        DiffOp::Equal(n) | DiffOp::Insert(n) => Some(n),
+                        DiffOp::Remove(_) => None,
+                    })
+                    .or_else(|| {
+                        (next_hdr_end + prefix + next_mid.len() < total_lines)
+                            .then_some(next_hdr_end + prefix + next_mid.len())
+                    })
+            });
+
+        if let Some(anchor) = anchor_next {
+            let mut ancestors = Vec::new();
+            let mut parent = next_tree[anchor].parent;
+            while let Some(p) = parent {
+                if p >= next_hdr_end {
+                    ancestors.push(p);
+                }
+                parent = next_tree[p].parent;
+            }
+            ancestors.reverse();
+            let common = ancestors
+                .iter()
+                .zip(last_emitted_ancestors.iter())
+                .take_while(|(a, b)| a == b)
+                .count();
+            if common == 0 && !last_emitted_ancestors.is_empty() {
+                out.push_str(SOFT_GAP_MARKER);
+            }
+            for &anc in &ancestors[common..] {
+                if !shown_next[anc] {
+                    shown_next[anc] = true;
+                }
+                out.push_str("  ");
+                out.push_str(next_lines[anc]);
+                out.push('\n');
+            }
+            last_emitted_ancestors = ancestors;
+        } else if !last_emitted_ancestors.is_empty() {
+            out.push_str(SOFT_GAP_MARKER);
+            last_emitted_ancestors.clear();
+        }
+
+        let mut pos = hunk_start;
+        while pos < hunk_end {
+            match ops[pos] {
+                DiffOp::Remove(_) => {
+                    let run_start = pos;
+                    while pos < hunk_end && matches!(ops[pos], DiffOp::Remove(_)) {
+                        pos += 1;
+                    }
+                    let count = pos - run_start;
+                    if count >= DIFF_COLLAPSE_REMOVED_MIN {
+                        out.push_str(&format!("  [… {count} lines removed]\n"));
+                    } else {
+                        for op in &ops[run_start..pos] {
+                            if let DiffOp::Remove(p) = *op {
+                                out.push_str("- ");
+                                out.push_str(prev_lines[p]);
+                                out.push('\n');
+                            }
+                        }
+                    }
+                }
+                DiffOp::Insert(n) => {
+                    shown_next[n] = true;
+                    out.push_str("+ ");
+                    out.push_str(next_lines[n]);
+                    out.push('\n');
+                    pos += 1;
+                }
+                DiffOp::Equal(n) => {
+                    shown_next[n] = true;
+                    out.push_str("  ");
+                    out.push_str(next_lines[n]);
+                    out.push('\n');
+                    pos += 1;
+                }
+            }
+            if out.len() > HARD_PREVIEW_BUDGET || out.len() * 2 >= next.len() {
+                return None;
+            }
+        }
+        idx = hunk_end;
+    }
+
+    if out.len() > HARD_PREVIEW_BUDGET || out.len() * 2 >= next.len() {
+        return None;
+    }
+    let shown_lines = shown_next.iter().filter(|&&k| k).count();
+    Some(IncrementalDiff {
+        text: out,
+        changed_lines,
+        total_lines,
+        shown_lines,
+        omitted_lines: total_lines.saturating_sub(shown_lines),
+        previous_observation_id,
+    })
+}
+
 pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
     let Some(text) = reply.pointer("/observation/text").and_then(Value::as_str) else {
         return;
@@ -421,10 +940,13 @@ mod tests {
         let page = format!("@vom 1\n{reviews}{protected}");
         let view = preview(&page).unwrap();
         assert_eq!(view.strategy, "long_text_preview");
-        assert!(view.text.len() < 17 * 1024 && view.text.ends_with(protected));
+        assert!(view.text.len() < 9 * 1024 && view.text.ends_with(protected));
         assert_eq!(view.text.matches("一条").count() + view.omitted_lines, 900);
         assert!(preview(&page.replace("@vom 1", "@vom 2")).is_none());
-        assert!(preview(&format!("@vom 1\n{}", protected.repeat(100))).is_none());
+        assert!(preview(&format!("@vom 1\n{}", protected.repeat(20))).is_none());
+        let huge_protected = preview(&format!("@vom 1\n{}", protected.repeat(100))).unwrap();
+        assert_eq!(huge_protected.strategy, "hard_cap_preview");
+        assert!(huge_protected.text.len() <= HARD_PREVIEW_BUDGET);
     }
 
     #[test]
@@ -510,9 +1032,104 @@ mod tests {
         assert!(view.text.contains("navigation \"Orders\""));
         assert!(
             view.text
-                .contains("form \"Order form 300\"\n    @e300 button \"Update order 300\"")
+                .contains("form \"Order form 100\"\n    @e100 button \"Update order 100\"")
         );
         assert!(view.text.contains("alert \"Orders may change\""));
+    }
+
+    #[test]
+    fn preview_folds_footer_and_oversized_nav_chrome_while_keeping_search_and_main() {
+        let mut page = String::from(
+            "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  banner\n    search\n      @e1 searchbox \"Search products\" [empty]\n    navigation \"Categories\"\n",
+        );
+        for i in 1..=120 {
+            writeln!(page, "      @e{} link \"Category Department {i}\"", i + 1).unwrap();
+        }
+        page.push_str("  main\n    heading \"Shoe Racks\"\n");
+        for i in 1..=60 {
+            writeln!(
+                page,
+                "    listitem\n      @e{} link \"Shoe Rack Model {i} (12 Pairs Heavy Duty Organizer)\"\n      StaticText \"${i}.99\"",
+                200 + i
+            )
+            .unwrap();
+        }
+        page.push_str("    navigation \"Pagination\"\n      @e999 link \"Next\"\n");
+        page.push_str("  contentinfo\n");
+        for i in 1..=60 {
+            writeln!(
+                page,
+                "    @e{} link \"Footer Policy Document {i}\"",
+                500 + i
+            )
+            .unwrap();
+        }
+        assert!(page.len() > SOFT_PREVIEW_BUDGET);
+
+        let view = preview(&page).expect("large chrome-heavy page must fold");
+        assert!(view.text.len() <= HARD_PREVIEW_BUDGET);
+        assert!(view.text.contains("searchbox \"Search products\""));
+        assert!(view.text.contains("heading \"Shoe Racks\""));
+        assert!(view.text.contains("link \"Next\""));
+        assert!(!view.text.contains("Footer Policy Document 55"));
+        assert!(!view.text.contains("Category Department 110"));
+    }
+
+    #[test]
+    fn incremental_diff_emits_compact_hunks_and_collapses_large_removals() {
+        let mut prev = String::from(
+            "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  main\n    form \"Search\"\n      @e1 textbox \"Query\" [empty]\n      @e2 button \"Go\"\n    list\n",
+        );
+        for i in 1..=80 {
+            writeln!(
+                prev,
+                "      listitem\n        @e{} link \"Old Item {i}\"",
+                10 + i
+            )
+            .unwrap();
+        }
+        let next_small = prev.replace(
+            "@e1 textbox \"Query\" [empty]",
+            "@e1 textbox \"Query\" [filled] =\"shoe rack\"",
+        );
+        let diff = diff_vom(&prev, &next_small, Some("obs-1".into())).unwrap();
+        assert_eq!(diff.changed_lines, 2);
+        assert!(diff.text.starts_with("@vom-diff 1\n"));
+        assert!(diff.text.contains("form \"Search\""));
+        assert!(diff.text.contains("-       @e1 textbox \"Query\" [empty]"));
+        assert!(
+            diff.text
+                .contains("+       @e1 textbox \"Query\" [filled] =\"shoe rack\"")
+        );
+        assert!(diff.text.len() < 512);
+
+        // Layer switch (modal opening) must return None so full modal is displayed.
+        let modal = prev.replace(
+            "@layers 1 focus=L1\nL1 page",
+            "@layers 2 focus=L1\nL1 dialog",
+        );
+        assert!(diff_vom(&prev, &modal, None).is_none());
+
+        // Large contiguous removal collapses into a single summary line.
+        let mut next_ajax = String::from(
+            "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  main\n    form \"Search\"\n      @e1 textbox \"Query\" [empty]\n      @e2 button \"Go\"\n    list\n",
+        );
+        for i in 1..=70 {
+            writeln!(
+                next_ajax,
+                "      listitem\n        @e{} link \"Old Item {i}\"",
+                10 + i
+            )
+            .unwrap();
+        }
+        next_ajax.push_str("      listitem\n        @e900 link \"Filtered Best Match\"\n");
+        let ajax_diff = diff_vom(&prev, &next_ajax, Some("obs-1".into())).unwrap();
+        assert!(ajax_diff.text.contains("lines removed]"));
+        assert!(
+            ajax_diff
+                .text
+                .contains("+         @e900 link \"Filtered Best Match\"")
+        );
     }
 
     #[test]
