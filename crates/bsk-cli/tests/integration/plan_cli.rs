@@ -14,6 +14,15 @@ async fn run_cli(
     args: &[&str],
     refuse: Option<&'static str>,
 ) -> (std::process::Output, Vec<Value>) {
+    run_cli_with_vom(protocol, args, refuse, "button Done").await
+}
+
+async fn run_cli_with_vom(
+    protocol: &'static str,
+    args: &[&str],
+    refuse: Option<&'static str>,
+    vom_text: &str,
+) -> (std::process::Output, Vec<Value>) {
     let home = crate::support::short_tempdir();
     let sock = home.path().join("ipc.sock");
     let info = DaemonInfo::now(std::process::id(), sock.clone(), 0, "0.4.0");
@@ -25,6 +34,7 @@ async fn run_cli(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
     let sock_for_srv = sock.clone();
+    let vom = vom_text.to_owned();
     let server = crate::support::spawn_raw_ipc_server(&sock, move |request| {
         captured.lock().unwrap().push(request.clone());
         let method = request["method"].as_str().unwrap();
@@ -39,9 +49,13 @@ async fn run_cli(
                     "pid":std::process::id(),"uptime_secs":0,"ws_port":0,"sock_path":sock_for_srv,
                     "browsers":[],"sessions":[]})
                 }
+                "tool.navigate" => json!({"tab_id":7,"url":request["params"]["url"],
+                    "final_url":request["params"]["url"],"reached":"load"}),
+                "tool.wait_for_element" => json!({"tab_id":7,"satisfied":true}),
                 "tool.cooperate" => {
-                    json!({"tab_id":7,"context_id":"next","control_policy":"target",
-                    "kind":"baseline","observation":{"text":"button Done"}})
+                    json!({"tab_id":7,"context_id":"next","observation_id":"obs-next",
+                    "control_policy":"target","kind":"baseline","history_complete":false,
+                    "observation":{"text":vom,"truncated":false}})
                 }
                 _ => json!({"tab_id":7}),
             };
@@ -184,4 +198,144 @@ async fn an_invalid_plan_or_global_expect_never_reaches_the_daemon() {
         assert!(!output.status.success(), "{args:?}");
         assert!(requests.is_empty(), "{args:?}");
     }
+}
+
+#[tokio::test]
+async fn large_fresh_observation_is_capped_with_forms_and_tail_context() {
+    use std::fmt::Write as _;
+    let mut huge = String::from(
+        "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  heading \"Mega Thread\"\n  StaticText \"Snippet:\talpha\"\n  region \"Earlier comments\"\n",
+    );
+    let form = concat!(
+        "  form \"Reply to thread\"\n",
+        "    StaticText \"Reply is visible to all participants\"\n",
+        "    @e9900 textbox \"Your reply\" [empty]\n",
+        "    @e9901 button \"Post reply\"\n",
+    );
+    let status = "  alert \"Draft could not be saved\"\n";
+    let tail_parent = "  region \"Later comments\"\n";
+    let tail_link = "    @e9999 link \"Next\" [→ https://forum.test/page/2]\n";
+    for i in 0..3200 {
+        if i == 1600 {
+            huge.push_str(form);
+            huge.push_str(status);
+            huge.push_str(tail_parent);
+        }
+        writeln!(
+            huge,
+            "    @e{} link \"User {i}\" [→ https://forum.test/u/{i}]\n    @e{} button \"Reply {i}\"",
+            i * 2 + 1,
+            i * 2 + 2
+        )
+        .unwrap();
+    }
+    huge.push_str(tail_link);
+    assert!(huge.len() > 250 * 1024);
+
+    let assert_preview = |text: &str| {
+        assert!(text.len() <= 32 * 1024, "len={}", text.len());
+        for line in [
+            "heading \"Mega Thread\"",
+            form,
+            status,
+            tail_parent,
+            tail_link,
+        ] {
+            assert!(text.contains(line), "preview lost {line:?}");
+        }
+    };
+
+    // A fresh baseline can follow a navigation or an action on a different document.
+    for args in [
+        vec![
+            "step",
+            "--session",
+            "s",
+            "--context",
+            "c",
+            "--action",
+            "click",
+            "--params",
+            r#"{"ref":"e1"}"#,
+        ],
+        vec!["plan", "--session", "s", "--context", "c", "--steps", FORM],
+        vec![
+            "plan",
+            "--session",
+            "s",
+            "--context",
+            "c",
+            "--steps",
+            r#"[{"action":"click","ref":"e1"},{"action":"wait-for-element","ref":"e9901"}]"#,
+        ],
+    ] {
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{args:?} => {output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let text = reply["post"]["observation"]["text"].as_str().unwrap();
+        assert_preview(text);
+        assert_eq!(reply["post"]["history_complete"], false);
+        assert_eq!(
+            reply["post"]["presentation"]["strategy"],
+            "hard_cap_preview"
+        );
+        assert_eq!(reply["post"]["presentation"]["filtered"], true);
+        assert_eq!(reply["post"]["observation"]["truncated"], true);
+        assert_eq!(reply["post"]["observation"]["capture_truncated"], false);
+        let total = reply["post"]["presentation"]["total_lines"]
+            .as_u64()
+            .unwrap();
+        let shown = reply["post"]["presentation"]["shown_lines"]
+            .as_u64()
+            .unwrap();
+        let omitted = reply["post"]["presentation"]["omitted_lines"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(shown + omitted, total);
+        assert_eq!(
+            shown as usize,
+            text.lines().filter(|line| !line.starts_with("[…")).count()
+        );
+        assert!(omitted > 1000);
+    }
+
+    // `--full` and `--json` preserve the complete 250+ KiB observation intact.
+    for extra in ["--full", "--json"] {
+        let args = [
+            "step",
+            "--session",
+            "s",
+            "--context",
+            "c",
+            "--action",
+            "click",
+            "--params",
+            r#"{"ref":"e1"}"#,
+            extra,
+        ];
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{extra} => {output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["post"]["observation"]["text"], huge);
+        assert_eq!(reply["post"]["observation"]["truncated"], false);
+    }
+
+    for args in [
+        vec!["open", "https://forum.test/thread", "--session", "s"],
+        vec!["sync", "--session", "s"],
+    ] {
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{args:?} => {output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(output.contains("history_complete=false"));
+        assert!(output.contains("strategy=hard_cap_preview"));
+        let (_, vom) = output.split_once("@vom 1\n").unwrap();
+        assert_preview(&format!("@vom 1\n{vom}"));
+    }
+
+    let (sync_full, _) =
+        run_cli_with_vom("2.0", &["sync", "--session", "s", "--full"], None, &huge).await;
+    assert!(sync_full.status.success(), "{sync_full:?}");
+    let full_out = String::from_utf8(sync_full.stdout).unwrap();
+    assert!(full_out.contains(&huge));
 }

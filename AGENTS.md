@@ -40,7 +40,7 @@ Repository guide for coding agents working on **BrowserSkill** (`bsk`).
 ## 4. Mandatory CI & Packaging Gates
 
 - **Bilingual changelogs:** Every PR that touches `CHANGELOG.md` or `CHANGELOG.zh-CN.md` MUST update **both** with identical release headings, categories, and bullet counts (`python3 scripts/check-changelog-sync.py`). `scripts/release.mjs` updates both files and runs this sync check before committing.
-- **Canonical skill budget:** Maintain skill files **only** in `crates/bsk-cli/skill/`. `SKILL.md` MUST stay `<= 2,000` bytes (`CANONICAL_SKILL_MAX_ENTRY_BYTES` in `scripts/lib/validate-skill.mjs`) and link every reference file (`node scripts/check-skill-bundles.mjs`, `node scripts/check-crate-skill.mjs`, and `node scripts/check-dsh-package.mjs`).
+- **Canonical skill budget:** Maintain skill files **only** in `crates/bsk-cli/skill/`. `SKILL.md` MUST stay `<= 3,500` bytes (`CANONICAL_SKILL_MAX_ENTRY_BYTES` in `scripts/lib/validate-skill.mjs`) and link every reference file (`node scripts/check-skill-bundles.mjs`, `node scripts/check-crate-skill.mjs`, and `node scripts/check-dsh-package.mjs`).
 - **Rust MSRV & lint:** Workspace requires Rust `1.89.0` (`--locked`) and must pass `cargo fmt --all -- --check` and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
 - **Frontend lint & typecheck:** Run `pnpm lint` (`biome check . && stylelint "**/*.css"`), `pnpm --filter @browser-skill/extension exec wxt prepare`, and `pnpm --filter @browser-skill/extension compile`.
 

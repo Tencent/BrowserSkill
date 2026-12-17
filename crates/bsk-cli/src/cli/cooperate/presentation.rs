@@ -1,5 +1,23 @@
 //! Presentation-only views. Never change the captured observation or daemon cache.
 use serde_json::{Value, json};
+use std::ops::Range;
+
+pub(crate) struct Preview {
+    pub(crate) text: String,
+    pub(crate) omitted_lines: usize,
+    pub(crate) strategy: &'static str,
+}
+
+const SOFT_PREVIEW_BUDGET: usize = 16 * 1024;
+const HARD_PREVIEW_BUDGET: usize = 32 * 1024;
+const HARD_PREVIEW_EDGE_BUDGET: usize = 4 * 1024;
+const HARD_PREVIEW_MARKER_RESERVE: usize = 128;
+const SOFT_PREVIEW_MIN_SAVINGS: usize = 1024;
+const SOFT_GAP_MARKER: &str = "[…]\n";
+
+fn indentation(line: &str) -> usize {
+    line.len() - line.trim_start_matches(' ').len()
+}
 
 fn body(line: &str) -> &str {
     let text = line.trim_start_matches(' ');
@@ -26,20 +44,39 @@ fn protected(line: &str) -> bool {
     )
 }
 
-/// On long human receipts use a soft budget, never dropping a ref, state,
-/// structural line or protected subtree to meet it. Keep complete lines so
-/// escaped labels and multibyte text cannot be split.
-pub(crate) fn preview(text: &str) -> Option<(String, usize)> {
-    const BUDGET: usize = 16 * 1024;
-    if text.len() <= BUDGET || !text.starts_with("@vom 1\n") || text.contains('\t') {
+fn render_preview(lines: &[&str], keep: &[bool], mut gap_marker: &str) -> String {
+    let mut out = String::new();
+    let mut skipping = false;
+    for (&line, &kept) in lines.iter().zip(keep.iter()) {
+        if kept {
+            skipping = false;
+            out.push_str(line);
+        } else if !skipping {
+            skipping = true;
+            out.push_str(gap_marker);
+            gap_marker = SOFT_GAP_MARKER;
+        }
+    }
+    out
+}
+
+/// On long human receipts, first fold standalone plain text toward a soft
+/// 16 KiB budget without dropping refs, states, structural lines or protected
+/// subtrees. If interactive/structural lines still exceed the hard 32 KiB cap,
+/// prioritize protected subtrees and head/tail context, with an explicit recovery note.
+/// Always keeps complete lines so escaped labels and multibyte text cannot be split.
+pub(crate) fn preview(text: &str) -> Option<Preview> {
+    if text.len() <= SOFT_PREVIEW_BUDGET || !text.starts_with("@vom 1\n") {
         return None;
     }
+    let lines: Vec<&str> = text.split_inclusive('\n').collect();
+    if lines.iter().any(|l| l.starts_with('\t')) {
+        return None;
+    }
+    let mut keep = vec![true; lines.len()];
     let mut protected_depth = None;
     let mut candidates = Vec::new();
-    let mut offset = 0;
-    for line in text.split_inclusive('\n') {
-        let start = offset;
-        offset += line.len();
+    for (idx, line) in lines.iter().enumerate() {
         let trimmed = line.trim_start_matches(' ');
         let indent = line.len() - trimmed.len();
         if protected_depth.is_some_and(|depth| indent > depth) {
@@ -52,43 +89,192 @@ pub(crate) fn preview(text: &str) -> Option<(String, usize)> {
             && label.starts_with('"')
             && label.ends_with('"')
             && line.len() > 32
+            && lines
+                .get(idx + 1)
+                .is_none_or(|next| indentation(next) <= indent)
         {
-            candidates.push(start..offset);
+            candidates.push(idx);
         }
     }
-    // Reserve all other lines first. Keep early text where possible, even
-    // when interactive content alone pushes the receipt over the budget.
-    let mut excess = text.len() - BUDGET;
-    let mut omitted = 0;
-    for range in candidates.iter().rev() {
-        if excess == 0 {
+    // Pass 1: reserve all non-text lines first and fold trailing plain text
+    // toward the soft 16 KiB budget.
+    let mut remaining = text.len();
+    for &idx in candidates.iter().rev() {
+        if remaining <= SOFT_PREVIEW_BUDGET {
             break;
         }
-        excess = excess.saturating_sub(range.len());
-        omitted += 1;
+        keep[idx] = false;
+        remaining -= lines[idx].len();
     }
-    if omitted == 0 {
-        return None;
+    let pass1_omitted = keep.iter().filter(|&&k| !k).count();
+    let pass1_out = (pass1_omitted > 0).then(|| render_preview(&lines, &keep, SOFT_GAP_MARKER));
+    let pass1_len = pass1_out.as_ref().map_or(text.len(), String::len);
+    if pass1_len <= HARD_PREVIEW_BUDGET {
+        let out = pass1_out?;
+        // Avoid a partial view for marginal savings unless the original page exceeded the hard cap.
+        return (text.len() > HARD_PREVIEW_BUDGET
+            || out.len() + SOFT_PREVIEW_MIN_SAVINGS < text.len())
+        .then_some(Preview {
+            text: out,
+            omitted_lines: pass1_omitted,
+            strategy: "long_text_preview",
+        });
     }
-    let mut out = String::new();
-    let mut end = 0;
-    for range in &candidates[candidates.len() - omitted..] {
-        if range.start != end {
-            out.push_str(&text[end..range.start]);
-            out.push_str("[…]\n");
+
+    Some(hard_preview(&lines, &keep))
+}
+
+struct LineTree {
+    parent: Option<usize>,
+    subtree_end: usize,
+}
+
+fn line_tree(lines: &[&str]) -> Vec<LineTree> {
+    let mut tree: Vec<LineTree> = Vec::with_capacity(lines.len());
+    let mut ancestors: Vec<(usize, usize)> = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let depth = indentation(line);
+        while let Some(&(ancestor, indent)) = ancestors.last()
+            && indent >= depth
+        {
+            tree[ancestor].subtree_end = index;
+            ancestors.pop();
         }
-        end = range.end;
+        tree.push(LineTree {
+            parent: ancestors.last().map(|&(index, _)| index),
+            subtree_end: lines.len(),
+        });
+        ancestors.push((index, depth));
     }
-    out.push_str(&text[end..]);
-    // Avoid a partial view for marginal savings.
-    (out.len() + 1024 < text.len()).then_some((out, omitted))
+    tree
+}
+
+struct PreviewSelection<'a> {
+    lines: &'a [&'a str],
+    tree: Vec<LineTree>,
+    keep: Vec<bool>,
+    bytes: usize,
+}
+
+impl PreviewSelection<'_> {
+    /// Select a subtree or single line with all of its ancestors, if it fits.
+    fn include(&mut self, range: Range<usize>, budget: usize) -> bool {
+        let mut additions = Vec::new();
+        let mut parent = self.tree[range.start].parent;
+        while let Some(index) = parent
+            && !self.keep[index]
+        {
+            additions.push(index);
+            parent = self.tree[index].parent;
+        }
+        additions.extend(range.filter(|&index| !self.keep[index]));
+
+        let mut bytes = self.bytes;
+        for &index in &additions {
+            // Filling a gap can remove a marker or split it into two markers.
+            let left_gap = index > 0 && !self.keep[index - 1];
+            let right_gap = self.keep.get(index + 1) == Some(&false);
+            bytes += self.lines[index].len();
+            match (left_gap, right_gap) {
+                (true, true) => bytes += SOFT_GAP_MARKER.len(),
+                (false, false) => bytes -= SOFT_GAP_MARKER.len(),
+                _ => {}
+            }
+            self.keep[index] = true;
+        }
+        if bytes > budget {
+            for index in additions {
+                self.keep[index] = false;
+            }
+            return false;
+        }
+        self.bytes = bytes;
+        true
+    }
+}
+
+fn hard_preview(lines: &[&str], soft_keep: &[bool]) -> Preview {
+    let mut selection = PreviewSelection {
+        lines,
+        tree: line_tree(lines),
+        keep: vec![false; lines.len()],
+        bytes: SOFT_GAP_MARKER.len(),
+    };
+    // The first gap gets a longer marker with the total line count and recovery hint.
+    let budget = HARD_PREVIEW_BUDGET - HARD_PREVIEW_MARKER_RESERVE;
+    for (index, _) in lines.iter().enumerate().take_while(|(_, line)| {
+        line.starts_with("@vom ")
+            || line.starts_with("@view ")
+            || line.starts_with("@layers ")
+            || line.starts_with("L1 ")
+    }) {
+        selection.include(index..index + 1, budget);
+    }
+
+    // Reserve space for navigation at the head and pagination at the tail.
+    let head_budget = (selection.bytes + HARD_PREVIEW_EDGE_BUDGET).min(budget);
+    for (index, &kept) in soft_keep.iter().enumerate() {
+        if kept && !selection.include(index..index + 1, head_budget) {
+            break;
+        }
+    }
+    let tail_budget = (selection.bytes + HARD_PREVIEW_EDGE_BUDGET).min(budget);
+    for (index, &kept) in soft_keep.iter().enumerate().rev() {
+        if kept && !selection.include(index..index + 1, tail_budget) {
+            break;
+        }
+    }
+
+    let protected: Vec<_> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(index, line)| protected(line).then_some(index))
+        .collect();
+    // Keep messages and dialog headings even when page-sized forms consume the rest.
+    for &index in &protected {
+        if body(lines[index]).split_whitespace().next() != Some("form") {
+            selection.include(index..index + 1, budget);
+        }
+    }
+    let mut oversized = Vec::new();
+    for index in protected {
+        let subtree = index..selection.tree[index].subtree_end;
+        if !selection.include(subtree.clone(), budget) {
+            oversized.push(subtree);
+        }
+    }
+    // If an entire protected region cannot fit, prioritize its controls over ordinary rows.
+    for subtree in oversized {
+        for index in subtree {
+            if body(lines[index]) != lines[index].trim_start_matches(' ') {
+                selection.include(index..index + 1, budget);
+            }
+        }
+    }
+    for (index, &kept) in soft_keep.iter().enumerate() {
+        if kept {
+            selection.include(index..index + 1, budget);
+        }
+    }
+
+    let omitted_lines = selection.keep.iter().filter(|&&kept| !kept).count();
+    let noun = if omitted_lines == 1 { "line" } else { "lines" };
+    let marker = format!(
+        "[… {omitted_lines} {noun} omitted (preview cap); use bsk sync --full or bsk read/extract …]\n"
+    );
+    let text = render_preview(lines, &selection.keep, &marker);
+    debug_assert!(text.len() <= HARD_PREVIEW_BUDGET);
+    Preview {
+        text,
+        omitted_lines,
+        strategy: "hard_cap_preview",
+    }
 }
 
 /// Step/plan always print an envelope. Mark partial display text the same way
 /// as an explicit filter so it cannot be mistaken for a saved predecessor.
 pub(crate) fn preview_post(post: &mut Value) {
     if post["kind"] != "baseline"
-        || post["history_complete"] == false
         || post["observation"]["truncated"] == true
         || post["observation"]["capture_truncated"] == true
         || post["observation"]["next_cursor"].is_string()
@@ -99,15 +285,16 @@ pub(crate) fn preview_post(post: &mut Value) {
     let Some(text) = post["observation"]["text"].as_str() else {
         return;
     };
-    let Some((display, omitted)) = preview(text) else {
+    let Some(view) = preview(text) else {
         return;
     };
     let total = text.lines().count();
-    post["observation"]["text"] = display.into();
+    let omitted = view.omitted_lines;
+    post["observation"]["text"] = view.text.into();
     post["observation"]["capture_truncated"] = false.into();
     post["observation"]["truncated"] = true.into();
     post["presentation"] = json!({
-        "strategy": "long_text_preview", "filtered": true, "complete": false,
+        "strategy": view.strategy, "filtered": true, "complete": false,
         "capture_truncated": false, "total_lines": total, "shown_lines": total - omitted,
         "omitted_lines": omitted, "recover": "bsk sync --full",
     });
@@ -218,6 +405,7 @@ pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fmt::Write as _;
     #[test]
     fn preview_keeps_controls_alerts_and_nested_form_text() {
         let reviews = "  StaticText \"一条很长的评论。没有可操作的控件。\"\n".repeat(900);
@@ -231,11 +419,100 @@ mod tests {
             "  @e93 StaticText \"Text with an actionable reference is kept\"\n",
         );
         let page = format!("@vom 1\n{reviews}{protected}");
-        let (view, omitted) = preview(&page).unwrap();
-        assert!(view.len() < 17 * 1024 && view.ends_with(protected));
-        assert_eq!(view.matches("一条").count() + omitted, 900);
+        let view = preview(&page).unwrap();
+        assert_eq!(view.strategy, "long_text_preview");
+        assert!(view.text.len() < 17 * 1024 && view.text.ends_with(protected));
+        assert_eq!(view.text.matches("一条").count() + view.omitted_lines, 900);
         assert!(preview(&page.replace("@vom 1", "@vom 2")).is_none());
         assert!(preview(&format!("@vom 1\n{}", protected.repeat(100))).is_none());
+    }
+
+    #[test]
+    fn hard_cap_preview_bounds_massive_interactive_pages_and_allows_inline_tabs() {
+        let mut page = String::from(
+            "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  heading \"Thread Title\"\n",
+        );
+        // Include an inline tab in a quoted label (must not defeat preview)
+        // plus ~260 KiB of interactive comment controls.
+        page.push_str("  StaticText \"Code:\tlet x = 1; // inline tab in content\"\n");
+        for i in 0..2400 {
+            let _ = writeln!(
+                page,
+                "  @e{} link \"Author {i}\" [→ https://forum.test/u/{i}]\n  @e{} button \"Reply to comment {i}\"",
+                i * 2 + 1,
+                i * 2 + 2
+            );
+        }
+        page.push_str("  @e9999 link \"Next page\" [→ https://forum.test/p/2]\n");
+        assert!(page.len() > 200 * 1024);
+
+        let view = preview(&page).expect("massive page must be hard-capped");
+        assert_eq!(view.strategy, "hard_cap_preview");
+        assert!(view.text.len() <= HARD_PREVIEW_BUDGET);
+        assert!(view.text.starts_with("@vom 1\n"));
+        assert!(view.text.contains("heading \"Thread Title\""));
+        assert!(view.text.contains("link \"Next page\""));
+        assert!(view.text.contains("lines omitted (preview cap)"));
+        assert!(view.omitted_lines > 0 && view.omitted_lines < page.lines().count());
+
+        // Tab-indented input still returns None.
+        let tab_indented = format!(
+            "@vom 1\n\t@e1 button \"A\"\n{}",
+            "  @e2 button \"B\"\n".repeat(2500)
+        );
+        assert!(preview(&tab_indented).is_none());
+
+        // Boundary: a page just over 32 KiB that Pass 1 brings under 32 KiB by < 1 KiB
+        // must still return the folded preview instead of escaping the hard cap.
+        let mut near_cap = String::from("@vom 1\n");
+        while near_cap.len() < HARD_PREVIEW_BUDGET - 64 {
+            near_cap.push_str("  @e1 button \"Actionable control row\"\n");
+        }
+        near_cap.push_str(&format!("  paragraph \"{}\"\n", "x".repeat(240)));
+        assert!(near_cap.len() > HARD_PREVIEW_BUDGET);
+        let boundary = preview(&near_cap).expect("near-cap page must not escape 32 KiB");
+        assert_eq!(boundary.strategy, "long_text_preview");
+        assert!(boundary.text.len() <= HARD_PREVIEW_BUDGET);
+    }
+
+    #[test]
+    fn hard_preview_keeps_controls_when_their_form_is_too_large_to_fit() {
+        let giant = "长".repeat(HARD_PREVIEW_BUDGET / 2);
+        let page = format!(
+            concat!(
+                "@vom 1\nL1 page\n  main \"Discussion\"\n{}",
+                "    form \"Reply\"\n      paragraph \"{}\"\n      @e17 button \"Post reply\"\n{}",
+            ),
+            "    row \"A previous message\"\n".repeat(1500),
+            giant,
+            "    row \"A later message\"\n".repeat(1500),
+        );
+        let view = preview(&page).unwrap();
+        assert!(view.text.len() <= HARD_PREVIEW_BUDGET);
+        assert!(view.text.contains("    form \"Reply\"\n"));
+        assert!(view.text.contains("      @e17 button \"Post reply\"\n"));
+        assert!(!view.text.contains(&giant));
+    }
+
+    #[test]
+    fn hard_preview_keeps_actions_when_repeated_forms_exceed_the_budget() {
+        let mut page = String::from("@vom 1\nL1 page\n  navigation \"Orders\"\n");
+        for index in 1..1200 {
+            writeln!(
+                page,
+                "  form \"Order form {index}\"\n    @e{index} button \"Update order {index}\""
+            )
+            .unwrap();
+        }
+        page.push_str("  alert \"Orders may change\"\n");
+        let view = preview(&page).unwrap();
+        assert!(view.text.len() <= HARD_PREVIEW_BUDGET);
+        assert!(view.text.contains("navigation \"Orders\""));
+        assert!(
+            view.text
+                .contains("form \"Order form 300\"\n    @e300 button \"Update order 300\"")
+        );
+        assert!(view.text.contains("alert \"Orders may change\""));
     }
 
     #[test]
@@ -247,14 +524,13 @@ mod tests {
         );
         let mut post = json!({
             "kind":"baseline", "context_id":"c1", "observation_id":"o1", "tab_id":7,
-            "observation":{"text":page,"truncated":false}
+            "history_complete":false, "observation":{"text":page,"truncated":false}
         });
         for (path, value) in [
             ("/observation/truncated", json!(true)),
             ("/observation/next_cursor", json!("more")),
             ("/observation/capture_truncated", json!(true)),
             ("/kind", json!("delta")),
-            ("/history_complete", json!(false)),
         ] {
             let mut protected = post.clone();
             let (parent, key) = path.rsplit_once('/').unwrap();
@@ -265,6 +541,7 @@ mod tests {
         }
         observation_view::attach(&mut post, "s", None);
         preview_post(&mut post);
+        assert_eq!(post["history_complete"], false);
         assert_eq!(post["presentation"]["filtered"], true);
         assert_eq!(post["observation"]["truncated"], true);
         assert_eq!(post["observation"]["capture_truncated"], false);

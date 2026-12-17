@@ -1375,14 +1375,15 @@ fn format_state_receipt(
                 && obs_truncated != Some(true)
                 && obs_capture_truncated != Some(true)
                 && obs_next_cursor.is_none()
-                && !history_incomplete
-                && let Some((preview, omitted)) = cooperate::presentation::preview(vom)
+                && (!history_incomplete || kind.as_deref() == Some("baseline"))
+                && let Some(preview) = cooperate::presentation::preview(vom)
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation complete=false omitted_lines={omitted} recover=\"bsk sync --full\"]"
+                    "[presentation complete=false strategy={} omitted_lines={} recover=\"bsk sync --full\"]",
+                    preview.strategy, preview.omitted_lines
                 );
-                let _ = writeln!(rendered, "{}", preview.trim_end_matches('\n'));
+                let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
             } else if !vom.is_empty() {
                 let _ = writeln!(rendered, "{vom}");
             }

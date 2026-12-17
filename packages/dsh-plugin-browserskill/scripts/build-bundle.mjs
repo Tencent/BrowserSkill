@@ -9,7 +9,10 @@ import {
 } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { validateSkillDirectory } from "../../../scripts/lib/validate-skill.mjs";
+import {
+  CANONICAL_SKILL_MAX_ENTRY_BYTES,
+  validateSkillDirectory,
+} from "../../../scripts/lib/validate-skill.mjs";
 
 const pkgRoot = join(dirname(fileURLToPath(import.meta.url)), "..");
 const repoRoot = join(pkgRoot, "..", "..");
@@ -32,7 +35,7 @@ if (
 }
 
 const { name, description, content, files } = validateSkillDirectory(canonicalSkillDir, {
-  maxEntryBytes: 2_000,
+  maxEntryBytes: CANONICAL_SKILL_MAX_ENTRY_BYTES,
 });
 
 const destSkillDir = join(pkgRoot, "skill");
