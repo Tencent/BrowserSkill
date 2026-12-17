@@ -1410,7 +1410,7 @@ fn format_state_receipt(
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation complete=false strategy=incremental_diff changed_lines={} omitted_lines={} recover=\"bsk sync --match-text <kw> or bsk sync --full\"]",
+                    "[presentation complete=false strategy=incremental_diff changed_lines={} omitted_lines={} recover=\"bsk sync --full\"]",
                     diff.changed_lines, diff.omitted_lines
                 );
                 let _ = writeln!(rendered, "{}", diff.text.trim_end_matches('\n'));
@@ -1418,7 +1418,7 @@ fn format_state_receipt(
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk sync --match-text <kw>, bsk read/extract, or bsk sync --full\"]",
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk read/extract or bsk sync --full\"]",
                     preview.strategy, preview.omitted_lines
                 );
                 let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
@@ -1552,7 +1552,11 @@ mod tests {
             ..Default::default()
         };
         let preview = compact_receipt(state.clone(), Default::default(), Format::Human);
-        assert!(preview.contains("complete=false") && preview.contains("bsk sync --full"));
+        assert!(
+            preview.contains("complete=false")
+                && preview.contains("recover=\"bsk read/extract or bsk sync --full\"")
+                && !preview.contains("--match-text")
+        );
         let json: Value = serde_json::from_str(&compact_receipt(
             state.clone(),
             Default::default(),

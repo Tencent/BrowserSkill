@@ -144,9 +144,10 @@ The cap also applies to fresh page observations after navigation (including
 `bsk snapshot` and `bsk observe`). Human receipts print
 `[presentation truncated=true complete=false ...]` and `step`/`plan` set
 `post.presentation.filtered` and `post.observation.truncated`. Never use a
-partial preview as a patch baseline. To see omitted content, prefer
-`bsk sync --match-text <kw>` or `bsk read`/`extract`, or run
-`bsk sync --full` (or `--max-tokens 0`) on the same tab. Use `--json` to keep
+partial preview as a patch baseline. Keep using plain `bsk sync` for compact
+`@vom-diff 1` updates and `bsk read`/`extract` for targeted lookups; run
+`bsk sync --full` (or `--max-tokens 0`) on the same tab only when folded VOM is
+truly needed. Use `--json` to keep
 new baselines intact for scripts. An explicit positive `--max-tokens` overrides
 this preview and limits capture itself; `--max-tokens 0` requests an unbounded
 capture and disables preview folding.

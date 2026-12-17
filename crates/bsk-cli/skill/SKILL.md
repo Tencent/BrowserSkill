@@ -18,12 +18,12 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 2. **Chain First** (1-line receipts + `[state ... obs=oN url="..."]` + automatic `@vom-diff 1` on same-page updates):
    - **Default (JSON-free `&&` chain)**: `bsk fill @e1 'Ada' && bsk select @e2 'CN' && bsk click @e3 && bsk sync` (1 action+sync: `bsk click @e3 && bsk sync`). Shortcuts: `click|hover|scroll @eN`, `fill|select @eN 'v'`, `press Key @eN`, `wheel @eN 600`, `drag @e1 @e2`.
    - **Batch (`bsk plan`)** for `--until-visible '<css>'`, `--stdin <<'EOF'`, or [`bsk plan --steps` JSON](references/step-and-cache.md) (`expect`/multi-select): `bsk plan --until-visible '#ok' -- fill @e1 'Ada' click @e3`. Use `bsk step` only for `--expect`/`--save-full`.
-3. **Read & Extract** (prefer default human output & `bsk sync --match-text <kw>` over `--full --json`):
+3. **Read & Extract** (prefer default human `bsk read`/`extract` over `--full --json`):
    - `bsk extract discover`, then `bsk extract table|list --target <id>` (compact; `--full`/`--out`).
    - `bsk read --selector '<css>' --fields-json '[{"key":"t","read":"text"},{"key":"href","read":"attribute","attribute":"href"}]'` (`--ref @eN`; `text|attribute|value|checked|exists`, attr key `"attribute"`; `--full`/`--out`). Fallback: compact `bsk eval '<expr>' --observation oN`.
 4. **Tabs, Media & Diagnostics**:
    - `bsk tab list|new "<url>"|select|close|borrow|return <id>`; `bsk drag @e1 @e2` (`--dx`/`--dy`); `bsk screenshot [out.png]`; `bsk upload`/`download`; `bsk dialog accept|dismiss`.
-   - `bsk sync` after external changes (prefer `--match-text <kw>` or `bsk read` first; `--full`/`--max-tokens 0` restores folded VOM; `--save-full <f>` + `bsk view <f> --find 's'`). `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25, capped).
+   - `bsk sync` after external changes (plain `bsk sync` emits `@vom-diff 1`; use `bsk read`/`extract` to query, `--full`/`--max-tokens 0` only if folded VOM is needed; `--save-full <f>` + `bsk view <f> --find 's'`). `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25).
 5. **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always `bsk close` (even on error).
 
 ## MCP

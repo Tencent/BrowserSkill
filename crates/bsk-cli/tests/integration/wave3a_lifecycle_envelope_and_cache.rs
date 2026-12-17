@@ -4536,8 +4536,11 @@ async fn end_to_end_live_url_title_inactive_frame_gaps_full_sync_diff_and_compac
     assert!(sync_diff.status.success());
     let diff_txt = String::from_utf8(sync_diff.stdout).unwrap();
     assert!(
-        diff_txt.contains("strategy=incremental_diff") && diff_txt.contains("@vom-diff 1"),
-        "sync after `bsk sync --full` must emit incremental diff: {diff_txt}"
+        diff_txt.contains("strategy=incremental_diff")
+            && diff_txt.contains("recover=\"bsk sync --full\"")
+            && !diff_txt.contains("--match-text")
+            && diff_txt.contains("@vom-diff 1"),
+        "sync after `bsk sync --full` must emit incremental diff without recommending --match-text: {diff_txt}"
     );
     assert!(diff_txt.contains("Shoe Model 2 SELECTED"));
 

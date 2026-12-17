@@ -371,7 +371,7 @@ fn hard_preview(lines: &[&str], soft_keep: &[bool]) -> Preview {
     let omitted_lines = selection.keep.iter().filter(|&&kept| !kept).count();
     let noun = if omitted_lines == 1 { "line" } else { "lines" };
     let marker = format!(
-        "[… {omitted_lines} {noun} omitted (preview cap); use bsk sync --match-text <kw>, bsk read/extract, or bsk sync --full …]\n"
+        "[… {omitted_lines} {noun} omitted (preview cap); use bsk read/extract or bsk sync --full …]\n"
     );
     let text = render_preview(lines, &selection.keep, &marker);
     debug_assert!(text.len() <= HARD_PREVIEW_BUDGET);
@@ -407,7 +407,7 @@ pub(crate) fn preview_post(post: &mut Value) {
     post["presentation"] = json!({
         "strategy": view.strategy, "filtered": true, "complete": false,
         "capture_truncated": false, "total_lines": total, "shown_lines": total - omitted,
-        "omitted_lines": omitted, "recover": "bsk sync --match-text <kw>, bsk read/extract, or bsk sync --full",
+        "omitted_lines": omitted, "recover": "bsk read/extract or bsk sync --full",
     });
 }
 
@@ -434,7 +434,7 @@ pub(crate) fn apply_incremental_diff(post: &mut Value, diff: IncrementalDiff) ->
         "total_lines": diff.total_lines,
         "shown_lines": diff.shown_lines,
         "omitted_lines": diff.omitted_lines,
-        "recover": "bsk sync --match-text <kw> or bsk sync --full",
+        "recover": "bsk sync --full",
     });
     if let Some(prev_obs) = diff.previous_observation_id {
         presentation["previous_observation_id"] = prev_obs.into();
@@ -975,6 +975,11 @@ mod tests {
         assert!(view.text.contains("heading \"Thread Title\""));
         assert!(view.text.contains("link \"Next page\""));
         assert!(view.text.contains("lines omitted (preview cap)"));
+        assert!(
+            view.text
+                .contains("use bsk read/extract or bsk sync --full")
+        );
+        assert!(!view.text.contains("--match-text"));
         assert!(view.omitted_lines > 0 && view.omitted_lines < page.lines().count());
 
         // Tab-indented input still returns None.
