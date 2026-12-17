@@ -7,9 +7,11 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 变更
 
-- `bsk open` 与 `bsk sync` 的人类文本 `[state ...]` 状态首行在存在短观察别名时直接输出 `obs=oN`（与 `ctx=cN` 并列），消除仅为获取 `--observation` 而执行 `bsk sync --json` 的冗余开销；同时更新 `observation_required` / `observation_changed` 的 CLI 恢复提示，明确引导复用 `bsk open "<url>"` 或直接传入状态行中的 `--observation <obs>`。
-- 普通人类文本模式下的 `bsk sync` 在 `unchanged=true` 时不再重复倾倒整页缓存 VOM，仅输出精简的 `[state ... unchanged=true ...]` 状态行（如有 `activity` 照常输出）；新增 `bsk sync --full` 用于按需重打完整缓存 VOM，同时保持 `bsk open`、`bsk sync --json`、`bsk sync --match-text` 及 `--wait-for` / `--wait-not` 内部缓存复用与完整输出不受影响。
-- 在 2,000 字节规范上限内精炼优化 `crates/bsk-cli/skill/SKILL.md` 工作流引导，明确优先复用 `bsk open "<url>"` 跳转、`bsk plan`/`step` 批处理多步操作，以及对长页面使用 `--max-tokens` 控制预算。
+- CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`。使用 `--full` 或 `--no-compact` 可恢复展开的 JSON。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`。当页面未变或仅有文本变更时，校验通过后可复用上一份完整观察，`post` 同样适用。
+- 纯文本 `open` 和 `sync` 对大页面采用 16 KiB 软预算，可折叠普通文本。使用 `--full` 展开，或通过 `--max-tokens` 指定采集预算。兼容的守护进程也会省去本地 IPC 中重复的缓存正文。MCP 默认行为不变。
+- `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。
+- 普通文本 `bsk sync` 跳过未变的缓存正文。使用 `--full` 可在指定预算内取回当前 VOM，缓存不可用时会重新读取并同步引用。
+- 更新 Agent 指南，区分首次与后续导航、`step` 单步操作和 `plan` 批量执行已确定的操作。
 
 ### 修复
 

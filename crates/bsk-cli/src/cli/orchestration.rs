@@ -277,7 +277,7 @@ fn complete_cached_predecessor(reply: &Value, meta: Option<&ScopeResultMeta>) ->
         && reply.get("observation").is_none()
         && meta.is_some_and(|m| {
             m.cache_reusable
-                && m.cached_vom.is_some()
+                && (m.cached_vom.is_some() || m.cached_vom_omitted)
                 && !m.cached_vom_truncated
                 && m.cached_vom_next_cursor.is_none()
         })
@@ -506,6 +506,7 @@ mod tests {
             short_ctx: Some("c1".into()),
             short_obs: Some("o1".into()),
             cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
+            cached_vom_omitted: false,
             cached_vom_truncated: true,
             cached_vom_next_cursor: Some("cur-2".into()),
             cached_url: Some("https://example.test/app".into()),

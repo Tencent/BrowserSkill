@@ -11,9 +11,11 @@ determines which versions can connect.
 
 ### Changed
 
-- `bsk open` and `bsk sync` now include `obs=oN` directly in the human `[state ...]` header whenever a short observation alias is available, eliminating the need to run `bsk sync --json` just to obtain `--observation` (and `observation_required` / `observation_changed` CLI hints now point to `bsk open "<url>"` and `--observation <obs>` from `[state ... obs=oN]`).
-- Plain human `bsk sync` no longer re-dumps the full cached VOM when `unchanged=true`, printing only the slim `[state ... unchanged=true ...]` header (plus any `activity` lines). Added `bsk sync --full` to explicitly reprint the cached VOM, while preserving full VOM hydration for `bsk open`, `bsk sync --json`, `bsk sync --match-text`, and `--wait-for` / `--wait-not`.
-- Tightened `crates/bsk-cli/skill/SKILL.md` workflow guidance to highlight reusing `bsk open "<url>"` without `--observation`, batching multi-step actions with `bsk plan`/`step`, and using `--max-tokens` on long pages within the 2,000-byte canonical skill budget.
+- CLI `open`, `sync`, `step` and `plan` now default to `--compact`. Use `--full` or `--no-compact` for expanded JSON. Default `open` and `sync` JSON no longer duplicates `observation.text` in `vom`. Verified unchanged and text-only updates can reuse a preceding complete observation, including in `post`.
+- Long human `open` and `sync` receipts can fold plain text beyond a soft 16 KiB budget. Use `--full` to expand or `--max-tokens` to set a capture budget. Compatible daemons also skip transferring redundant cached text over local IPC. MCP defaults are unchanged.
+- Human `bsk open` and `bsk sync` headers now show `obs=oN` when available. Pass the current ID with `--observation` for another navigation in a target-policy session.
+- Plain human `bsk sync` skips unchanged cached text. Use `--full` to request the current VOM within the token budget. A cache miss triggers a fresh read and ref synchronization.
+- Updated the agent guide to distinguish initial and subsequent navigation, one action with `step`, and decided batches with `plan`.
 
 ### Fixed
 

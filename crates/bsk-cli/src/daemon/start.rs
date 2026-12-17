@@ -639,7 +639,7 @@ fn serve(
             Arc::clone(&stopping),
         );
 
-        let info = daemon_info::DaemonInfo::now(
+        let mut info = daemon_info::DaemonInfo::now(
             std::process::id(),
             sock_path.clone(),
             ws_port,
@@ -648,6 +648,7 @@ fn serve(
         .with_host_managed(!cfg.detached)
         .with_protocol_version(crate::daemon::state::PROTOCOL_VERSION)
         .with_ipc_envelope(true);
+        info.compact_vom = true;
         daemon_info::write(&info).context("write daemon.json")?;
         info!(
             pid = info.pid,

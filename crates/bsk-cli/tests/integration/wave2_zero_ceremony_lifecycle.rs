@@ -258,6 +258,10 @@ async fn open_click_fill_sync_unchanged_and_close_roundtrip() {
                     "context_id": ctx_uuid_2,
                     "observation_id": obs_uuid_2,
                     "kind": "unchanged",
+                    "history_complete": true,
+                    "previous_context_id": if *count == 2 { ctx_uuid_1 } else { ctx_uuid_2 },
+                    "previous_observation_id": if *count == 2 { obs_uuid_1 } else { obs_uuid_2 },
+                    "changes": [],
                     "state": { "mode": "ready", "revision": 1 }
                 }))
             }
@@ -378,7 +382,7 @@ async fn open_click_fill_sync_unchanged_and_close_roundtrip() {
     );
     let sync_stdout = String::from_utf8(sync_out.stdout).unwrap();
     let expected_sync = format!(
-        "[state session={sid} tab=7 ctx=c2 obs=o2 unchanged=true url=\"https://app.test/login\" title=\"Login\"]\n"
+        "[state session={sid} tab=7 ctx=c2 obs=o2 unchanged=true vom_omitted=true url=\"https://app.test/login\" title=\"Login\"]\n"
     );
     assert_eq!(sync_stdout, expected_sync);
     let _ = env.take_requests();
@@ -989,7 +993,9 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
     assert!(post_delta.status.success());
     let post_json: Value = serde_json::from_slice(&post_delta.stdout).unwrap();
     assert_eq!(post_json["unchanged"], true);
-    assert_eq!(post_json["vom"], "");
+    assert!(post_json.get("vom").is_none());
+    assert!(post_json.get("observation").is_none());
+    assert!(post_json.get("vom_omitted").is_none());
     let post_delta_reqs = env.take_requests();
     assert_eq!(post_delta_reqs.len(), 1);
     assert_eq!(post_delta_reqs[0].method, Method::ToolCooperate);

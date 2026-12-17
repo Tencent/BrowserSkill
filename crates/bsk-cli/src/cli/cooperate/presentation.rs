@@ -1,4 +1,4 @@
-//! Fold plain numbered fallback controls, retaining business text and named controls.
+//! Presentation-only views. Never change the captured observation or daemon cache.
 use serde_json::{Value, json};
 
 fn body(line: &str) -> &str {
@@ -24,6 +24,61 @@ fn protected(line: &str) -> bool {
         body(line).split_whitespace().next(),
         Some("form" | "dialog" | "alertdialog" | "alert" | "status")
     )
+}
+
+/// On long human receipts use a soft budget, never dropping a ref, state,
+/// structural line or protected subtree to meet it. Keep complete lines so
+/// escaped labels and multibyte text cannot be split.
+pub(crate) fn preview(text: &str) -> Option<(String, usize)> {
+    const BUDGET: usize = 16 * 1024;
+    if text.len() <= BUDGET || !text.starts_with("@vom 1\n") || text.contains('\t') {
+        return None;
+    }
+    let mut protected_depth = None;
+    let mut candidates = Vec::new();
+    let mut offset = 0;
+    for line in text.split_inclusive('\n') {
+        let start = offset;
+        offset += line.len();
+        let trimmed = line.trim_start_matches(' ');
+        let indent = line.len() - trimmed.len();
+        if protected_depth.is_some_and(|depth| indent > depth) {
+            continue;
+        }
+        protected_depth = protected(line).then_some(indent);
+        // Only standalone plain text. No @e refs, state suffixes or table rows.
+        if let Some((role, label)) = trimmed.trim_end().split_once(' ')
+            && matches!(role, "StaticText" | "text" | "paragraph")
+            && label.starts_with('"')
+            && label.ends_with('"')
+            && line.len() > 32
+        {
+            candidates.push(start..offset);
+        }
+    }
+    // Reserve all other lines first. Keep early text where possible, even
+    // when interactive content alone pushes the receipt over the budget.
+    let mut excess = text.len() - BUDGET;
+    let mut omitted = 0;
+    for range in candidates.iter().rev() {
+        if excess == 0 {
+            break;
+        }
+        excess = excess.saturating_sub(range.len());
+        omitted += 1;
+    }
+    let mut out = String::new();
+    let mut end = 0;
+    for range in &candidates[candidates.len() - omitted..] {
+        if range.start != end {
+            out.push_str(&text[end..range.start]);
+            out.push_str("[…]\n");
+        }
+        end = range.end;
+    }
+    out.push_str(&text[end..]);
+    // Avoid a partial view for marginal savings.
+    (out.len() + 1024 < text.len()).then_some((out, omitted))
 }
 
 pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
@@ -131,6 +186,26 @@ pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn preview_keeps_controls_alerts_and_nested_form_text() {
+        let reviews = "  StaticText \"一条很长的评论。没有可操作的控件。\"\n".repeat(900);
+        let protected = concat!(
+            "  @e91 button \"Order\"\n",
+            "  @e92 form \"Confirm\"\n",
+            "    StaticText \"Do not remove this important form constraint\"\n",
+            "  dialog \"Confirm\"\n",
+            "    paragraph \"This is a critical confirmation message\"\n",
+            "  alert \"Payment failed\"\n",
+            "  @e93 StaticText \"Text with an actionable reference is kept\"\n",
+        );
+        let page = format!("@vom 1\n{reviews}{protected}");
+        let (view, omitted) = preview(&page).unwrap();
+        assert!(view.len() < 17 * 1024 && view.ends_with(protected));
+        assert_eq!(view.matches("一条").count() + omitted, 900);
+        assert!(preview(&page.replace("@vom 1", "@vom 2")).is_none());
+        assert!(preview(&format!("@vom 1\n{}", protected.repeat(100))).is_none());
+    }
+
     fn page() -> Value {
         let mut text = String::from("@vom 1\nL1 page\n  RootWebArea \"Inventory\"\n");
         for row in 0..30 {

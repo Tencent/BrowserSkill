@@ -70,6 +70,8 @@ async function rendezvous(message) {
 }
 
 const samples = {};
+let defaultCompact = false;
+const pageArgs = () => (defaultCompact ? ["--full", "--json"] : ["--json"]);
 async function measure(key, round, run) {
   if (paired) await rendezvous({ key, round });
   const start = performance.now();
@@ -125,23 +127,31 @@ async function changePage(send, url) {
 }
 
 // Apply only against the exact previous receipt. Check reconstructed page text
-// against a subsequent ordinary sync outside the measured input/receipt calls.
+// against a subsequent full sync outside the measured input/receipt calls.
 async function checkCompactSync(key, i, sync, previous, expected) {
   const receipt = JSON.parse(await measure(key, i, () => sync("--compact", "--json")));
+  return checkReceipt(key, i, sync, previous, expected, receipt);
+}
+
+async function checkReceipt(key, i, sync, previous, expected, receipt) {
   let text = receipt.observation?.text;
   if (receipt.observation_patch) {
     assert.equal(receipt.previous_observation_id, previous.observation_id);
     assert.equal(receipt.previous_context_id, previous.context_id);
-    assert(!receipt.unchanged && !receipt.observation && !receipt.vom_omitted);
+    assert(!receipt.unchanged && !receipt.vom_omitted);
+    if (defaultCompact || key.endsWith(".sync") || key === "orders.ticker") {
+      assert(!receipt.observation);
+    }
     const lines = previous.observation.text.split("\n");
     for (const patch of receipt.observation_patch.lines) {
       assert.equal(lines[patch.line - 1], patch.previous);
       lines[patch.line - 1] = patch.text;
     }
+    if (text !== undefined) assert.equal(text, lines.join("\n"));
     text = lines.join("\n");
   }
   assert(text.includes(expected));
-  const next = JSON.parse(await sync("--json"));
+  const next = JSON.parse(await sync(...pageArgs()));
   assert.equal(text, next.observation.text);
   if (i >= 0 && receipt.observation_patch) {
     samples[key].patches = (samples[key].patches ?? 0) + 1;
@@ -150,7 +160,7 @@ async function checkCompactSync(key, i, sync, previous, expected) {
 }
 
 async function measureInput(session, sync, skipTracking, evaluate) {
-  let previous = JSON.parse(await sync("--json"));
+  let previous = JSON.parse(await sync(...pageArgs()));
   for (let i = -2; i < rounds; i++) {
     for (const [key, index] of [
       ["click", 2],
@@ -170,6 +180,37 @@ async function measureInput(session, sync, skipTracking, evaluate) {
         sync,
         previous,
         "Selected " + label,
+      );
+    }
+  }
+  // Default post-action receipts, with a separate full sync outside each timer.
+  for (const kind of ["step", "plan"]) {
+    for (let i = -2; i < rounds; i++) {
+      const index = (kind === "step" ? 6 : 10) + (i % 2 ? 0 : 2);
+      const click = (n) => {
+        const line = previous.observation.text
+          .split("\n")
+          .find((l) => l.includes('button "View order ' + n + '"'));
+        return { action: "click", ref: line.match(/@(e\d+)/)[1] };
+      };
+      const args =
+        kind === "step"
+          ? ["--action", "click", "--params", JSON.stringify({ ref: click(index).ref })]
+          : ["--steps", JSON.stringify([click(index - 1), click(index)])];
+      const key = "orders." + kind;
+      const result = JSON.parse(
+        await measure(key, i, () => bsk(kind, ...args, "--session", session)),
+      );
+      assert(result.ok);
+      if (kind === "step") assert.equal(result.rpc_calls, 2);
+      else assert.equal(result.completed, 2);
+      previous = await checkReceipt(
+        key,
+        i,
+        sync,
+        previous,
+        "Selected View order " + index,
+        result.post,
       );
     }
   }
@@ -193,8 +234,10 @@ try {
     async () => JSON.parse(await readFile(join(home, "daemon.json"), "utf8")).ws_port,
   );
   const extensionPath = await copyIsolatedExtension(source, join(home, "extension"), port);
-  const compact =
-    process.env.BSK_BENCH_COMPACT !== "0" && (await bsk("sync", "--help")).includes("--compact");
+  const syncHelp = await bsk("sync", "--help");
+  const slimDefault = syncHelp.includes("--full");
+  defaultCompact = syncHelp.includes("--no-compact");
+  const compact = process.env.BSK_BENCH_COMPACT !== "0" && syncHelp.includes("--compact");
   const skipTracking = input && (await bsk("click", "--help")).includes("--no-popup-tracking");
   await withChrome(
     {
@@ -215,7 +258,12 @@ try {
         for (const page of ["orders", "form"]) {
           const url = "http://127.0.0.1:" + server.address().port + "/" + page;
           const opened = await measure(page + ".open.json", 0, () =>
-            bsk("open", url, "--json", ...(compact ? ["--compact"] : [])),
+            bsk(
+              "open",
+              url,
+              "--json",
+              ...(compact === defaultCompact ? [] : [compact ? "--compact" : "--full"]),
+            ),
           );
           const {
             session_id: session,
@@ -259,10 +307,24 @@ try {
                 }
               }
               const normal = await measure(page + ".sync", i, () => sync());
-              assert(normal.includes(page === "orders" ? "ORD-2199" : "record-159"));
+              const marker = page === "orders" ? "ORD-2199" : "record-159";
+              if (slimDefault && normal.includes("unchanged=true")) {
+                assert.match(normal.split("\n")[0], /\bobs=o\d+\b/);
+                assert(!normal.includes("@vom 1") && !normal.includes(marker));
+                // Outside the measured call, check that the current page is recoverable.
+                assert((await sync("--full")).includes(marker));
+              } else {
+                assert(normal.includes(marker));
+              }
               if (page === "orders") {
                 const receipt = JSON.parse(await measure("orders.json", i, () => sync("--json")));
-                assert(receipt.unchanged && receipt.vom === receipt.observation.text);
+                assert(receipt.unchanged);
+                if (defaultCompact) {
+                  assert(receipt.vom_omitted && !receipt.observation && !("vom" in receipt));
+                  const expanded = JSON.parse(await sync("--no-compact", "--json"));
+                  assert.equal(expanded.vom, expanded.observation.text);
+                  assert(expanded.vom.includes(marker));
+                } else assert.equal(receipt.vom, receipt.observation.text);
                 await measure("orders.mcp", i, () => viaMcp(false));
               }
               if (compact) {
@@ -366,6 +428,27 @@ try {
                   "Selected View order 199",
                 ),
               );
+              if (input) {
+                await evaluate(`(() => {
+                  const reviews = Array.from({ length: 250 }, (_, i) => {
+                    const row = document.createElement("p");
+                    row.textContent = "Review " + i + " " + "A fairly detailed product review. ".repeat(4);
+                    return row;
+                  });
+                  const button = document.createElement("button");
+                  button.textContent = "See more reviews";
+                  document.body.replaceChildren(...reviews, button);
+                })()`);
+                const view = await measure("reviews.preview", 0, () => sync());
+                assert.match(view, /@e\d+ button "See more reviews"/);
+                if (defaultCompact) {
+                  assert(view.includes('recover="bsk sync --full"'));
+                  assert(!view.includes("Review 249 "));
+                  const expanded = await sync("--full");
+                  assert(expanded.includes("Review 249 ") && expanded.includes("Review 0 "));
+                  assert(!expanded.includes("omitted_lines="));
+                } else assert(view.includes("Review 249 "));
+              }
             }
           } finally {
             await bsk("close", "--session", session);
@@ -379,6 +462,7 @@ try {
             withFrame,
             trace,
             compact,
+            defaultCompact,
             input,
             skipTracking,
             samples,

@@ -641,7 +641,10 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert_eq!(trunc_unchanged_json["unchanged"], true);
     assert_eq!(trunc_unchanged_json["truncated"], true);
     assert_eq!(trunc_unchanged_json["next_cursor"], "cursor-after-e1");
-    assert_eq!(trunc_unchanged_json["vom"], "@e1 heading \"Top\"");
+    assert_eq!(
+        trunc_unchanged_json["observation"]["text"],
+        "@e1 heading \"Top\""
+    );
 
     // Step 4: `--max-tokens 150` unchanged (Human) -> header surfaces truncated=true and next_cursor!
     let trunc_human = env.run_bsk(&["sync", "--max-tokens", "150"], &[]).await;
@@ -655,12 +658,15 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     );
 
     // Step 5: Defense-in-depth: unbounded `bsk sync` when peer mistakenly sends `unchanged`
-    // referencing the 150-token truncated snapshot -> `vom` is empty/null, NEVER the truncated 150-token slice!
+    // referencing the 150-token truncated snapshot -> `observation.text` is empty/null, NEVER the truncated 150-token slice!
     let defense_sync = env.run_bsk(&["sync", "--json"], &[]).await;
     assert!(defense_sync.status.success());
     let defense_json: Value = serde_json::from_slice(&defense_sync.stdout).unwrap();
     assert!(
-        defense_json["vom"].as_str().unwrap_or("").is_empty(),
+        defense_json["observation"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
         "truncated 150-token cache must never leak into unbounded sync: {defense_json}"
     );
     assert_ne!(defense_json["truncated"], true);
@@ -672,7 +678,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert_eq!(full_json["truncated"], false);
     assert!(full_json.get("next_cursor").is_none());
     assert!(
-        full_json["vom"]
+        full_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("@e3 textbox \"Owner\" [filled] =\"Alice\"")
@@ -715,7 +721,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     let match_json: Value = serde_json::from_slice(&match_json_out.stdout).unwrap();
     assert_eq!(match_json["unchanged"], true);
     assert!(
-        match_json["vom"]
+        match_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("@e2 button \"Count: 2\""),
@@ -749,7 +755,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert!(stale_match_out.status.success());
     let stale_match_json: Value = serde_json::from_slice(&stale_match_out.stdout).unwrap();
     assert!(
-        !stale_match_json["vom"]
+        !stale_match_json["observation"]["text"]
             .as_str()
             .unwrap_or("")
             .contains("Alice"),
@@ -1896,7 +1902,7 @@ async fn counterexample_e_truncated_delta_whitespace_delta_abrupt_mcp_rst_and_la
     assert!(trunc_delta_out.status.success());
     let trunc_delta_json: Value = serde_json::from_slice(&trunc_delta_out.stdout).unwrap();
     assert!(
-        trunc_delta_json["vom"]
+        trunc_delta_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("Count: 2"),
@@ -1937,7 +1943,7 @@ async fn counterexample_e_truncated_delta_whitespace_delta_abrupt_mcp_rst_and_la
     assert!(trunc_unchanged_out.status.success());
     let trunc_unchanged_json: Value = serde_json::from_slice(&trunc_unchanged_out.stdout).unwrap();
     assert_eq!(
-        trunc_unchanged_json["vom"],
+        trunc_unchanged_json["observation"]["text"],
         "@e1 heading \"Orders\"\n@e2 status \"Count: 2\""
     );
     assert_eq!(trunc_unchanged_json["truncated"], true);
@@ -1978,7 +1984,7 @@ async fn counterexample_e_truncated_delta_whitespace_delta_abrupt_mcp_rst_and_la
     assert!(ws_collapse_out.status.success());
     let ws_collapse_json: Value = serde_json::from_slice(&ws_collapse_out.stdout).unwrap();
     assert!(
-        ws_collapse_json["vom"]
+        ws_collapse_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("Count: 2"),
@@ -2783,7 +2789,7 @@ async fn counterexample_f_bidirectional_ipc_envelope_rolling_upgrade_compat() {
     assert_eq!(cli_json["session_id"], "sess-from-legacy-20");
     assert_eq!(cli_json["ctx"], "c1");
     assert_eq!(cli_json["obs"], "o1");
-    assert_eq!(cli_json["vom"], "@e1 button \"Legacy OK\"");
+    assert_eq!(cli_json["observation"]["text"], "@e1 button \"Legacy OK\"");
     assert_no_private_ipc_keys(&cli_json, "Scenario B optimistic CLI sync stdout");
 
     {
@@ -3136,7 +3142,10 @@ async fn counterexample_f_bidirectional_ipc_envelope_rolling_upgrade_compat() {
     .await;
     assert_eq!(b4_match["session_id"], b4_alpha_sid);
     assert!(
-        b4_match["vom"].as_str().unwrap().contains("Balance $25"),
+        b4_match["observation"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Balance $25"),
         "RpcHandler + ipc::serve must preserve out-of-band ScopeResultMeta on slim text delta: {b4_match}"
     );
 
@@ -3481,7 +3490,7 @@ async fn step_and_plan_forward_max_tokens_and_preserve_delta_budget() {
     assert_eq!(sync_150_json["unchanged"], true);
     assert_eq!(sync_150_json["truncated"], true);
     assert!(
-        sync_150_json["vom"]
+        sync_150_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("@e2 button \"Count: 2\""),

@@ -676,7 +676,7 @@ pub fn reason_info_for_error(
         (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged) => info(
             "this action needs an explicit current observation",
             Some(
-                "for DOM data use read/extract without syncing again; to navigate reuse `bsk open \"<url>\"`, or run `bsk sync` and pass `--observation <obs>` from the `[state ... obs=oN]` header. Never replay uncertain actions",
+                "for DOM data use read/extract. Inspect the current state (bsk sync --full if needed). Pass obs=oN as --observation oN for a new decision, including bsk open on an existing target tab. Never replay uncertain actions",
             ),
             Some(
                 "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; scripts/visual actions require a fresh bsk_session(action='sync') and explicit observation. Never replay uncertain actions",

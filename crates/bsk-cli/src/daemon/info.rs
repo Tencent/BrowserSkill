@@ -43,6 +43,9 @@ pub struct DaemonInfo {
     /// back to legacy `_`-prefixed scope fields during rolling upgrades.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ipc_envelope: bool,
+    /// This daemon recognizes the optional compact_vom request in local IPC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_vom: bool,
 }
 
 impl DaemonInfo {
@@ -59,6 +62,7 @@ impl DaemonInfo {
             host_managed: false,
             protocol_version: None,
             ipc_envelope: false,
+            compact_vom: false,
         }
     }
 
@@ -248,6 +252,7 @@ mod tests {
         let parsed_older = serde_json::from_value::<DaemonInfo>(older).unwrap();
         assert!(!parsed_older.host_managed);
         assert!(!parsed_older.ipc_envelope);
+        assert!(!parsed_older.compact_vom);
 
         // `ipc_envelope` is omitted when false and preserved when true.
         assert!(

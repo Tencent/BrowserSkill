@@ -14,14 +14,14 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## Workflow
 
-1. `bsk open "<url>"` starts/reuses session (`--scope`), no `--observation` (`--max-tokens` caps long pages); `navigate` needs `--observation oN`.
-2. Act on `@eN` (`--expect`): `click`, `fill`, `select`, `press`, `read`, `extract`; batch via `bsk plan`/`step` ([plan](references/step-and-cache.md)).
-3. `bsk sync` after changes (`--full` reprints unchanged VOM).
-4. Firefox: `--trusted` or `bsk browser enhance --wait`. `bsk close` when done (even on error).
+1. Start with `bsk open "<url>"` (`--scope`, `--max-tokens`). Reuse via `bsk open "<url>" --observation oN` with current `obs`.
+2. Use `@eN`, `--expect`, `read`, `extract`. Prefer [`bsk step`](references/step-and-cache.md) for one action or `bsk plan` for decided batches. Both auto-sync.
+3. `bsk sync` after external changes. Compact by default. `--full` restores VOM.
+4. Firefox: `--trusted` or `bsk browser enhance --wait`. `bsk close` even on error unless asked to keep open.
 
 ## MCP
 
-Full parity: `bsk_session`, `bsk_page`, `bsk_inspect`, `bsk_interact`, `bsk_plan`, `bsk_tabs`, `bsk_assist`, `bsk_ledger`, `bsk_debug`, `bsk_video`, `bsk_record`.
+`bsk_session`, `bsk_page`, `bsk_inspect`, `bsk_interact`, `bsk_plan`, `bsk_tabs`, `bsk_assist`, `bsk_ledger`, `bsk_debug`, `bsk_video`, `bsk_record`.
 
 ## References
 
