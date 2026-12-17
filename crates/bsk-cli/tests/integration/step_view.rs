@@ -132,6 +132,15 @@ fn invalid_step_and_plan_params_echo_expected_action_schema_before_daemon() {
             ],
             r#"select expects {"ref":"eN","values":["..."]}"#,
         ),
+        (
+            vec![
+                "plan",
+                "--steps",
+                r#"[{"action":"wait-for-element","state":"visible"}]"#,
+                "--json",
+            ],
+            r#"wait-for-element expects {"selector":"...","state":"visible"} or {"ref":"eN","state":"visible"}"#,
+        ),
     ] {
         let out = command(&home).args(&args).output().unwrap();
         assert!(!out.status.success(), "{args:?}");

@@ -18,7 +18,8 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 2. **Act (`step` / `plan`)**: Both sync; inspect `post` before acting again.
    - One action: `bsk step --action click --params '{"ref":"eN"}'` (`--expect`, `--until-visible '<css>'`).
    - Decided batch (forms/login/filters): `bsk plan --steps '[{"action":"fill","ref":"e1","value":"x"},{"action":"click","ref":"e2"}]'` ([ref](references/step-and-cache.md); put `"expect":[...]` on a step, not `--expect`).
-   - `--params` / step fields: `click`/`hover`/`scroll-to` `{"ref":"eN"}`; `fill` `{"ref":"eN","value":"..."}`; `select` `{"ref":"eN","values":["..."]}`; `press` `{"key":"Enter","ref":"eN"}` (untargeted needs `--observation oN`); `wheel` `{"ref":"eN","delta_y":600}`; `wait-for-element` (`plan` only) `{"selector":"...","state":"visible"}`.
+   - `--params` / step fields: `click`/`hover`/`scroll-to` `{"ref":"eN"}`; `fill` `{"ref":"eN","value":"..."}`; `select` `{"ref":"eN","values":["..."]}`; `press` `{"key":"Enter","ref":"eN"}`; `wheel` `{"ref":"eN","delta_y":600}`; `wait-for-element` in a plan `{"selector":"...","state":"visible"}`.
+   - Untargeted `press`/`wheel` needs `--observation oN` and may only be the first step in a plan. For later steps, include a `ref` or `selector`.
 3. **Read & Extract**: Prefer for details or multi-page lists.
    - `bsk read --selector '<css>' --fields-json '[{"key":"k","read":"text"}]'` (or `--ref @eN`; omit `--fields-json` for `text`; `read`: `text|attribute|value|checked|exists`, optional `"attribute"` or `"selector"` matching <=1 descendant).
    - Tables/lists: `bsk extract discover`, then `bsk extract table|list --target <id>`.

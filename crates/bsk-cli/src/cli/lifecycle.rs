@@ -1375,7 +1375,7 @@ fn format_state_receipt(
                 && obs_truncated != Some(true)
                 && obs_capture_truncated != Some(true)
                 && obs_next_cursor.is_none()
-                && !history_incomplete
+                && (!history_incomplete || kind.as_deref() == Some("baseline"))
                 && let Some(preview) = cooperate::presentation::preview(vom)
             {
                 let _ = writeln!(

@@ -120,8 +120,10 @@ write any page once in `observation.text` by default. Their top-level `vom`
 alias requires `--full`. Use `sync --full --json` to save a page for `view`.
 
 Long pages first fold standalone plain text past a soft 16 KiB display budget;
-if interactive or structural lines still exceed a hard 32 KiB cap, the preview
-retains the head and tail and folds the middle with an explicit omission marker.
+if interactive or structural lines still exceed 32 KiB, the preview prioritizes
+forms, dialogs, alerts, status messages, and page head and tail. Kept controls
+retain their parent context. The cap also applies to fresh page observations
+after navigation, including when there is no previous observation history.
 For `step` and `plan` a partial page sets `post.presentation.filtered` and
 `post.observation.truncated`. Never use it as a patch baseline. To see omitted
 content, run `bsk sync --full` on the same tab (or use `bsk read`/`extract`).
@@ -129,7 +131,7 @@ Use `--json` to keep new baselines intact for scripts. An explicit
 `--max-tokens` overrides this preview and limits capture itself.
 
 Inspect action results and `post` separately. Use `post.observation_id` for
-the next untargeted action. A wait, filter, save, supplied baseline or action
+the next untargeted action. `--until-visible`, a filter, save, supplied baseline or action
 failure retains normal post-action observation handling. Never repeat a write
 to retrieve its result. Use `bsk sync --full` on the same tab if needed.
 This refreshes missing text and refs within the requested token budget.

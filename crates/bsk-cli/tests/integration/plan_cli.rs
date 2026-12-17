@@ -49,9 +49,12 @@ async fn run_cli_with_vom(
                     "pid":std::process::id(),"uptime_secs":0,"ws_port":0,"sock_path":sock_for_srv,
                     "browsers":[],"sessions":[]})
                 }
+                "tool.navigate" => json!({"tab_id":7,"url":request["params"]["url"],
+                    "final_url":request["params"]["url"],"reached":"load"}),
+                "tool.wait_for_element" => json!({"tab_id":7,"satisfied":true}),
                 "tool.cooperate" => {
                     json!({"tab_id":7,"context_id":"next","observation_id":"obs-next",
-                    "control_policy":"target","kind":"baseline","history_complete":true,
+                    "control_policy":"target","kind":"baseline","history_complete":false,
                     "observation":{"text":vom,"truncated":false}})
                 }
                 _ => json!({"tab_id":7}),
@@ -198,23 +201,51 @@ async fn an_invalid_plan_or_global_expect_never_reaches_the_daemon() {
 }
 
 #[tokio::test]
-async fn massive_interactive_page_is_hard_capped_across_step_plan_and_sync_unless_expanded() {
+async fn large_fresh_observation_is_capped_with_forms_and_tail_context() {
     use std::fmt::Write as _;
     let mut huge = String::from(
-        "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  heading \"Mega Thread\"\n  StaticText \"Snippet:\talpha\"\n",
+        "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  heading \"Mega Thread\"\n  StaticText \"Snippet:\talpha\"\n  region \"Earlier comments\"\n",
     );
+    let form = concat!(
+        "  form \"Reply to thread\"\n",
+        "    StaticText \"Reply is visible to all participants\"\n",
+        "    @e9900 textbox \"Your reply\" [empty]\n",
+        "    @e9901 button \"Post reply\"\n",
+    );
+    let status = "  alert \"Draft could not be saved\"\n";
+    let tail_parent = "  region \"Later comments\"\n";
+    let tail_link = "    @e9999 link \"Next\" [→ https://forum.test/page/2]\n";
     for i in 0..3200 {
-        let _ = writeln!(
+        if i == 1600 {
+            huge.push_str(form);
+            huge.push_str(status);
+            huge.push_str(tail_parent);
+        }
+        writeln!(
             huge,
-            "  @e{} link \"User {i}\" [→ https://forum.test/u/{i}]\n  @e{} button \"Reply {i}\"",
+            "    @e{} link \"User {i}\" [→ https://forum.test/u/{i}]\n    @e{} button \"Reply {i}\"",
             i * 2 + 1,
             i * 2 + 2
-        );
+        )
+        .unwrap();
     }
-    huge.push_str("  @e9999 link \"Next\" [→ https://forum.test/page/2]\n");
+    huge.push_str(tail_link);
     assert!(huge.len() > 250 * 1024);
 
-    // Default `step` and `plan` hard-cap the post-action VOM at <= 32 KiB while preserving head + tail.
+    let assert_preview = |text: &str| {
+        assert!(text.len() <= 32 * 1024, "len={}", text.len());
+        for line in [
+            "heading \"Mega Thread\"",
+            form,
+            status,
+            tail_parent,
+            tail_link,
+        ] {
+            assert!(text.contains(line), "preview lost {line:?}");
+        }
+    };
+
+    // A fresh baseline can follow a navigation or an action on a different document.
     for args in [
         vec![
             "step",
@@ -228,14 +259,22 @@ async fn massive_interactive_page_is_hard_capped_across_step_plan_and_sync_unles
             r#"{"ref":"e1"}"#,
         ],
         vec!["plan", "--session", "s", "--context", "c", "--steps", FORM],
+        vec![
+            "plan",
+            "--session",
+            "s",
+            "--context",
+            "c",
+            "--steps",
+            r#"[{"action":"click","ref":"e1"},{"action":"wait-for-element","ref":"e9901"}]"#,
+        ],
     ] {
         let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
         assert!(output.status.success(), "{args:?} => {output:?}");
         let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
         let text = reply["post"]["observation"]["text"].as_str().unwrap();
-        assert!(text.len() <= 32 * 1024, "len={}", text.len());
-        assert!(text.contains("heading \"Mega Thread\""));
-        assert!(text.contains("link \"Next\""));
+        assert_preview(text);
+        assert_eq!(reply["post"]["history_complete"], false);
         assert_eq!(
             reply["post"]["presentation"]["strategy"],
             "hard_cap_preview"
@@ -253,6 +292,10 @@ async fn massive_interactive_page_is_hard_capped_across_step_plan_and_sync_unles
             .as_u64()
             .unwrap();
         assert_eq!(shown + omitted, total);
+        assert_eq!(
+            shown as usize,
+            text.lines().filter(|line| !line.starts_with("[…")).count()
+        );
         assert!(omitted > 1000);
     }
 
@@ -277,14 +320,18 @@ async fn massive_interactive_page_is_hard_capped_across_step_plan_and_sync_unles
         assert_eq!(reply["post"]["observation"]["truncated"], false);
     }
 
-    // Default human `bsk sync` applies the same hard cap; `bsk sync --full` restores full VOM.
-    let (sync_default, _) = run_cli_with_vom("2.0", &["sync", "--session", "s"], None, &huge).await;
-    assert!(sync_default.status.success(), "{sync_default:?}");
-    let default_out = String::from_utf8(sync_default.stdout).unwrap();
-    assert!(default_out.len() <= 33 * 1024, "len={}", default_out.len());
-    assert!(default_out.contains("strategy=hard_cap_preview"));
-    assert!(default_out.contains("heading \"Mega Thread\""));
-    assert!(default_out.contains("link \"Next\""));
+    for args in [
+        vec!["open", "https://forum.test/thread", "--session", "s"],
+        vec!["sync", "--session", "s"],
+    ] {
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{args:?} => {output:?}");
+        let output = String::from_utf8(output.stdout).unwrap();
+        assert!(output.contains("history_complete=false"));
+        assert!(output.contains("strategy=hard_cap_preview"));
+        let (_, vom) = output.split_once("@vom 1\n").unwrap();
+        assert_preview(&format!("@vom 1\n{vom}"));
+    }
 
     let (sync_full, _) =
         run_cli_with_vom("2.0", &["sync", "--session", "s", "--full"], None, &huge).await;

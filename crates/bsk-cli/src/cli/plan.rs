@@ -242,9 +242,9 @@ fn wait_step(
     fields
         .entry("state")
         .or_insert_with(|| Value::from("visible"));
-    let params = step::typed::<WaitForElementParams>(&Value::Object(fields))
-        .context(r#"wait-for-element expects {"ref":"eN"|"selector":"...","state":"visible"}"#)?;
-    step::target(&params, true)?;
+    let shape = r#"wait-for-element expects {"selector":"...","state":"visible"} or {"ref":"eN","state":"visible"}"#;
+    let params = step::typed::<WaitForElementParams>(&Value::Object(fields)).context(shape)?;
+    step::target(&params, true).context(shape)?;
     let timeout = orchestration::tool_ipc_timeout(&Method::ToolWaitForElement, &params);
     Ok(Step {
         action,
@@ -462,6 +462,14 @@ pub(crate) fn check_protocol(protocol: &str) -> anyhow::Result<()> {
     business_rpc::check_daemon_protocol(protocol)
 }
 
+fn compact_post(args: &PlanArgs) -> bool {
+    args.output.is_compact()
+        && args.baseline.is_none()
+        && args.save_full.is_none()
+        && args.until_visible.is_none()
+        && args.match_text.is_empty()
+}
+
 fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     ensure!(
         flags.expect.is_none() && flags.depends_on.is_empty(),
@@ -480,12 +488,7 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     plan.wait_timeout_ms = args.wait_timeout_ms;
     plan.max_tokens = args.max_tokens;
     plan.hydrate_cache = args.baseline.is_none();
-    plan.compact = args.output.is_compact()
-        && args.baseline.is_none()
-        && args.save_full.is_none()
-        && args.until_visible.is_none()
-        && args.match_text.is_empty()
-        && !plan.steps.iter().any(|step| step.wait);
+    plan.compact = compact_post(args) && !plan.steps.iter().any(|step| step.wait);
     Ok(plan)
 }
 
@@ -533,7 +536,7 @@ pub fn dispatch(
             reply,
             exit,
             args.output.is_compact(),
-            matches!(format, Format::Human) && args.max_tokens.is_none() && plan.compact,
+            matches!(format, Format::Human) && args.max_tokens.is_none() && compact_post(&args),
         )
 }
 
