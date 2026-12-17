@@ -36,6 +36,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 在 `target` 策略下的私有未共享 Agent Window 标签页中，显式导航（`open`、`navigate`、`reload`、`navigate-back`、`navigate-forward`，含 `bsk back && bsk forward && bsk reload` 连续导航链）、`bsk tab close` 与锚定 DOM 源元素的相对拖拽（`drag @e1 --dx ...`）现可直接凭有效控制上下文执行，无需手动传入单次消费的 `--observation`，且紧随其后的标签页操作（如 `bsk tab new`）会自动对齐已完成的导航文档，不再误报控制权变更；借用/人工介入标签页、`evaluate`、视觉坐标点击及显式传入 `--observation` 仍保持严格校验。
 - 将主 `SKILL.md` 入口字节上限提升至 3,500 字节，并同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用与 `bsk plan --` / `--stdin` 批处理设为首选路径，补齐 `bsk sync --find` / `--start-line` / `--save-full`、低 Token `bsk read`/`extract`（明确 `"attribute"` 字段）与诊断速查，并对齐未共享标签页导航规则与最新有界预览策略。
 
+### 新增
+
+- 新增可显式开启的 Windows 登录 supervisor（`bsk daemon supervisor install|uninstall|status`）：它注册一个隐藏的当前用户 `wscript.exe` 包装计划任务，以分离后台模式（`--daemon-idle never`）启动 daemon，即使 Windows Terminal 是默认终端也不会弹出终端窗口；`bsk doctor` 现在会显示 supervisor 状态，并标出会打开可见控制台的旧式 `powershell.exe` / `--foreground` 任务。`bsk` 不会隐式注册该任务（#877）。
+
 ### 修复
 
 - 缩短 VOM 的 `[ctx: ...]` 消歧标签，优先使用行主键或评论头部信息；合并可点击表格行中重复的单元格引用，即使行内有其他操作也保留打开该行的入口，并保留不可点击行中各个可独立点击的单元格。

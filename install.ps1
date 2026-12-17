@@ -258,6 +258,9 @@ function Main {
         Write-Host ""
         Write-Host "This PATH check covers the current session only; a new terminal may prefer a Machine PATH entry or alias."
         Write-Host "In a new PowerShell terminal, run Get-Command bsk -All and confirm the first result is $bskPath."
+        Write-Host ""
+        Write-Host "Optional: run 'bsk daemon supervisor install' to start the daemon at sign-in without a console window."
+        Write-Host "bsk does not register any logon task implicitly."
     }
     finally {
         Remove-Item -LiteralPath $tempDir -Recurse -Force -ErrorAction SilentlyContinue
