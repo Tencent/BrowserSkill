@@ -76,15 +76,32 @@ pub struct IpcRequestMeta {
     pub explicit_incognito: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub return_scope_meta: bool,
+    /// Only send this field when daemon.json advertises support. Older
+    /// envelope readers reject unknown metadata.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compact_vom: bool,
 }
 
 impl IpcRequestMeta {
+    pub(crate) fn scope(requested: bool) -> Self {
+        Self {
+            return_scope_meta: requested,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn for_daemon(mut self, info: &crate::daemon::info::DaemonInfo) -> Self {
+        self.compact_vom &= info.ipc_envelope && info.compact_vom;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.caller_scope.is_none()
             && !self.bind_scope
             && !self.reuse_or_start_scope
             && !self.explicit_incognito
             && !self.return_scope_meta
+            && !self.compact_vom
     }
 
     /// Strip legacy `"2.0"` `_`-prefixed scope keys from `params` so they never
@@ -191,6 +208,9 @@ pub struct ScopeResultMeta {
     pub short_obs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_vom: Option<String>,
+    /// Exact reusable page verified by the daemon, withheld on this IPC hop only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached_vom_omitted: bool,
     #[serde(default)]
     pub cached_vom_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -218,6 +238,7 @@ impl ScopeResultMeta {
                 .get("short_obs")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            cached_vom_omitted: false,
             cached_vom: obj
                 .get("cached_vom")
                 .and_then(serde_json::Value::as_str)
@@ -593,6 +614,7 @@ mod tests {
             reuse_or_start_scope: true,
             explicit_incognito: true,
             return_scope_meta: true,
+            compact_vom: false,
         };
         let (wire, legacy_mode) = encode_request_envelope(
             legacy_sock,

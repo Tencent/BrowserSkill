@@ -1,5 +1,12 @@
 # One action, several decided actions, and a reusable observation
 
+On the initial untouched blank tab, start with `bsk open "<url>"`. For another
+URL in the same target-policy session, use `bsk open "<url>" --observation oN`
+with the current unused `obs` from the state header. This command navigates and
+syncs in one call. A standalone `navigate` needs the same evidence on that tab.
+After a step or plan, use `post.observation_id` if present. Inspect returned
+state before deciding again. Avoid an extra sync just to get an ID.
+
 Use `step` when one action is already decided from current evidence. It invokes
 that action exactly once, optionally waits for a known CSS selector to
 be visible, then synchronizes. It uses the session's negotiated guard policy under
@@ -102,29 +109,37 @@ local omissions and original truncation. It returns `source_context_id`, never
 an actionable `context_id`. A no-match is not proof of absence from the live page.
 A cache cannot recover content missing from the original capture. Prefer an
 uncapped capture for large pages, then local views (`view` accepts saved `step`,
-`cooperate sync`, or `bsk sync --json` files); changing `--max-tokens` on a later
+`cooperate sync`, or `bsk sync --full --json` files); changing `--max-tokens` on a later
 sync invalidates cached VOM reuse and triggers `baseline_reason: "token_budget_changed"`.
 
 ### Avoid repeating a page you already hold
 
-Use `bsk sync --compact` or `bsk_session` with `action=sync` and `compact=true`
-when you have the immediately preceding full, unfiltered observation for this
-session and tab. An exact unchanged replay can return `vom_omitted=true`.
-Keep the previous page text and use the new context and observation IDs.
-Check the predecessor IDs in JSON when sharing a session. If the predecessor
-doesn't match, or you need the text again, run plain `bsk sync`.
-Waits, filters and truncated observations retain their usual output.
+CLI `open`, `sync`, `step` and `plan` default to `--compact`. Use `--full`
+(or `--no-compact`) for the previous expanded JSON format. `open` and `sync`
+write any page once in `observation.text` by default. Their top-level `vom`
+alias requires `--full`. Use `sync --full --json` to save a page for `view`.
 
-`sync --compact --json` can also return `kind: "delta"` with
-`observation_patch.lines`. Match the previous context and observation IDs,
-check each 1-based line against `previous`, then replace it with `text`.
-Keep the new IDs. If any check fails, get the full page with plain `bsk sync`.
-Only an unchanged receipt sets `vom_omitted`.
+Long pages can fold plain text past a soft 16 KiB display budget. For `step`
+and `plan` a partial page sets `post.presentation.filtered` and
+`post.observation.truncated`. Never use it as a patch baseline. To see omitted
+text, run `bsk sync --full` on the same tab. Use `--json` to keep new
+baselines intact for scripts. An explicit `--max-tokens` overrides this
+preview and limits capture itself.
 
-With `bsk open --compact --json` and `bsk sync --compact --json` the CLI writes
-one copy of any returned page in `observation.text`. The top-level `vom` alias
-is absent. Save a full response for `bsk view`. A receipt with `vom_omitted`
-has no page to view.
+Inspect action results and `post` separately. Use `post.observation_id` for
+the next untargeted action. A wait, filter, save, supplied baseline or action
+failure retains normal post-action observation handling. Never repeat a write
+to retrieve its result. Use `bsk sync --full` on the same tab if needed.
+This refreshes missing text and refs within the requested token budget.
+
+For `sync` and the `post` of `step` or `plan`, reuse a page only if you hold
+the preceding complete, unfiltered observation for this session and tab.
+Match both predecessor IDs in JSON. If `vom_omitted=true`, retain the old
+text. For `kind: "delta"` with `observation_patch.lines`, verify each
+1-based line against `previous` before replacing it with `text`. Keep the
+new context and observation IDs. On mismatch, incomplete evidence or a
+missing baseline, run `bsk sync --full`. For MCP, compact output remains
+opt-in via `bsk_session` with `action=sync` and `compact=true`.
 
 To carry a saved baseline through an unchanged sync:
 
@@ -149,7 +164,7 @@ the patch, saves the merged observation through `--save-full`
 (`observation_origin.kind:merged`, `cache_reuse.reason:exact_text_delta_predecessor`)
 and leaves the page text out of stdout (`cache_reuse.observation:saved`); read it with
 `view`. Chain the next sync from the newly saved file. Without the exact predecessor
-nothing is merged: apply the line patch yourself or sync again for a baseline.
+nothing is merged. Apply the line patch or run `bsk sync --full`.
 
 Anything the extension cannot express as such a patch returns a fresh `baseline` with
 a `baseline_reason`, for example `structure_changed`, `refs_replaced`, `frame_replaced`,

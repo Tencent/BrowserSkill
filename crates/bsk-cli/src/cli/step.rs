@@ -29,6 +29,14 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct StepCommand {
+    #[command(flatten)]
+    pub args: StepArgs,
+    #[command(flatten)]
+    pub output: super::PageOutput,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct StepArgs {
     #[arg(long)]
     pub session: Option<String>,
@@ -268,6 +276,7 @@ pub(crate) struct PostSyncOptions<'a> {
     pub(crate) tab: Option<i64>,
     pub(crate) max_tokens: Option<u32>,
     pub(crate) hydrate_cache: bool,
+    pub(crate) compact: bool,
 }
 
 /// The read-only sync that ends an operation, stored as `post` or `post_error`.
@@ -281,7 +290,7 @@ pub(crate) fn post_sync_with_meta(
         Method,
         Value,
         Duration,
-        bool,
+        crate::ipc_client::IpcRequestMeta,
     ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
 ) {
     let mut latest_meta = None;
@@ -300,7 +309,10 @@ pub(crate) fn post_sync_with_meta(
             Method::ToolCooperate,
             serde_json::to_value(params).expect("serializable sync"),
             ipc_timeout,
-            is_sync,
+            crate::ipc_client::IpcRequestMeta {
+                compact_vom: is_sync && opts.hydrate_cache && opts.compact && *exit == 0,
+                ..crate::ipc_client::IpcRequestMeta::scope(is_sync)
+            },
         )?;
         if is_sync {
             latest_meta = scope_meta;
@@ -317,7 +329,13 @@ pub(crate) fn post_sync_with_meta(
                 *exit = (*exit).max(1);
             }
             if opts.hydrate_cache {
-                orchestration::hydrate_cached_observation(&mut value, latest_meta.as_ref());
+                let meta = latest_meta.as_ref();
+                let compact = opts.compact && *exit == 0;
+                if compact && orchestration::can_omit_cached_vom(&value, meta) {
+                    value["vom_omitted"] = true.into();
+                } else if !compact || !orchestration::can_return_text_patch(&value, meta) {
+                    orchestration::hydrate_cached_observation(&mut value, meta);
+                }
             }
             result["post"] = value;
         }
@@ -352,6 +370,37 @@ pub(crate) fn run_with_meta(
         bool,
     ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
 ) -> (Value, u8) {
+    run_with_output(
+        args,
+        method,
+        params,
+        hydrate_cache,
+        false,
+        |m, p, t, meta| call(m, p, t, meta.return_scope_meta),
+    )
+}
+
+fn compact_post(args: &StepArgs, compact: bool) -> bool {
+    compact
+        && args.save_full.is_none()
+        && args.baseline.is_none()
+        && args.until_visible.is_none()
+        && args.match_text.is_empty()
+}
+
+fn run_with_output(
+    args: &StepArgs,
+    method: Method,
+    params: Value,
+    hydrate_cache: bool,
+    compact: bool,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        crate::ipc_client::IpcRequestMeta,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
     let start = Instant::now();
     let mut pinned_session = args
         .session
@@ -360,8 +409,12 @@ pub(crate) fn run_with_meta(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let action_timeout = orchestration::tool_ipc_timeout(&method, &params);
-    let (action, action_meta) = match call(method, params, action_timeout, pinned_session.is_none())
-    {
+    let (action, action_meta) = match call(
+        method,
+        params,
+        action_timeout,
+        crate::ipc_client::IpcRequestMeta::scope(pinned_session.is_none()),
+    ) {
         Ok((value, meta)) => (value, meta),
         Err(error) => {
             return (
@@ -387,14 +440,14 @@ pub(crate) fn run_with_meta(
     };
     let mut result = json!({"ok":false,"action":{"result":action},"action_replayed":false});
     let mut rpc_calls = 1;
-    let mut counted_call = |method, params, timeout, want_meta| {
+    let mut counted_call = |method, params, timeout, meta| {
         rpc_calls += 1;
-        call(method, params, timeout, want_meta)
+        call(method, params, timeout, meta)
     };
     let session = pinned_session.as_deref().unwrap_or_default();
     if let Some(selector) = &args.until_visible {
         let mut plain_call = |method, params, timeout| {
-            counted_call(method, params, timeout, false).map(|(val, _)| val)
+            counted_call(method, params, timeout, Default::default()).map(|(val, _)| val)
         };
         if await_ready(
             session,
@@ -421,6 +474,7 @@ pub(crate) fn run_with_meta(
             tab,
             max_tokens: args.max_tokens,
             hydrate_cache,
+            compact: compact_post(args, compact),
         },
         &mut result,
         &mut exit,
@@ -493,7 +547,13 @@ impl<'a> Output<'a> {
         self
     }
 
-    pub(crate) fn finish(self, mut reply: Value, mut exit: u8) -> Result<(), CliError> {
+    pub(crate) fn finish(
+        self,
+        mut reply: Value,
+        mut exit: u8,
+        compact: bool,
+        preview: bool,
+    ) -> Result<(), CliError> {
         if business_rpc::cancel_requested() {
             reply["ok"] = false.into();
             reply["cancelled"] = true.into();
@@ -525,15 +585,19 @@ impl<'a> Output<'a> {
                 }
             }
         }
-        if let Some(post) = reply.get_mut("post")
-            && !self.match_text.is_empty()
-        {
-            cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
+        if let Some(post) = reply.get_mut("post") {
+            if !self.match_text.is_empty() {
+                cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
+            } else if preview && exit == 0 {
+                cooperate::presentation::preview_post(post);
+            }
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&reply).context("render step result")?
-        );
+        let rendered = if compact {
+            serde_json::to_string(&reply)
+        } else {
+            serde_json::to_string_pretty(&reply)
+        };
+        println!("{}", rendered.context("render step result")?);
         if exit == 0 {
             Ok(())
         } else {
@@ -543,10 +607,12 @@ impl<'a> Output<'a> {
 }
 
 pub fn dispatch(
-    args: StepArgs,
+    command: StepCommand,
     ctx: &business_rpc::ClientContext,
-    _format: Format,
+    format: Format,
 ) -> Result<(), CliError> {
+    let args = command.args;
+    let compact = command.output.is_compact();
     let (method, params) = prepare(&args).map_err(CliError::invalid_params)?;
     let session = args.session.as_deref().unwrap_or_default();
     let output = Output::prepare(
@@ -562,27 +628,24 @@ pub fn dispatch(
     let daemon = ensure_daemon().context("ensure daemon is running")?;
     let hydrate_cache = args.baseline.is_none();
     let mut resolved_session: Option<String> = None;
-    let (reply, exit) = run_with_meta(
+    let (reply, exit) = run_with_output(
         &args,
         method,
         params,
         hydrate_cache,
-        |method, params, timeout, want_meta| {
+        compact,
+        |method, params, timeout, meta| {
             let rpc_ctx = if std::mem::take(&mut first_rpc) {
                 &op_ctx
             } else {
                 &aux_ctx
-            };
-            let meta = crate::ipc_client::IpcRequestMeta {
-                return_scope_meta: want_meta,
-                ..Default::default()
             };
             let (val, resp_meta) = rpc_ctx.call_envelope(
                 daemon.sock_path.clone(),
                 "step",
                 method,
                 Some(params),
-                meta,
+                meta.for_daemon(&daemon),
                 timeout,
             )?;
             if let Some(ref sm) = resp_meta.scope_meta
@@ -595,7 +658,14 @@ pub fn dispatch(
     );
     output
         .with_resolved_session(resolved_session.as_deref())
-        .finish(reply, exit)
+        .finish(
+            reply,
+            exit,
+            compact,
+            matches!(format, Format::Human)
+                && args.max_tokens.is_none()
+                && compact_post(&args, compact),
+        )
 }
 
 #[cfg(test)]
@@ -619,7 +689,7 @@ mod tests {
         let super::super::Command::Step(args) = cli.command else {
             panic!()
         };
-        args
+        args.args
     }
     fn err(code: ErrorCode, effect: &str) -> CliError {
         CliError::from_rpc(RpcError {
@@ -628,6 +698,53 @@ mod tests {
             data: Some(json!({"reason":"cooperation_sync_required","effect_state":effect})),
         })
     }
+    #[test]
+    fn compact_post_omits_only_complete_pages_and_falls_back_for_waits_and_saves() {
+        use crate::ipc_client::ScopeResultMeta;
+        let run = |args: &StepArgs, truncated: bool, compact: bool| {
+            let (method, params) = prepare(args).unwrap();
+            let (reply, exit) =
+                run_with_output(args, method, params, true, compact, |m, _, _, _| match m {
+                    Method::ToolClick => Ok((json!({"tab_id":7}), None)),
+                    Method::ToolWaitForElement => Ok((json!({"satisfied":true}), None)),
+                    Method::ToolCooperate => Ok((
+                        json!({
+                            "tab_id":7, "control_policy":"target", "kind":"unchanged",
+                            "context_id":"c", "previous_context_id":"c",
+                            "observation_id":"second", "previous_observation_id":"first",
+                            "history_complete":true, "changes":[]
+                        }),
+                        Some(ScopeResultMeta {
+                            cached_vom: Some("@vom 1".into()),
+                            cache_reusable: true,
+                            cached_vom_truncated: truncated,
+                            ..Default::default()
+                        }),
+                    )),
+                    _ => panic!("unexpected RPC"),
+                });
+            assert_eq!(exit, 0);
+            reply["post"].clone()
+        };
+        let mut a = args();
+        a.until_visible = None;
+        assert_eq!(run(&a, false, false)["observation"]["text"], "@vom 1");
+        let post = run(&a, false, true);
+        assert_eq!(post["vom_omitted"], true);
+        assert!(post.get("observation").is_none());
+        assert_eq!(post["previous_observation_id"], "first");
+        assert_eq!(post["observation_id"], "second");
+        assert_eq!(run(&a, true, true)["observation"]["text"], "@vom 1");
+        a.match_text.push("Ready".into());
+        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        a.match_text.clear();
+        a.save_full = Some("save.json".into());
+        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        a.save_full = None;
+        a.until_visible = Some("#ready".into());
+        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+    }
+
     #[test]
     fn one_action_wait_and_sync_are_serial_and_pin_the_actual_tab() {
         let a = args();
@@ -834,7 +951,17 @@ mod tests {
         std::fs::write(&p, "keep").unwrap();
         let mut a = args();
         a.save_full = Some(p.clone());
-        assert!(dispatch(a, &business_rpc::ClientContext::default(), Format::Json).is_err());
+        assert!(
+            dispatch(
+                StepCommand {
+                    args: a,
+                    output: Default::default()
+                },
+                &business_rpc::ClientContext::default(),
+                Format::Json
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read_to_string(p).unwrap(), "keep");
     }
     #[test]

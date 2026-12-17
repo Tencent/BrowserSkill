@@ -89,6 +89,24 @@ use crate::cli::window::WindowCmd;
 /// IPC connection first.
 pub const TOOL_IPC_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// Output policy for CLI commands that return a page observation.
+#[derive(Debug, Clone, Args, Default)]
+pub struct PageOutput {
+    /// Use compact output (default). Keep the preceding page for unchanged and text patch replies.
+    #[arg(long, conflicts_with = "full")]
+    pub compact: bool,
+
+    /// Disable compaction. Restore full cached text and legacy JSON. Use sync --full to refresh missing text.
+    #[arg(long, visible_alias = "no-compact")]
+    pub full: bool,
+}
+
+impl PageOutput {
+    pub fn is_compact(&self) -> bool {
+        self.compact || !self.full
+    }
+}
+
 /// Global flags shared by every subcommand.
 #[derive(Debug, Clone, Args, Default)]
 pub struct GlobalFlags {
@@ -157,7 +175,7 @@ pub enum Command {
     /// Cooperate with a person on the same browser tab.
     Cooperate(cooperate::CooperateArgs),
     /// Execute one action, await a known condition, and return synchronized state.
-    Step(step::StepArgs),
+    Step(step::StepCommand),
     /// Run several decided actions in order, stop at the first failure, and return synchronized state.
     Plan(plan::PlanArgs),
     /// Replay a saved, reviewed flow without a model turn per step.

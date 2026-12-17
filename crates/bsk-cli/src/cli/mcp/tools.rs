@@ -1263,7 +1263,7 @@ async fn session(
                     bind_scope: true,
                     reuse_or_start_scope: true,
                     explicit_incognito: incognito,
-                    return_scope_meta: false,
+                    ..Default::default()
                 };
                 let (reply, _) = link
                     .rpc_envelope(

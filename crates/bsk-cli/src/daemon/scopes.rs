@@ -1017,6 +1017,7 @@ impl ImplicitScopeRegistry {
                 .map(|(s, _)| s)
                 .or_else(|| slot.latest_short_obs.clone()),
             cached_vom,
+            cached_vom_omitted: false,
             cached_vom_truncated: cached_truncated,
             cached_vom_next_cursor: cached_next_cursor,
             cached_url,

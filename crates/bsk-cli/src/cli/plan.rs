@@ -67,6 +67,8 @@ pub struct PlanArgs {
     /// Token budget for the post-plan VOM observation. Keep the same budget across syncs, steps, and plans to preserve cache reuse.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+    #[command(flatten)]
+    pub output: super::PageOutput,
     /// Save the unfiltered combined result, atomically, without overwriting.
     #[arg(long)]
     pub save_full: Option<PathBuf>,
@@ -104,6 +106,7 @@ pub(crate) struct Plan {
     pub(crate) wait_timeout_ms: u32,
     pub(crate) max_tokens: Option<u32>,
     pub(crate) hydrate_cache: bool,
+    pub(crate) compact: bool,
     pub(crate) budget: Duration,
 }
 
@@ -150,6 +153,7 @@ impl Plan {
             wait_timeout_ms: DEFAULT_WAIT_MS as u32,
             max_tokens: None,
             hydrate_cache: true,
+            compact: false,
             budget: BUDGET,
         })
     }
@@ -317,6 +321,18 @@ pub(crate) fn run_with_meta(
         bool,
     ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
 ) -> (Value, u8) {
+    run_with_output(plan, |m, p, t, meta| call(m, p, t, meta.return_scope_meta))
+}
+
+fn run_with_output(
+    plan: &Plan,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        crate::ipc_client::IpcRequestMeta,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
     let start = Instant::now();
     // Pin every request to the plan's resolved session, tab, and context; never follow
     // a human's active tab or re-resolve an implicit context mid-batch.
@@ -350,7 +366,12 @@ pub(crate) fn run_with_meta(
             tab,
             pinned_context.as_deref(),
         );
-        match call(step.method.clone(), req, step.timeout, want_meta) {
+        match call(
+            step.method.clone(),
+            req,
+            step.timeout,
+            crate::ipc_client::IpcRequestMeta::scope(want_meta),
+        ) {
             Ok((receipt, scope_meta)) => {
                 if let Some(sm) = scope_meta {
                     if !sm.session_id.is_empty() {
@@ -401,7 +422,7 @@ pub(crate) fn run_with_meta(
     let final_session = pinned_session.as_deref().unwrap_or(&plan.session);
     if finished && let Some(selector) = &plan.until_visible {
         let mut plain_call = |method: Method, params: Value, timeout: Duration| {
-            call(method, params, timeout, false).map(|(val, _)| val)
+            call(method, params, timeout, Default::default()).map(|(val, _)| val)
         };
         if step::await_ready(
             final_session,
@@ -423,6 +444,7 @@ pub(crate) fn run_with_meta(
                 tab,
                 max_tokens: plan.max_tokens,
                 hydrate_cache: plan.hydrate_cache,
+                compact: plan.compact,
             },
             &mut reply,
             &mut exit,
@@ -457,6 +479,12 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     plan.wait_timeout_ms = args.wait_timeout_ms;
     plan.max_tokens = args.max_tokens;
     plan.hydrate_cache = args.baseline.is_none();
+    plan.compact = args.output.is_compact()
+        && args.baseline.is_none()
+        && args.save_full.is_none()
+        && args.until_visible.is_none()
+        && args.match_text.is_empty()
+        && !plan.steps.iter().any(|step| step.wait);
     Ok(plan)
 }
 
@@ -464,7 +492,7 @@ pub fn dispatch(
     args: PlanArgs,
     flags: &GlobalFlags,
     ctx: &business_rpc::ClientContext,
-    _format: Format,
+    format: Format,
 ) -> Result<(), CliError> {
     let plan = prepare(&args, flags).map_err(CliError::invalid_params)?;
     let session = args.session.as_deref().unwrap_or_default();
@@ -482,17 +510,13 @@ pub fn dispatch(
         .context("ensure daemon is running")?;
     check_protocol(&protocol)?;
     let mut resolved_session: Option<String> = None;
-    let (reply, exit) = run_with_meta(&plan, |method, params, timeout, want_meta| {
-        let meta = crate::ipc_client::IpcRequestMeta {
-            return_scope_meta: want_meta,
-            ..Default::default()
-        };
+    let (reply, exit) = run_with_output(&plan, |method, params, timeout, meta| {
         let (val, resp_meta) = op_ctx.call_envelope(
             daemon.sock_path.clone(),
             "plan",
             method,
             Some(params),
-            meta,
+            meta.for_daemon(&daemon),
             timeout,
         )?;
         if let Some(ref sm) = resp_meta.scope_meta
@@ -504,7 +528,12 @@ pub fn dispatch(
     });
     output
         .with_resolved_session(resolved_session.as_deref())
-        .finish(reply, exit)
+        .finish(
+            reply,
+            exit,
+            args.output.is_compact(),
+            matches!(format, Format::Human) && args.max_tokens.is_none() && plan.compact,
+        )
 }
 
 #[cfg(test)]
@@ -531,6 +560,38 @@ mod tests {
     }
     fn sync() -> Value {
         json!({"tab_id":42,"context_id":"next","control_policy":"target","observation":{"text":"done"}})
+    }
+
+    #[test]
+    fn compact_plan_preserves_verified_text_patch_and_action_counts() {
+        use crate::ipc_client::ScopeResultMeta;
+        let mut plan = prepared(json!([{"action":"click","ref":"e1"}]));
+        plan.compact = true;
+        let (r, exit) = run_with_meta(&plan, |method, _, _, _| match method {
+            Method::ToolClick => Ok((json!({"tab_id":7}), None)),
+            Method::ToolCooperate => Ok((
+                json!({
+                    "tab_id":7,"control_policy":"target","kind":"delta",
+                    "context_id":"ctx","previous_context_id":"ctx","history_complete":true,
+                    "observation_id":"second","previous_observation_id":"first",
+                    "changes":[{"kind":"text"}],
+                    "observation_patch":{"lines":[{"line":2,"previous":"  status \"A\"","text":"  status \"B\""}]}
+                }),
+                Some(ScopeResultMeta {
+                    cached_vom: Some("@vom 1\n  status \"B\"".into()),
+                    cache_reusable: true,
+                    ..Default::default()
+                }),
+            )),
+            _ => panic!("unexpected RPC"),
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(r["completed"], 1);
+        assert!(r["post"].get("observation").is_none());
+        assert!(r["post"].get("vom_omitted").is_none());
+        assert_eq!(r["post"]["observation_patch"]["lines"][0]["line"], 2);
+        assert_eq!(r["post"]["previous_observation_id"], "first");
+        assert_eq!(r["post"]["observation_id"], "second");
     }
 
     #[test]

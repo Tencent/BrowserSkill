@@ -397,7 +397,12 @@ impl ClientContext {
         P: Serialize,
         R: DeserializeOwned + Send + 'static,
     {
-        let mut sock = super::ensure_daemon::resolve_effective_sock(&sock);
+        let mut meta = meta;
+        let effective = super::ensure_daemon::resolve_effective_sock(&sock);
+        if sock != effective {
+            meta.compact_vom = false;
+        }
+        let mut sock = effective;
         let parent_cancel = stdin_cancellation();
         if cancel_requested() || parent_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             CANCEL_REQUESTED.store(true, Ordering::Relaxed);
@@ -410,7 +415,7 @@ impl ClientContext {
             }));
         }
         let rpc_id: RpcId = format!("{}-{}", rpc_id_prefix, random_short_id());
-        let (params, meta) = self.prepare_envelope(&method, params, meta)?;
+        let (params, mut meta) = self.prepare_envelope(&method, params, meta)?;
         // Optimistic single-UDS fast path: connect once and send the target RPC directly.
         // Fail-safe auto-spawn: ONLY if initial connect() fails before any bytes are written
         // (NotFound / ConnectionRefused on an unverified optimistic daemon.json candidate),
@@ -429,6 +434,7 @@ impl ClientContext {
                         .map_err(CliError::Local)?;
                 check_daemon_protocol(&fresh_protocol).map_err(CliError::Local)?;
                 super::ensure_daemon::record_redirected_sock(&stale_sock, &fresh_info.sock_path);
+                meta = meta.for_daemon(&fresh_info);
                 sock = fresh_info.sock_path;
                 IpcClient::connect(sock.clone()).await?
             }

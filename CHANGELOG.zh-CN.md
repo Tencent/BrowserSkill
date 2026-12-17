@@ -5,6 +5,14 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 变更
+
+- CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`。使用 `--full` 或 `--no-compact` 可恢复展开的 JSON。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`。当页面未变或仅有文本变更时，校验通过后可复用上一份完整观察，`post` 同样适用。
+- CLI 对大页面采用 16 KiB 软预算，可折叠普通文本。`step` 和 `plan` 的部分结果会标记 `post.presentation.filtered` 和 `post.observation.truncated`。使用 `--json` 保留完整基线、`--full` 展开或 `--max-tokens` 指定采集预算。兼容的守护进程也会省去本地 IPC 中重复的缓存正文。MCP 默认行为不变。
+- `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。
+- 普通文本 `bsk sync` 跳过未变的缓存正文。使用 `--full` 可在指定预算内取回当前 VOM，缓存不可用时会重新读取并同步引用。
+- 更新 Agent 指南，区分首次与后续导航、`step` 单步操作和 `plan` 批量执行已确定的操作。
+
 ### 修复
 
 - 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。

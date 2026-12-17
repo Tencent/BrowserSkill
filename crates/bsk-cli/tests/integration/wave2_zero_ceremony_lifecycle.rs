@@ -258,6 +258,10 @@ async fn open_click_fill_sync_unchanged_and_close_roundtrip() {
                     "context_id": ctx_uuid_2,
                     "observation_id": obs_uuid_2,
                     "kind": "unchanged",
+                    "history_complete": true,
+                    "previous_context_id": if *count == 2 { ctx_uuid_1 } else { ctx_uuid_2 },
+                    "previous_observation_id": if *count == 2 { obs_uuid_1 } else { obs_uuid_2 },
+                    "changes": [],
                     "state": { "mode": "ready", "revision": 1 }
                 }))
             }
@@ -285,7 +289,10 @@ async fn open_click_fill_sync_unchanged_and_close_roundtrip() {
     let mut lines = open_stdout.lines();
     let header = lines.next().expect("state header");
     assert!(header.starts_with("[state session="), "header={header}");
-    assert!(header.contains(" tab=7 ctx=c1 url=\"https://app.test/login\" title=\"Login\"]"));
+    assert!(
+        header.contains(" tab=7 ctx=c1 obs=o1 url=\"https://app.test/login\" title=\"Login\"]"),
+        "header={header}"
+    );
     let sid = header
         .strip_prefix("[state session=")
         .unwrap()
@@ -365,7 +372,8 @@ async fn open_click_fill_sync_unchanged_and_close_roundtrip() {
         "must never fabricate omitted observation_id"
     );
 
-    // 5. `bsk sync` on `unchanged` hydrates cached `last_vom` and marks `unchanged=true` with `ctx=c2`.
+    // 5. `bsk sync` on `unchanged` stays slim in human mode with `obs=o2 unchanged=true`
+    //    (omitting repeated cached VOM), while `bsk sync --full` reprints the cached VOM.
     let sync_out = env.run_bsk(&["sync"], &[]).await;
     assert!(
         sync_out.status.success(),
@@ -374,9 +382,22 @@ async fn open_click_fill_sync_unchanged_and_close_roundtrip() {
     );
     let sync_stdout = String::from_utf8(sync_out.stdout).unwrap();
     let expected_sync = format!(
-        "[state session={sid} tab=7 ctx=c2 unchanged=true url=\"https://app.test/login\" title=\"Login\"]\n@e1 textbox \"Email\"\n@e2 button \"Sign in\"\n"
+        "[state session={sid} tab=7 ctx=c2 obs=o2 unchanged=true vom_omitted=true url=\"https://app.test/login\" title=\"Login\"]\n"
     );
     assert_eq!(sync_stdout, expected_sync);
+    let _ = env.take_requests();
+
+    let sync_full_out = env.run_bsk(&["sync", "--full"], &[]).await;
+    assert!(
+        sync_full_out.status.success(),
+        "sync --full failed: {}",
+        String::from_utf8_lossy(&sync_full_out.stderr)
+    );
+    let sync_full_stdout = String::from_utf8(sync_full_out.stdout).unwrap();
+    let expected_sync_full = format!(
+        "[state session={sid} tab=7 ctx=c2 obs=o2 unchanged=true url=\"https://app.test/login\" title=\"Login\"]\n@e1 textbox \"Email\"\n@e2 button \"Sign in\"\n"
+    );
+    assert_eq!(sync_full_stdout, expected_sync_full);
     let _ = env.take_requests();
 
     // 6. `bsk close` stops session, clears scope slot, and leaves a clear `session_stopped` tombstone hint.
@@ -972,7 +993,9 @@ async fn strict_policy_delta_sync_and_open_wait_committed_effect_state() {
     assert!(post_delta.status.success());
     let post_json: Value = serde_json::from_slice(&post_delta.stdout).unwrap();
     assert_eq!(post_json["unchanged"], true);
-    assert_eq!(post_json["vom"], "");
+    assert!(post_json.get("vom").is_none());
+    assert!(post_json.get("observation").is_none());
+    assert!(post_json.get("vom_omitted").is_none());
     let post_delta_reqs = env.take_requests();
     assert_eq!(post_delta_reqs.len(), 1);
     assert_eq!(post_delta_reqs[0].method, Method::ToolCooperate);

@@ -1488,13 +1488,14 @@ async fn orchestration_dynamic_ipc_timeout_and_post_sync_vom_hydration_full_chai
     );
     assert_eq!(step_json["post"]["observation_origin"]["kind"], "reused");
 
-    // 2. CLI `bsk plan` with text-delta post_sync hydration
+    // 2. CLI `bsk plan --full` with text-delta post_sync hydration
     let plan_out = env
         .run_bsk(
             &[
                 "--context",
                 "ctx-s0",
                 "plan",
+                "--full",
                 "--steps",
                 r#"[{"action":"click","ref":"@e1","timeout_ms":30000}]"#,
             ],
