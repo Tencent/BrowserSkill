@@ -5,6 +5,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- 新增可显式开启的 Windows 登录 supervisor（`bsk daemon supervisor install|uninstall|status`）：它注册一个隐藏的当前用户 `wscript.exe` 包装计划任务，以分离后台模式（`--daemon-idle never`）启动 daemon，即使 Windows Terminal 是默认终端也不会弹出终端窗口；`bsk doctor` 现在会显示 supervisor 状态，并标出会打开可见控制台的旧式 `powershell.exe` / `--foreground` 任务。`bsk` 不会隐式注册该任务（#877）。
+
 ### 修复
 
 - 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。

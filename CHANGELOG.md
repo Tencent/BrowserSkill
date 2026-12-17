@@ -9,6 +9,10 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- Added an opt-in Windows logon supervisor (`bsk daemon supervisor install|uninstall|status`): it registers a hidden per-user `wscript.exe` wrapper task that starts the daemon detached with `--daemon-idle never`, so no terminal window opens even when Windows Terminal is the default terminal; `bsk doctor` now reports the supervisor state and flags legacy `powershell.exe` / `--foreground` tasks that open a visible console. `bsk` never registers the task implicitly (#877).
+
 ### Fixed
 
 - Fixed `bsk observe`, `bsk sync`, `bsk read` and `bsk extract` returning a password in clear after the page's "show password" toggle switched the field to `type="text"`: the snapshot showed it as `textbox "Password" [filled] ="<password>"`. #799 fixed this for recordings only. A text input whose `name` or `id` contains `password`, `passwd`, `passcode` or `pwd` now keeps its value hidden (`="•••"`), the same fields `bsk fill` already withholds. The rule also covers the field changes `bsk sync` reports and the fill steps `bsk record` writes. Those hid a password only when they had watched its type change, so one already shown when they started, or one whose toggle replaced the input with a new text input, came through in clear. Email, search and other input types are unaffected.
