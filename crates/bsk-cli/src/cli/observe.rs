@@ -33,9 +33,13 @@ pub struct ObserveArgs {
     #[arg(long = "max-depth")]
     pub max_depth: Option<u32>,
 
-    /// Soft cap on rendered tokens (estimated; CJK-aware).
+    /// Soft cap on rendered tokens (estimated; CJK-aware; 0 = unbounded, disables compact preview).
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+
+    /// Disable compact terminal preview and print the full observation.
+    #[arg(long)]
+    pub full: bool,
 
     /// Include conditional surface probe diagnostics in JSON output.
     #[arg(long = "debug-surfaces")]
@@ -64,12 +68,17 @@ fn run(
     args: ObserveArgs,
     format: Format,
 ) -> Result<(), CliError> {
+    let has_cursor = args.cursor.is_some();
     let params = ObserveParams {
         cursor: args.cursor,
         session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
         max_depth: args.max_depth,
-        max_tokens: args.max_tokens,
+        max_tokens: if has_cursor && args.max_tokens == Some(0) {
+            Some(0)
+        } else {
+            crate::cli::effective_max_tokens(args.max_tokens)
+        },
         debug_surfaces: args.debug_surfaces,
         probe_hover: args.probe_hover,
         context_id: None,
@@ -87,6 +96,18 @@ fn run(
         Format::Human => {
             if reply.text.is_empty() {
                 println!("(empty observation — page may still be loading)");
+            } else if !args.full
+                && args.max_tokens.is_none()
+                && !has_cursor
+                && !reply.truncated
+                && reply.next_cursor.is_none()
+                && let Some(view) = crate::cli::cooperate::presentation::preview(&reply.text)
+            {
+                println!(
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk observe --full\"]",
+                    view.strategy, view.omitted_lines
+                );
+                println!("{}", view.text.trim_end_matches('\n'));
             } else {
                 println!("{}", reply.text);
             }

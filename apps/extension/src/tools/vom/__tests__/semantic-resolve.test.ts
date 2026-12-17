@@ -162,6 +162,30 @@ describe("semantic sibling context", () => {
     expect(byBackend(resolved, 30)?.selectOptions).toBeUndefined();
   });
 
+  it("does not concatenate option labels or steal a preceding checkbox label onto an unlabelled select", () => {
+    const resolved = resolveSemanticGraph(
+      graph([
+        dom(1, "div"),
+        { ...dom(2, "label"), parentBackendNodeId: 1, textContent: "Bamboo / Wood" },
+        { ...dom(3, "input"), parentBackendNodeId: 2, attrs: { type: "checkbox", id: "wood" } },
+        {
+          ...dom(4, "select"),
+          parentBackendNodeId: 1,
+          attrs: { id: "sorter" },
+          formValue: "price",
+        },
+        { ...dom(5, "option", "Relevance"), parentBackendNodeId: 4, attrs: { value: "rel" } },
+        { ...dom(6, "option", "Price"), parentBackendNodeId: 4, attrs: { value: "price" } },
+      ]),
+    );
+    const selectVom = byBackend(resolved, 4);
+    expect(selectVom?.name).toBe("Sorter");
+    expect(selectVom?.selectOptions).toEqual([
+      { value: "rel", label: "Relevance" },
+      { value: "price", label: "Price", selected: true },
+    ]);
+  });
+
   it("computes distinguishing rowAnchor for table rows and virtual-row pools while ignoring timers and form rows", () => {
     const vrows: CapturedNode[] = [];
     for (let slot = 0; slot < 6; slot++) {

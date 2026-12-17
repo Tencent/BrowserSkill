@@ -62,7 +62,7 @@ pub struct StepArgs {
     /// Readiness budget in milliseconds, independent of the action timeout.
     #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=25000))]
     pub wait_timeout_ms: u32,
-    /// Token budget for the post-action VOM observation. Keep the same budget across syncs, steps, and plans to preserve cache reuse.
+    /// Token budget for the post-action VOM observation (0 = unbounded, disables compact preview). Keep the same budget across syncs, steps, and plans to preserve cache reuse.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
     /// Save the unfiltered combined result, atomically, without overwriting.
@@ -373,6 +373,18 @@ pub(crate) fn post_sync_with_meta(
             if value["context_id"].as_str().is_none() {
                 *exit = (*exit).max(1);
             }
+            if let Some(meta) = latest_meta.as_ref() {
+                if value.get("obs").is_none()
+                    && let Some(obs) = meta.short_obs.as_deref().filter(|s| !s.is_empty())
+                {
+                    value["obs"] = obs.into();
+                }
+                if value.get("ctx").is_none()
+                    && let Some(ctx) = meta.short_ctx.as_deref().filter(|s| !s.is_empty())
+                {
+                    value["ctx"] = ctx.into();
+                }
+            }
             if opts.hydrate_cache {
                 let meta = latest_meta.as_ref();
                 let compact = opts.compact && *exit == 0;
@@ -426,11 +438,7 @@ pub(crate) fn run_with_meta(
 }
 
 fn compact_post(args: &StepArgs, compact: bool) -> bool {
-    compact
-        && args.save_full.is_none()
-        && args.baseline.is_none()
-        && args.until_visible.is_none()
-        && args.match_text.is_empty()
+    compact && args.save_full.is_none() && args.baseline.is_none() && args.match_text.is_empty()
 }
 
 fn run_with_output(
@@ -517,7 +525,7 @@ fn run_with_output(
             session,
             policy: args.policy,
             tab,
-            max_tokens: args.max_tokens,
+            max_tokens: super::effective_max_tokens(args.max_tokens),
             hydrate_cache,
             compact: compact_post(args, compact),
         },
@@ -546,6 +554,7 @@ pub(crate) struct Output<'a> {
     save_full: Option<&'a Path>,
     match_text: &'a [String],
     context_lines: u32,
+    incremental_diff: Option<cooperate::presentation::IncrementalDiff>,
 }
 
 impl<'a> Output<'a> {
@@ -580,6 +589,7 @@ impl<'a> Output<'a> {
             save_full,
             match_text,
             context_lines,
+            incremental_diff: None,
         })
     }
 
@@ -589,6 +599,14 @@ impl<'a> Output<'a> {
         {
             self.session = sid;
         }
+        self
+    }
+
+    pub(crate) fn with_incremental_diff(
+        mut self,
+        diff: Option<cooperate::presentation::IncrementalDiff>,
+    ) -> Self {
+        self.incremental_diff = diff;
         self
     }
 
@@ -633,8 +651,14 @@ impl<'a> Output<'a> {
         if let Some(post) = reply.get_mut("post") {
             if !self.match_text.is_empty() {
                 cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
-            } else if preview && exit == 0 {
-                cooperate::presentation::preview_post(post);
+            } else if preview {
+                let diffed = exit == 0
+                    && self.incremental_diff.is_some_and(|diff| {
+                        cooperate::presentation::apply_incremental_diff(post, diff)
+                    });
+                if !diffed {
+                    cooperate::presentation::preview_post(post);
+                }
             }
         }
         let rendered = if compact {
@@ -657,7 +681,8 @@ pub fn dispatch(
     format: Format,
 ) -> Result<(), CliError> {
     let args = command.args;
-    let compact = command.output.is_compact();
+    let unbounded = args.max_tokens == Some(0);
+    let compact = command.output.is_compact() && !unbounded;
     let (method, params) = prepare(&args).map_err(CliError::invalid_params)?;
     let session = args.session.as_deref().unwrap_or_default();
     let output = Output::prepare(
@@ -673,6 +698,7 @@ pub fn dispatch(
     let daemon = ensure_daemon().context("ensure daemon is running")?;
     let hydrate_cache = args.baseline.is_none();
     let mut resolved_session: Option<String> = None;
+    let mut incremental_diff = None;
     let (reply, exit) = run_with_output(
         &args,
         method,
@@ -680,6 +706,7 @@ pub fn dispatch(
         hydrate_cache,
         compact,
         |method, params, timeout, meta| {
+            let is_cooperate = method == Method::ToolCooperate;
             let rpc_ctx = if std::mem::take(&mut first_rpc) {
                 &op_ctx
             } else {
@@ -693,23 +720,28 @@ pub fn dispatch(
                 meta.for_daemon(&daemon),
                 timeout,
             )?;
-            if let Some(ref sm) = resp_meta.scope_meta
-                && !sm.session_id.is_empty()
-            {
-                resolved_session = Some(sm.session_id.clone());
+            if let Some(ref sm) = resp_meta.scope_meta {
+                if !sm.session_id.is_empty() {
+                    resolved_session = Some(sm.session_id.clone());
+                }
+                if is_cooperate {
+                    incremental_diff = sm.incremental_diff.clone();
+                }
             }
             Ok((val, resp_meta.scope_meta))
         },
     );
     output
         .with_resolved_session(resolved_session.as_deref())
+        .with_incremental_diff(incremental_diff)
         .finish(
             reply,
             exit,
             compact,
             matches!(format, Format::Human)
+                && compact
                 && args.max_tokens.is_none()
-                && compact_post(&args, compact),
+                && args.baseline.is_none(),
         )
 }
 
@@ -744,14 +776,14 @@ mod tests {
         })
     }
     #[test]
-    fn compact_post_omits_only_complete_pages_and_falls_back_for_waits_and_saves() {
+    fn compact_post_reuses_complete_pages_after_waits_and_hydrates_for_saves() {
         use crate::ipc_client::ScopeResultMeta;
-        let run = |args: &StepArgs, truncated: bool, compact: bool| {
+        let run = |args: &StepArgs, truncated: bool, compact: bool, ready: bool| {
             let (method, params) = prepare(args).unwrap();
             let (reply, exit) =
                 run_with_output(args, method, params, true, compact, |m, _, _, _| match m {
                     Method::ToolClick => Ok((json!({"tab_id":7}), None)),
-                    Method::ToolWaitForElement => Ok((json!({"satisfied":true}), None)),
+                    Method::ToolWaitForElement => Ok((json!({"satisfied":ready}), None)),
                     Method::ToolCooperate => Ok((
                         json!({
                             "tab_id":7, "control_policy":"target", "kind":"unchanged",
@@ -768,26 +800,27 @@ mod tests {
                     )),
                     _ => panic!("unexpected RPC"),
                 });
-            assert_eq!(exit, 0);
+            assert_eq!(exit, u8::from(args.until_visible.is_some() && !ready));
             reply["post"].clone()
         };
         let mut a = args();
         a.until_visible = None;
-        assert_eq!(run(&a, false, false)["observation"]["text"], "@vom 1");
-        let post = run(&a, false, true);
+        assert_eq!(run(&a, false, false, true)["observation"]["text"], "@vom 1");
+        let post = run(&a, false, true, true);
         assert_eq!(post["vom_omitted"], true);
         assert!(post.get("observation").is_none());
         assert_eq!(post["previous_observation_id"], "first");
         assert_eq!(post["observation_id"], "second");
-        assert_eq!(run(&a, true, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, true, true, true)["observation"]["text"], "@vom 1");
         a.match_text.push("Ready".into());
-        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, false, true, true)["observation"]["text"], "@vom 1");
         a.match_text.clear();
         a.save_full = Some("save.json".into());
-        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, false, true, true)["observation"]["text"], "@vom 1");
         a.save_full = None;
         a.until_visible = Some("#ready".into());
-        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, false, true, true)["vom_omitted"], true);
+        assert_eq!(run(&a, false, true, false)["observation"]["text"], "@vom 1");
     }
 
     #[test]

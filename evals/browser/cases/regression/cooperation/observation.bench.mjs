@@ -71,6 +71,7 @@ async function rendezvous(message) {
 
 const samples = {};
 let defaultCompact = false;
+let compactWaitPosts = false;
 const pageArgs = () => (defaultCompact ? ["--full", "--json"] : ["--json"]);
 async function measure(key, round, run) {
   if (paired) await rendezvous({ key, round });
@@ -233,12 +234,12 @@ async function measureReviewPosts(session, sync) {
   const modes = defaultCompact
     ? [
         [],
+        ["--until-visible", "button"],
+        ["--save-full", saved],
         ["--json"],
         ["--full"],
         ["--max-tokens", "100000"],
         ["--match-text", "Review 249 "],
-        ["--until-visible", "button"],
-        ["--save-full", saved],
       ]
     : [[]];
   for (const flags of modes) {
@@ -250,30 +251,41 @@ async function measureReviewPosts(session, sync) {
           ? ["--action", "click", "--params", JSON.stringify({ ref })]
           : ["--steps", JSON.stringify([{ action: "click", ref }])];
       const run = () => bsk(kind, ...args, "--session", session, ...flags);
+      const save = flags.includes("--save-full");
+      const wait = flags.includes("--until-visible");
+      const suffix = wait ? ".wait" : save ? ".save" : "";
+      const timed = !flags.length || wait || save;
       const result = JSON.parse(
-        flags.length ? await run() : await measure("reviews." + kind, 0, run),
+        timed ? await measure("reviews." + kind + suffix, 0, run) : await run(),
       );
       const post = result.post;
       assert(result.ok);
       assert.equal(post.kind, "baseline");
       const last = "Review " + count++ + " ";
-      if (defaultCompact && !flags.length) {
+      if (defaultCompact && (!flags.length || (compactWaitPosts && (wait || save)))) {
         assert(post.presentation.filtered && !post.presentation.complete);
         assert(post.presentation.omitted_lines > 0 && post.observation.truncated);
         assert.equal(post.observation.capture_truncated, false);
         assert.equal(post.presentation.recover, "bsk sync --full");
-        assert(!post.observation.text.includes(last));
-        assert(post.observation.text.includes("See more reviews"));
+        if (post.presentation.strategy === "incremental_diff") {
+          assert(post.observation.text.includes("@vom-diff 1"));
+          assert(post.observation.text.includes(last));
+          assert(!post.observation.text.includes("Review 10 "));
+        } else {
+          assert(!post.observation.text.includes(last));
+          assert(post.observation.text.includes("See more reviews"));
+        }
         const restored = JSON.parse(await sync("--full", "--json"));
         assert(restored.observation.text.includes(last));
       } else {
         assert(post.observation.text.includes(last));
         assert(!post.observation.truncated);
-        if (flags.includes("--save-full")) {
-          const file = JSON.parse(await readFile(flags[1], "utf8"));
-          assert.equal(file.post.observation.text, post.observation.text);
-          await rm(saved);
-        }
+      }
+      if (save) {
+        const file = JSON.parse(await readFile(saved, "utf8"));
+        assert(file.post.observation.text.includes(last));
+        assert(!file.post.observation.truncated);
+        await rm(saved);
       }
     }
   }
@@ -291,6 +303,7 @@ try {
   const syncHelp = await bsk("sync", "--help");
   const slimDefault = syncHelp.includes("--full");
   defaultCompact = syncHelp.includes("--no-compact");
+  compactWaitPosts = input && (await bsk("plan", "--help")).includes("Actions after --");
   const compact = process.env.BSK_BENCH_COMPACT !== "0" && syncHelp.includes("--compact");
   const skipTracking = input && (await bsk("click", "--help")).includes("--no-popup-tracking");
   await withChrome(
@@ -350,12 +363,22 @@ try {
                 );
                 const full = await measure("orders.full", i, () => sync());
                 assert(!capped.includes("unchanged=true") && !full.includes("unchanged=true"));
-                for (const output of [full, capped]) {
-                  assert(output.includes("ORD-2199"));
-                  assert.equal(output.match(/@e\d+ button "View order \d+"/g)?.length, 200);
-                  // Chrome can resize the viewport as the debugger banner appears.
+                assert(capped.includes("ORD-2199"));
+                assert.equal(capped.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                // Chrome can resize the viewport as the debugger banner appears.
+                assert.equal(
+                  capped.slice(capped.indexOf("@layers ")).trimEnd(),
+                  text.slice(text.indexOf("@layers ")).trimEnd(),
+                );
+                assert(full.includes("ORD-2199"));
+                if (full.includes("[presentation truncated=true")) {
+                  assert(full.length <= 13 * 1024);
+                  const restored = await sync("--full");
+                  assert.equal(restored.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                } else {
+                  assert.equal(full.match(/@e\d+ button "View order \d+"/g)?.length, 200);
                   assert.equal(
-                    output.slice(output.indexOf("@layers ")).trimEnd(),
+                    full.slice(full.indexOf("@layers ")).trimEnd(),
                     text.slice(text.indexOf("@layers ")).trimEnd(),
                   );
                 }
@@ -416,12 +439,26 @@ try {
                 if (trace) await readTrace();
                 const output = await measure(page + ".changed", i, () => sync());
                 assert(!output.includes("unchanged=true"));
-                if (withFrame)
+                const isDiff = output.includes("strategy=incremental_diff");
+                if (withFrame && !isDiff)
                   assert.equal(output.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
                 if (page === "orders") {
                   assert(output.includes("Order " + marker) && output.includes("View " + marker));
-                  assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
-                  assert(output.includes("ORD-2199"));
+                  if (isDiff) {
+                    assert(output.includes("@vom-diff 1"));
+                    const restored = await sync("--full");
+                    assert.equal(restored.match(/@e\d+ button "View /g)?.length, 200);
+                    assert(restored.includes("ORD-2199"));
+                    if (withFrame)
+                      assert.equal(restored.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
+                  } else if (output.includes("[presentation truncated=true")) {
+                    assert(output.includes("ORD-2199"));
+                    const restored = await sync("--full");
+                    assert.equal(restored.match(/@e\d+ button "View /g)?.length, 200);
+                  } else {
+                    assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
+                    assert(output.includes("ORD-2199"));
+                  }
                 } else {
                   assert(output.includes("Field " + marker) && output.includes("Tail-" + marker));
                 }

@@ -17,11 +17,13 @@ use bsk_protocol::{
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 use std::{
+    io::Read,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 const MAX_STEPS: usize = 20;
+const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Checked between steps. A step in flight finishes under its own timeout, because
 /// cutting it short would turn a clean result into an unknown effect.
@@ -53,18 +55,32 @@ pub struct PlanArgs {
     pub scope: Option<String>,
     #[arg(long)]
     pub tab_id: Option<i64>,
-    /// JSON array of 1-20 steps. Each is an object with `action` (click, fill, select,
-    /// press, hover, scroll-to, wheel, drag or wait-for-element), that action's protocol
-    /// fields (ref/selector/value/values/key/etc.) and optional `expect`.
-    #[arg(long)]
-    pub steps: String,
+    /// JSON array of 1-20 steps with action fields and optional per-step expect checks
+    /// (pass `-` to read JSON from stdin). Supports wheel, drag, multiple select values
+    /// and custom action fields.
+    #[arg(
+        long,
+        required_unless_present_any = ["actions", "stdin"],
+        conflicts_with_all = ["actions", "stdin"]
+    )]
+    pub steps: Option<String>,
+    /// Read one inline action per line from stdin (heredoc friendly; supports quotes and `#` comments).
+    #[arg(long, conflicts_with_all = ["steps", "actions"])]
+    pub stdin: bool,
+    /// Actions after --, e.g. `bsk plan -- fill @e1 'Ada Lovelace' click @e2`.
+    ///
+    /// Pass TARGET after click, hover, scroll-to (scroll) or wait-for-element (wait).
+    /// Use fill TARGET VALUE, select TARGET VALUE, press TARGET KEY, wheel TARGET DELTA_Y
+    /// or drag SOURCE TARGET for other actions. A target is a ref or CSS selector.
+    #[arg(last = true, value_name = "ACTION", num_args = 1..)]
+    pub actions: Vec<String>,
     /// Known CSS selector (main document and accessible iframes) that should become visible after the last step.
     #[arg(long)]
     pub until_visible: Option<String>,
     /// Readiness budget in milliseconds, independent of the steps' timeouts.
     #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=25000))]
     pub wait_timeout_ms: u32,
-    /// Token budget for the post-plan VOM observation. Keep the same budget across syncs, steps, and plans to preserve cache reuse.
+    /// Token budget for the post-plan VOM observation (0 = unbounded, disables compact preview). Keep the same budget across syncs, steps, and plans to preserve cache reuse.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
     #[command(flatten)]
@@ -254,6 +270,200 @@ fn wait_step(
         wait: true,
         timeout,
     })
+}
+
+fn target_object(target: &str) -> Value {
+    let field = if super::interaction::looks_like_ref(target) {
+        "ref"
+    } else {
+        "selector"
+    };
+    json!({ (field): target })
+}
+
+fn read_bounded_stdin() -> anyhow::Result<String> {
+    super::business_rpc::mark_stdin_consumed();
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut raw)
+        .context("read plan from stdin")?;
+    ensure!(
+        raw.len() as u64 <= MAX_STDIN_BYTES,
+        "stdin plan exceeds 1 MiB limit"
+    );
+    String::from_utf8(raw).context("stdin plan must be valid UTF-8")
+}
+
+/// Split shell-style quoted lines into action tokens, skipping blank lines and `#` comments.
+pub(crate) fn parse_stdin_actions(input: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (line_idx, line) in input.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line_no = line_idx + 1;
+        let mut chars = trimmed.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+                continue;
+            }
+            let mut token = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                match c {
+                    '\'' => {
+                        chars.next();
+                        let mut closed = false;
+                        for next in chars.by_ref() {
+                            if next == '\'' {
+                                closed = true;
+                                break;
+                            }
+                            token.push(next);
+                        }
+                        ensure!(closed, "line {line_no}: unclosed single quote");
+                    }
+                    '"' => {
+                        chars.next();
+                        let mut closed = false;
+                        while let Some(next) = chars.next() {
+                            if next == '"' {
+                                closed = true;
+                                break;
+                            }
+                            if next == '\\' {
+                                let escaped = chars
+                                    .next()
+                                    .with_context(|| format!("line {line_no}: dangling escape"))?;
+                                match escaped {
+                                    '\\' | '"' => token.push(escaped),
+                                    'n' => token.push('\n'),
+                                    't' => token.push('\t'),
+                                    other => {
+                                        token.push('\\');
+                                        token.push(other);
+                                    }
+                                }
+                            } else {
+                                token.push(next);
+                            }
+                        }
+                        ensure!(closed, "line {line_no}: unclosed double quote");
+                    }
+                    _ => {
+                        token.push(c);
+                        chars.next();
+                    }
+                }
+            }
+            out.push(token);
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "stdin plan is empty; write one action per line, e.g. `fill @e1 'Ada'`"
+    );
+    Ok(out)
+}
+
+/// Translate shell arguments into the same step objects as --steps.
+fn inline_steps(words: &[String]) -> anyhow::Result<Value> {
+    let mut steps = Vec::new();
+    let mut words = words.iter().map(String::as_str);
+    while let Some(raw_action) = words.next() {
+        let index = steps.len();
+        ensure!(index < MAX_STEPS, "a plan needs 1 to {MAX_STEPS} steps");
+        let action = match raw_action {
+            "scroll" => "scroll-to",
+            "wait" => "wait-for-element",
+            other => other,
+        };
+        let step = match action {
+            "click" | "hover" | "scroll-to" | "wait-for-element" => {
+                let target = words
+                    .next()
+                    .with_context(|| format!("step {index}: use {action} TARGET"))?;
+                let mut obj = target_object(target);
+                obj["action"] = action.into();
+                obj
+            }
+            "fill" => {
+                let missing = || format!("step {index}: use fill TARGET VALUE");
+                let target = words.next().with_context(missing)?;
+                let value = words.next().with_context(missing)?;
+                let mut obj = target_object(target);
+                obj["action"] = "fill".into();
+                obj["value"] = value.into();
+                obj
+            }
+            "select" => {
+                let missing = || format!("step {index}: use select TARGET VALUE");
+                let target = words.next().with_context(missing)?;
+                let value = words.next().with_context(missing)?;
+                let mut obj = target_object(target);
+                obj["action"] = "select".into();
+                obj["values"] = json!([value]);
+                obj
+            }
+            "press" => {
+                let missing = || format!("step {index}: use press TARGET KEY");
+                let first = words.next().with_context(missing)?;
+                let second = words.next().with_context(missing)?;
+                // Accept both `press @e5 Enter` and `press Enter @e5`; never send a ref as key.
+                let (target, key) = if !super::interaction::looks_like_ref(first)
+                    && super::interaction::looks_like_ref(second)
+                {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                ensure!(
+                    !super::interaction::looks_like_ref(key),
+                    "step {index}: use press TARGET KEY (e.g. press @e5 Enter)"
+                );
+                let mut obj = target_object(target);
+                obj["action"] = "press".into();
+                obj["key"] = key.into();
+                obj
+            }
+            "wheel" => {
+                let missing = || format!("step {index}: use wheel TARGET DELTA_Y");
+                let target = words.next().with_context(missing)?;
+                let raw_dy = words.next().with_context(missing)?;
+                let dy: f64 = raw_dy
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v != 0.0)
+                    .with_context(|| {
+                        format!("step {index}: wheel DELTA_Y must be a nonzero number")
+                    })?;
+                let mut obj = target_object(target);
+                obj["action"] = "wheel".into();
+                obj["delta_y"] = json!(dy);
+                obj
+            }
+            "drag" => {
+                let missing = || format!("step {index}: use drag SOURCE TARGET");
+                let source = words.next().with_context(missing)?;
+                let dest = words.next().with_context(missing)?;
+                json!({
+                    "action": "drag",
+                    "source": target_object(source),
+                    "target": target_object(dest),
+                })
+            }
+            _ => anyhow::bail!(
+                "step {index}: unsupported inline action {raw_action:?}; use click, fill, select, press, hover, scroll-to (scroll), wheel, drag, wait-for-element (wait), or --steps JSON"
+            ),
+        };
+        steps.push(step);
+    }
+    Ok(Value::Array(steps))
 }
 
 /// Mirrors what the extension's target policy treats as a DOM-targeted action.
@@ -464,19 +674,32 @@ pub(crate) fn check_protocol(protocol: &str) -> anyhow::Result<()> {
 
 fn compact_post(args: &PlanArgs) -> bool {
     args.output.is_compact()
+        && args.max_tokens != Some(0)
         && args.baseline.is_none()
         && args.save_full.is_none()
-        && args.until_visible.is_none()
         && args.match_text.is_empty()
 }
 
-fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
+fn prepare_with_stdin(
+    args: &PlanArgs,
+    flags: &GlobalFlags,
+    read_stdin: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Plan> {
     ensure!(
         flags.expect.is_none() && flags.depends_on.is_empty(),
         "--expect and --depends-on do not apply to a plan; put expect on the steps it protects"
     );
     step::check_follow_args(args.until_visible.as_deref(), &args.match_text)?;
-    let steps: Value = serde_json::from_str(&args.steps).context("parse --steps JSON")?;
+    let steps = if args.stdin {
+        let words = parse_stdin_actions(&read_stdin()?)?;
+        inline_steps(&words)?
+    } else {
+        match args.steps.as_deref() {
+            Some("-") => serde_json::from_str(&read_stdin()?).context("parse --steps JSON")?,
+            Some(steps) => serde_json::from_str(steps).context("parse --steps JSON")?,
+            None => inline_steps(&args.actions)?,
+        }
+    };
     let mut plan = Plan::prepare(
         args.session.clone().unwrap_or_default(),
         &steps,
@@ -486,10 +709,14 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     plan.tab_id = args.tab_id;
     plan.until_visible = args.until_visible.clone();
     plan.wait_timeout_ms = args.wait_timeout_ms;
-    plan.max_tokens = args.max_tokens;
+    plan.max_tokens = super::effective_max_tokens(args.max_tokens);
     plan.hydrate_cache = args.baseline.is_none();
-    plan.compact = compact_post(args) && !plan.steps.iter().any(|step| step.wait);
+    plan.compact = compact_post(args);
     Ok(plan)
+}
+
+fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
+    prepare_with_stdin(args, flags, read_bounded_stdin)
 }
 
 pub fn dispatch(
@@ -514,7 +741,9 @@ pub fn dispatch(
         .context("ensure daemon is running")?;
     check_protocol(&protocol)?;
     let mut resolved_session: Option<String> = None;
+    let mut incremental_diff = None;
     let (reply, exit) = run_with_output(&plan, |method, params, timeout, meta| {
+        let is_cooperate = method == Method::ToolCooperate;
         let (val, resp_meta) = op_ctx.call_envelope(
             daemon.sock_path.clone(),
             "plan",
@@ -523,20 +752,27 @@ pub fn dispatch(
             meta.for_daemon(&daemon),
             timeout,
         )?;
-        if let Some(ref sm) = resp_meta.scope_meta
-            && !sm.session_id.is_empty()
-        {
-            resolved_session = Some(sm.session_id.clone());
+        if let Some(ref sm) = resp_meta.scope_meta {
+            if !sm.session_id.is_empty() {
+                resolved_session = Some(sm.session_id.clone());
+            }
+            if is_cooperate {
+                incremental_diff = sm.incremental_diff.clone();
+            }
         }
         Ok((val, resp_meta.scope_meta))
     });
     output
         .with_resolved_session(resolved_session.as_deref())
+        .with_incremental_diff(incremental_diff)
         .finish(
             reply,
             exit,
-            args.output.is_compact(),
-            matches!(format, Format::Human) && args.max_tokens.is_none() && compact_post(&args),
+            args.output.is_compact() && args.max_tokens != Some(0),
+            matches!(format, Format::Human)
+                && args.output.is_compact()
+                && args.max_tokens.is_none()
+                && args.baseline.is_none(),
         )
 }
 
@@ -544,6 +780,106 @@ pub fn dispatch(
 mod tests {
     use super::*;
     use bsk_protocol::RpcError;
+    use clap::Parser;
+
+    #[test]
+    fn inline_actions_use_the_same_plan_validation_and_keep_literal_arguments() {
+        let cli = super::super::Cli::try_parse_from([
+            "bsk",
+            "plan",
+            "--context",
+            "c1",
+            "--",
+            "fill",
+            "@e1",
+            "--Ada Lovelace",
+            "select",
+            "#preferences select",
+            "monthly plan",
+            "wait-for-element",
+            "#summary",
+            "press",
+            "e5",
+            "Enter",
+        ])
+        .unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let plan = prepare(&args, &cli.flags).unwrap();
+        assert_eq!(plan.context.as_deref(), Some("c1"));
+        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps[0].params["ref"], "@e1");
+        assert_eq!(plan.steps[0].params["value"], "--Ada Lovelace");
+        assert_eq!(plan.steps[1].params["selector"], "#preferences select");
+        assert_eq!(plan.steps[1].params["values"], json!(["monthly plan"]));
+        assert_eq!(plan.steps[2].params["state"], "visible");
+        assert_eq!(plan.steps[3].params["key"], "Enter");
+        assert!(plan.compact);
+    }
+
+    #[test]
+    fn inline_plan_rejects_incomplete_or_mixed_inputs_before_running() {
+        let parse = |argv: &[&str]| {
+            super::super::Cli::try_parse_from(
+                ["bsk", "plan"].into_iter().chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--steps", "[]", "--", "click", "@e1"]).is_err());
+        let cli = parse(&["--", "click", "@e1", "fill", "@e2"]).unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let error = prepare(&args, &cli.flags).unwrap_err();
+        assert_eq!(error.to_string(), "step 1: use fill TARGET VALUE");
+    }
+
+    #[test]
+    fn inline_and_stdin_plans_support_extended_actions_and_press_order() {
+        let cli = super::super::Cli::try_parse_from([
+            "bsk", "plan", "--", "press", "Enter", "@e5", "wheel", "@e2", "600", "drag", "@e1",
+            "@e3", "scroll", "@e4", "wait", "#done",
+        ])
+        .unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let plan = prepare(&args, &cli.flags).unwrap();
+        assert_eq!(plan.steps.len(), 5);
+        assert_eq!(plan.steps[0].params["ref"], "@e5");
+        assert_eq!(plan.steps[0].params["key"], "Enter");
+        assert_eq!(plan.steps[1].params["ref"], "@e2");
+        assert_eq!(plan.steps[1].params["delta_y"], 600.0);
+        assert_eq!(plan.steps[2].params["source"]["ref"], "@e1");
+        assert_eq!(plan.steps[2].params["target"]["ref"], "@e3");
+        assert_eq!(plan.steps[3].method, Method::ToolScrollTo);
+        assert_eq!(plan.steps[4].method, Method::ToolWaitForElement);
+
+        let bad_press =
+            super::super::Cli::try_parse_from(["bsk", "plan", "--", "press", "@e1", "@e2"])
+                .unwrap();
+        let super::super::Command::Plan(bad_args) = bad_press.command else {
+            panic!();
+        };
+        assert!(prepare(&bad_args, &bad_press.flags).is_err());
+
+        let stdin_cli = super::super::Cli::try_parse_from(["bsk", "plan", "--stdin"]).unwrap();
+        let super::super::Command::Plan(stdin_args) = stdin_cli.command else {
+            panic!();
+        };
+        let stdin_plan = prepare_with_stdin(&stdin_args, &stdin_cli.flags, || {
+            Ok(
+                "# fill form\nfill @e1 \"Ada \\\"Lovelace\\\"\"\nselect @e2 'CN'\nclick @e3\n"
+                    .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(stdin_plan.steps.len(), 3);
+        assert_eq!(stdin_plan.steps[0].params["value"], "Ada \"Lovelace\"");
+        assert_eq!(stdin_plan.steps[1].params["values"], json!(["CN"]));
+        assert_eq!(stdin_plan.steps[2].params["ref"], "@e3");
+    }
 
     fn prepared(steps: Value) -> Plan {
         Plan::prepare("s".into(), &steps, Some("c".into()), Some("o".into())).unwrap()

@@ -94,7 +94,7 @@ pub struct OpenArgs {
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
     pub timeout_ms: Option<u32>,
 
-    /// Token budget for the VOM observation.
+    /// Token budget for the VOM observation (0 = unbounded, disables compact preview).
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
 }
@@ -132,7 +132,7 @@ pub struct SyncArgs {
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
     pub timeout_ms: Option<u32>,
 
-    /// Token budget for the VOM observation.
+    /// Token budget for the VOM observation (0 = unbounded, disables compact preview).
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
 
@@ -238,6 +238,10 @@ pub fn dispatch_open(
         ));
     }
 
+    let unbounded = args.max_tokens == Some(0);
+    let full = args.output.full || unbounded;
+    let compact = args.output.is_compact() && !unbounded;
+    let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(
         &info,
@@ -245,13 +249,13 @@ pub fn dispatch_open(
         Some(session_id.as_str()),
         Some(nav_reply.tab_id),
         ControlPolicy::Auto,
-        args.max_tokens,
+        effective_max_tokens,
         args.wait_for.as_deref(),
         args.wait_not.as_deref(),
         wait_budget,
         "committed",
-        args.output.full,
-        false,
+        full,
+        compact && args.wait_for.is_none() && args.wait_not.is_none(),
     )?;
 
     render_state_receipt(
@@ -264,8 +268,8 @@ pub fn dispatch_open(
             .or(Some(nav_reply.url.as_str())),
         None,
         ReceiptOptions {
-            compact: args.output.is_compact(),
-            full: args.output.full,
+            compact,
+            full,
             has_wait_conditions: args.wait_for.is_some() || args.wait_not.is_some(),
             explicit_budget: args.max_tokens.is_some(),
             ..Default::default()
@@ -289,6 +293,10 @@ pub fn dispatch_sync(
     let aux_ctx = op_ctx.without_action_metadata();
     let control_policy = ControlPolicy::from(args.policy);
 
+    let unbounded = args.max_tokens == Some(0);
+    let full = args.output.full || unbounded;
+    let compact = args.output.is_compact() && !unbounded;
+    let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let info = ensure_daemon().context("ensure daemon is running")?;
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(
@@ -297,13 +305,13 @@ pub fn dispatch_sync(
         args.session.as_deref(),
         args.tab_id,
         control_policy,
-        args.max_tokens,
+        effective_max_tokens,
         args.wait_for.as_deref(),
         args.wait_not.as_deref(),
         wait_budget,
         "none",
-        args.output.full,
-        args.output.is_compact() && !has_wait_conditions && args.match_text.is_empty(),
+        full,
+        compact && !has_wait_conditions && args.match_text.is_empty(),
     )?;
 
     render_state_receipt(
@@ -314,8 +322,8 @@ pub fn dispatch_sync(
         None,
         ReceiptOptions {
             sync: true,
-            compact: args.output.is_compact(),
-            full: args.output.full,
+            compact,
+            full,
             has_wait_conditions,
             explicit_budget: args.max_tokens.is_some(),
             match_text: &args.match_text,
@@ -1368,19 +1376,30 @@ fn format_state_receipt(
                 rendered,
                 "[state session={session_id} tab={tab_id} ctx={short_ctx}{extra_flags} url={quoted_url} title={quoted_title}]"
             );
-            if compact
+            let preview_eligible = compact
                 && !explicit_budget
                 && !has_wait_conditions
                 && match_text.is_empty()
                 && obs_truncated != Some(true)
                 && obs_capture_truncated != Some(true)
                 && obs_next_cursor.is_none()
-                && (!history_incomplete || kind.as_deref() == Some("baseline"))
-                && let Some(preview) = cooperate::presentation::preview(vom)
+                && (!history_incomplete || kind.as_deref() == Some("baseline"));
+            if preview_eligible
+                && sync
+                && kind.as_deref() == Some("baseline")
+                && let Some(diff) = meta.and_then(|m| m.incremental_diff.as_ref())
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation complete=false strategy={} omitted_lines={} recover=\"bsk sync --full\"]",
+                    "[presentation complete=false strategy=incremental_diff changed_lines={} omitted_lines={} recover=\"bsk sync --full\"]",
+                    diff.changed_lines, diff.omitted_lines
+                );
+                let _ = writeln!(rendered, "{}", diff.text.trim_end_matches('\n'));
+            } else if preview_eligible && let Some(preview) = cooperate::presentation::preview(vom)
+            {
+                let _ = writeln!(
+                    rendered,
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk sync --full\"]",
                     preview.strategy, preview.omitted_lines
                 );
                 let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
@@ -2776,6 +2795,7 @@ mod tests {
                 cached_url: Some("https://app.test/shop".into()),
                 cached_title: Some("Shop".into()),
                 cache_reusable: true,
+                incremental_diff: None,
             }),
             carried_activity: false,
         };

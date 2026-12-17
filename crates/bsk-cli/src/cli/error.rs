@@ -354,6 +354,19 @@ fn render_info_for(err: &CliError) -> Option<render_error::RenderInfo> {
         .map(|code| render_error::info_for_error(code, err.data()))
 }
 
+fn human_render_info_for(err: &CliError) -> Option<render_error::RenderInfo> {
+    // Local argument validation already includes the failing field or syntax.
+    match err {
+        CliError::Rpc {
+            code: ErrorCode::InvalidParams,
+            source: Some(_),
+            data: None,
+            ..
+        } => None,
+        _ => render_info_for(err),
+    }
+}
+
 /// Hint line for human / JSON rendering, including the local-failure
 /// fallback when there is no daemon [`ErrorCode`].
 fn hint_for<'a>(
@@ -448,7 +461,10 @@ pub fn render_with_extras(
     ) {
         return ExitCode::from(exit);
     }
-    let render_info = render_info_for(err);
+    let render_info = match format {
+        Format::Human => human_render_info_for(err),
+        Format::Json => render_info_for(err),
+    };
     let hint = hint_for(err, render_info.as_ref());
 
     match format {
@@ -511,7 +527,7 @@ pub(crate) fn render_human_to_string(err: &CliError, extras: Option<&dyn RenderE
     ) {
         return String::new();
     }
-    let render_info = render_info_for(err);
+    let render_info = human_render_info_for(err);
     let summary = match render_info {
         Some(info) => info.summary.to_string(),
         None => err.to_string(),
@@ -568,6 +584,16 @@ fn write_observed_change(out: &mut dyn std::io::Write, err: &CliError) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_invalid_params_show_the_specific_error_in_human_mode() {
+        let err = CliError::invalid_params(anyhow::anyhow!("step 1: use fill TARGET VALUE"));
+        assert_eq!(
+            render_human_to_string(&err, None),
+            "error: step 1: use fill TARGET VALUE\n"
+        );
+        assert_eq!(err.code(), Some(ErrorCode::InvalidParams));
+    }
 
     #[test]
     fn exit_code_matches_design_table() {

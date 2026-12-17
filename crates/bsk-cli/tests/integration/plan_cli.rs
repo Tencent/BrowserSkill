@@ -6,6 +6,7 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// `refuse` names the IPC method that answers with a structured refusal.
@@ -14,7 +15,7 @@ async fn run_cli(
     args: &[&str],
     refuse: Option<&'static str>,
 ) -> (std::process::Output, Vec<Value>) {
-    run_cli_with_vom(protocol, args, refuse, "button Done").await
+    run_cli_with_options(protocol, args, refuse, "button Done", None).await
 }
 
 async fn run_cli_with_vom(
@@ -22,6 +23,27 @@ async fn run_cli_with_vom(
     args: &[&str],
     refuse: Option<&'static str>,
     vom_text: &str,
+) -> (std::process::Output, Vec<Value>) {
+    run_cli_with_options(protocol, args, refuse, vom_text, None).await
+}
+
+async fn run_cli_with_options(
+    protocol: &'static str,
+    args: &[&str],
+    refuse: Option<&'static str>,
+    vom_text: &str,
+    stdin_input: Option<&str>,
+) -> (std::process::Output, Vec<Value>) {
+    run_cli_with_env(protocol, args, refuse, vom_text, stdin_input, false).await
+}
+
+async fn run_cli_with_env(
+    protocol: &'static str,
+    args: &[&str],
+    refuse: Option<&'static str>,
+    vom_text: &str,
+    stdin_input: Option<&str>,
+    cancel_on_stdin_close: bool,
 ) -> (std::process::Output, Vec<Value>) {
     let home = crate::support::short_tempdir();
     let sock = home.path().join("ipc.sock");
@@ -51,6 +73,20 @@ async fn run_cli_with_vom(
                 }
                 "tool.navigate" => json!({"tab_id":7,"url":request["params"]["url"],
                     "final_url":request["params"]["url"],"reached":"load"}),
+                "tool.fill" => json!({"tab_id":7,"used_ref":request["params"]["ref"],
+                    "value_length":request["params"]["value"].as_str().map_or(0, str::len)}),
+                "tool.select" => json!({"tab_id":7,"used_ref":request["params"]["ref"],
+                    "multiple":false,"selected_values":request["params"]["values"],
+                    "selected_labels":request["params"]["values"]}),
+                "tool.press" => {
+                    json!({"tab_id":7,"key":request["params"]["key"],"code":"Enter","modifiers":[]})
+                }
+                "tool.drag" => {
+                    json!({"tab_id":7,"source":{"x":10.0,"y":10.0},"target":{"x":50.0,"y":50.0}})
+                }
+                "tool.tab_create" => {
+                    json!({"tab_id":9,"window_id":1,"url":request["params"]["url"].as_str().unwrap_or("about:blank")})
+                }
                 "tool.wait_for_element" => json!({"tab_id":7,"satisfied":true}),
                 "tool.cooperate" => {
                     json!({"tab_id":7,"context_id":"next","observation_id":"obs-next",
@@ -62,17 +98,32 @@ async fn run_cli_with_vom(
         }
         response
     });
-    let command = Command::new(env!("CARGO_BIN_EXE_bsk"))
-        .env("BSK_HOME", home.path())
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_bsk"));
+    cmd.env("BSK_HOME", home.path())
         .env("BSK_AUTO_START", "0")
-        .env("BSK_AUTO_UPDATE", "off")
-        .env_remove("BSK_CANCEL_ON_STDIN_CLOSE")
+        .env("BSK_AUTO_UPDATE", "off");
+    if cancel_on_stdin_close {
+        cmd.env("BSK_CANCEL_ON_STDIN_CLOSE", "1");
+    } else {
+        cmd.env_remove("BSK_CANCEL_ON_STDIN_CLOSE");
+    }
+    let mut command = cmd
         .args(args)
+        .stdin(if stdin_input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    if let Some(body) = stdin_input {
+        let mut stdin = command.stdin.take().unwrap();
+        stdin.write_all(body.as_bytes()).await.unwrap();
+        drop(stdin);
+    }
     let output = tokio::time::timeout(Duration::from_secs(5), command.wait_with_output())
         .await
         .unwrap()
@@ -338,4 +389,138 @@ async fn large_fresh_observation_is_capped_with_forms_and_tail_context() {
     assert!(sync_full.status.success(), "{sync_full:?}");
     let full_out = String::from_utf8(sync_full.stdout).unwrap();
     assert!(full_out.contains(&huge));
+}
+
+#[tokio::test]
+async fn plan_stdin_and_extended_inline_actions_dispatch_through_real_cli() {
+    let heredoc = "\
+# fill form and submit
+fill @e1 'Ada Lovelace'
+select @e2 CN
+wheel @e3 600
+drag @e4 @e5
+press Enter @e1
+scroll @e6
+wait #summary
+click @e7
+";
+    let (output, requests) = run_cli_with_options(
+        "2.0",
+        &["plan", "--session", "s", "--context", "c", "--stdin"],
+        None,
+        "button Done",
+        Some(heredoc),
+    )
+    .await;
+    assert!(output.status.success(), "{output:?}");
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["completed"], 8);
+    assert_eq!(
+        tools(&requests),
+        [
+            "tool.fill",
+            "tool.select",
+            "tool.wheel",
+            "tool.drag",
+            "tool.press",
+            "tool.scroll_to",
+            "tool.wait_for_element",
+            "tool.click",
+            "tool.cooperate",
+        ]
+    );
+    let press_req = requests
+        .iter()
+        .find(|r| r["method"] == "tool.press")
+        .unwrap();
+    assert_eq!(press_req["params"]["ref"], "@e1");
+    assert_eq!(press_req["params"]["key"], "Enter");
+
+    // Even with BSK_CANCEL_ON_STDIN_CLOSE=1, consuming stdin for `--steps -` or
+    // `--stdin` must not treat input EOF as parent cancellation.
+    let (json_stdin, json_reqs) = run_cli_with_env(
+        "2.0",
+        &["plan", "--session", "s", "--context", "c", "--steps", "-"],
+        None,
+        "button Done",
+        Some(FORM),
+        true,
+    )
+    .await;
+    assert!(json_stdin.status.success(), "{json_stdin:?}");
+    assert_eq!(
+        tools(&json_reqs),
+        ["tool.fill", "tool.click", "tool.cooperate"]
+    );
+
+    let (cancel_env_out, cancel_env_reqs) = run_cli_with_env(
+        "2.0",
+        &["plan", "--session", "s", "--context", "c", "--stdin"],
+        None,
+        "button Done",
+        Some("fill @e1 'Ada'\nclick @e2\n"),
+        true,
+    )
+    .await;
+    assert!(cancel_env_out.status.success(), "{cancel_env_out:?}");
+    assert_eq!(
+        tools(&cancel_env_reqs),
+        ["tool.fill", "tool.click", "tool.cooperate"]
+    );
+}
+
+#[tokio::test]
+async fn standalone_positional_shortcuts_and_aliases_dispatch_through_real_cli() {
+    let cases: &[(&[&str], &str, &str, Value)] = &[
+        (
+            &["fill", "@e1", "Ada", "--session", "s"],
+            "tool.fill",
+            "value",
+            json!("Ada"),
+        ),
+        (
+            &["select", "@e2", "us", "ca", "--session", "s"],
+            "tool.select",
+            "values",
+            json!(["us", "ca"]),
+        ),
+        (
+            &["press", "@e5", "Enter", "--session", "s"],
+            "tool.press",
+            "key",
+            json!("Enter"),
+        ),
+        (
+            &["drag", "@e1", "@e2", "--session", "s"],
+            "tool.drag",
+            "target",
+            json!({"ref": "@e2"}),
+        ),
+        (
+            &["tab", "new", "https://example.test/", "--session", "s"],
+            "tool.tab_create",
+            "url",
+            json!("https://example.test/"),
+        ),
+        (
+            &["goto", "https://example.test/next", "--session", "s"],
+            "tool.navigate",
+            "url",
+            json!("https://example.test/next"),
+        ),
+    ];
+    for (args, expected_method, param_key, expected_value) in cases {
+        let (output, requests) = run_cli("2.0", args, None).await;
+        assert!(
+            output.status.success(),
+            "{args:?} failed: stderr={}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let req = requests
+            .iter()
+            .find(|r| r["method"] == *expected_method)
+            .unwrap_or_else(|| panic!("missing {expected_method} in {requests:?}"));
+        assert_eq!(req["params"][*param_key], *expected_value, "{args:?}");
+    }
 }

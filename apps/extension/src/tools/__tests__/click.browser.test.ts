@@ -343,6 +343,13 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
             await send("Emulation.setFocusEmulationEnabled", { enabled: false }, target.sessionId);
             expect(await target.evaluate("document.visibilityState")).toBe("hidden");
             expect(await prepare("tool.click")).toBeUndefined();
+            // Page libraries can pause their own frame and timer callbacks. The
+            // renderer can still paint and accept input through the owned lease.
+            await target.evaluate(`(() => {
+              const {requestAnimationFrame, setTimeout} = window;
+              window.resumePageTimers = () => { Object.assign(window, {requestAnimationFrame, setTimeout}); };
+              window.requestAnimationFrame = window.setTimeout = () => 0;
+            })()`);
             cdpCommands.length = 0;
             const recovered = await handleClick(
               manager,
@@ -353,6 +360,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
               recovered,
               JSON.stringify({ recovered, commands: cdpCommands }),
             ).not.toHaveProperty("code");
+            await target.evaluate("window.resumePageTimers()");
             expect(await target.evaluate("window.clicks")).toEqual([true, true]);
             expect(
               cdpCommands.filter(

@@ -2,7 +2,12 @@
 
 Use `debug` to investigate a website failure, unexpected request or performance
 problem, or to save evidence of a reproduction. Ordinary browsing and isolated
-console/network reads do not require capture. Debugging records browser evidence;
+console/network reads do not require capture: `bsk network` and `bsk console`
+default to `--limit 25`, support `--failed`/`--url <substr>` (`network`) and
+`--level <lvl>` (`console`), and cap stdout (8 KiB human / 12 KiB JSON) while
+setting `truncated: true` and advancing `next_since` to the last emitted entry;
+pass `--out <file>` to dump full logs without flooding context, or `--full` to
+disable the stdout cap. Debugging records browser evidence;
 it does not discover a source repository or repair code.
 
 ## Capture, reproduce, inspect, save

@@ -3758,3 +3758,448 @@ async fn stale_1x_daemon_json_falls_back_to_live_probe_instead_of_blocking_cli()
     let _ = srv19.await;
     live19_daemon.shutdown().await;
 }
+
+/// Top-level CLI -> Daemon -> Extension integration test for compact token budgets:
+/// - `bsk open` applies chrome-aware preview (`truncated=true`), `--max-tokens 0` / `--full` restore full VOM
+/// - `bsk step` emits `incremental_diff` + `post.obs`/`post.ctx` on same-doc baseline, while keeping
+///   full cache intact and falling back to full preview on `frame_replaced`
+/// - `bsk read`, `bsk network`, `bsk console`, `bsk extract`, and `bsk get-html` enforce default caps & `--out`
+#[tokio::test]
+async fn token_budget_preview_incremental_diff_and_diagnostic_caps_e2e() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut page_v1 = String::from(
+        "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Shop\"\n    banner\n      search\n        @e1 searchbox \"Search\" [empty]\n      navigation \"Categories\"\n        list\n",
+    );
+    for i in 1..=60 {
+        let _ = writeln!(page_v1, "          @e{} link \"Category {i}\"", 10 + i);
+    }
+    page_v1.push_str("    main\n      heading \"Results\"\n      @e2 checkbox \"12+ Pairs\" [unchecked]\n      paragraph \"Showing 1-24\"\n      list\n");
+    for i in 1..=35 {
+        let _ = writeln!(
+            page_v1,
+            "        listitem\n          @e{} link \"Heavy Duty Shoe Rack Model {i} (Holds 16 Pairs)\"\n          StaticText \"${}.99\"",
+            200 + i,
+            19 + i
+        );
+    }
+    page_v1.push_str("    contentinfo\n      navigation \"Footer\"\n        list\n");
+    for i in 1..=45 {
+        let _ = writeln!(
+            page_v1,
+            "          @e{} link \"Help Policy Topic {i}\"",
+            400 + i
+        );
+    }
+
+    let page_v2 = page_v1
+        .replace(
+            "@e2 checkbox \"12+ Pairs\" [unchecked]",
+            "@e2 checkbox \"12+ Pairs\" [checked]",
+        )
+        .replace("paragraph \"Showing 1-24\"", "paragraph \"Filtered 1-12\"");
+    let page_v3_nav = page_v1.replace("RootWebArea \"Shop\"", "RootWebArea \"Checkout\"");
+
+    let coop_calls = Arc::new(AtomicUsize::new(0));
+    let seen_max_tokens = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+    let seen_net_limits = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+    let seen_html_max_bytes = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+
+    let coop_calls_h = Arc::clone(&coop_calls);
+    let seen_max_tokens_h = Arc::clone(&seen_max_tokens);
+    let seen_net_limits_h = Arc::clone(&seen_net_limits);
+    let seen_html_max_bytes_h = Arc::clone(&seen_html_max_bytes);
+    let p1 = page_v1.clone();
+    let p2 = page_v2.clone();
+    let p3 = page_v3_nav.clone();
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 11,
+            "url": "https://shop.test/search",
+            "final_url": "https://shop.test/search",
+            "reached": "load"
+        })),
+        Method::ToolClick => ResponseBody::Ok(json!({
+            "tab_id": 11,
+            "used_ref": "e2",
+            "x": 20.0,
+            "y": 40.0
+        })),
+        Method::ToolWaitForElement => {
+            let wait = req.params.as_ref().unwrap();
+            assert_eq!(wait["tab_id"], 11);
+            assert_eq!(wait["selector"], "#filtered-results");
+            ResponseBody::Ok(json!({"tab_id": 11, "satisfied": true}))
+        }
+        Method::ToolCooperate => {
+            let max_tok = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("max_tokens"))
+                .and_then(Value::as_u64);
+            seen_max_tokens_h.lock().unwrap().push(max_tok);
+            let call = coop_calls_h.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "no_previous_observation",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-1",
+                    "changes": [],
+                    "observation": {
+                        "observation_id": "obs-shop-1",
+                        "tab_id": 11,
+                        "text": p1,
+                        "ref_count": 150,
+                        "truncated": false
+                    },
+                    "state": { "mode": "ready", "revision": 1 }
+                })),
+                1 => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "fields_changed",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-2",
+                    "previous_observation_id": "obs-shop-1",
+                    "changes": [],
+                    "observation": {
+                        "observation_id": "obs-shop-2",
+                        "tab_id": 11,
+                        "text": p2,
+                        "ref_count": 150,
+                        "truncated": false
+                    },
+                    "state": { "mode": "ready", "revision": 2 }
+                })),
+                2 => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "unchanged",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "previous_context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-2",
+                    "previous_observation_id": "obs-shop-2",
+                    "changes": [],
+                    "state": { "mode": "ready", "revision": 2 }
+                })),
+                _ => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "frame_replaced",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-3",
+                    "previous_observation_id": "obs-shop-2",
+                    "changes": [],
+                    "observation": {
+                        "observation_id": "obs-shop-3",
+                        "tab_id": 11,
+                        "text": p3,
+                        "ref_count": 150,
+                        "truncated": false
+                    },
+                    "state": { "mode": "ready", "revision": 3 }
+                })),
+            }
+        }
+        Method::ToolRead => {
+            let items: Vec<Value> = (1..=35)
+                .map(|i| {
+                    json!({
+                        "ref": format!("@e{}", 200 + i),
+                        "values": {
+                            "text": format!("\n\n   Rack {i}   {}   \n", "durable metal shelf ".repeat(35))
+                        },
+                        "redacted": []
+                    })
+                })
+                .collect();
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "page_url": "https://shop.test/search",
+                "frame_url": "https://shop.test/search",
+                "frame_id": "root",
+                "title": "Shop",
+                "captured_at": "2026-12-17T00:00:00Z",
+                "items": items,
+                "truncated": false,
+                "scope": "current_dom"
+            }))
+        }
+        Method::ToolNetwork => {
+            let limit = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("limit"))
+                .and_then(Value::as_u64);
+            seen_net_limits_h.lock().unwrap().push(limit);
+            let entries: Vec<Value> = (1..=80)
+                .map(|i| {
+                    let status = if i == 5 { 500 } else { 200 };
+                    json!({
+                        "sequence": i,
+                        "kind": "response",
+                        "method": "GET",
+                        "url": format!("https://shop.test/api/items?page={i}&pad={}", "x".repeat(160)),
+                        "resource_type": "fetch",
+                        "status": status,
+                        "status_text": if status == 500 { "Internal Server Error" } else { "OK" },
+                        "mime_type": "application/json",
+                        "timestamp": 1_700_000_000_000.0 + (i as f64),
+                        "truncated": false
+                    })
+                })
+                .collect();
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "entries": entries,
+                "next_since": 80,
+                "truncated": false
+            }))
+        }
+        Method::ToolConsole => {
+            let entries: Vec<Value> = (1..=50)
+                .map(|i| {
+                    json!({
+                        "sequence": i,
+                        "kind": "console",
+                        "level": if i % 10 == 0 { "error" } else { "info" },
+                        "text": format!("console event {i} {}", "detail ".repeat(40)),
+                        "timestamp": 1_700_000_000_000.0 + (i as f64),
+                        "truncated": false
+                    })
+                })
+                .collect();
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "entries": entries,
+                "next_since": 50,
+                "truncated": false
+            }))
+        }
+        Method::ToolExtract => ResponseBody::Ok(json!({
+            "schema_version": 1,
+            "kind": "table",
+            "tab_id": 11,
+            "source": {
+                "page_url": "https://shop.test/search",
+                "frame_url": "https://shop.test/search",
+                "frame_id": "root",
+                "title": "Shop",
+                "captured_at": "2026-12-17T00:00:00Z",
+                "selector": "#results"
+            },
+            "columns": [
+                { "key": "name", "name": "Name", "header_path": ["Name"], "name_source": "header" },
+                { "key": "price", "name": "Price", "header_path": ["Price"], "name_source": "header" }
+            ],
+            "rows": [
+                { "name": "Rack A", "price": "$24.99" },
+                { "name": "Rack B", "price": "$29.99" }
+            ],
+            "row_sources": [
+                { "row": 0, "source_row": 1, "row_kind": "data", "locator": "tr:nth-of-type(1)" },
+                { "row": 1, "source_row": 2, "row_kind": "data", "locator": "tr:nth-of-type(2)" }
+            ],
+            "spans": [],
+            "coverage": {
+                "scope": "loaded_dom",
+                "rows_returned": 2,
+                "truncated": false,
+                "dataset_complete": "incomplete"
+            },
+            "warnings": ["partial_dom_dataset"]
+        })),
+        Method::ToolGetHtml => {
+            let max_bytes = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("max_bytes"))
+                .and_then(Value::as_u64);
+            seen_html_max_bytes_h.lock().unwrap().push(max_bytes);
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "html": "<div>ok</div>",
+                "truncated": false,
+                "byte_size": 13
+            }))
+        }
+        _ => ResponseBody::Ok(json!({})),
+    })
+    .await;
+    // Production daemons advertise envelope + compact_vom capabilities in daemon.json.
+    {
+        let info_path = env.home.path().join("daemon.json");
+        let mut info: DaemonInfo =
+            serde_json::from_slice(&std::fs::read(&info_path).unwrap()).unwrap();
+        info.ipc_envelope = true;
+        info.compact_vom = true;
+        info.protocol_version = Some(bsk::daemon::state::PROTOCOL_VERSION.into());
+        std::fs::write(&info_path, serde_json::to_vec(&info).unwrap()).unwrap();
+    }
+
+    // 1. `bsk open` folds chrome/long page into compact preview with `truncated=true`.
+    let open_out = env
+        .run_bsk(&["open", "https://shop.test/search"], &[])
+        .await;
+    assert!(open_out.status.success());
+    let open_txt = String::from_utf8(open_out.stdout).unwrap();
+    assert!(open_txt.contains("[presentation truncated=true complete=false"));
+    assert!(open_txt.contains("@e1 searchbox \"Search\""));
+    assert!(open_txt.contains("@e2 checkbox \"12+ Pairs\" [unchecked]"));
+    assert!(!open_txt.contains("Help Policy Topic 25"));
+
+    // 2. A successful DOM wait still returns a compact diff and short IDs.
+    let step_out = env
+        .run_bsk(
+            &[
+                "step",
+                "--action",
+                "click",
+                "--params",
+                r#"{"ref":"e2"}"#,
+                "--until-visible",
+                "#filtered-results",
+            ],
+            &[],
+        )
+        .await;
+    assert!(step_out.status.success());
+    let step_json: Value = serde_json::from_slice(&step_out.stdout).unwrap();
+    assert_eq!(step_json["readiness"]["satisfied"], true);
+    assert_eq!(step_json["rpc_calls"], 3);
+    assert_eq!(step_json["post"]["obs"], "o2");
+    assert_eq!(step_json["post"]["ctx"], "c1");
+    assert_eq!(
+        step_json["post"]["presentation"]["strategy"],
+        "incremental_diff"
+    );
+    let diff_text = step_json["post"]["observation"]["text"].as_str().unwrap();
+    assert!(diff_text.starts_with("@vom-diff 1\n"));
+    assert!(diff_text.contains("+       @e2 checkbox \"12+ Pairs\" [checked]"));
+    assert!(diff_text.contains("+       paragraph \"Filtered 1-12\""));
+    assert!(!diff_text.contains("Help Policy Topic 25"));
+
+    // 3. `bsk sync --max-tokens 0` restores complete unfiltered VOM from daemon cache and sends `max_tokens: null`.
+    let full_out = env.run_bsk(&["sync", "--max-tokens", "0"], &[]).await;
+    assert!(full_out.status.success());
+    let full_txt = String::from_utf8(full_out.stdout).unwrap();
+    assert!(full_txt.contains("Help Policy Topic 45"));
+    assert!(full_txt.contains("paragraph \"Filtered 1-12\""));
+    assert_eq!(seen_max_tokens.lock().unwrap().last().copied(), Some(None));
+
+    // 4. `frame_replaced` never uses `incremental_diff` — falls back to preview of the new page.
+    let nav_sync_out = env.run_bsk(&["sync"], &[]).await;
+    assert!(nav_sync_out.status.success());
+    let nav_sync_txt = String::from_utf8(nav_sync_out.stdout).unwrap();
+    assert!(nav_sync_txt.contains("RootWebArea \"Checkout\""));
+    assert!(!nav_sync_txt.contains("@vom-diff 1"));
+
+    // 5. `bsk read` compacts whitespace, caps human output, and supports `--out`.
+    let read_out = env.run_bsk(&["read", "--selector", "li"], &[]).await;
+    assert!(read_out.status.success());
+    let read_txt = String::from_utf8(read_out.stdout).unwrap();
+    assert!(read_txt.contains("truncated=true"));
+    assert!(read_txt.contains("items omitted (read cap)"));
+    let read_file = env.home.path().join("read-dump.json");
+    let read_out_file = env
+        .run_bsk(
+            &[
+                "read",
+                "--selector",
+                "li",
+                "--out",
+                read_file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
+    assert!(read_out_file.status.success());
+    assert!(read_file.exists());
+    // Reusing an existing `--out` path must fail before overwriting.
+    let read_clobber = env
+        .run_bsk(
+            &[
+                "read",
+                "--selector",
+                "li",
+                "--out",
+                read_file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
+    assert!(!read_clobber.status.success());
+
+    // 6. `bsk network` caps `--limit 200 --json` with lossless `next_since`, defaults to 25, and supports `--failed` & `--out`.
+    let net_def = env.run_bsk(&["network"], &[]).await;
+    assert!(net_def.status.success());
+    assert_eq!(seen_net_limits.lock().unwrap()[0], Some(25));
+
+    let net_json_out = env
+        .run_bsk(&["network", "--limit", "200", "--json"], &[])
+        .await;
+    assert!(net_json_out.status.success());
+    assert!(net_json_out.stdout.len() <= 13 * 1024);
+    let net_json: Value = serde_json::from_slice(&net_json_out.stdout).unwrap();
+    assert_eq!(net_json["truncated"], true);
+    let emitted = net_json["entries"].as_array().unwrap();
+    assert!(emitted.len() < 80 && !emitted.is_empty());
+    assert_eq!(
+        net_json["next_since"].as_u64(),
+        emitted.last().unwrap()["sequence"].as_u64()
+    );
+
+    let net_failed = env.run_bsk(&["network", "--failed"], &[]).await;
+    assert!(net_failed.status.success());
+    let failed_txt = String::from_utf8(net_failed.stdout).unwrap();
+    assert!(failed_txt.contains("500") && failed_txt.contains("page=5"));
+    assert!(!failed_txt.contains("page=1&"));
+
+    // 7. `bsk console --level error` filters cleanly and caps stdout.
+    let console_err = env.run_bsk(&["console", "--level", "error"], &[]).await;
+    assert!(console_err.status.success());
+    let console_txt = String::from_utf8(console_err.stdout).unwrap();
+    assert!(console_txt.contains("console event 10"));
+    assert!(!console_txt.contains("console event 1 "));
+
+    // 8. `bsk extract table` emits compact tabular human view (surfacing completeness + warnings),
+    //    while explicit `--format json` still outputs valid JSON without global `--json`.
+    let extract_out = env.run_bsk(&["extract", "table"], &[]).await;
+    assert!(extract_out.status.success());
+    let extract_txt = String::from_utf8(extract_out.stdout).unwrap();
+    assert!(extract_txt.contains("complete=incomplete"));
+    assert!(extract_txt.contains("[warnings: partial_dom_dataset]"));
+    assert!(extract_txt.contains("Rack A") && extract_txt.contains("$24.99"));
+    assert!(!extract_txt.contains("row_sources"));
+
+    let extract_explicit_json = env
+        .run_bsk(&["extract", "table", "--format", "json"], &[])
+        .await;
+    assert!(extract_explicit_json.status.success());
+    let parsed_extract: Value = serde_json::from_slice(&extract_explicit_json.stdout).unwrap();
+    assert_eq!(parsed_extract["kind"], "table");
+    assert_eq!(parsed_extract["rows"].as_array().unwrap().len(), 2);
+
+    // 9. `bsk get-html` defaults to 16 KiB in human stdout and unbounded with `--full`.
+    let html_compact = env.run_bsk(&["get-html"], &[]).await;
+    assert!(html_compact.status.success());
+    let html_full = env.run_bsk(&["get-html", "--full"], &[]).await;
+    assert!(html_full.status.success());
+    assert_eq!(
+        *seen_html_max_bytes.lock().unwrap(),
+        vec![Some(16 * 1024), None]
+    );
+
+    env.shutdown().await;
+}

@@ -512,6 +512,7 @@ mod tests {
             cached_url: Some("https://example.test/app".into()),
             cached_title: Some("App".into()),
             cache_reusable: true,
+            incremental_diff: None,
         };
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
         assert_eq!(

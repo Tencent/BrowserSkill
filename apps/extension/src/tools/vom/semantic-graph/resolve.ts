@@ -714,7 +714,8 @@ function precedingAxText(
     const sibling = graph.nodes.get(siblingId);
     if (!sibling || sibling.excluded) continue;
     const role = indexes.axRoleLower.get(siblingId) ?? "";
-    if (INTERACTIVE_ROLES.has(role)) break;
+    if (INTERACTIVE_ROLES.has(role) || indexes.hasNativeDescendant(siblingId)) break;
+    if (sibling.dom?.tag.toLowerCase() === "label" && clean(sibling.dom.attrs.for)) break;
     if (!TEXT_AX_ROLES.has(role) && role !== "generic") continue;
     const text = clean(axValue(sibling.ax?.name) ?? axValue(sibling.ax?.value))?.replace(
       /[：:]\s*$/,
@@ -734,11 +735,19 @@ function precedingDomText(
   const siblings = indexes.domChildren.get(node.domParentId) ?? [];
   const index = indexes.domSiblingIndex.get(node.id) ?? -1;
   for (let offset = 1; offset <= 4 && index - offset >= 0; offset += 1) {
-    const sibling = graph.nodes.get(siblings[index - offset]);
+    const siblingId = siblings[index - offset];
+    const sibling = graph.nodes.get(siblingId);
     if (!sibling || sibling.excluded) continue;
-    const siblingRole = domRole(sibling.dom?.tag.toLowerCase() ?? "", sibling.dom?.attrs ?? {});
-    if (siblingRole && INTERACTIVE_ROLES.has(siblingRole.toLowerCase())) break;
-    const text = indexes.domText(siblings[index - offset])?.replace(/[：:]\s*$/, "");
+    const siblingTag = sibling.dom?.tag.toLowerCase() ?? "";
+    const siblingRole = domRole(siblingTag, sibling.dom?.attrs ?? {});
+    if (
+      (siblingRole && INTERACTIVE_ROLES.has(siblingRole.toLowerCase())) ||
+      indexes.hasNativeDescendant(siblingId)
+    ) {
+      break;
+    }
+    if (siblingTag === "label" && clean(sibling.dom?.attrs.for)) break;
+    const text = indexes.domText(siblingId)?.replace(/[：:]\s*$/, "");
     if (text && text.length <= 80) return text;
   }
   return undefined;
@@ -773,10 +782,11 @@ function resolvedName(
     nativeLabelText(node, indexes) ??
     clean(attrs.title) ??
     clean(attrs.alt) ??
-    // Sensitive controls must never derive their name from inner StaticText/DOM
-    // content, which holds the revealed plaintext value on unlabelled inputs.
-    (isSensitive || axIgnored ? undefined : indexes.axText(node.id)) ??
-    (isSensitive ? undefined : indexes.domText(node.id));
+    // Sensitive controls and native <select> must never derive their name from
+    // inner StaticText/DOM content (plaintext value on unlabelled inputs, or
+    // concatenated <option> labels on unlabelled <select>).
+    (isSensitive || axIgnored || tag === "select" ? undefined : indexes.axText(node.id)) ??
+    (isSensitive || tag === "select" ? undefined : indexes.domText(node.id));
   if (name === undefined) {
     const formControl = FORM_TAGS.has(tag);
     if (formControl) {

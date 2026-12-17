@@ -2936,5 +2936,214 @@ describe("selection evidence", () => {
       expect(popupOut.text).toContain('@e2 button "Products" [expanded]');
       expect(popupOut.text).toContain('@e3 menuitem "Export" [has-submenu]');
     });
+
+    it("suppresses redundant derived container names, preserves canonical heading/[ctx:], collapses echoing LabelText, and prunes empty passive shells", () => {
+      const longTitle =
+        "SONGMICS 10-Tier Shoe Rack 40-50 Pairs Metal Storage Organizer Shelf Stand Black";
+      const out = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", name: "Shop" }),
+          node({
+            id: 2,
+            parentId: 1,
+            role: "main",
+            tag: "main",
+            name: `Search Results ${longTitle} $39.99 Email`,
+          }),
+          node({ id: 3, parentId: 2, role: "heading", tag: "h1", name: "Search Results" }),
+          node({
+            id: 4,
+            parentId: 2,
+            role: "list",
+            tag: "ul",
+            name: `${longTitle} $39.99 Compact Shoe Rack $19.99`,
+          }),
+          node({
+            id: 5,
+            parentId: 4,
+            role: "listitem",
+            tag: "li",
+            name: `${longTitle} $39.99`,
+          }),
+          node({
+            id: 50,
+            parentId: 5,
+            role: "article",
+            tag: "article",
+            name: `${longTitle} $39.99`,
+          }),
+          node({ id: 6, parentId: 50, role: "heading", tag: "h3", name: longTitle }),
+          node({ id: 60, parentId: 6, role: "link", tag: "a", name: longTitle }),
+          node({ id: 7, parentId: 50, role: "StaticText", tag: "#text", name: "$39.99" }),
+          node({ id: 8, parentId: 50, role: "button", tag: "button", name: "Add to Cart" }),
+          node({
+            id: 9,
+            parentId: 4,
+            role: "listitem",
+            tag: "li",
+            name: "Compact Shoe Rack $19.99",
+          }),
+          node({ id: 10, parentId: 9, role: "link", tag: "a", name: "Compact Shoe Rack" }),
+          node({ id: 11, parentId: 9, role: "StaticText", tag: "#text", name: "$19.99" }),
+          node({ id: 12, parentId: 9, role: "button", tag: "button", name: "Add to Cart" }),
+          // Explicit aria-label on a container must still be preserved.
+          node({
+            id: 13,
+            parentId: 2,
+            role: "navigation",
+            tag: "nav",
+            name: "Pagination",
+            attrs: { "aria-label": "Pagination" },
+          }),
+          node({ id: 14, parentId: 13, role: "link", tag: "a", name: "Next" }),
+          // Redundant LabelText wrapping an input with identical name collapses.
+          node({ id: 15, parentId: 2, role: "form", tag: "form", name: "Email" }),
+          node({ id: 16, parentId: 15, role: "LabelText", tag: "label", name: "Email" }),
+          node({ id: 17, parentId: 16, role: "textbox", tag: "input", name: "Email" }),
+          // Empty passive paragraph is pruned; empty status is preserved.
+          node({ id: 18, parentId: 2, role: "paragraph", tag: "p" }),
+          node({ id: 19, parentId: 2, role: "status", tag: "div" }),
+          // Single-echo listitem keeps 1-line compact form.
+          node({ id: 20, parentId: 4, role: "listitem", tag: "li", name: "Free shipping" }),
+          node({ id: 21, parentId: 20, role: "StaticText", tag: "#text", name: "Free shipping" }),
+        ]),
+      );
+
+      expect(out.text).toContain("    main\n");
+      expect(out.text).not.toContain(`main "Search Results`);
+      expect(out.text).toContain("      list\n");
+      expect(out.text).toContain("        listitem\n");
+      expect(out.text).toContain('        listitem "Free shipping"\n');
+      expect(out.text).toContain('      navigation "Pagination"\n');
+      expect(out.text).toContain("      form\n");
+      expect(out.text).not.toContain('LabelText "Email"');
+      expect(out.text).toContain('        @e6 textbox "Email" [empty]\n');
+      expect(out.text).not.toContain("\n      paragraph\n");
+      expect(out.text).toContain("\n      status");
+
+      expect(out.text).toContain(`          heading "${longTitle}"\n`);
+
+      const firstAdd = out.text
+        .split("\n")
+        .find((line) => line.includes('button "Add to Cart"') && line.includes("SONGMICS"));
+      expect(firstAdd).toBeDefined();
+      const ctxMatch = /\[ctx: ([^\]]+)\]/.exec(firstAdd!);
+      expect(ctxMatch).not.toBeNull();
+      expect(ctxMatch![1]).toBe(longTitle);
+    });
+
+    it("skips decorative ListMarker, collapses single-ref nav listitems, suppresses out-of-order/truncated derived names, and folds unnamed select options", () => {
+      const filler = Array.from({ length: 12 }, (_, i) => `Rating: ${70 + i}% $${19 + i}.99`).join(
+        " ",
+      );
+      const truncatedMainName = `Catalog ${filler}`.slice(0, 240);
+      const out = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", tag: "#document", name: "Catalog" }),
+          node({
+            id: 2,
+            parentId: 1,
+            role: "navigation",
+            tag: "nav",
+            name: "Categories",
+            attrs: { "aria-label": "Categories" },
+          }),
+          node({ id: 3, parentId: 2, role: "list", tag: "ul" }),
+          node({ id: 4, parentId: 3, role: "listitem", tag: "li" }),
+          node({ id: 5, parentId: 4, role: "ListMarker", tag: "::marker", name: "•" }),
+          node({ id: 6, parentId: 4, role: "link", tag: "a", name: "Home & Kitchen" }),
+          node({ id: 7, parentId: 1, role: "main", tag: "main", name: truncatedMainName }),
+          node({ id: 8, parentId: 7, role: "heading", tag: "h1", name: "Catalog" }),
+          node({ id: 9, parentId: 7, role: "list", tag: "ol", name: filler.slice(0, 240) }),
+          ...Array.from({ length: 12 }, (_, i) => {
+            const base = 100 + i * 10;
+            return [
+              node({
+                id: base,
+                parentId: 9,
+                role: "listitem",
+                tag: "li",
+                name: `Rating: ${70 + i}% $${19 + i}.99`,
+              }),
+              node({
+                id: base + 1,
+                parentId: base,
+                role: "ListMarker",
+                tag: "::marker",
+                name: `${i + 1}.`,
+              }),
+              // Emit percentage before "Rating:" to mimic Chrome's reordered children.
+              node({
+                id: base + 2,
+                parentId: base,
+                role: "StaticText",
+                tag: "#text",
+                name: `${70 + i}%`,
+              }),
+              node({
+                id: base + 3,
+                parentId: base,
+                role: "StaticText",
+                tag: "#text",
+                name: "Rating:",
+              }),
+              node({
+                id: base + 4,
+                parentId: base,
+                role: "StaticText",
+                tag: "#text",
+                name: `$${19 + i}.99`,
+              }),
+              node({
+                id: base + 5,
+                parentId: base,
+                role: "button",
+                tag: "button",
+                name: `Buy ${i}`,
+              }),
+            ];
+          }).flat(),
+          // Unnamed native <select> combobox folds <option> children into [options: ...],
+          // while a native multi-select listbox retains its option children.
+          node({ id: 500, parentId: 7, role: "combobox", tag: "select", value: "price" }),
+          node({
+            id: 501,
+            parentId: 500,
+            role: "option",
+            tag: "option",
+            name: "Relevance",
+            attrs: { value: "rel" },
+          }),
+          node({
+            id: 502,
+            parentId: 500,
+            role: "option",
+            tag: "option",
+            name: "Price",
+            attrs: { value: "price", selected: "" },
+          }),
+          node({ id: 510, parentId: 7, role: "listbox", tag: "select", name: "Tags" }),
+          node({
+            id: 511,
+            parentId: 510,
+            role: "option",
+            tag: "option",
+            name: "Metal",
+            attrs: { value: "metal" },
+          }),
+        ]),
+      );
+
+      expect(out.text).not.toContain("ListMarker");
+      expect(out.text).toContain('      list\n        @e1 link "Home & Kitchen"\n');
+      expect(out.text).toContain("    main\n");
+      expect(out.text).not.toContain('main "Catalog');
+      expect(out.text).toContain("      list\n        listitem\n");
+      expect(out.text).not.toContain('listitem "Rating:');
+      expect(out.text).toContain('combobox ="price" [options: rel="Relevance" | price="Price"*]');
+      expect(out.text).not.toContain('option "Relevance"');
+      expect(out.text).not.toContain('option "Price"');
+      expect(out.text).toContain('option "Metal"');
+    });
   });
 });
