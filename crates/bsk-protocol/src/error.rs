@@ -40,6 +40,14 @@ pub enum ErrorCode {
     MultipleBrowsersOnline,
     NoBrowserConnected,
     PairingRequired,
+    /// Requested capability requires Firefox enhanced mode (WebDriver BiDi).
+    EnhancedModeRequired,
+    /// Graceful Firefox quit was blocked by an open prompt or timed out.
+    RestartBlocked,
+    /// Host environment does not support Firefox enhanced mode (e.g. permanent private browsing, Snap/Flatpak).
+    EnhanceUnsupported,
+    /// Firefox restart or BiDi connection failed and was rolled back.
+    EnhanceFailed,
 }
 
 impl ErrorCode {
@@ -59,6 +67,10 @@ impl ErrorCode {
         Self::MultipleBrowsersOnline,
         Self::NoBrowserConnected,
         Self::PairingRequired,
+        Self::EnhancedModeRequired,
+        Self::RestartBlocked,
+        Self::EnhanceUnsupported,
+        Self::EnhanceFailed,
     ];
 
     pub const fn wire_name(self) -> &'static str {
@@ -78,6 +90,10 @@ impl ErrorCode {
             Self::MultipleBrowsersOnline => "multiple_browsers_online",
             Self::NoBrowserConnected => "no_browser_connected",
             Self::PairingRequired => "pairing_required",
+            Self::EnhancedModeRequired => "enhanced_mode_required",
+            Self::RestartBlocked => "restart_blocked",
+            Self::EnhanceUnsupported => "enhance_unsupported",
+            Self::EnhanceFailed => "enhance_failed",
         }
     }
 }
@@ -213,6 +229,12 @@ pub enum RpcErrorReason {
     Cancelled,
     CliParseError,
     DialogPending,
+    EnhanceDeclined,
+    BrowserRestarted,
+    BrowserRestarting,
+    DialogBeforeHook,
+    BidiSessionOrphaned,
+    TouchUnsupported,
 }
 
 impl RpcErrorReason {
@@ -340,6 +362,12 @@ impl RpcErrorReason {
         Self::Cancelled,
         Self::CliParseError,
         Self::DialogPending,
+        Self::EnhanceDeclined,
+        Self::BrowserRestarted,
+        Self::BrowserRestarting,
+        Self::DialogBeforeHook,
+        Self::BidiSessionOrphaned,
+        Self::TouchUnsupported,
     ];
 
     pub const fn as_str(self) -> &'static str {
@@ -467,6 +495,12 @@ impl RpcErrorReason {
             Self::Cancelled => "cancelled",
             Self::CliParseError => "cli_parse_error",
             Self::DialogPending => "dialog_pending",
+            Self::EnhanceDeclined => "enhance_declined",
+            Self::BrowserRestarted => "browser_restarted",
+            Self::BrowserRestarting => "browser_restarting",
+            Self::DialogBeforeHook => "dialog_before_hook",
+            Self::BidiSessionOrphaned => "bidi_session_orphaned",
+            Self::TouchUnsupported => "touch_unsupported",
         }
     }
 

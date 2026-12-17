@@ -419,11 +419,16 @@ fn render(reply: &EmulateResult, device: Option<&str>, format: Format) -> Result
                     if applied.user_agent.is_some() {
                         print!(" ua");
                     }
-                    if applied.touch == Some(true) {
+                    if applied.touch == Some(true)
+                        && !reply.warnings.iter().any(|w| w == "touch_unsupported")
+                    {
                         print!(" touch");
                     }
                 }
                 println!();
+            }
+            if !reply.warnings.is_empty() {
+                println!("warnings: {}", reply.warnings.join(", "));
             }
             if let Some(note) = &reply.note {
                 println!("note: {note}");

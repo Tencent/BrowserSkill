@@ -278,6 +278,65 @@ describe("ToolDispatcher", () => {
     dispatcher.stop();
   });
 
+  it("allows tool.session_stop to abort a settling operation and complete instead of returning operation_settling", async () => {
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 1, initialTabIds: [] })),
+        remove: vi.fn(async () => {}),
+        ensureActiveTab: vi.fn(async () => 10),
+      },
+    });
+    await sessions.start("owner");
+    const cdp = stubDispatcherCdp({
+      detachSession: vi.fn(async () => {}),
+    });
+    let captureAborted = false;
+    const debug = {
+      before: vi.fn(
+        async (_req: unknown, signal: AbortSignal) =>
+          new Promise<undefined>((_resolve, reject) => {
+            signal.addEventListener("abort", () => {
+              captureAborted = true;
+              reject(new DOMException("aborted", "AbortError"));
+            });
+          }),
+      ),
+      after: vi.fn(),
+      sync: vi.fn(),
+      releaseSession: vi.fn(),
+      dispose: vi.fn(),
+    };
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      cdp,
+      debug: debug as never,
+    });
+    dispatcher.start();
+
+    deliver({
+      id: "stuck-op",
+      method: "tool.screenshot",
+      operation_id: "op-stuck",
+      params: { session_id: "owner" },
+    });
+    await vi.waitFor(() => expect(debug.before).toHaveBeenCalled());
+
+    deliver({
+      id: "stop-op",
+      method: "tool.session_stop",
+      operation_id: "op-stop",
+      params: { session_id: "owner" },
+    });
+    await vi.waitFor(() => expect(sent.some((m) => "id" in m && m.id === "stop-op")).toBe(true));
+    const stopReply = sent.find((m) => "id" in m && m.id === "stop-op")!;
+    expect(stopReply).toEqual({ id: "stop-op", result: {} });
+    expect(captureAborted).toBe(true);
+    expect(sessions.has("owner")).toBe(false);
+    dispatcher.stop();
+  });
+
   afterEach(() => {
     resetBrowserObservationForTests();
     vi.unstubAllGlobals();
@@ -1195,6 +1254,34 @@ describe("ToolDispatcher", () => {
     });
   });
 
+  it("skips externalRequestMethods so enhance bridge RPCs do not race with unknown_method", async () => {
+    const { FIREFOX_ENHANCE_BRIDGE_METHODS } = await import("@/lib/firefox-enhance-bridge");
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 1, initialTabIds: [] })),
+        remove: vi.fn(),
+        ensureActiveTab: vi.fn(async () => 1),
+      },
+    });
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      externalRequestMethods: FIREFOX_ENHANCE_BRIDGE_METHODS,
+    });
+    dispatcher.start();
+    deliver(
+      makeRequest("enhance.probe_window", {
+        session_id: "s-1",
+        action: "open",
+        url: "about:blank#bsk-probe-test",
+      }),
+    );
+    deliver(makeRequest("enhance.prepare", { enhance_id: "e-1" }));
+    await flushMicrotasks();
+    expect(sent).toHaveLength(0);
+  });
+
   it("ignores non-request frames", async () => {
     const { transport, sent, deliver } = fakeTransport();
     const sessions = new SessionManager({
@@ -1330,6 +1417,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
     if (action === "wheel") {
       expect(cdp.send).toHaveBeenCalledWith(7, "Input.dispatchMouseEvent", {
@@ -1462,6 +1550,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
 
     await helpers.setHoverBypass("aa11", 7, true);
@@ -1482,6 +1571,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
   });
 
@@ -1541,12 +1631,14 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
 
     await helpers.releaseHoverLatch("aa11", 7);
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
   });
 
@@ -1597,7 +1689,9 @@ describe("ToolDispatcher", () => {
 
     expect(sent[0]).toMatchObject({ error: { code } });
     expect(cdp.releaseSessionTab).not.toHaveBeenCalled();
-    expect(sendMessage).not.toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }));
+    expect(sendMessage).not.toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }), {
+      frameId: 0,
+    });
     await helpers.withHoverReassert({ session_id: "aa11", tab_id: 7 }, async () => ({}));
     expect(cdp.send).toHaveBeenCalledExactlyOnceWith(7, "Input.dispatchMouseEvent", {
       type: "mouseMoved",
@@ -1610,7 +1704,9 @@ describe("ToolDispatcher", () => {
   it("releases the returned tab's hover before moving it and leaves other tabs alone", async () => {
     const sendMessage = vi.fn(async () => undefined);
     const move = vi.fn(async () => {
-      expect(sendMessage).toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }));
+      expect(sendMessage).toHaveBeenCalledWith(7, expect.objectContaining({ enabled: false }), {
+        frameId: 0,
+      });
       return { id: 7, windowId: 200, index: 4 };
     });
     vi.stubGlobal("chrome", {
@@ -1668,6 +1764,7 @@ describe("ToolDispatcher", () => {
       expect(sendMessage).not.toHaveBeenCalledWith(
         tabId,
         expect.objectContaining({ enabled: false }),
+        { frameId: 0 },
       );
       await helpers.withHoverReassert({ session_id: sessionId, tab_id: tabId }, async () => ({}));
       expect(cdp.send).toHaveBeenLastCalledWith(tabId, "Input.dispatchMouseEvent", {
@@ -1704,12 +1801,14 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
 
     await helpers.setHoverBypass("bb22", 7, false);
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
     expect(chrome.tabs.sendMessage).toHaveBeenCalledTimes(2);
   });
@@ -1808,6 +1907,7 @@ describe("ToolDispatcher", () => {
     expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
       7,
       expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
     );
   });
 
@@ -3216,10 +3316,14 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
       });
       await vi.waitFor(() => expect(sent).toHaveLength(1));
       expect(sent[0]).toMatchObject({ id: "hover-42", result: { tab_id: 42 } });
-      expect(sendMessage).toHaveBeenCalledWith(42, {
-        type: OVERLAY_AUTOMATION_BYPASS,
-        enabled: true,
-      });
+      expect(sendMessage).toHaveBeenCalledWith(
+        42,
+        {
+          type: OVERLAY_AUTOMATION_BYPASS,
+          enabled: true,
+        },
+        { frameId: 0 },
+      );
 
       // Closing tab 42 forgets both the hover latch and the per-tab bypass ownership entry.
       sendMessage.mockClear();
@@ -3254,10 +3358,14 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
         params: { session_id: "hover-cleanup", tab_id: 42, ref: "e3", settle_ms: 0 },
       });
       await vi.waitFor(() => expect(sent).toHaveLength(3));
-      expect(sendMessage).toHaveBeenCalledWith(42, {
-        type: OVERLAY_AUTOMATION_BYPASS,
-        enabled: true,
-      });
+      expect(sendMessage).toHaveBeenCalledWith(
+        42,
+        {
+          type: OVERLAY_AUTOMATION_BYPASS,
+          enabled: true,
+        },
+        { frameId: 0 },
+      );
     } finally {
       dispatcher.stop();
       vi.unstubAllGlobals();
@@ -3420,6 +3528,83 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
       d1.stop();
       d2.stop();
       vi.unstubAllGlobals();
+    }
+  });
+
+  it("wraps input tools with withRequestContext outside cooperation.run so guardedRunner is preserved", async () => {
+    const { transport, sent, deliver } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 4242, initialTabIds: [] })),
+        remove: vi.fn(),
+        ensureActiveTab: vi.fn(async () => 1),
+      },
+    });
+    await sessions.start("fx1");
+
+    const callOrder: string[] = [];
+    const baseCdp = stubDispatcherCdp({
+      send: vi.fn(async () => ({})),
+    });
+    baseCdp.withRequestContext = async (ctx, fn) => {
+      callOrder.push("withRequestContext");
+      ctx.usedFidelity = "synthetic";
+      // Mirror FirefoxCdpDriver: return a Proxy backed by the underlying driver.
+      const scoped = new Proxy(baseCdp, {});
+      return { result: await fn(scoped), inputFidelity: "synthetic" };
+    };
+
+    const fakeCooperation = {
+      sync: vi.fn(),
+      status: vi.fn(),
+      resume: vi.fn(),
+      release: vi.fn(),
+      run: vi.fn(async (_req, runner, _signal, execute) => {
+        callOrder.push("cooperation.run");
+        const guarded = {
+          ...runner,
+          verifyPointerTarget: vi.fn(async () => undefined),
+        };
+        return execute(guarded);
+      }),
+      isManaged: vi.fn(() => true),
+      onNavigation: vi.fn(),
+      onTabClosed: vi.fn(),
+      onTabReplaced: vi.fn(),
+      onCdpDetach: vi.fn(),
+      onDebuggerDetach: vi.fn(),
+      onDialogChanged: vi.fn(),
+      handleUserInput: vi.fn(),
+    };
+
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      cdp: baseCdp,
+      cooperation: fakeCooperation as unknown as ConstructorParameters<
+        typeof ToolDispatcher
+      >[0]["cooperation"],
+    });
+    // Spy on invokeTool to verify it receives the guarded runner intact (NOT unwrapped by withRequestContext).
+    let receivedVerifyPointerTarget = false;
+    (dispatcher as unknown as { invokeTool: (...args: unknown[]) => Promise<unknown> }).invokeTool =
+      async (...args: unknown[]) => {
+        const passedCdp = args[3] as { verifyPointerTarget?: unknown };
+        receivedVerifyPointerTarget = typeof passedCdp.verifyPointerTarget === "function";
+        return { tab_id: 1, x: 10, y: 20 };
+      };
+
+    dispatcher.start();
+    try {
+      deliver(makeRequest("tool.click", { session_id: "fx1", selector: "#btn" }));
+      await vi.waitFor(() => expect(sent).toHaveLength(1));
+      expect(callOrder).toEqual(["withRequestContext", "cooperation.run"]);
+      expect(receivedVerifyPointerTarget).toBe(true);
+      expect(sent[0]).toMatchObject({
+        result: { tab_id: 1, x: 10, y: 20, input_fidelity: "synthetic" },
+      });
+    } finally {
+      dispatcher.stop();
     }
   });
 });

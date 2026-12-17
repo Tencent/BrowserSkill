@@ -1,7 +1,6 @@
 import type { Viewport } from "@browser-skill/vom";
 import type { FrameDocument } from "../frame-document";
 import {
-  frameAxKey,
   frameBackendKey,
   type SemanticAxNode,
   type SemanticFrame,
@@ -17,14 +16,6 @@ export interface BuildSemanticGraphInput {
   excludedBackendNodeIds?: ReadonlySet<number>;
 }
 
-function domNodeId(frameId: string, backendNodeId: number): SemanticNodeId {
-  return `${frameId.length}:${frameId}:d:${backendNodeId}`;
-}
-
-function axNodeId(frameId: string, nodeId: string): SemanticNodeId {
-  return `${frameId.length}:${frameId}:a:${nodeId}`;
-}
-
 export function buildSemanticGraph(input: BuildSemanticGraphInput): SemanticGraph {
   const rootFrameId =
     input.rootFrameId ??
@@ -33,9 +24,8 @@ export function buildSemanticGraph(input: BuildSemanticGraphInput): SemanticGrap
     "root";
   const frames = new Map<string, SemanticFrame>();
   const nodes = new Map<SemanticNodeId, SemanticGraphNode>();
-  const nodeIdsByFrame = new Map<string, SemanticNodeId[]>();
   const nodeByFrameBackend = new Map<string, SemanticNodeId>();
-  const nodeByFrameAx = new Map<string, SemanticNodeId>();
+  let nextId = 1;
 
   for (const [frameOrder, document] of input.documents.entries()) {
     frames.set(document.frameId, {
@@ -52,10 +42,12 @@ export function buildSemanticGraph(input: BuildSemanticGraphInput): SemanticGrap
       order: frameOrder,
     });
 
-    const frameNodeIds: SemanticNodeId[] = [];
-    nodeIdsByFrame.set(document.frameId, frameNodeIds);
+    // Resolve edges using the native IDs inside each document. This also
+    // handles a parent that appears later in either source array.
+    const byBackend = new Map<number, SemanticGraphNode>();
+    const byAx = new Map<string, SemanticGraphNode>();
     for (const [index, dom] of document.domNodes.entries()) {
-      const id = domNodeId(document.frameId, dom.backendNodeId);
+      const id = byBackend.get(dom.backendNodeId)?.id ?? nextId++;
       const node: SemanticGraphNode = {
         id,
         frameId: document.frameId,
@@ -68,23 +60,20 @@ export function buildSemanticGraph(input: BuildSemanticGraphInput): SemanticGrap
             input.excludedBackendNodeIds?.has(dom.backendNodeId) === true),
       };
       nodes.set(id, node);
-      frameNodeIds.push(id);
+      byBackend.set(dom.backendNodeId, node);
       nodeByFrameBackend.set(frameBackendKey(document.frameId, dom.backendNodeId), id);
     }
 
     for (const [index, ax] of document.axNodes.entries()) {
-      const joinedId =
-        typeof ax.backendDOMNodeId === "number"
-          ? nodeByFrameBackend.get(frameBackendKey(document.frameId, ax.backendDOMNodeId))
-          : undefined;
-      const id = joinedId ?? axNodeId(document.frameId, ax.nodeId);
-      const existing = nodes.get(id);
-      if (existing) {
-        existing.ax = ax;
-        existing.axNodeId = ax.nodeId;
+      let node =
+        typeof ax.backendDOMNodeId === "number" ? byBackend.get(ax.backendDOMNodeId) : undefined;
+      node ??= byAx.get(ax.nodeId);
+      if (node) {
+        node.ax = ax;
+        node.axNodeId = ax.nodeId;
       } else {
-        nodes.set(id, {
-          id,
+        node = {
+          id: nextId++,
           frameId: document.frameId,
           ...(typeof ax.backendDOMNodeId === "number"
             ? { backendNodeId: ax.backendDOMNodeId }
@@ -97,27 +86,19 @@ export function buildSemanticGraph(input: BuildSemanticGraphInput): SemanticGrap
             (document.excludedBackendNodeIds?.has(ax.backendDOMNodeId) === true ||
               (document.frameId === rootFrameId &&
                 input.excludedBackendNodeIds?.has(ax.backendDOMNodeId) === true)),
-        });
-        frameNodeIds.push(id);
+        };
+        nodes.set(node.id, node);
       }
-      nodeByFrameAx.set(frameAxKey(document.frameId, ax.nodeId), id);
+      byAx.set(ax.nodeId, node);
     }
-  }
 
-  for (const document of input.documents) {
-    for (const dom of document.domNodes) {
-      const id = nodeByFrameBackend.get(frameBackendKey(document.frameId, dom.backendNodeId));
-      const node = id ? nodes.get(id) : undefined;
-      if (!node || dom.parentBackendNodeId === null) continue;
-      node.domParentId = nodeByFrameBackend.get(
-        frameBackendKey(document.frameId, dom.parentBackendNodeId),
-      );
+    for (const node of byBackend.values()) {
+      const parent = node.dom?.parentBackendNodeId;
+      if (parent != null) node.domParentId = byBackend.get(parent)?.id;
     }
     for (const ax of document.axNodes) {
-      const id = nodeByFrameAx.get(frameAxKey(document.frameId, ax.nodeId));
-      const node = id ? nodes.get(id) : undefined;
-      if (!node || !ax.parentId) continue;
-      node.axParentId = nodeByFrameAx.get(frameAxKey(document.frameId, ax.parentId));
+      const node = byAx.get(ax.nodeId);
+      if (node && ax.parentId) node.axParentId = byAx.get(ax.parentId)?.id;
     }
   }
 
@@ -152,7 +133,6 @@ export function buildSemanticGraph(input: BuildSemanticGraphInput): SemanticGrap
     rootFrameId,
     frames,
     nodes,
-    nodeIdsByFrame,
     nodeByFrameBackend,
   };
 }

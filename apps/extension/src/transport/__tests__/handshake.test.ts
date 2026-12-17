@@ -68,8 +68,50 @@ function deferredFakeTransport(): { transport: Transport; emit: (frame: Protocol
 
 describe("performHandshake", () => {
   it("advertises the protocol compatibility boundary", () => {
-    expect(PROTOCOL_VERSION).toBe("2.0");
+    expect(PROTOCOL_VERSION).toBe("2.1");
     expect(MIN_COMPATIBLE_PROTOCOL).toBe("2.0");
+  });
+
+  it("advertises engine=firefox and protocol floor 2.1 for Firefox clients", async () => {
+    let sentFrame: ProtocolFrame | null = null;
+    const transport = fakeTransport((req) => {
+      sentFrame = req;
+      return {
+        id: (req as { id: string }).id,
+        result: {
+          server: "browser-skill-daemon",
+          version: "0.5.0",
+          protocol_version: "2.1",
+          min_compatible_protocol: "2.0",
+          enhanced: false,
+        },
+      };
+    });
+    const outcome = await performHandshake(transport, {
+      instanceId: "ff001122",
+      browser: { name: "firefox", version: "160.0.1" },
+      label: "Firefox",
+      engine: "firefox",
+      rpcId: "hs-ff",
+    });
+    expect(sentFrame).toMatchObject({
+      id: "hs-ff",
+      method: "system.handshake",
+      params: {
+        engine: "firefox",
+        protocol_version: "2.1",
+        min_compatible_protocol: "2.1",
+      },
+    });
+    expect(outcome.result.enhanced).toBe(false);
+  });
+
+  it("detects Firefox user agents", () => {
+    expect(
+      detectBrowserMeta(
+        "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:160.0) Gecko/20100101 Firefox/160.0",
+      ),
+    ).toEqual({ name: "firefox", version: "160.0" });
   });
 
   it("sends system.handshake with identity and both compat fields", async () => {

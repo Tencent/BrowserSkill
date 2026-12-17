@@ -259,10 +259,9 @@ export async function normalizeDocument(
     const bounds = node.layout?.bounds ?? [];
     const visibility = node.layout?.styles.visibility || "visible";
     const zeroClipped = isClippedByCollapsedOverflowAncestor(node, decodedById, effectiveScale);
-    nodes.push({
-      ...node,
-      ...(zeroClipped ? { pointerEvents: "none", clickable: undefined, clippedOut: true } : {}),
-      ...(context.frameId ? { frameId: context.frameId } : {}),
+    // This decode belongs only to this normalization. Keep one node for
+    // the index, form enrichment and projection instead of cloning each row.
+    const normalized: NodeFacts = Object.assign(node, {
       ownerFrameBackendNodeId: context.ownerFrameBackendNodeId,
       localRect: null,
       rect: null,
@@ -279,6 +278,13 @@ export async function normalizeDocument(
         visibility !== "collapse" &&
         effectiveOpacity(node) >= 0.05,
     });
+    if (context.frameId) normalized.frameId = context.frameId;
+    if (zeroClipped) {
+      normalized.pointerEvents = "none";
+      normalized.clickable = undefined;
+      normalized.clippedOut = true;
+    }
+    nodes.push(normalized);
   }
   const index = await buildDocumentIndex(
     nodes,
