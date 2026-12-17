@@ -8,10 +8,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 ### 变更
 
 - CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`。使用 `--full` 或 `--no-compact` 可恢复展开的 JSON。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`。当页面未变或仅有文本变更时，校验通过后可复用上一份完整观察，`post` 同样适用。
-- CLI 对大页面采用 16 KiB 软预算，可折叠普通文本。`step` 和 `plan` 的部分结果会标记 `post.presentation.filtered` 和 `post.observation.truncated`。使用 `--json` 保留完整基线、`--full` 展开或 `--max-tokens` 指定采集预算。兼容的守护进程也会省去本地 IPC 中重复的缓存正文。MCP 默认行为不变。
+- CLI 对大页面优先按 16 KiB 软预算折叠独立纯文本；当交互控件或结构行本身仍超过 32 KiB 硬上限时，预览会保留页首与页尾并折叠中间内容（且不再因行内制表符导致整页折叠失效）。`step` 和 `plan` 的部分结果会标记 `post.presentation.filtered` 和 `post.observation.truncated`。使用 `--json` 保留完整基线、`--full` 展开或 `--max-tokens` 指定采集预算。兼容的守护进程也会省去本地 IPC 中重复的缓存正文。MCP 默认行为不变。
 - `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。
 - 普通文本 `bsk sync` 跳过未变的缓存正文。使用 `--full` 可在指定预算内取回当前 VOM，缓存不可用时会重新读取并同步引用。
-- 更新 Agent 指南，区分首次与后续导航、`step` 单步操作，并在 `SKILL.md` 内联给出 `bsk plan --steps` JSON 示例以引导多步骤表单、登录和筛选场景批处理。
+- 将主 `SKILL.md` 入口字节上限提升至 3,500 字节，并在其中补齐高频 CLI 速查：`step`/`plan` 核心动作字段（`fill`、`select`、`press`、`wheel`、`wait-for-element`）、`open`/`navigate`/`navigate-back`/`navigate-forward`/`reload` 均需 `--observation oN`、`bsk read`/`extract` 最小示例以及常用 `bsk tab` 子命令；同时 `step`/`plan` 参数校验报错会在发出 RPC 前直接提示预期 JSON 字段格式。
 
 ### 修复
 

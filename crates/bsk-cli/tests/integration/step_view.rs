@@ -90,3 +90,54 @@ fn existing_step_output_fails_locally_and_is_not_overwritten() {
     assert_eq!(std::fs::read_to_string(file).unwrap(), "previous result");
     assert!(!home.exists());
 }
+#[test]
+fn invalid_step_and_plan_params_echo_expected_action_schema_before_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("no-daemon");
+    for (args, expected_hint) in [
+        (
+            vec![
+                "step",
+                "--session",
+                "s",
+                "--action",
+                "fill",
+                "--params",
+                r#"{"ref":"e1","text":"Ada"}"#,
+                "--json",
+            ],
+            r#"fill expects {"ref":"eN","value":"..."}"#,
+        ),
+        (
+            vec![
+                "step",
+                "--session",
+                "s",
+                "--action",
+                "select",
+                "--params",
+                r#"{"ref":"e1","value":"36"}"#,
+                "--json",
+            ],
+            r#"select expects {"ref":"eN","values":["..."]}"#,
+        ),
+        (
+            vec![
+                "plan",
+                "--session",
+                "s",
+                "--steps",
+                r#"[{"action":"select","ref":"e1","value":"36"}]"#,
+                "--json",
+            ],
+            r#"select expects {"ref":"eN","values":["..."]}"#,
+        ),
+    ] {
+        let out = command(&home).args(&args).output().unwrap();
+        assert!(!out.status.success(), "{args:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        let msg = v["message"].as_str().unwrap();
+        assert!(msg.contains(expected_hint), "got: {msg}");
+        assert!(!home.exists());
+    }
+}

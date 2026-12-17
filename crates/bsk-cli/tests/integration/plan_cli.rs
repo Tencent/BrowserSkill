@@ -14,6 +14,15 @@ async fn run_cli(
     args: &[&str],
     refuse: Option<&'static str>,
 ) -> (std::process::Output, Vec<Value>) {
+    run_cli_with_vom(protocol, args, refuse, "button Done").await
+}
+
+async fn run_cli_with_vom(
+    protocol: &'static str,
+    args: &[&str],
+    refuse: Option<&'static str>,
+    vom_text: &str,
+) -> (std::process::Output, Vec<Value>) {
     let home = crate::support::short_tempdir();
     let sock = home.path().join("ipc.sock");
     let info = DaemonInfo::now(std::process::id(), sock.clone(), 0, "0.4.0");
@@ -25,6 +34,7 @@ async fn run_cli(
     let requests = Arc::new(Mutex::new(Vec::new()));
     let captured = requests.clone();
     let sock_for_srv = sock.clone();
+    let vom = vom_text.to_owned();
     let server = crate::support::spawn_raw_ipc_server(&sock, move |request| {
         captured.lock().unwrap().push(request.clone());
         let method = request["method"].as_str().unwrap();
@@ -40,8 +50,9 @@ async fn run_cli(
                     "browsers":[],"sessions":[]})
                 }
                 "tool.cooperate" => {
-                    json!({"tab_id":7,"context_id":"next","control_policy":"target",
-                    "kind":"baseline","observation":{"text":"button Done"}})
+                    json!({"tab_id":7,"context_id":"next","observation_id":"obs-next",
+                    "control_policy":"target","kind":"baseline","history_complete":true,
+                    "observation":{"text":vom,"truncated":false}})
                 }
                 _ => json!({"tab_id":7}),
             };
@@ -184,4 +195,100 @@ async fn an_invalid_plan_or_global_expect_never_reaches_the_daemon() {
         assert!(!output.status.success(), "{args:?}");
         assert!(requests.is_empty(), "{args:?}");
     }
+}
+
+#[tokio::test]
+async fn massive_interactive_page_is_hard_capped_across_step_plan_and_sync_unless_expanded() {
+    use std::fmt::Write as _;
+    let mut huge = String::from(
+        "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  heading \"Mega Thread\"\n  StaticText \"Snippet:\talpha\"\n",
+    );
+    for i in 0..3200 {
+        let _ = writeln!(
+            huge,
+            "  @e{} link \"User {i}\" [→ https://forum.test/u/{i}]\n  @e{} button \"Reply {i}\"",
+            i * 2 + 1,
+            i * 2 + 2
+        );
+    }
+    huge.push_str("  @e9999 link \"Next\" [→ https://forum.test/page/2]\n");
+    assert!(huge.len() > 250 * 1024);
+
+    // Default `step` and `plan` hard-cap the post-action VOM at <= 32 KiB while preserving head + tail.
+    for args in [
+        vec![
+            "step",
+            "--session",
+            "s",
+            "--context",
+            "c",
+            "--action",
+            "click",
+            "--params",
+            r#"{"ref":"e1"}"#,
+        ],
+        vec!["plan", "--session", "s", "--context", "c", "--steps", FORM],
+    ] {
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{args:?} => {output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let text = reply["post"]["observation"]["text"].as_str().unwrap();
+        assert!(text.len() <= 32 * 1024, "len={}", text.len());
+        assert!(text.contains("heading \"Mega Thread\""));
+        assert!(text.contains("link \"Next\""));
+        assert_eq!(
+            reply["post"]["presentation"]["strategy"],
+            "hard_cap_preview"
+        );
+        assert_eq!(reply["post"]["presentation"]["filtered"], true);
+        assert_eq!(reply["post"]["observation"]["truncated"], true);
+        assert_eq!(reply["post"]["observation"]["capture_truncated"], false);
+        let total = reply["post"]["presentation"]["total_lines"]
+            .as_u64()
+            .unwrap();
+        let shown = reply["post"]["presentation"]["shown_lines"]
+            .as_u64()
+            .unwrap();
+        let omitted = reply["post"]["presentation"]["omitted_lines"]
+            .as_u64()
+            .unwrap();
+        assert_eq!(shown + omitted, total);
+        assert!(omitted > 1000);
+    }
+
+    // `--full` and `--json` preserve the complete 250+ KiB observation intact.
+    for extra in ["--full", "--json"] {
+        let args = [
+            "step",
+            "--session",
+            "s",
+            "--context",
+            "c",
+            "--action",
+            "click",
+            "--params",
+            r#"{"ref":"e1"}"#,
+            extra,
+        ];
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{extra} => {output:?}");
+        let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(reply["post"]["observation"]["text"], huge);
+        assert_eq!(reply["post"]["observation"]["truncated"], false);
+    }
+
+    // Default human `bsk sync` applies the same hard cap; `bsk sync --full` restores full VOM.
+    let (sync_default, _) = run_cli_with_vom("2.0", &["sync", "--session", "s"], None, &huge).await;
+    assert!(sync_default.status.success(), "{sync_default:?}");
+    let default_out = String::from_utf8(sync_default.stdout).unwrap();
+    assert!(default_out.len() <= 33 * 1024, "len={}", default_out.len());
+    assert!(default_out.contains("strategy=hard_cap_preview"));
+    assert!(default_out.contains("heading \"Mega Thread\""));
+    assert!(default_out.contains("link \"Next\""));
+
+    let (sync_full, _) =
+        run_cli_with_vom("2.0", &["sync", "--session", "s", "--full"], None, &huge).await;
+    assert!(sync_full.status.success(), "{sync_full:?}");
+    let full_out = String::from_utf8(sync_full.stdout).unwrap();
+    assert!(full_out.contains(&huge));
 }

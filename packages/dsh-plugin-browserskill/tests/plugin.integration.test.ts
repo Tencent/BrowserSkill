@@ -15,7 +15,10 @@ import { Context } from "@deepseek-ai/cordis";
 import { createScope, scopeTarget } from "@deepseek-ai/dsh-scope";
 import { renderSkillContent, SkillRegistry } from "@deepseek-ai/dsh-skill";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { validateSkillDirectory } from "../../../scripts/lib/validate-skill.mjs";
+import {
+  CANONICAL_SKILL_MAX_ENTRY_BYTES,
+  validateSkillDirectory,
+} from "../../../scripts/lib/validate-skill.mjs";
 import * as BrowserSkillPlugin from "../src/index.mjs";
 import { compareSemver, isProtocolCompatible, parseBskVersionOutput } from "../src/version.mjs";
 
@@ -122,7 +125,7 @@ describe("@wxg-prc-cpg/browser-skill-dsh-plugin end-to-end integration", () => {
     process.env[pathKey] = pathWithoutBsk(savedEnv.PATH ?? "");
 
     const canonical = validateSkillDirectory(join(repoRoot, "crates", "bsk-cli", "skill"), {
-      maxEntryBytes: 2_000,
+      maxEntryBytes: CANONICAL_SKILL_MAX_ENTRY_BYTES,
     });
 
     // Mount our plugin BEFORE SkillRegistry to verify Cordis `ctx.inject(["skills"])`
@@ -331,7 +334,7 @@ describe("@wxg-prc-cpg/browser-skill-dsh-plugin end-to-end integration", () => {
       process.env[pathKey] = pathWithoutBsk(savedEnv.PATH ?? "");
 
       const canonical = validateSkillDirectory(join(repoRoot, "crates", "bsk-cli", "skill"), {
-        maxEntryBytes: 2_000,
+        maxEntryBytes: CANONICAL_SKILL_MAX_ENTRY_BYTES,
       });
 
       const root = new Context();

@@ -820,23 +820,32 @@ fn skill_md_budget_and_rt05_safety_invariants_gate() {
     let skill_path = manifest_dir.join("skill/SKILL.md");
     let content = std::fs::read_to_string(&skill_path).unwrap();
 
-    // 1. Hard UTF-8 byte ceiling <= 2,000 bytes (both LF and CRLF).
+    // 1. Hard UTF-8 byte ceiling <= 3,500 bytes (both LF and CRLF).
     assert!(
-        content.len() <= 2_000,
-        "SKILL.md is {} bytes (must be <= 2,000)",
+        content.len() <= 3_500,
+        "SKILL.md is {} bytes (must be <= 3,500)",
         content.len()
     );
     let crlf_len = content.replace("\r\n", "\n").replace('\n', "\r\n").len();
     assert!(
-        crlf_len <= 2_000,
-        "SKILL.md CRLF length is {} bytes (must be <= 2,000)",
+        crlf_len <= 3_500,
+        "SKILL.md CRLF length is {} bytes (must be <= 3,500)",
         crlf_len
     );
 
-    // 2. Zero-ceremony workflow primitives documented; Wave 4 `bsk flow` NOT prematurely documented.
+    // 2. Zero-ceremony workflow primitives & high-frequency CLI quick-ref documented;
+    //    Wave 4 `bsk flow` and nonexistent `tab switch` NOT documented.
     assert!(content.contains("bsk open"));
     assert!(content.contains("bsk sync"));
     assert!(content.contains("bsk close"));
+    assert!(content.contains("bsk plan --steps"));
+    assert!(content.contains("navigate-back"));
+    assert!(content.contains("bsk read"));
+    assert!(content.contains("bsk tab"));
+    assert!(
+        !content.contains("tab switch"),
+        "SKILL.md must use `tab select`, not nonexistent `tab switch`"
+    );
     assert!(
         !content.contains("bsk flow"),
         "SKILL.md must not mention unimplemented Wave 4 'bsk flow'"

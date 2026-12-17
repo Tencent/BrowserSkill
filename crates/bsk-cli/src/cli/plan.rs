@@ -242,7 +242,8 @@ fn wait_step(
     fields
         .entry("state")
         .or_insert_with(|| Value::from("visible"));
-    let params = step::typed::<WaitForElementParams>(&Value::Object(fields))?;
+    let params = step::typed::<WaitForElementParams>(&Value::Object(fields))
+        .context(r#"wait-for-element expects {"ref":"eN"|"selector":"...","state":"visible"}"#)?;
     step::target(&params, true)?;
     let timeout = orchestration::tool_ipc_timeout(&Method::ToolWaitForElement, &params);
     Ok(Step {

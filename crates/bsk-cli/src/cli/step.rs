@@ -163,6 +163,24 @@ pub(crate) fn prepare(args: &StepArgs) -> anyhow::Result<(Method, Value)> {
         params,
     )
 }
+fn action_shape_hint(action: Action) -> &'static str {
+    match action {
+        Action::Click => r#"click expects {"ref":"eN"} or {"selector":"..."}"#,
+        Action::Press => {
+            r#"press expects {"key":"Enter","ref":"eN"} (ref/selector optional; untargeted needs --observation)"#
+        }
+        Action::Fill => r#"fill expects {"ref":"eN","value":"..."}"#,
+        Action::Hover => r#"hover expects {"ref":"eN"} or {"selector":"..."}"#,
+        Action::Select => r#"select expects {"ref":"eN","values":["..."]}"#,
+        Action::Drag => {
+            r#"drag expects {"source":{"ref":"e1"},"target":{"ref":"e2"}} or {"source":{...},"delta":{"x":0,"y":100}}"#
+        }
+        Action::ScrollTo => r#"scroll-to expects {"ref":"eN"} or {"selector":"..."}"#,
+        Action::Wheel => r#"wheel expects {"delta_y":600,"ref":"eN"} (ref optional)"#,
+        Action::Navigate => r#"navigate expects {"url":"https://..."}"#,
+    }
+}
+
 /// Validate one action's protocol fields against its protocol type.
 pub(crate) fn action_params(
     session: &str,
@@ -194,21 +212,48 @@ pub(crate) fn action_params(
     }
     let result = match action {
         Action::Click => {
-            let parsed: ClickParams =
-                serde_json::from_value(v.clone()).context("invalid action parameters")?;
+            let parsed: ClickParams = serde_json::from_value(v.clone())
+                .context("invalid action parameters")
+                .with_context(|| action_shape_hint(action))?;
             let normalized = serde_json::to_value(&parsed)?;
-            known_keys(&v, &normalized)?;
-            super::orchestration::validate_click_params(&parsed).map_err(anyhow::Error::msg)?;
+            known_keys(&v, &normalized).with_context(|| action_shape_hint(action))?;
+            super::orchestration::validate_click_params(&parsed)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| action_shape_hint(action))?;
             (Method::ToolClick, normalized)
         }
-        Action::Press => (Method::ToolPress, typed::<PressParams>(&v)?),
-        Action::Fill => (Method::ToolFill, typed::<FillParams>(&v)?),
-        Action::Hover => (Method::ToolHover, typed::<HoverParams>(&v)?),
-        Action::Select => (Method::ToolSelect, typed::<SelectParams>(&v)?),
-        Action::Drag => (Method::ToolDrag, typed::<DragParams>(&v)?),
-        Action::ScrollTo => (Method::ToolScrollTo, typed::<ScrollToParams>(&v)?),
-        Action::Wheel => (Method::ToolWheel, typed::<WheelParams>(&v)?),
-        Action::Navigate => (Method::ToolNavigate, typed::<NavigateParams>(&v)?),
+        Action::Press => (
+            Method::ToolPress,
+            typed::<PressParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Fill => (
+            Method::ToolFill,
+            typed::<FillParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Hover => (
+            Method::ToolHover,
+            typed::<HoverParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Select => (
+            Method::ToolSelect,
+            typed::<SelectParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Drag => (
+            Method::ToolDrag,
+            typed::<DragParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::ScrollTo => (
+            Method::ToolScrollTo,
+            typed::<ScrollToParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Wheel => (
+            Method::ToolWheel,
+            typed::<WheelParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Navigate => (
+            Method::ToolNavigate,
+            typed::<NavigateParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
     };
     match action {
         Action::Navigate | Action::Click => {}
@@ -975,6 +1020,10 @@ mod tests {
             (
                 Action::Drag,
                 r#"{"source":{"ref":"e1"},"target":{"ref":"e2"},"mode":"click-move-click"}"#,
+            ),
+            (
+                Action::Drag,
+                r#"{"source":{"ref":"e1"},"delta":{"x":0,"y":100}}"#,
             ),
             (Action::ScrollTo, r#"{"ref":"e1"}"#),
             (Action::Wheel, r#"{"delta_y":100,"delta_x":0}"#),
