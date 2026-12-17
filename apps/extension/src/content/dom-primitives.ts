@@ -1,6 +1,7 @@
 import {
   OVERLAY_HOST_LEGACY_ATTR,
   RECORD_PASSWORD_ATTRIBUTE,
+  revealedPasswordInput,
   sensitiveAutocomplete,
 } from "@/lib/dom-predicates";
 import { isOverlayHostElementName, OVERLAY_HOST_MARKER_ATTR } from "@/lib/overlay-bridge";
@@ -194,7 +195,15 @@ export function isSensitiveFormField(
     target.hasAttribute(RECORD_PASSWORD_ATTRIBUTE) ||
     Boolean(formerPasswords?.has(target)) ||
     sharedFormerPasswords().has(target) ||
-    sensitiveAutocomplete(target.getAttribute("autocomplete"))
+    sensitiveAutocomplete(target.getAttribute("autocomplete")) ||
+    // The sets above only know a type change they watched happen. This also
+    // covers a password shown before capture began and a toggle that swaps in
+    // a new text input.
+    revealedPasswordInput(target.tagName, {
+      type: target.getAttribute("type") ?? undefined,
+      name: target.getAttribute("name") ?? undefined,
+      id: target.id || undefined,
+    })
   );
 }
 

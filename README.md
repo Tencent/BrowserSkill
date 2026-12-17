@@ -200,6 +200,8 @@ Use `bsk --help` or `bsk <command> --help` for command options. Always stop your
 
 In WorkBuddy/CodeBuddy, or hosts that reap command children, the agent should reuse an existing daemon or run `bsk daemon start --foreground` in a managed background task, then verify it from a separate tool call. Follow the [host setup guide](docs/sandboxed-agents.md) for shared `BSK_HOME`, `BSK_AUTO_START=0`, and the independent-terminal fallback when the host cannot keep a task alive.
 
+For a supervisor that starts the local daemon once at sign-in, use `bsk daemon start --foreground --daemon-idle never` to keep it available even when no browser is connected. The supervisor owns startup and restart, and `bsk daemon stop` still stops the daemon.
+
 ### Close an unused Agent Window
 
 Ask your agent to end its browser session when the task finishes. If a task was interrupted and its Agent Window is still open, list sessions from the same daemon:

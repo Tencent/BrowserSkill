@@ -167,6 +167,9 @@ jobs:
       - name: Verify background startup refusal inside the runner Job
         run: cargo test -p bsk --test windows_daemon_start --locked restrictive_job_refuses_explicit_and_automatic_start_without_a_daemon -- --exact
 
+      - name: Verify supervised daemon idle policy on Windows
+        run: cargo test -p bsk --test process_env --locked idle_env
+
       - name: Run Windows cancellation process tests
         run: cargo test -p bsk --test parent_cancel --locked
 
