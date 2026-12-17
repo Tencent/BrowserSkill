@@ -14,7 +14,7 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## CLI
 
-1. **Open & Navigate**: `bsk open "<url>"` syncs (`navigate`/`goto`, `navigate-back`/`back`, `forward`, `reload`). Unshared Agent Window navigations & DOM delta drags reuse context automatically; `eval`, visual clicks, untargeted `press`/`wheel`, and borrowed tabs need `--observation oN` (`obs`/`post.obs`).
+1. **Open & Navigate**: `bsk open "<url>"` syncs (`navigate`/`goto`, `navigate-back`/`back`, `forward`, `reload`). Unshared Agent Window navigations (chainable `back && forward && reload`), `tab close` & delta drags need no `--observation`; `eval`, visual clicks, untargeted `press`/`wheel`, and borrowed tabs need `--observation oN`.
 2. **Batch & Chain First** (avoid 1-action turns; syncs emit compact `@vom-diff 1` on same-page updates):
    - **Preferred batch**: `bsk plan -- fill @e1 'Ada' select @e2 'CN' click @e3` (options like `--until-visible '<css>'` go before `--`). Inline actions: `click|hover|scroll|wait TARGET`, `fill|select TARGET VALUE`, `press TARGET KEY`, `wheel TARGET DY`, `drag SRC DST`.
    - **Multi-line / advanced**: `bsk plan --stdin <<'EOF'` (1 action/line) or [`bsk plan --steps` JSON](references/step-and-cache.md) (`expect` / multi-select).

@@ -2667,36 +2667,98 @@ describe("same-document routes, concurrent background observation, and handler f
       ),
     ).toEqual({ tab_id: 7 });
 
+    // Consecutive chained navigations (e.g. back && forward && reload) reuse the
+    // prior completed agent navigation's context on an unshared target-policy tab
+    // without an intermediate sync, while non-navigation actions or wrong contexts fail.
+    f.controller.invalidate(7);
+    // Simulate navigation completing after its onBeforeNavigate invalidation.
+    const chained = await fixture();
+    expect(
+      await chained.run({ url: "https://example.test/step1" }, "tool.navigate", async (runner) => {
+        await runner.send(7, "Page.navigate", { url: "https://example.test/step1" });
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+    chained.change({ document: "doc-step1", url: "https://example.test/step1" }, false);
+    // Wrong context_id is still rejected even during a navigation chain.
+    expect(await chained.run({ context_id: "wrong-ctx" }, "tool.navigate_back")).toMatchObject({
+      data: { reason: "control_context_invalid", effect_state: "none" },
+    });
+    // Non-navigation DOM click still requires sync after navigation.
+    expect(await chained.run({ ref: "e1" }, "tool.click")).toMatchObject({
+      data: { reason: "control_context_invalid", effect_state: "none" },
+    });
+    // Matching context_id or omitted context_id (daemon clears implicit tab context
+    // after navigation) chains navigate_back -> navigate_forward -> reload cleanly.
+    expect(
+      await chained.run({ context_id: undefined }, "tool.navigate_back", async (runner) => {
+        await runner.send(7, "Page.navigateToHistoryEntry", { entryId: 1 });
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+    chained.change({ document: "doc-back", url: "https://fixture.test" }, false);
+    expect(
+      await chained.run({ context_id: undefined }, "tool.navigate_forward", async (runner) => {
+        await runner.send(7, "Page.navigateToHistoryEntry", { entryId: 2 });
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+    chained.change({ document: "doc-fwd", url: "https://example.test/step1" }, false);
+    expect(
+      await chained.run({}, "tool.reload", async (runner) => {
+        await runner.send(7, "Page.reload", {});
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+
     // Opening a new tab right after the agent navigated/reloaded its own unshared tab
     // reconciles the new document cleanly instead of failing with a false takeover error.
-    f.change({ document: "doc-after-nav", url: "https://example.test/next" }, false);
+    chained.change({ document: "doc-after-reload", url: "https://example.test/step1" }, false);
     expect(
-      await f.controller.run(
+      await chained.controller.run(
         {
           id: "tab-create-after-nav",
           method: "tool.tab_create",
           params: { session_id: "s", url: "https://example.test/tab2" },
         },
-        f.cdp,
-        f.abort.signal,
+        chained.cdp,
+        chained.abort.signal,
         async () => ({ tab_id: 8, window_id: 100 }),
       ),
     ).toEqual({ tab_id: 8, window_id: 100 });
 
+    // Private unshared Agent Window tab_close authorizes with active context (no --observation),
+    // even if an unrelated child iframe navigated since sync.
+    const closer = await fixture();
+    closer.controller.invalidateChildFrames(7);
+    expect(
+      await closer.run({}, "tool.tab_close", async () => ({ tab_id: 7, closed: true })),
+    ).toEqual({ tab_id: 7, closed: true });
+
     // A human address-bar navigation invalidates the root document without a completed
-    // agent navigation, so manageTabs must reject switching/creating tabs.
+    // agent navigation, so manageTabs and chained navigations must both reject.
     const humanNav = await fixture();
     humanNav.controller.invalidate(7);
     humanNav.change({ document: "doc-address-bar", url: "https://other.test" }, false);
+    expect(await humanNav.run({}, "tool.reload")).toMatchObject({
+      data: { reason: "control_context_invalid", effect_state: "none" },
+    });
+    const humanNavTab = await fixture();
+    humanNavTab.controller.invalidate(7);
+    humanNavTab.change({ document: "doc-address-bar", url: "https://other.test" }, false);
     expect(
-      await humanNav.controller.run(
+      await humanNavTab.controller.run(
         {
           id: "tab-create-after-human-address-bar-nav",
           method: "tool.tab_create",
           params: { session_id: "s", url: "https://example.test/tab2" },
         },
-        humanNav.cdp,
-        humanNav.abort.signal,
+        humanNavTab.cdp,
+        humanNavTab.abort.signal,
         async () => ({ tab_id: 8, window_id: 100 }),
       ),
     ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
@@ -2709,6 +2771,9 @@ describe("same-document routes, concurrent background observation, and handler f
     expect(await borrowed.run({ url: "https://example.test/next" }, "tool.navigate")).toMatchObject(
       { data: { reason: "observation_required", effect_state: "none" } },
     );
+    expect(await borrowed.run({}, "tool.tab_close")).toMatchObject({
+      data: { reason: "observation_required", effect_state: "none" },
+    });
     expect(
       await borrowed.run({ source: { ref: "e1" }, delta: { x: 40, y: 0 } }, "tool.drag"),
     ).toMatchObject({ data: { reason: "observation_required", effect_state: "none" } });
