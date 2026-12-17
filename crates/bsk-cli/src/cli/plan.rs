@@ -53,11 +53,17 @@ pub struct PlanArgs {
     pub scope: Option<String>,
     #[arg(long)]
     pub tab_id: Option<i64>,
-    /// JSON array of 1-20 steps. Each is an object with `action` (click, fill, select,
-    /// press, hover, scroll-to, wheel, drag or wait-for-element), that action's protocol
-    /// fields (ref/selector/value/values/key/etc.) and optional `expect`.
-    #[arg(long)]
-    pub steps: String,
+    /// JSON array of 1-20 steps with action fields and optional per-step expect checks.
+    /// Supports wheel, drag, multiple select values and custom action fields.
+    #[arg(long, required_unless_present = "actions", conflicts_with = "actions")]
+    pub steps: Option<String>,
+    /// Actions after --, e.g. `bsk plan -- fill @e1 'Ada Lovelace' click @e2`.
+    ///
+    /// Pass TARGET after click, hover, scroll-to or wait-for-element. Use
+    /// fill TARGET VALUE, select TARGET VALUE or press TARGET KEY for other actions.
+    /// A target is a ref or CSS selector.
+    #[arg(last = true, value_name = "ACTION", num_args = 1..)]
+    pub actions: Vec<String>,
     /// Known CSS selector (main document and accessible iframes) that should become visible after the last step.
     #[arg(long)]
     pub until_visible: Option<String>,
@@ -254,6 +260,43 @@ fn wait_step(
         wait: true,
         timeout,
     })
+}
+
+/// Translate shell arguments into the same step objects as --steps.
+fn inline_steps(words: &[String]) -> anyhow::Result<Value> {
+    let mut steps = Vec::new();
+    let mut words = words.iter().map(String::as_str);
+    while let Some(action) = words.next() {
+        let index = steps.len();
+        ensure!(index < MAX_STEPS, "a plan needs 1 to {MAX_STEPS} steps");
+        let (field, syntax) = match action {
+            "click" | "hover" | "scroll-to" | "wait-for-element" => (None, "TARGET"),
+            "fill" => (Some("value"), "TARGET VALUE"),
+            "select" => (Some("values"), "TARGET VALUE"),
+            "press" => (Some("key"), "TARGET KEY"),
+            _ => anyhow::bail!(
+                "step {index}: unsupported inline action; use click, fill, select, press, hover, scroll-to, wait-for-element, or --steps JSON"
+            ),
+        };
+        let missing = || format!("step {index}: use {action} {syntax}");
+        let target = words.next().with_context(missing)?;
+        let target_field = if super::interaction::looks_like_ref(target) {
+            "ref"
+        } else {
+            "selector"
+        };
+        let mut step = json!({"action": action, (target_field): target});
+        if let Some(field) = field {
+            let value = words.next().with_context(missing)?;
+            step[field] = if action == "select" {
+                json!([value])
+            } else {
+                value.into()
+            };
+        }
+        steps.push(step);
+    }
+    Ok(Value::Array(steps))
 }
 
 /// Mirrors what the extension's target policy treats as a DOM-targeted action.
@@ -467,7 +510,6 @@ fn compact_post(args: &PlanArgs) -> bool {
         && args.max_tokens != Some(0)
         && args.baseline.is_none()
         && args.save_full.is_none()
-        && args.until_visible.is_none()
         && args.match_text.is_empty()
 }
 
@@ -477,7 +519,10 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
         "--expect and --depends-on do not apply to a plan; put expect on the steps it protects"
     );
     step::check_follow_args(args.until_visible.as_deref(), &args.match_text)?;
-    let steps: Value = serde_json::from_str(&args.steps).context("parse --steps JSON")?;
+    let steps = match args.steps.as_deref() {
+        Some(steps) => serde_json::from_str(steps).context("parse --steps JSON")?,
+        None => inline_steps(&args.actions)?,
+    };
     let mut plan = Plan::prepare(
         args.session.clone().unwrap_or_default(),
         &steps,
@@ -489,7 +534,7 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     plan.wait_timeout_ms = args.wait_timeout_ms;
     plan.max_tokens = super::effective_max_tokens(args.max_tokens);
     plan.hydrate_cache = args.baseline.is_none();
-    plan.compact = compact_post(args) && !plan.steps.iter().any(|step| step.wait);
+    plan.compact = compact_post(args);
     Ok(plan)
 }
 
@@ -543,7 +588,10 @@ pub fn dispatch(
             reply,
             exit,
             args.output.is_compact() && args.max_tokens != Some(0),
-            matches!(format, Format::Human) && args.max_tokens.is_none() && compact_post(&args),
+            matches!(format, Format::Human)
+                && args.output.is_compact()
+                && args.max_tokens.is_none()
+                && args.baseline.is_none(),
         )
 }
 
@@ -551,6 +599,60 @@ pub fn dispatch(
 mod tests {
     use super::*;
     use bsk_protocol::RpcError;
+    use clap::Parser;
+
+    #[test]
+    fn inline_actions_use_the_same_plan_validation_and_keep_literal_arguments() {
+        let cli = super::super::Cli::try_parse_from([
+            "bsk",
+            "plan",
+            "--context",
+            "c1",
+            "--",
+            "fill",
+            "@e1",
+            "--Ada Lovelace",
+            "select",
+            "#preferences select",
+            "monthly plan",
+            "wait-for-element",
+            "#summary",
+            "press",
+            "e5",
+            "Enter",
+        ])
+        .unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let plan = prepare(&args, &cli.flags).unwrap();
+        assert_eq!(plan.context.as_deref(), Some("c1"));
+        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps[0].params["ref"], "@e1");
+        assert_eq!(plan.steps[0].params["value"], "--Ada Lovelace");
+        assert_eq!(plan.steps[1].params["selector"], "#preferences select");
+        assert_eq!(plan.steps[1].params["values"], json!(["monthly plan"]));
+        assert_eq!(plan.steps[2].params["state"], "visible");
+        assert_eq!(plan.steps[3].params["key"], "Enter");
+        assert!(plan.compact);
+    }
+
+    #[test]
+    fn inline_plan_rejects_incomplete_or_mixed_inputs_before_running() {
+        let parse = |argv: &[&str]| {
+            super::super::Cli::try_parse_from(
+                ["bsk", "plan"].into_iter().chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--steps", "[]", "--", "click", "@e1"]).is_err());
+        let cli = parse(&["--", "click", "@e1", "fill", "@e2"]).unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let error = prepare(&args, &cli.flags).unwrap_err();
+        assert_eq!(error.to_string(), "step 1: use fill TARGET VALUE");
+    }
 
     fn prepared(steps: Value) -> Plan {
         Plan::prepare("s".into(), &steps, Some("c".into()), Some("o".into())).unwrap()

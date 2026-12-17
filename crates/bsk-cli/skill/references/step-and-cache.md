@@ -59,6 +59,17 @@ context. `plan` runs them in order and then synchronizes, so one model turn repl
 one turn per action. Use separate calls in the cases below.
 
 ```sh
+bsk plan -- fill @e3 'Ada Lovelace' select @e4 ZJ click @e6
+```
+
+After `--`, use `fill TARGET VALUE`, `select TARGET VALUE` (one value),
+`press TARGET KEY`, or `click|hover|scroll-to|wait-for-element TARGET`.
+Targets are observed refs or CSS selectors. `wait-for-element` waits for
+visibility. Quote values and selectors with spaces as single shell arguments.
+Put plan options before `--`. Use `--steps` JSON for other action fields,
+multiple select values, or per-step conditions.
+
+```sh
 bsk plan --session SID --context CURRENT --until-visible '#summary' --steps '[
   {"action":"fill","ref":"e3","value":"Ada"},
   {"action":"select","ref":"e4","values":["ZJ"]},
@@ -143,11 +154,12 @@ tab cache. `post.obs` and `post.ctx` expose the short aliases alongside
 `post.observation_id` and `post.context_id`. Run `bsk sync --full` whenever you
 need the entire page back.
 
-Inspect action results and `post` separately. Use `post.observation_id` for
-the next untargeted action. `--until-visible`, a filter, save, supplied baseline or action
-failure retains normal post-action observation handling. Never repeat a write
-to retrieve its result. Use `bsk sync --full` on the same tab if needed.
-This refreshes missing text and refs within the requested token budget.
+Inspect action results and `post` separately. Use `post.obs` with
+`--observation` for the next untargeted action. Successful readiness waits
+still use compact post-action replies. If a wait fails, inspect the preview
+and the wait result. `--save-full` writes the complete receipt before the
+default stdout preview. To retrieve more page evidence after an action, use
+`bsk sync --full` on the same tab or `bsk view <saved-file>`.
 
 For `sync` and the `post` of `step` or `plan`, reuse a page only if you hold
 the preceding complete, unfiltered observation for this session and tab.

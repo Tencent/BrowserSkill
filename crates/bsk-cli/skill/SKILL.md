@@ -14,10 +14,10 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## CLI
 
-1. **Navigate**: `bsk open "<url>"` syncs. Later navigations (`open`, `navigate`, `navigate-back`, `navigate-forward`, `reload`) need `--observation oN` (header `obs` or `post.obs`).
+1. **Navigate**: `bsk open "<url>"` syncs. For later navigation (`open`, `navigate`, `navigate-back`, `navigate-forward`, `reload`) or `evaluate`, pass current `--observation oN` (header `obs` or `post.obs`).
 2. **Act (`step` / `plan`)**: Both sync (returning compact `@vom-diff 1` on same-page updates); inspect `post` before acting again.
    - One action: `bsk step --action click --params '{"ref":"eN"}'` (`--expect`, `--until-visible '<css>'`).
-   - Batch (forms/filters): `bsk plan --steps '[{"action":"fill","ref":"e1","value":"x"},{"action":"click","ref":"e2"}]'` ([ref](references/step-and-cache.md); put `"expect":[...]` on a step).
+   - Batch form/filter actions with `bsk plan -- fill @e1 'Ada Lovelace' fill @e2 'ada@example.test' click @e3`. Put options before `--`. Use [`bsk plan --steps` JSON](references/step-and-cache.md) for advanced fields or `expect`.
    - Fields: `click`/`hover`/`scroll-to` `{"ref":"eN"}`; `fill` `{"ref":"eN","value":"..."}`; `select` `{"ref":"eN","values":["..."]}`; `press` `{"key":"Enter","ref":"eN"}`; `wheel` `{"ref":"eN","delta_y":600}`; `wait-for-element` `{"selector":"...","state":"visible"}`.
    - Untargeted `press`/`wheel` needs `--observation oN` and may only be step 1 of a plan; later steps need `ref` or `selector`.
 3. **Read & Extract**: For multi-page lists/tables/filtering, avoid `open -> full read` loops:

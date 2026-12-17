@@ -438,11 +438,7 @@ pub(crate) fn run_with_meta(
 }
 
 fn compact_post(args: &StepArgs, compact: bool) -> bool {
-    compact
-        && args.save_full.is_none()
-        && args.baseline.is_none()
-        && args.until_visible.is_none()
-        && args.match_text.is_empty()
+    compact && args.save_full.is_none() && args.baseline.is_none() && args.match_text.is_empty()
 }
 
 fn run_with_output(
@@ -655,10 +651,11 @@ impl<'a> Output<'a> {
         if let Some(post) = reply.get_mut("post") {
             if !self.match_text.is_empty() {
                 cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
-            } else if preview && exit == 0 {
-                let diffed = self.incremental_diff.is_some_and(|diff| {
-                    cooperate::presentation::apply_incremental_diff(post, diff)
-                });
+            } else if preview {
+                let diffed = exit == 0
+                    && self.incremental_diff.is_some_and(|diff| {
+                        cooperate::presentation::apply_incremental_diff(post, diff)
+                    });
                 if !diffed {
                     cooperate::presentation::preview_post(post);
                 }
@@ -742,8 +739,9 @@ pub fn dispatch(
             exit,
             compact,
             matches!(format, Format::Human)
+                && compact
                 && args.max_tokens.is_none()
-                && compact_post(&args, compact),
+                && args.baseline.is_none(),
         )
 }
 
@@ -778,14 +776,14 @@ mod tests {
         })
     }
     #[test]
-    fn compact_post_omits_only_complete_pages_and_falls_back_for_waits_and_saves() {
+    fn compact_post_reuses_complete_pages_after_waits_and_hydrates_for_saves() {
         use crate::ipc_client::ScopeResultMeta;
-        let run = |args: &StepArgs, truncated: bool, compact: bool| {
+        let run = |args: &StepArgs, truncated: bool, compact: bool, ready: bool| {
             let (method, params) = prepare(args).unwrap();
             let (reply, exit) =
                 run_with_output(args, method, params, true, compact, |m, _, _, _| match m {
                     Method::ToolClick => Ok((json!({"tab_id":7}), None)),
-                    Method::ToolWaitForElement => Ok((json!({"satisfied":true}), None)),
+                    Method::ToolWaitForElement => Ok((json!({"satisfied":ready}), None)),
                     Method::ToolCooperate => Ok((
                         json!({
                             "tab_id":7, "control_policy":"target", "kind":"unchanged",
@@ -802,26 +800,27 @@ mod tests {
                     )),
                     _ => panic!("unexpected RPC"),
                 });
-            assert_eq!(exit, 0);
+            assert_eq!(exit, u8::from(args.until_visible.is_some() && !ready));
             reply["post"].clone()
         };
         let mut a = args();
         a.until_visible = None;
-        assert_eq!(run(&a, false, false)["observation"]["text"], "@vom 1");
-        let post = run(&a, false, true);
+        assert_eq!(run(&a, false, false, true)["observation"]["text"], "@vom 1");
+        let post = run(&a, false, true, true);
         assert_eq!(post["vom_omitted"], true);
         assert!(post.get("observation").is_none());
         assert_eq!(post["previous_observation_id"], "first");
         assert_eq!(post["observation_id"], "second");
-        assert_eq!(run(&a, true, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, true, true, true)["observation"]["text"], "@vom 1");
         a.match_text.push("Ready".into());
-        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, false, true, true)["observation"]["text"], "@vom 1");
         a.match_text.clear();
         a.save_full = Some("save.json".into());
-        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, false, true, true)["observation"]["text"], "@vom 1");
         a.save_full = None;
         a.until_visible = Some("#ready".into());
-        assert_eq!(run(&a, false, true)["observation"]["text"], "@vom 1");
+        assert_eq!(run(&a, false, true, true)["vom_omitted"], true);
+        assert_eq!(run(&a, false, true, false)["observation"]["text"], "@vom 1");
     }
 
     #[test]

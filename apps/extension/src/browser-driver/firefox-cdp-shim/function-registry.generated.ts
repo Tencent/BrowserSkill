@@ -235,9 +235,9 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
   ["expression:document.querySelector(':hover') === null", function () { return (document.querySelector(':hover') === null); }],
   // tools/navigation.ts:126
   ["expression:document.readyState", function () { return (document.readyState); }],
-  // tools/input-readiness.ts:132
+  // tools/input-readiness.ts:154
   ["expression:document.visibilityState", function () { return (document.visibilityState); }],
-  // tools/input-readiness.ts:91
+  // tools/input-readiness.ts:109
   ["expression:new Promise(resolve => {\n      let frame;\n      const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 4000);\n      frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => {\n        clearTimeout(timer); resolve(true);\n      }); });\n    })", function () { return (new Promise(resolve => {
       let frame;
       const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 4000);

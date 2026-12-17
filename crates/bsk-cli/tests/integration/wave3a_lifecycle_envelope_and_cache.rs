@@ -3827,6 +3827,12 @@ async fn token_budget_preview_incremental_diff_and_diagnostic_caps_e2e() {
             "x": 20.0,
             "y": 40.0
         })),
+        Method::ToolWaitForElement => {
+            let wait = req.params.as_ref().unwrap();
+            assert_eq!(wait["tab_id"], 11);
+            assert_eq!(wait["selector"], "#filtered-results");
+            ResponseBody::Ok(json!({"tab_id": 11, "satisfied": true}))
+        }
         Method::ToolCooperate => {
             let max_tok = req
                 .params
@@ -4053,15 +4059,25 @@ async fn token_budget_preview_incremental_diff_and_diagnostic_caps_e2e() {
     assert!(open_txt.contains("@e2 checkbox \"12+ Pairs\" [unchecked]"));
     assert!(!open_txt.contains("Help Policy Topic 25"));
 
-    // 2. `bsk step` on same-document baseline emits compact `incremental_diff` + `post.obs`/`post.ctx`.
+    // 2. A successful DOM wait still returns a compact diff and short IDs.
     let step_out = env
         .run_bsk(
-            &["step", "--action", "click", "--params", r#"{"ref":"e2"}"#],
+            &[
+                "step",
+                "--action",
+                "click",
+                "--params",
+                r#"{"ref":"e2"}"#,
+                "--until-visible",
+                "#filtered-results",
+            ],
             &[],
         )
         .await;
     assert!(step_out.status.success());
     let step_json: Value = serde_json::from_slice(&step_out.stdout).unwrap();
+    assert_eq!(step_json["readiness"]["satisfied"], true);
+    assert_eq!(step_json["rpc_calls"], 3);
     assert_eq!(step_json["post"]["obs"], "o2");
     assert_eq!(step_json["post"]["ctx"], "c1");
     assert_eq!(

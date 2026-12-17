@@ -29,6 +29,7 @@ pub enum TabSub {
     /// List tabs visible to the session, filtered by scope.
     List(TabListArgs),
     /// Open a new tab inside the session's Agent Window.
+    #[command(alias = "new")]
     Create(TabCreateArgs),
     /// Close a tab in the session's Agent Window.
     Close(TabCloseArgs),

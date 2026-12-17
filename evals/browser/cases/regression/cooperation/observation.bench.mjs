@@ -71,6 +71,7 @@ async function rendezvous(message) {
 
 const samples = {};
 let defaultCompact = false;
+let compactWaitPosts = false;
 const pageArgs = () => (defaultCompact ? ["--full", "--json"] : ["--json"]);
 async function measure(key, round, run) {
   if (paired) await rendezvous({ key, round });
@@ -233,12 +234,12 @@ async function measureReviewPosts(session, sync) {
   const modes = defaultCompact
     ? [
         [],
+        ["--until-visible", "button"],
+        ["--save-full", saved],
         ["--json"],
         ["--full"],
         ["--max-tokens", "100000"],
         ["--match-text", "Review 249 "],
-        ["--until-visible", "button"],
-        ["--save-full", saved],
       ]
     : [[]];
   for (const flags of modes) {
@@ -250,14 +251,18 @@ async function measureReviewPosts(session, sync) {
           ? ["--action", "click", "--params", JSON.stringify({ ref })]
           : ["--steps", JSON.stringify([{ action: "click", ref }])];
       const run = () => bsk(kind, ...args, "--session", session, ...flags);
+      const save = flags.includes("--save-full");
+      const wait = flags.includes("--until-visible");
+      const suffix = wait ? ".wait" : save ? ".save" : "";
+      const timed = !flags.length || wait || save;
       const result = JSON.parse(
-        flags.length ? await run() : await measure("reviews." + kind, 0, run),
+        timed ? await measure("reviews." + kind + suffix, 0, run) : await run(),
       );
       const post = result.post;
       assert(result.ok);
       assert.equal(post.kind, "baseline");
       const last = "Review " + count++ + " ";
-      if (defaultCompact && !flags.length) {
+      if (defaultCompact && (!flags.length || (compactWaitPosts && (wait || save)))) {
         assert(post.presentation.filtered && !post.presentation.complete);
         assert(post.presentation.omitted_lines > 0 && post.observation.truncated);
         assert.equal(post.observation.capture_truncated, false);
@@ -275,11 +280,12 @@ async function measureReviewPosts(session, sync) {
       } else {
         assert(post.observation.text.includes(last));
         assert(!post.observation.truncated);
-        if (flags.includes("--save-full")) {
-          const file = JSON.parse(await readFile(flags[1], "utf8"));
-          assert.equal(file.post.observation.text, post.observation.text);
-          await rm(saved);
-        }
+      }
+      if (save) {
+        const file = JSON.parse(await readFile(saved, "utf8"));
+        assert(file.post.observation.text.includes(last));
+        assert(!file.post.observation.truncated);
+        await rm(saved);
       }
     }
   }
@@ -297,6 +303,7 @@ try {
   const syncHelp = await bsk("sync", "--help");
   const slimDefault = syncHelp.includes("--full");
   defaultCompact = syncHelp.includes("--no-compact");
+  compactWaitPosts = input && (await bsk("plan", "--help")).includes("Actions after --");
   const compact = process.env.BSK_BENCH_COMPACT !== "0" && syncHelp.includes("--compact");
   const skipTracking = input && (await bsk("click", "--help")).includes("--no-popup-tracking");
   await withChrome(

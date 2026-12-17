@@ -830,6 +830,9 @@ describe("ToolDispatcher", () => {
         }
         if (method === "Runtime.evaluate" && p.expression === "document.visibilityState")
           return { result: { value: emulated ? "visible" : "hidden" } };
+        if (method === "Page.getFrameTree")
+          return { frameTree: { frame: { id: "main", loaderId: "loader" } } };
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 3 };
         // Animation frames run only while the page is visible.
         if (method === "Runtime.evaluate" && p.expression?.includes("requestAnimationFrame"))
           return { result: { value: emulated } };
@@ -3166,6 +3169,7 @@ describe("implicit auto-borrow when confirmTabBorrow is false", () => {
       ownsBackgroundExecution: vi.fn(() => true),
       send: vi.fn(async (_tabId: number, method: string, params?: object) => {
         dispatchedMethods.push(method);
+        if (method === "Page.createIsolatedWorld") return { executionContextId: 3 };
         if (method === "Page.getLayoutMetrics") {
           return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
         }
