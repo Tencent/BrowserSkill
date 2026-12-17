@@ -135,6 +135,8 @@ export interface CooperationView {
   mode: "ready" | "human" | "held" | "yielding" | "syncing" | "acting" | "unavailable";
   editing: boolean;
   detail?: string;
+  url?: string;
+  title?: string;
 }
 
 export interface CooperationParams {

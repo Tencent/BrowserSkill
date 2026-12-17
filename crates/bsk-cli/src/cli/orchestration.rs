@@ -265,18 +265,30 @@ pub fn check_explicit_session_browser_conflict(
     Ok(())
 }
 
+/// Benign Chrome prerender/bfcache documents (`inactive_document`) are outside
+/// the active page observation and do not invalidate predecessor reuse; active
+/// missing frames (`load_error`, `hidden_frame`, or untyped gaps) still block reuse.
+fn has_active_frame_gaps(reply: &Value) -> bool {
+    reply.get("frame_gaps").is_some_and(|gaps| {
+        gaps.as_array().is_none_or(|items| {
+            items
+                .iter()
+                .any(|gap| gap.get("reason").and_then(Value::as_str) != Some("inactive_document"))
+        })
+    })
+}
+
 /// Only a caller holding the immediately preceding full observation can
 /// opt out of replay. Waits may advance through unseen intermediate states.
 fn complete_cached_predecessor(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
     reply["history_complete"] == true
         && reply["previous_context_id"].is_string()
         && (!reply["observation_id"].is_string() || reply["previous_observation_id"].is_string())
-        && reply
-            .get("frame_gaps")
-            .is_none_or(|gaps| gaps.as_array().is_some_and(Vec::is_empty))
+        && !has_active_frame_gaps(reply)
         && reply.get("observation").is_none()
         && meta.is_some_and(|m| {
             m.cache_reusable
+                && !m.cached_vom_unseen
                 && (m.cached_vom.is_some() || m.cached_vom_omitted)
                 && !m.cached_vom_truncated
                 && m.cached_vom_next_cursor.is_none()
@@ -512,6 +524,7 @@ mod tests {
             cached_url: Some("https://example.test/app".into()),
             cached_title: Some("App".into()),
             cache_reusable: true,
+            cached_vom_unseen: false,
             incremental_diff: None,
         };
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));

@@ -1,11 +1,12 @@
 # One action, several decided actions, and a reusable observation
 
-On the initial untouched blank tab, start with `bsk open "<url>"`. For another
-URL in the same target-policy session, use `bsk open "<url>" --observation oN`
-with the current unused `obs` from the state header. This command navigates and
-syncs in one call. A standalone `navigate` needs the same evidence on that tab.
-After a step or plan, use `post.observation_id` if present. Inspect returned
-state before deciding again. Avoid an extra sync just to get an ID.
+On unshared Agent Window tabs under `target` policy, start with `bsk open "<url>"`;
+subsequent navigations (`open`, `navigate`, `back`, `forward`, `reload`) authorize
+with the active control context without requiring `--observation oN`. On borrowed or
+human-intervened tabs (or for `eval`, visual clicks, and untargeted `press`/`wheel`),
+pass `--observation oN` using the current unused `obs` from the state header (or
+`post.obs` / `post.observation_id` after `step`/`plan`). Inspect returned state
+before deciding again and avoid extra syncs just to fetch an ID.
 
 Use `step` when one action is already decided from current evidence. It invokes
 that action exactly once, optionally waits for a known CSS selector to
@@ -136,18 +137,19 @@ alias requires `--full`. Use `sync --full --json` to save a page for `view`.
 
 Long pages first fold standalone plain text and oversized navigation/footer
 chrome (preserving `main`, `search`, `form`, `dialog`, `alert`, `status`
-regions) past a soft 8 KiB display budget; if interactive or structural lines
-still exceed 12 KiB, the preview prioritizes forms, dialogs, alerts, status
+regions) past a soft 4 KiB display budget; if interactive or structural lines
+still exceed 6 KiB, the preview prioritizes forms, dialogs, alerts, status
 messages, and page head and tail. Kept controls retain their parent context.
 The cap also applies to fresh page observations after navigation (including
 `bsk snapshot` and `bsk observe`). Human receipts print
 `[presentation truncated=true complete=false ...]` and `step`/`plan` set
 `post.presentation.filtered` and `post.observation.truncated`. Never use a
-partial preview as a patch baseline. To see omitted content, run
-`bsk sync --full` (or `--max-tokens 0`) on the same tab, or use `bsk read`/
-`extract`. Use `--json` to keep new baselines intact for scripts. An explicit
-positive `--max-tokens` overrides this preview and limits capture itself;
-`--max-tokens 0` requests an unbounded capture and disables preview folding.
+partial preview as a patch baseline. To see omitted content, prefer
+`bsk sync --match-text <kw>` or `bsk read`/`extract`, or run
+`bsk sync --full` (or `--max-tokens 0`) on the same tab. Use `--json` to keep
+new baselines intact for scripts. An explicit positive `--max-tokens` overrides
+this preview and limits capture itself; `--max-tokens 0` requests an unbounded
+capture and disables preview folding.
 
 Under `target` policy, when a same-document `baseline` reply on `bsk step`,
 `bsk plan`, or human `bsk sync` changes only part of the page (for example,

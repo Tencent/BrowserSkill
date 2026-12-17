@@ -46,6 +46,9 @@ pub struct DaemonInfo {
     /// This daemon recognizes the optional compact_vom request in local IPC.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub compact_vom: bool,
+    /// This daemon recognizes the optional publish_baseline request in local IPC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_baseline: bool,
 }
 
 impl DaemonInfo {
@@ -63,6 +66,7 @@ impl DaemonInfo {
             protocol_version: None,
             ipc_envelope: false,
             compact_vom: false,
+            publish_baseline: false,
         }
     }
 

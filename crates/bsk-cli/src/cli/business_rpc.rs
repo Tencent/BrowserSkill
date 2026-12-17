@@ -401,6 +401,7 @@ impl ClientContext {
         let effective = super::ensure_daemon::resolve_effective_sock(&sock);
         if sock != effective {
             meta.compact_vom = false;
+            meta.publish_baseline = false;
         }
         let mut sock = effective;
         let parent_cancel = stdin_cancellation();

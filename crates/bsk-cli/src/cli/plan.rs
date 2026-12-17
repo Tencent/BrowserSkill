@@ -123,6 +123,7 @@ pub(crate) struct Plan {
     pub(crate) max_tokens: Option<u32>,
     pub(crate) hydrate_cache: bool,
     pub(crate) compact: bool,
+    pub(crate) publish_baseline: bool,
     pub(crate) budget: Duration,
 }
 
@@ -170,6 +171,7 @@ impl Plan {
             max_tokens: None,
             hydrate_cache: true,
             compact: false,
+            publish_baseline: false,
             budget: BUDGET,
         })
     }
@@ -656,6 +658,7 @@ fn run_with_output(
                 max_tokens: plan.max_tokens,
                 hydrate_cache: plan.hydrate_cache,
                 compact: plan.compact,
+                publish_baseline: plan.publish_baseline,
             },
             &mut reply,
             &mut exit,
@@ -712,6 +715,7 @@ fn prepare_with_stdin(
     plan.max_tokens = super::effective_max_tokens(args.max_tokens);
     plan.hydrate_cache = args.baseline.is_none();
     plan.compact = compact_post(args);
+    plan.publish_baseline = plan.hydrate_cache && args.match_text.is_empty();
     Ok(plan)
 }
 

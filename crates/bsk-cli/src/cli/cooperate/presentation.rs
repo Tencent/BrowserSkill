@@ -8,10 +8,10 @@ pub(crate) struct Preview {
     pub(crate) strategy: &'static str,
 }
 
-const SOFT_PREVIEW_BUDGET: usize = 8 * 1024;
-const HARD_PREVIEW_BUDGET: usize = 12 * 1024;
-const HARD_PREVIEW_EDGE_BUDGET: usize = 2 * 1024;
-const HARD_PREVIEW_MARKER_RESERVE: usize = 128;
+const SOFT_PREVIEW_BUDGET: usize = 4 * 1024;
+const HARD_PREVIEW_BUDGET: usize = 6 * 1024;
+const HARD_PREVIEW_EDGE_BUDGET: usize = 1024;
+const HARD_PREVIEW_MARKER_RESERVE: usize = 160;
 const SOFT_PREVIEW_MIN_SAVINGS: usize = 512;
 const CHROME_SUBTREE_MIN_LINES: usize = 12;
 const CHROME_KEEP_HEAD_LINES: usize = 6;
@@ -86,8 +86,8 @@ fn render_preview(lines: &[&str], keep: &[bool], mut gap_marker: &str) -> String
 
 /// On long human receipts, first fold standalone plain text and low-priority
 /// chrome (footers and large nav/banner menus outside `main`) toward a soft
-/// 8 KiB budget without dropping refs, states, structural lines or protected
-/// subtrees. If interactive/structural lines still exceed the hard 12 KiB cap,
+/// 4 KiB budget without dropping refs, states, structural lines or protected
+/// subtrees. If interactive/structural lines still exceed the hard 6 KiB cap,
 /// prioritize protected subtrees and head/tail context, with an explicit recovery note.
 /// Always keeps complete lines so escaped labels and multibyte text cannot be split.
 pub(crate) fn preview(text: &str) -> Option<Preview> {
@@ -123,7 +123,7 @@ pub(crate) fn preview(text: &str) -> Option<Preview> {
         }
     }
     // Pass 1: reserve all non-text lines first and fold trailing plain text
-    // toward the soft 8 KiB budget.
+    // toward the soft 4 KiB budget.
     let mut remaining = text.len();
     for &idx in candidates.iter().rev() {
         if remaining <= SOFT_PREVIEW_BUDGET {
@@ -371,7 +371,7 @@ fn hard_preview(lines: &[&str], soft_keep: &[bool]) -> Preview {
     let omitted_lines = selection.keep.iter().filter(|&&kept| !kept).count();
     let noun = if omitted_lines == 1 { "line" } else { "lines" };
     let marker = format!(
-        "[… {omitted_lines} {noun} omitted (preview cap); use bsk sync --full or bsk read/extract …]\n"
+        "[… {omitted_lines} {noun} omitted (preview cap); use bsk sync --match-text <kw>, bsk read/extract, or bsk sync --full …]\n"
     );
     let text = render_preview(lines, &selection.keep, &marker);
     debug_assert!(text.len() <= HARD_PREVIEW_BUDGET);
@@ -407,7 +407,7 @@ pub(crate) fn preview_post(post: &mut Value) {
     post["presentation"] = json!({
         "strategy": view.strategy, "filtered": true, "complete": false,
         "capture_truncated": false, "total_lines": total, "shown_lines": total - omitted,
-        "omitted_lines": omitted, "recover": "bsk sync --full",
+        "omitted_lines": omitted, "recover": "bsk sync --match-text <kw>, bsk read/extract, or bsk sync --full",
     });
 }
 
@@ -434,7 +434,7 @@ pub(crate) fn apply_incremental_diff(post: &mut Value, diff: IncrementalDiff) ->
         "total_lines": diff.total_lines,
         "shown_lines": diff.shown_lines,
         "omitted_lines": diff.omitted_lines,
-        "recover": "bsk sync --full",
+        "recover": "bsk sync --match-text <kw> or bsk sync --full",
     });
     if let Some(prev_obs) = diff.previous_observation_id {
         presentation["previous_observation_id"] = prev_obs.into();
@@ -940,7 +940,7 @@ mod tests {
         let page = format!("@vom 1\n{reviews}{protected}");
         let view = preview(&page).unwrap();
         assert_eq!(view.strategy, "long_text_preview");
-        assert!(view.text.len() < 9 * 1024 && view.text.ends_with(protected));
+        assert!(view.text.len() < 5 * 1024 && view.text.ends_with(protected));
         assert_eq!(view.text.matches("一条").count() + view.omitted_lines, 900);
         assert!(preview(&page.replace("@vom 1", "@vom 2")).is_none());
         assert!(preview(&format!("@vom 1\n{}", protected.repeat(20))).is_none());
@@ -1032,7 +1032,7 @@ mod tests {
         assert!(view.text.contains("navigation \"Orders\""));
         assert!(
             view.text
-                .contains("form \"Order form 100\"\n    @e100 button \"Update order 100\"")
+                .contains("form \"Order form 50\"\n    @e50 button \"Update order 50\"")
         );
         assert!(view.text.contains("alert \"Orders may change\""));
     }

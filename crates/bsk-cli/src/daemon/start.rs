@@ -649,6 +649,7 @@ fn serve(
         .with_protocol_version(crate::daemon::state::PROTOCOL_VERSION)
         .with_ipc_envelope(true);
         info.compact_vom = true;
+        info.publish_baseline = true;
         daemon_info::write(&info).context("write daemon.json")?;
         info!(
             pid = info.pid,

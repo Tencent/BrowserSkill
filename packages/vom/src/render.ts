@@ -88,13 +88,17 @@ const STRUCTURAL_ROLES = new Set([
 /** Maximum length for names derived by joining descendant text without an ellipsis mark. */
 export const VOM_DERIVED_NAME_CAP = 240;
 
+// Private Use Area (BMP U+E000..U+F8FF and Supplementary PUA-A/B U+F0000..U+10FFFF),
+// used by icon fonts (FontAwesome, IcoMoon, Magento/Luma, Material Icons).
+const PUA_GLYPH_RE = /[\uE000-\uF8FF]|[\u{F0000}-\u{10FFFF}]/gu;
+
 export function isVomStructuralRole(role: string | undefined): boolean {
   return STRUCTURAL_ROLES.has(role?.toLowerCase() ?? "");
 }
 
 /** Normalize and JSON-escape a text string exactly as VOM renders node names. */
 export function encodeVomNameContent(value: string): string {
-  return JSON.stringify(value.replace(/\s+/g, " ").trim()).slice(1, -1);
+  return JSON.stringify(value.replace(PUA_GLYPH_RE, " ").replace(/\s+/g, " ").trim()).slice(1, -1);
 }
 
 const PRE_NAME_DRAG_HINTS = [" [draggable]", " [drop-target]", " [drag-handle]"] as const;
@@ -243,7 +247,7 @@ const SENSITIVE_MASK = "•••";
 const DEFAULT_MAX_DEPTH = Number.POSITIVE_INFINITY;
 const DEFAULT_MAX_TOKENS = Number.POSITIVE_INFINITY;
 const MAX_VALUE_LENGTH = 200;
-const MAX_CONTAINER_NAME_MATCH_VISITS = 512;
+const MAX_CONTAINER_NAME_MATCH_VISITS = 2048;
 const MAX_CUSTOM_RECOVERY_AREA = 180_000;
 const MAX_RECOVERABLE_SINGLE_INTENT_AREA = 360_000;
 const MAX_HANDLE_CONTEXT_ITEMS = 3;
@@ -310,7 +314,17 @@ const REDUNDANT_NAME_CONTAINER_ROLES = new Set([
   "rowgroup",
   "row",
 ]);
+const AUTHOR_NAMED_LANDMARK_ROLES = new Set([
+  "main",
+  "navigation",
+  "banner",
+  "contentinfo",
+  "complementary",
+  "form",
+  "search",
+]);
 const PRUNABLE_EMPTY_CONTAINER_ROLES = new Set([
+  "alert",
   "paragraph",
   "group",
   "section",
@@ -336,8 +350,13 @@ const NON_CAPTION_VALIDATION_RE =
 const NON_CAPTION_ATTR_CLASS_RE =
   /(?:^|[-_\s])(?:err|error|errors|invalid|warn|warning|alert|feedback|helper|hint|unit|suffix|addon)(?:$|[-_\s])/i;
 
-function cleaned(value: string | undefined): string | undefined {
+function cleanedRaw(value: string | undefined): string | undefined {
   const trimmed = value?.replace(/\s+/g, " ").trim();
+  return trimmed ? trimmed : undefined;
+}
+
+function cleaned(value: string | undefined): string | undefined {
+  const trimmed = value?.replace(PUA_GLYPH_RE, " ").replace(/\s+/g, " ").trim();
   return trimmed ? trimmed : undefined;
 }
 
@@ -549,7 +568,7 @@ const ICON_REFERENCE_MARKERS = new Set(["glyph", "icon", "icons", "symbol"]);
 const ICON_REFERENCE_DECORATORS = new Set(["fill", "filled", "line", "outline", "outlined"]);
 
 function iconReferenceName(value: string | undefined): string | undefined {
-  const reference = cleaned(value);
+  const reference = cleanedRaw(value);
   if (!reference) return undefined;
   const fragment = reference.includes("#") ? reference.slice(reference.lastIndexOf("#") + 1) : "";
   const tokens = (fragment || reference)
@@ -628,7 +647,8 @@ function recoveredRole(
   if (!explicitRecoverable && !hasHandler && !pointerRecoverable) return undefined;
 
   const hasName = (getName ? getName() : recoveryCandidateName(node, children)) !== undefined;
-  if (!hasName) return undefined;
+  const hasIconGlyphText = !hasName && Boolean(cleanedRaw(node.name) ?? cleanedRaw(node.text));
+  if (!hasName && !hasIconGlyphText) return undefined;
 
   if (explicitRecoverable) {
     return explicitRole === "switch" ||
@@ -719,6 +739,27 @@ const POPUP_OR_COMPOSITE_BOUNDARY_ROLES = new Set([
   "tree",
 ]);
 
+const INLINE_CONTROL_SKIN_TAGS = new Set(["span", "i", "em", "strong", "small", "b"]);
+
+function hasExplicitDomHandlerAttr(node: VomNode): boolean {
+  const attrs = node.attrs;
+  if (!attrs) return false;
+  return RECOVERY_HANDLER_ATTRS.some((key) => Object.prototype.hasOwnProperty.call(attrs, key));
+}
+
+function crossesControlSkinBoundary(node: VomNode): boolean {
+  const role = normalizedRole(node);
+  if (POPUP_OR_COMPOSITE_BOUNDARY_ROLES.has(role)) return true;
+  if (node.position !== "absolute" && node.position !== "fixed") return false;
+  const explicitRole = node.attrs?.role?.trim().toLowerCase() ?? "";
+  if (explicitRole && !SKIP_ROLES.has(explicitRole)) return true;
+  if (node.rect !== null && node.rect.w <= 2 && node.rect.h <= 2) return false;
+  if (INLINE_CONTROL_SKIN_TAGS.has(normalizedTag(node))) {
+    return hasExplicitAccessibleLabel(node) || hasExplicitDomHandlerAttr(node);
+  }
+  return true;
+}
+
 function pruneControlSkinRecoveries(
   children: ReadonlyMap<number | null, VomNode[]>,
   recoveredIds: Set<number>,
@@ -738,10 +779,7 @@ function pruneControlSkinRecoveries(
     visited.add(node.id);
 
     const role = normalizedRole(node);
-    const crossedBoundary =
-      POPUP_OR_COMPOSITE_BOUNDARY_ROLES.has(role) ||
-      node.position === "absolute" ||
-      node.position === "fixed";
+    const crossedBoundary = crossesControlSkinBoundary(node);
     const skinHere = !crossedBoundary && inControlSkin;
     const pointerSkinHere = !crossedBoundary && inheritedPointer && node.cursor === "pointer";
 
@@ -843,6 +881,21 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
 
   pruneControlSkinRecoveries(children, recoveredIds);
   if (recoveredIds.size === 0) return nodes;
+
+  // Never let a nameless icon-only child recovery clobber a named clickable ancestor.
+  for (const nodeId of [...recoveredIds]) {
+    if (recoveredNameById.has(nodeId)) continue;
+    let current = parentMap.get(nodeId) ?? null;
+    let guard = 0;
+    while (current !== null && guard <= parentMap.size) {
+      if (recoveredIds.has(current) && recoveredNameById.has(current)) {
+        recoveredIds.delete(nodeId);
+        break;
+      }
+      current = parentMap.get(current) ?? null;
+      guard += 1;
+    }
+  }
 
   const byId = new Map(nodes.map((node) => [node.id, node]));
   const prunedAncestors = new Set<number>();
@@ -1189,7 +1242,7 @@ function formatInlineSelectOptions(node: VomNode, state?: RenderState): string |
   }
   if (!state) return undefined;
   const specs: string[] = [];
-  const selVal = cleaned(node.value);
+  const selVal = cleanedRaw(node.value);
   const stack = [...(state.children.get(node.id) ?? [])].reverse();
   while (stack.length > 0) {
     const child = stack.pop() as VomNode;
@@ -1251,7 +1304,7 @@ function renderNodeLine(
     line += ` [→ ${node.href}]`;
   }
 
-  const rawValue = cleaned(node.value);
+  const rawValue = cleanedRaw(node.value);
   const role = normalizedRole(node);
   const fillable = ["textbox", "searchbox"].includes(role);
   if (node.disabled) line += " [disabled]";
@@ -1264,7 +1317,7 @@ function renderNodeLine(
   if (fillable) {
     line += ` [${node.inputState ?? (rawValue === undefined ? "empty" : "filled")}]`;
   }
-  const placeholder = cleaned(node.placeholder);
+  const placeholder = cleanedRaw(node.placeholder);
   if (placeholder) line += ` placeholder=${JSON.stringify(placeholder)}`;
   const suppressSyntheticCheckableValue =
     node.checked !== undefined &&
@@ -1350,7 +1403,7 @@ function descendantTextCoveredByName(node: VomNode, state: RenderState): boolean
   while (stack.length > 0) {
     const child = stack.pop() as VomNode;
     if (isVomReferenceNode(child)) return false;
-    const text = cleaned(child.name) ?? cleaned(child.text) ?? cleaned(child.value);
+    const text = cleaned(child.name) ?? cleaned(child.text) ?? cleanedRaw(child.value);
     if (text) texts.push(text);
     stack.push(...(state.children.get(child.id) ?? []));
   }
@@ -1427,14 +1480,14 @@ function collectSubtreeText(node: VomNode, children: Map<number | null, VomNode[
   const kids = children.get(node.id) ?? [];
   const ownName = cleaned(node.name);
   if (kids.length === 0) {
-    return ownName ?? cleaned(node.text) ?? cleaned(node.value) ?? "";
+    return ownName ?? cleaned(node.text) ?? cleanedRaw(node.value) ?? "";
   }
   const kidTexts = kids.map((child) => collectSubtreeText(child, children)).filter(Boolean);
   if (ownName && (kidTexts.length === 0 || kidTexts.every((text) => ownName.includes(text)))) {
     return ownName;
   }
   if (kidTexts.length > 0) return kidTexts.join(" ");
-  return ownName ?? cleaned(node.text) ?? cleaned(node.value) ?? "";
+  return ownName ?? cleaned(node.text) ?? cleanedRaw(node.value) ?? "";
 }
 
 function* renderTreeRows(
@@ -2027,8 +2080,8 @@ function redundantLabelWrapperEchoIds(
     node.disabled ||
     node.readonly ||
     node.checked !== undefined ||
-    cleaned(node.value) !== undefined ||
-    cleaned(node.placeholder) !== undefined ||
+    cleanedRaw(node.value) !== undefined ||
+    cleanedRaw(node.placeholder) !== undefined ||
     state.scopeMap.has(node.id) ||
     state.surfaceMap.has(node.id)
   ) {
@@ -2087,8 +2140,8 @@ function isTransparentSingleRefListItem(
     node.disabled ||
     node.readonly ||
     node.checked !== undefined ||
-    cleaned(node.value) !== undefined ||
-    cleaned(node.placeholder) !== undefined ||
+    cleanedRaw(node.value) !== undefined ||
+    cleanedRaw(node.placeholder) !== undefined ||
     state.scopeMap.has(node.id) ||
     state.surfaceMap.has(node.id)
   ) {
@@ -2156,6 +2209,8 @@ function shouldSuppressContainerDerivedName(
   }
   if (uncovered === 0) return false;
 
+  const initialUncovered = uncovered;
+
   const mayBeTruncated = name.length >= VOM_DERIVED_NAME_CAP - 4;
   let tailStart = name.length;
   if (mayBeTruncated) {
@@ -2199,7 +2254,7 @@ function shouldSuppressContainerDerivedName(
   for (let i = kids.length - 1; i >= 0; i -= 1) stack.push(kids[i]);
 
   while (stack.length > 0 && uncovered > 0) {
-    if (++visits > MAX_CONTAINER_NAME_MATCH_VISITS) return false;
+    if (++visits > MAX_CONTAINER_NAME_MATCH_VISITS) break;
     const desc = stack.pop()!;
     if (state.consumedCaptionIds.has(desc.id)) continue;
 
@@ -2232,6 +2287,10 @@ function shouldSuppressContainerDerivedName(
     if (!isDerivedContainer) {
       markPiece(descName);
     }
+    const boundField = !descName ? state.boundFieldLabels.get(desc.id) : undefined;
+    if (boundField) {
+      markPiece(boundField);
+    }
 
     if (
       (isRef && shouldSkipRedundantRefChildren(desc, state)) ||
@@ -2243,7 +2302,10 @@ function shouldSuppressContainerDerivedName(
     for (let i = descKids.length - 1; i >= 0; i -= 1) stack.push(descKids[i]);
   }
 
-  return uncovered === 0;
+  return (
+    uncovered === 0 ||
+    (AUTHOR_NAMED_LANDMARK_ROLES.has(role) && mayBeTruncated && uncovered < initialUncovered)
+  );
 }
 
 function pruneEmptyPassiveContainers(
@@ -2293,8 +2355,8 @@ function pruneEmptyPassiveContainers(
       !isVomReferenceNode(node) &&
       !state.visualAncestors.has(node.id) &&
       !cleaned(node.name) &&
-      !cleaned(node.value) &&
-      !cleaned(node.placeholder) &&
+      !cleanedRaw(node.value) &&
+      !cleanedRaw(node.placeholder) &&
       !node.disabled &&
       !node.readonly &&
       node.checked === undefined &&

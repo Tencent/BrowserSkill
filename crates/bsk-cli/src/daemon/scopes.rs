@@ -144,9 +144,10 @@ struct TabContextCache {
     latest_obs_id: Option<String>,
     latest_short_obs: Option<String>,
     last_vom: Option<String>,
-    /// True only when `last_vom` came from a display-publishing compact sync
-    /// (`open`/`sync`/`step`/`plan` without `--wait-for`/`--wait-not`), so
-    /// unseen wait polls can never become the next diff baseline.
+    /// True when `last_vom` came from a caller-visible sync (including `--full`
+    /// and compact syncs, but excluding internal `--wait-for`/`--wait-not` poll
+    /// loops or filtered views), so unseen wait polls can never become the next
+    /// diff baseline while `bsk sync --full` keeps subsequent diffs eligible.
     last_vom_diff_eligible: bool,
     /// The cached VOM was cut to a `max_tokens` budget.
     last_vom_truncated: bool,
@@ -815,14 +816,21 @@ impl ImplicitScopeRegistry {
         requested_max_tokens: Option<u32>,
         result: &Value,
     ) -> ScopeResultMeta {
-        self.record_cooperate_result_with_options(session_id, requested_max_tokens, true, result)
+        self.record_cooperate_result_with_options(
+            session_id,
+            requested_max_tokens,
+            true,
+            true,
+            result,
+        )
     }
 
     pub fn record_cooperate_result_with_options(
         &self,
         session_id: &SessionId,
         requested_max_tokens: Option<u32>,
-        diff_eligible: bool,
+        emit_diff: bool,
+        baseline_visible: bool,
         result: &Value,
     ) -> ScopeResultMeta {
         let mut guard = self.inner.lock().expect("implicit scope registry poisoned");
@@ -978,6 +986,7 @@ impl ImplicitScopeRegistry {
             cached_url,
             cached_title,
             cache_reusable,
+            cached_vom_unseen,
             incremental_diff,
         ) = if let Some(tid) = effective_tab_id {
             let tab_cache = slot.tabs.entry(tid).or_default();
@@ -991,7 +1000,7 @@ impl ImplicitScopeRegistry {
                 tab_cache.latest_obs_id = Some(uuid.clone());
             }
             let diff = if let Some(text) = obs_text
-                && diff_eligible
+                && emit_diff
                 && tab_cache.last_vom_diff_eligible
                 && target_policy
                 && !obs_truncated
@@ -1009,15 +1018,24 @@ impl ImplicitScopeRegistry {
             } else {
                 None
             };
+            let mut cached_vom_unseen = false;
             let reusable = if let Some(text) = obs_text {
                 tab_cache.last_vom = Some(text.to_string());
-                tab_cache.last_vom_diff_eligible = diff_eligible;
+                tab_cache.last_vom_diff_eligible = baseline_visible;
                 tab_cache.last_vom_truncated = obs_truncated;
                 tab_cache.last_vom_next_cursor = obs_next_cursor.map(str::to_string);
                 tab_cache.last_vom_max_tokens = requested_max_tokens;
                 true
             } else if exact_unchanged {
-                tab_cache.last_vom.is_some()
+                if tab_cache.last_vom.is_some() {
+                    if baseline_visible {
+                        cached_vom_unseen = !tab_cache.last_vom_diff_eligible;
+                        tab_cache.last_vom_diff_eligible = true;
+                    }
+                    true
+                } else {
+                    false
+                }
             } else if patchable_delta
                 && let Some(patched) = tab_cache
                     .last_vom
@@ -1025,7 +1043,10 @@ impl ImplicitScopeRegistry {
                     .and_then(|prev| apply_text_delta_patch(result, prev))
             {
                 tab_cache.last_vom = Some(patched);
-                tab_cache.last_vom_diff_eligible &= diff_eligible;
+                if baseline_visible {
+                    cached_vom_unseen = !tab_cache.last_vom_diff_eligible;
+                }
+                tab_cache.last_vom_diff_eligible = baseline_visible;
                 true
             } else {
                 tab_cache.last_vom = None;
@@ -1048,11 +1069,12 @@ impl ImplicitScopeRegistry {
                 tab_cache.last_url.clone(),
                 tab_cache.last_title.clone(),
                 reusable,
+                cached_vom_unseen,
                 diff,
             )
         } else {
             let diff = if let Some(text) = obs_text
-                && diff_eligible
+                && emit_diff
                 && slot.last_vom_diff_eligible
                 && target_policy
                 && !obs_truncated
@@ -1066,15 +1088,24 @@ impl ImplicitScopeRegistry {
             } else {
                 None
             };
+            let mut cached_vom_unseen = false;
             let reusable = if let Some(text) = obs_text {
                 slot.last_vom = Some(text.to_string());
-                slot.last_vom_diff_eligible = diff_eligible;
+                slot.last_vom_diff_eligible = baseline_visible;
                 slot.last_vom_truncated = obs_truncated;
                 slot.last_vom_next_cursor = obs_next_cursor.map(str::to_string);
                 slot.last_vom_max_tokens = requested_max_tokens;
                 true
             } else if exact_unchanged {
-                slot.last_vom.is_some()
+                if slot.last_vom.is_some() {
+                    if baseline_visible {
+                        cached_vom_unseen = !slot.last_vom_diff_eligible;
+                        slot.last_vom_diff_eligible = true;
+                    }
+                    true
+                } else {
+                    false
+                }
             } else if patchable_delta
                 && let Some(patched) = slot
                     .last_vom
@@ -1082,7 +1113,10 @@ impl ImplicitScopeRegistry {
                     .and_then(|prev| apply_text_delta_patch(result, prev))
             {
                 slot.last_vom = Some(patched);
-                slot.last_vom_diff_eligible &= diff_eligible;
+                if baseline_visible {
+                    cached_vom_unseen = !slot.last_vom_diff_eligible;
+                }
+                slot.last_vom_diff_eligible = baseline_visible;
                 true
             } else {
                 slot.last_vom = None;
@@ -1105,6 +1139,7 @@ impl ImplicitScopeRegistry {
                 slot.last_url.clone(),
                 slot.last_title.clone(),
                 reusable,
+                cached_vom_unseen,
                 diff,
             )
         };
@@ -1125,6 +1160,7 @@ impl ImplicitScopeRegistry {
             cached_url,
             cached_title,
             cache_reusable,
+            cached_vom_unseen,
             incremental_diff,
         }
     }
@@ -1709,6 +1745,7 @@ mod tests {
             &sid,
             None,
             true,
+            true,
             &json!({
                 "tab_id": 9,
                 "control_policy": "target",
@@ -1721,10 +1758,11 @@ mod tests {
         );
         assert!(a.incremental_diff.is_none());
 
-        // 2. Non-compact wait poll captures state B (e.g. timed-out --wait-for, unseen by caller).
+        // 2. Unseen internal wait poll captures state B (e.g. timed-out --wait-for, unseen by caller).
         let b = scopes.record_cooperate_result_with_options(
             &sid,
             None,
+            false,
             false,
             &json!({
                 "tab_id": 9,
@@ -1738,10 +1776,80 @@ mod tests {
         );
         assert!(b.incremental_diff.is_none());
 
+        // 2b. If the page stays still right after unseen B, the next visible sync gets
+        //     `unchanged`, MUST report `cached_vom_unseen = true` so callers replay B
+        //     rather than emitting `vom_omitted=true`, and then promotes B to seen.
+        let b_unchanged_replay = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            true,
+            true,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "unchanged",
+                "context_id": "ctx-1",
+                "previous_context_id": "ctx-1",
+                "observation_id": "obs-b",
+                "previous_observation_id": "obs-b",
+                "history_complete": true,
+                "changes": []
+            }),
+        );
+        assert!(b_unchanged_replay.cache_reusable);
+        assert!(
+            b_unchanged_replay.cached_vom_unseen,
+            "unchanged right after an unseen poll must flag cached_vom_unseen to force replay"
+        );
+        assert_eq!(
+            b_unchanged_replay.cached_vom.as_deref(),
+            Some(state_b.as_str())
+        );
+
+        let b_unchanged_now_seen = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            true,
+            true,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "unchanged",
+                "context_id": "ctx-1",
+                "previous_context_id": "ctx-1",
+                "observation_id": "obs-b",
+                "previous_observation_id": "obs-b",
+                "history_complete": true,
+                "changes": []
+            }),
+        );
+        assert!(
+            !b_unchanged_now_seen.cached_vom_unseen,
+            "once replayed to a visible caller, subsequent unchanged may omit VOM"
+        );
+
+        // Reset back to unseen B before checking step 3 (no diff against unseen baseline).
+        let _ = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            false,
+            false,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "context_id": "ctx-1",
+                "observation_id": "obs-b2",
+                "observation": { "text": state_b, "truncated": false }
+            }),
+        );
+
         // 3. Next compact sync captures C -> MUST NOT diff against unseen B!
         let c = scopes.record_cooperate_result_with_options(
             &sid,
             None,
+            true,
             true,
             &json!({
                 "tab_id": 9,
@@ -1758,11 +1866,13 @@ mod tests {
             "must never diff against an unseen non-compact poll baseline"
         );
 
-        // 4. Subsequent compact sync capturing D CAN diff against C (which was displayed).
+        // 4. Non-compact caller-visible `bsk sync --full` capturing D returns NO diff on this
+        //    call, yet keeps `last_vom_diff_eligible = true` because D WAS displayed to the caller.
         let state_d = state_c.replace("Item 3 heavy", "Item 3 UPDATED");
         let d = scopes.record_cooperate_result_with_options(
             &sid,
             None,
+            false,
             true,
             &json!({
                 "tab_id": 9,
@@ -1774,6 +1884,28 @@ mod tests {
                 "observation": { "text": state_d, "truncated": false }
             }),
         );
-        assert!(d.incremental_diff.is_some());
+        assert!(d.incremental_diff.is_none());
+
+        // 5. Subsequent compact sync capturing E CAN diff against full-displayed D.
+        let state_e = state_d.replace("Item 4 heavy", "Item 4 UPDATED");
+        let e = scopes.record_cooperate_result_with_options(
+            &sid,
+            None,
+            true,
+            true,
+            &json!({
+                "tab_id": 9,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "context_id": "ctx-1",
+                "observation_id": "obs-e",
+                "observation": { "text": state_e, "truncated": false }
+            }),
+        );
+        assert!(
+            e.incremental_diff.is_some(),
+            "bsk sync --full baseline is caller-visible and must allow next incremental diff"
+        );
     }
 }

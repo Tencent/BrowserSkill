@@ -2225,6 +2225,8 @@ export interface CooperateView {
   mode: CooperateMode;
   revision: number;
   target?: CooperateTargetPoint;
+  title?: string;
+  url?: string;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
