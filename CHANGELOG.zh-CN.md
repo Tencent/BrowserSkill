@@ -11,7 +11,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - CLI 对大页面采用 16 KiB 软预算，可折叠普通文本。`step` 和 `plan` 的部分结果会标记 `post.presentation.filtered` 和 `post.observation.truncated`。使用 `--json` 保留完整基线、`--full` 展开或 `--max-tokens` 指定采集预算。兼容的守护进程也会省去本地 IPC 中重复的缓存正文。MCP 默认行为不变。
 - `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。
 - 普通文本 `bsk sync` 跳过未变的缓存正文。使用 `--full` 可在指定预算内取回当前 VOM，缓存不可用时会重新读取并同步引用。
-- 更新 Agent 指南，区分首次与后续导航、`step` 单步操作和 `plan` 批量执行已确定的操作。
+- 更新 Agent 指南，区分首次与后续导航、`step` 单步操作，并在 `SKILL.md` 内联给出 `bsk plan --steps` JSON 示例以引导多步骤表单、登录和筛选场景批处理。
 
 ### 修复
 
