@@ -176,7 +176,12 @@ it.each([
   const f = await fixture();
   f.task.observedTabs = new Set([20]);
   f.tabs.set(20, { id: 20, windowId: 10 } as chrome.tabs.Tab);
-  if (queryFails) f.api.query.mockRejectedValueOnce(new Error("temporary query failure"));
+  if (queryFails) {
+    const baseQuery = f.api.query.getMockImplementation()!;
+    f.api.query
+      .mockImplementationOnce(baseQuery)
+      .mockRejectedValueOnce(new Error("temporary query failure"));
+  }
   // Exercise production fallback wiring, without the injected reset API.
   const sendMessage = vi.fn().mockRejectedValue(new Error("Receiving end does not exist"));
   Object.assign(f.api, { sendMessage });
@@ -444,6 +449,28 @@ it("observes late events until 100ms after the last input without extending for 
   expect(vi.getTimerCount()).toBe(0);
 });
 
+it("returns immediately without observing or claiming popups when explicitly opted out", async () => {
+  const f = await fixture();
+  const claimed = vi.fn();
+  const result = await withTaskPopups(
+    f.manager,
+    { session_id: "one", no_popup_tracking: true },
+    async (input) => {
+      input(10);
+      expect(f.targets.listeners.size).toBe(0);
+      f.open(10, 20);
+      return 42;
+    },
+    claimed,
+  );
+  expect(result).toBe(42);
+  f.open(10, 21);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(claimed).not.toHaveBeenCalled();
+  expect(f.task.observedTabs?.size ?? 0).toBe(0);
+  expect(vi.getTimerCount()).toBe(0);
+});
+
 it("does not add a tail when no input was sent", async () => {
   const f = await fixture();
   expect(await withTaskPopups(f.manager, { session_id: "one" }, async () => 42)).toBe(42);
@@ -480,7 +507,10 @@ it("preserves observed tabs and their window when the final tab query fails", as
   });
   await vi.advanceTimersByTimeAsync(100);
   await work;
-  f.api.query.mockRejectedValueOnce(new Error("temporary Chrome query failure"));
+  const baseQuery = f.api.query.getMockImplementation()!;
+  f.api.query
+    .mockImplementationOnce(baseQuery)
+    .mockRejectedValueOnce(new Error("temporary Chrome query failure"));
   const result = await handleSessionStop(
     f.manager,
     { session_id: "one" },

@@ -23,6 +23,7 @@ import {
 
 export const COOPERATION_SUBFRAME_DEBOUNCE_MS = 50;
 export const FRAME_REPLY_TIMEOUT_MS = 3_000;
+export const EARLY_HIDDEN_PROBE_MS = 1_000;
 
 function validFrame(value: unknown): value is FrameState {
   if (!value || typeof value !== "object") return false;
@@ -180,6 +181,27 @@ function startFrameRead(
   };
 }
 
+function raceAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    return Promise.reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+  }
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? new DOMException("Aborted", "AbortError"));
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
+}
+
 export async function collectCooperationFrames(
   tabId: number,
   kind: string,
@@ -193,7 +215,7 @@ export async function collectCooperationFrames(
 ): Promise<CooperationFrames> {
   signal?.throwIfAborted();
   const startedAt = Date.now();
-  const frames = await chrome.webNavigation.getAllFrames({ tabId });
+  const frames = await raceAbort(chrome.webNavigation.getAllFrames({ tabId }), signal);
   const documents = new Set(frames?.map((frame) => frame.documentId));
   for (const documentId of repairs.keys())
     if (!documents.has(documentId)) repairs.delete(documentId);
@@ -220,7 +242,7 @@ export async function collectCooperationFrames(
       ? []
       : live.filter((frame) => frame.frameId !== 0 && hidden.has(frame.documentId));
   const skipped = remembered.length
-    ? await provenHiddenFrames(tabId, frames, remembered)
+    ? await raceAbort(provenHiddenFrames(tabId, frames, remembered), signal)
     : new Set<number>();
   for (const frame of remembered) if (!skipped.has(frame.frameId)) hidden.delete(frame.documentId);
   const targets = live.filter((frame) => !skipped.has(frame.frameId));
@@ -278,7 +300,7 @@ export async function collectCooperationFrames(
     earlyProbeTimer = setTimeout(() => {
       windowElapsed = true;
       maybeRetireHiddenPending();
-    }, FRAME_REPLY_TIMEOUT_MS);
+    }, EARLY_HIDDEN_PROBE_MS);
     for (const read of reads) {
       void read.promise.then(maybeRetireHiddenPending, maybeRetireHiddenPending);
     }
@@ -301,7 +323,7 @@ export async function collectCooperationFrames(
     // including on pages that also carry a hidden unobservable subframe.
     // Recollect once only when every failed child document is either provably
     // retired or provably hidden in the current inventory.
-    const current = await chrome.webNavigation.getAllFrames({ tabId });
+    const current = await raceAbort(chrome.webNavigation.getAllFrames({ tabId }), signal);
     if (
       current &&
       current.find((frame) => frame.frameId === 0)?.documentId ===
@@ -317,7 +339,7 @@ export async function collectCooperationFrames(
       );
       if (stillActive.length < failed.length) {
         const concealedActive = stillActive.length
-          ? await provenHiddenFrames(tabId, current, stillActive, skipped)
+          ? await raceAbort(provenHiddenFrames(tabId, current, stillActive, skipped), signal)
           : new Set<number>();
         if (stillActive.every((old) => concealedActive.has(old.frameId))) {
           for (const old of stillActive) hidden.add(old.documentId);
@@ -349,11 +371,14 @@ export async function collectCooperationFrames(
     kind !== COOPERATION_DISABLE &&
     !failed.some((frame) => frame.frameId === 0)
   ) {
-    for (const id of await provenHiddenFrames(
-      tabId,
-      frames,
-      unconfirmedFailed,
-      new Set([...skipped, ...earlyConcealed]),
+    for (const id of await raceAbort(
+      provenHiddenFrames(
+        tabId,
+        frames,
+        unconfirmedFailed,
+        new Set([...skipped, ...earlyConcealed]),
+      ),
+      signal,
     )) {
       concealed.add(id);
     }

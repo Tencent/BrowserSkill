@@ -976,5 +976,52 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
           .toBe(false);
       });
     }, 30_000);
+
+    it("redacts a password that was already shown, or whose toggle swaps the input, before any type change is seen", async () => {
+      const shown = "SECRET_SHOWN_321";
+      const swapped = "SECRET_SWAPPED_654";
+      // #shown is text from page load. The toggle replaces #confirm with a new
+      // text input, as a framework re-render does, instead of changing its type.
+      const html = `<!doctype html><html><head><title>Sign up</title></head><body>
+      <form>
+        <label for="user">Username</label>
+        <input id="user" type="text" autocomplete="off" />
+        <label for="shown">Password</label>
+        <input id="shown" name="password" type="text" autocomplete="off" />
+        <span id="slot"><input id="confirm" name="confirm_password" type="password" aria-label="Confirm" autocomplete="off" /></span>
+        <button id="toggle" type="button">Show password</button>
+      </form>
+      <script>
+        document.getElementById('toggle').addEventListener('click', () => {
+          document.getElementById('slot').innerHTML =
+            '<input id="confirm" name="confirm_password" type="text" aria-label="Confirm" autocomplete="off" />';
+        });
+      </script>
+    </body></html>`;
+
+      await withRecordingHarness("/shown-before-record", html, async (h) => {
+        await h.clickSelector("#user");
+        await h.insertText("alice");
+        await h.clickSelector("#shown");
+        await h.insertText(shown);
+        await h.clickSelector("#toggle");
+        expect(await h.evaluate<string>("document.querySelector('#confirm').type")).toBe("text");
+        await h.clickSelector("#confirm");
+        await h.insertText(swapped);
+        await h.clickSelector("#user");
+
+        const trace = await h.stop();
+
+        const fills = trace.steps.filter((step) => step.op === "fill");
+        expect(fills).toHaveLength(3);
+        expect(fills[0]).toMatchObject({ target: { name: "Username" }, value: "alice" });
+        expect(fills[1]).toMatchObject({ value: "***", redacted: true });
+        expect(fills[2]).toMatchObject({ value: "***", redacted: true });
+        const serialized = JSON.stringify(trace);
+        expect(serialized).toContain("alice");
+        expect(serialized).not.toContain(shown);
+        expect(serialized).not.toContain(swapped);
+      });
+    }, 30_000);
   },
 );
