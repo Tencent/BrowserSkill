@@ -27,13 +27,16 @@ pub struct TabCmd {
 #[derive(Debug, Clone, Subcommand)]
 pub enum TabSub {
     /// List tabs visible to the session, filtered by scope.
+    #[command(alias = "ls")]
     List(TabListArgs),
     /// Open a new tab inside the session's Agent Window.
     #[command(alias = "new")]
     Create(TabCreateArgs),
     /// Close a tab in the session's Agent Window.
+    #[command(alias = "rm")]
     Close(TabCloseArgs),
     /// Activate (focus) a tab in the session's Agent Window.
+    #[command(alias = "switch")]
     Select(TabSelectArgs),
     /// Borrow a user tab into the session's Agent Window.
     Borrow(TabBorrowArgs),
@@ -75,6 +78,9 @@ pub struct TabListArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct TabCreateArgs {
+    /// Destination URL (positional shortcut for `--url`; default `chrome://newtab/`).
+    #[arg(value_name = "URL", conflicts_with = "url")]
+    pub url_pos: Option<String>,
     /// Session id (omit to resolve via caller scope).
     #[arg(long)]
     pub session: Option<String>,
@@ -178,7 +184,7 @@ fn run_create(
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = TabCreateParams {
         session_id: args.session.unwrap_or_default(),
-        url: args.url,
+        url: args.url.or(args.url_pos),
         active: if args.no_active { Some(false) } else { None },
         index: args.index,
     };

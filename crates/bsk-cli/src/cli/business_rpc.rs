@@ -634,11 +634,21 @@ pub(crate) fn random_short_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+static STDIN_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+/// Mark stdin as already consumed by CLI input (e.g. `plan --stdin` / `plan --steps -`)
+/// so `BSK_CANCEL_ON_STDIN_CLOSE=1` does not treat input EOF as parent cancellation.
+pub(crate) fn mark_stdin_consumed() {
+    STDIN_CONSUMED.store(true, Ordering::Relaxed);
+}
+
 /// Opt-in control pipe for parent processes that cannot send Ctrl-C (Node on
 /// Windows). One reader survives the short-lived runtimes used by multi-RPC
 /// commands such as upload. Ordinary CLI stdin and terminal Ctrl-C are unchanged.
 fn stdin_cancellation() -> Option<tokio::sync::watch::Receiver<bool>> {
-    if std::env::var("BSK_CANCEL_ON_STDIN_CLOSE").as_deref() != Ok("1") {
+    if STDIN_CONSUMED.load(Ordering::Relaxed)
+        || std::env::var("BSK_CANCEL_ON_STDIN_CLOSE").as_deref() != Ok("1")
+    {
         return None;
     }
     static CANCEL: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> =

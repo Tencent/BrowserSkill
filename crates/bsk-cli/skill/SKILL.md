@@ -14,17 +14,18 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## CLI
 
-1. **Navigate**: `bsk open "<url>"` syncs. For later navigation (`open`, `navigate`, `navigate-back`, `navigate-forward`, `reload`) or `evaluate`, pass current `--observation oN` (header `obs` or `post.obs`).
-2. **Act (`step` / `plan`)**: Both sync (returning compact `@vom-diff 1` on same-page updates); inspect `post` before acting again.
-   - One action: `bsk step --action click --params '{"ref":"eN"}'` (`--expect`, `--until-visible '<css>'`).
-   - Batch form/filter actions with `bsk plan -- fill @e1 'Ada Lovelace' fill @e2 'ada@example.test' click @e3`. Put options before `--`. Use [`bsk plan --steps` JSON](references/step-and-cache.md) for advanced fields or `expect`.
-   - Fields: `click`/`hover`/`scroll-to` `{"ref":"eN"}`; `fill` `{"ref":"eN","value":"..."}`; `select` `{"ref":"eN","values":["..."]}`; `press` `{"key":"Enter","ref":"eN"}`; `wheel` `{"ref":"eN","delta_y":600}`; `wait-for-element` `{"selector":"...","state":"visible"}`.
-   - Untargeted `press`/`wheel` needs `--observation oN` and may only be step 1 of a plan; later steps need `ref` or `selector`.
-3. **Read & Extract**: For multi-page lists/tables/filtering, avoid `open -> full read` loops:
-   - Tables/lists: `bsk extract discover`, then `bsk extract table|list --target <id>` (compact; `--full`/`--out`).
-   - Targeted DOM: `bsk read --selector '<css>' --fields-json '[{"key":"k","read":"text"}]'` (or `--ref @eN`; `text|attribute|value|checked|exists`; capped, `--full`/`--out`). If CSS cannot filter, run one compact `bsk evaluate` returning only matching fields.
-4. **Tabs, Sync & Diagnostics**: `bsk tab list|create --url "<url>"|select|close|borrow|return <id>`. `bsk sync` after external changes. Defaults fold nav/footer/long pages (`truncated=true`; `--full` or `--max-tokens 0` restores VOM; `--save-full <path>` + `bsk view <path> --find '...'`). Use `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25, capped).
-5. **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always `bsk close` (even on error) unless asked to keep open.
+1. **Open & Navigate**: `bsk open "<url>"` syncs (`navigate`/`goto`, `navigate-back`/`back`, `forward`, `reload`). Unshared Agent Window navigations & DOM delta drags reuse context automatically; `eval`, visual clicks, untargeted `press`/`wheel`, and borrowed tabs need `--observation oN` (`obs`/`post.obs`).
+2. **Batch & Chain First** (avoid 1-action turns; syncs emit compact `@vom-diff 1` on same-page updates):
+   - **Preferred batch**: `bsk plan -- fill @e1 'Ada' select @e2 'CN' click @e3` (options like `--until-visible '<css>'` go before `--`). Inline actions: `click|hover|scroll|wait TARGET`, `fill|select TARGET VALUE`, `press TARGET KEY`, `wheel TARGET DY`, `drag SRC DST`.
+   - **Multi-line / advanced**: `bsk plan --stdin <<'EOF'` (1 action/line) or [`bsk plan --steps` JSON](references/step-and-cache.md) (`expect` / multi-select).
+   - **Shell `&&` chain** (1-line receipts, no JSON): `bsk fill @e1 'Ada' && bsk select @e2 'CN' && bsk click @e3 && bsk sync`. For 1 action+sync use `bsk plan -- click @e3`; use `bsk step --action <act> --params '{...}'` only for `--expect`/`--save-full`.
+3. **Read & Extract**: Avoid `open -> full read` loops on lists/tables:
+   - `bsk extract discover`, then `bsk extract table|list --target <id>` (compact; `--full`/`--out`).
+   - `bsk read --selector '<css>' --fields-json '[{"key":"k","read":"text"}]'` (or `--ref @eN`; `text|attribute|value|checked|exists`; `--full`/`--out`). If CSS cannot filter, one compact `bsk eval '<expr>' --observation oN`.
+4. **Tabs, Media & Diagnostics**:
+   - `bsk tab list|new "<url>"|select|close|borrow|return <id>`; `bsk drag @e1 @e2` (`--dx`/`--dy`); `bsk screenshot [out.png]`; `bsk upload`/`download`; `bsk dialog accept|dismiss`.
+   - `bsk sync` after external changes (`--full`/`--max-tokens 0` restores folded VOM; `--save-full <f>` + `bsk view <f> --find 's'`). `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25, capped).
+5. **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always `bsk close` (even on error).
 
 ## MCP
 

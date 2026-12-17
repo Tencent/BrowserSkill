@@ -2602,4 +2602,128 @@ describe("same-document routes, concurrent background observation, and handler f
       data: { reason: "control_context_invalid", effect_state: "none" },
     });
   });
+
+  it("allows context-only navigation and DOM-anchored delta drag on unshared agent tabs while keeping borrowed tabs strict", async () => {
+    const f = await fixture();
+    // Publish a main-document scene so mainDocumentRef recognizes @e1 as root-frame.
+    vi.mocked(handleSnapshot).mockImplementationOnce(async (_sessions, _params, deps) => {
+      deps?.onScene?.({ nodes: [], viewport: { width: 800, height: 600 }, rootFrameId: "root" });
+      return { text: "@e1 button Continue", tab_id: 7 } as never;
+    });
+    f.change({ structure: 1 });
+    const synced = await f.sync();
+    f.session.refStore.set("e1", 4, { tabId: 7, frameId: "root" });
+    f.session.refStore.set("e2", 5, { tabId: 7, frameId: "child" });
+    // An explicit stale observation_id is still validated strictly even on an unshared agent tab.
+    expect(
+      await f.run(
+        {
+          context_id: synced.context_id,
+          url: "https://example.test/next",
+          observation_id: "stale-obs",
+        },
+        "tool.navigate",
+        async (runner) => {
+          await runner.send(7, "Page.navigate", { url: "https://example.test/next" });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toMatchObject({ data: { reason: "observation_required", effect_state: "none" } });
+
+    // An unrelated child iframe navigation bumps frameEpoch, which must not
+    // spuriously block main-document delta drags or explicit navigations,
+    // while iframe-sourced delta drags still require a fresh sync.
+    f.controller.invalidateChildFrames(7);
+    expect(
+      await f.run(
+        { context_id: synced.context_id, source: { ref: "e2" }, delta: { x: 40, y: 0 } },
+        "tool.drag",
+      ),
+    ).toMatchObject({ data: { reason: "document_changed", effect_state: "none" } });
+    expect(
+      await f.run(
+        { context_id: synced.context_id, source: { ref: "e1" }, delta: { x: 40, y: 0 } },
+        "tool.drag",
+        async (runner) => {
+          await runner.send(7, "Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            button: "left",
+            x: 10,
+            y: 10,
+          });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toEqual({ tab_id: 7 });
+
+    expect(
+      await f.run(
+        { context_id: synced.context_id, url: "https://example.test/next" },
+        "tool.navigate",
+        async (runner) => {
+          await runner.send(7, "Page.navigate", { url: "https://example.test/next" });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toEqual({ tab_id: 7 });
+
+    // Opening a new tab right after the agent navigated/reloaded its own unshared tab
+    // reconciles the new document cleanly instead of failing with a false takeover error.
+    f.change({ document: "doc-after-nav", url: "https://example.test/next" }, false);
+    expect(
+      await f.controller.run(
+        {
+          id: "tab-create-after-nav",
+          method: "tool.tab_create",
+          params: { session_id: "s", url: "https://example.test/tab2" },
+        },
+        f.cdp,
+        f.abort.signal,
+        async () => ({ tab_id: 8, window_id: 100 }),
+      ),
+    ).toEqual({ tab_id: 8, window_id: 100 });
+
+    // A human address-bar navigation invalidates the root document without a completed
+    // agent navigation, so manageTabs must reject switching/creating tabs.
+    const humanNav = await fixture();
+    humanNav.controller.invalidate(7);
+    humanNav.change({ document: "doc-address-bar", url: "https://other.test" }, false);
+    expect(
+      await humanNav.controller.run(
+        {
+          id: "tab-create-after-human-address-bar-nav",
+          method: "tool.tab_create",
+          params: { session_id: "s", url: "https://example.test/tab2" },
+        },
+        humanNav.cdp,
+        humanNav.abort.signal,
+        async () => ({ tab_id: 8, window_id: 100 }),
+      ),
+    ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
+
+    // Borrowed (non-agent-created) tabs still require an explicit observation_id
+    // and still reject tab changes when an unsynced document transition occurred.
+    const borrowed = await fixture();
+    borrowed.session.agentCreatedTabs.delete(7);
+    borrowed.session.borrowedTabs.set(7, { tabId: 7, originalWindowId: 1, originalIndex: 0 });
+    expect(await borrowed.run({ url: "https://example.test/next" }, "tool.navigate")).toMatchObject(
+      { data: { reason: "observation_required", effect_state: "none" } },
+    );
+    expect(
+      await borrowed.run({ source: { ref: "e1" }, delta: { x: 40, y: 0 } }, "tool.drag"),
+    ).toMatchObject({ data: { reason: "observation_required", effect_state: "none" } });
+    borrowed.change({ document: "doc-external-nav" }, false);
+    expect(
+      await borrowed.controller.run(
+        {
+          id: "tab-create-borrowed-nav",
+          method: "tool.tab_create",
+          params: { session_id: "s", url: "https://example.test/tab2" },
+        },
+        borrowed.cdp,
+        borrowed.abort.signal,
+        async () => ({ tab_id: 8, window_id: 100 }),
+      ),
+    ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
+  });
 });

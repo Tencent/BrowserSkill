@@ -487,9 +487,13 @@ pub struct FillArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
 
+    /// Text to type into the element (positional shortcut for `--value`).
+    #[arg(value_name = "VALUE", conflicts_with = "value")]
+    pub value_pos: Option<String>,
+
     /// Text to type into the element.
-    #[arg(long)]
-    pub value: String,
+    #[arg(long, required_unless_present_any = ["value_pos", "ref_", "selector"])]
+    pub value: Option<String>,
 
     #[arg(long = "ref")]
     pub ref_: Option<String>,
@@ -518,21 +522,37 @@ pub struct FillArgs {
     pub trusted: bool,
 }
 
+fn resolve_fill_target_and_value(
+    args: &FillArgs,
+) -> Result<(Option<String>, Option<String>, String), CliError> {
+    let explicit_target = args.ref_.is_some() || args.selector.is_some();
+    let (positional_target, value) = match (&args.value, &args.value_pos) {
+        (Some(v), _) | (None, Some(v)) => (args.target.clone(), v.clone()),
+        (None, None) if explicit_target && args.target.is_some() => {
+            (None, args.target.clone().expect("checked is_some"))
+        }
+        (None, None) => {
+            return Err(CliError::invalid_params(anyhow::anyhow!(
+                "missing value: pass `bsk fill <target> <value>` or `--value <value>`"
+            )));
+        }
+    };
+    let (ref_, selector) =
+        split_target(positional_target, args.ref_.clone(), args.selector.clone())?;
+    Ok((ref_, selector, value))
+}
+
 pub fn dispatch_fill(
     args: FillArgs,
     ctx: &crate::cli::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
-    let (ref_, selector) = split_target(
-        args.target.clone(),
-        args.ref_.clone(),
-        args.selector.clone(),
-    )?;
+    let (ref_, selector, value) = resolve_fill_target_and_value(&args)?;
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
     let params = FillParams {
         session_id: args.session.clone().unwrap_or_default(),
-        value: args.value.clone(),
+        value,
         ref_,
         selector,
         tab_id: args.tab_id,
@@ -579,8 +599,13 @@ pub struct PressArgs {
     #[arg(long)]
     pub no_popup_tracking: bool,
 
-    /// Key spec (`Enter`, `Ctrl+A`, `ArrowLeft`, `a`).
+    /// Key spec (`Enter`, `Ctrl+A`, `ArrowLeft`, `a`). When a second positional target
+    /// is supplied, `bsk press @e3 Enter` is also accepted.
     pub key: String,
+
+    /// Optional snapshot ref (`@e3`) or CSS selector to focus before dispatching the key.
+    #[arg(value_name = "TARGET", conflicts_with_all = ["ref_", "selector"])]
+    pub target: Option<String>,
 
     #[arg(long)]
     pub session: Option<String>,
@@ -615,11 +640,25 @@ pub struct PressArgs {
     pub trusted: bool,
 }
 
+fn resolve_press_key_and_target(
+    args: &PressArgs,
+) -> Result<(String, Option<String>, Option<String>), CliError> {
+    if let Some(second) = &args.target {
+        if looks_like_ref(&args.key) && !looks_like_ref(second) {
+            return Ok((second.clone(), Some(args.key.clone()), None));
+        }
+        let (ref_, selector) = split_target(Some(second.clone()), None, None)?;
+        return Ok((args.key.clone(), ref_, selector));
+    }
+    Ok((args.key.clone(), args.ref_.clone(), args.selector.clone()))
+}
+
 pub fn dispatch_press(
     args: PressArgs,
     ctx: &crate::cli::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
+    let (key, ref_, selector) = resolve_press_key_and_target(&args)?;
     let modifiers = parse_modifiers(&args.modifiers)
         .map_err(|e| CliError::Local(anyhow::anyhow!("--modifiers: {e}")))?;
     let op_ctx = ctx.with_scope(args.scope.as_deref());
@@ -627,14 +666,14 @@ pub fn dispatch_press(
     let params = PressParams {
         no_popup_tracking: args.no_popup_tracking.then_some(true),
         session_id: args.session.clone().unwrap_or_default(),
-        key: args.key.clone(),
+        key,
         modifiers: if modifiers.is_empty() {
             None
         } else {
             Some(modifiers)
         },
-        ref_: args.ref_.clone(),
-        selector: args.selector.clone(),
+        ref_,
+        selector,
         tab_id: args.tab_id,
         hold_ms: args.hold_ms,
         timeout_ms: Some(args.timeout),
@@ -695,8 +734,12 @@ pub struct SelectArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
 
+    /// Option `value` to select (positional shortcut for `--value`). Repeat for multi-select.
+    #[arg(value_name = "VALUE", conflicts_with = "values")]
+    pub values_pos: Vec<String>,
+
     /// Option `value` to select. Repeat for multi-select (`--value a --value b`).
-    #[arg(long = "value", required = true)]
+    #[arg(long = "value", required_unless_present_any = ["values_pos", "ref_", "selector"])]
     pub values: Vec<String>,
 
     #[arg(long = "ref")]
@@ -718,21 +761,40 @@ pub struct SelectArgs {
     pub timeout: u32,
 }
 
+type ResolvedSelectTarget = (Option<String>, Option<String>, Vec<String>);
+
+fn resolve_select_target_and_values(args: &SelectArgs) -> Result<ResolvedSelectTarget, CliError> {
+    let explicit_target = args.ref_.is_some() || args.selector.is_some();
+    let (positional_target, values) = if !args.values.is_empty() {
+        (args.target.clone(), args.values.clone())
+    } else if explicit_target && args.target.is_some() {
+        let mut combined = Vec::with_capacity(1 + args.values_pos.len());
+        combined.push(args.target.clone().expect("checked is_some"));
+        combined.extend(args.values_pos.iter().cloned());
+        (None, combined)
+    } else if !args.values_pos.is_empty() {
+        (args.target.clone(), args.values_pos.clone())
+    } else {
+        return Err(CliError::invalid_params(anyhow::anyhow!(
+            "missing value: pass `bsk select <target> <value>` or `--value <value>`"
+        )));
+    };
+    let (ref_, selector) =
+        split_target(positional_target, args.ref_.clone(), args.selector.clone())?;
+    Ok((ref_, selector, values))
+}
+
 pub fn dispatch_select(
     args: SelectArgs,
     ctx: &crate::cli::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
-    let (ref_, selector) = split_target(
-        args.target.clone(),
-        args.ref_.clone(),
-        args.selector.clone(),
-    )?;
+    let (ref_, selector, values) = resolve_select_target_and_values(&args)?;
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
     let params = SelectParams {
         session_id: args.session.clone().unwrap_or_default(),
-        values: args.values.clone(),
+        values,
         ref_,
         selector,
         tab_id: args.tab_id,
@@ -912,22 +974,44 @@ mod tests {
             Wrapper::try_parse_from(["fill", "@e138", "--value", "deepseek", "--session", "ohli"])
                 .expect("fill args should parse");
         assert_eq!(parsed.args.target.as_deref(), Some("@e138"));
-        assert_eq!(parsed.args.value, "deepseek");
+        assert_eq!(parsed.args.value.as_deref(), Some("deepseek"));
         assert_eq!(parsed.args.session.as_deref(), Some("ohli"));
+        let (r, s, v) = resolve_fill_target_and_value(&parsed.args).unwrap();
+        assert_eq!(r.as_deref(), Some("@e138"));
+        assert!(s.is_none());
+        assert_eq!(v, "deepseek");
+
+        let positional = Wrapper::try_parse_from(["fill", "@e138", "deepseek"]).unwrap();
+        assert_eq!(
+            resolve_fill_target_and_value(&positional.args).unwrap(),
+            (Some("@e138".into()), None, "deepseek".into())
+        );
+
+        let ref_pos = Wrapper::try_parse_from(["fill", "--ref", "@e138", "deepseek"]).unwrap();
+        assert_eq!(
+            resolve_fill_target_and_value(&ref_pos.args).unwrap(),
+            (Some("@e138".into()), None, "deepseek".into())
+        );
+
+        let missing = Wrapper::try_parse_from(["fill", "@e138"]);
+        assert!(missing.is_err());
+
+        let missing_with_ref = Wrapper::try_parse_from(["fill", "--ref", "@e138"]).unwrap();
+        assert!(resolve_fill_target_and_value(&missing_with_ref.args).is_err());
     }
 
     #[test]
-    fn select_clap_accepts_target_positional_with_repeated_value_flags() {
+    fn select_and_press_accept_positional_shortcuts_alongside_flags() {
         use clap::Parser;
 
         #[derive(Parser)]
         #[command(name = "select")]
-        struct Wrapper {
+        struct SelectWrapper {
             #[command(flatten)]
             args: SelectArgs,
         }
 
-        let parsed = Wrapper::try_parse_from([
+        let parsed = SelectWrapper::try_parse_from([
             "select",
             "@e138",
             "--value",
@@ -941,5 +1025,35 @@ mod tests {
         assert_eq!(parsed.args.target.as_deref(), Some("@e138"));
         assert_eq!(parsed.args.values, vec!["us", "ca"]);
         assert_eq!(parsed.args.session.as_deref(), Some("ohli"));
+
+        let pos = SelectWrapper::try_parse_from(["select", "@e138", "us", "ca"]).unwrap();
+        assert_eq!(
+            resolve_select_target_and_values(&pos.args).unwrap(),
+            (Some("@e138".into()), None, vec!["us".into(), "ca".into()])
+        );
+
+        let ref_pos = SelectWrapper::try_parse_from(["select", "--ref", "@e138", "us"]).unwrap();
+        assert_eq!(
+            resolve_select_target_and_values(&ref_pos.args).unwrap(),
+            (Some("@e138".into()), None, vec!["us".into()])
+        );
+
+        #[derive(Parser)]
+        #[command(name = "press")]
+        struct PressWrapper {
+            #[command(flatten)]
+            args: PressArgs,
+        }
+
+        let key_first = PressWrapper::try_parse_from(["press", "Enter", "@e5"]).unwrap();
+        assert_eq!(
+            resolve_press_key_and_target(&key_first.args).unwrap(),
+            ("Enter".into(), Some("@e5".into()), None)
+        );
+        let ref_first = PressWrapper::try_parse_from(["press", "@e5", "Enter"]).unwrap();
+        assert_eq!(
+            resolve_press_key_and_target(&ref_first.args).unwrap(),
+            ("Enter".into(), Some("@e5".into()), None)
+        );
     }
 }

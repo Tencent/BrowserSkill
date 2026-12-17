@@ -62,12 +62,16 @@ one turn per action. Use separate calls in the cases below.
 bsk plan -- fill @e3 'Ada Lovelace' select @e4 ZJ click @e6
 ```
 
-After `--`, use `fill TARGET VALUE`, `select TARGET VALUE` (one value),
-`press TARGET KEY`, or `click|hover|scroll-to|wait-for-element TARGET`.
+After `--` (or one action per line with `bsk plan --stdin <<'EOF'`), use
+`fill TARGET VALUE`, `select TARGET VALUE` (one value), `press TARGET KEY`,
+`wheel TARGET DELTA_Y`, `drag SOURCE TARGET`, or
+`click|hover|scroll-to|scroll|wait-for-element|wait TARGET`.
 Targets are observed refs or CSS selectors. `wait-for-element` waits for
 visibility. Quote values and selectors with spaces as single shell arguments.
-Put plan options before `--`. Use `--steps` JSON for other action fields,
-multiple select values, or per-step conditions.
+Put plan options before `--`. Use `--steps` JSON (or `--steps -` from stdin)
+for other action fields, multiple select values, or per-step conditions.
+For lightweight shell chaining with 1-line receipts, you can also run
+`bsk fill @e3 'Ada Lovelace' && bsk select @e4 ZJ && bsk click @e6 && bsk sync`.
 
 ```sh
 bsk plan --session SID --context CURRENT --until-visible '#summary' --steps '[

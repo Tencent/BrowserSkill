@@ -158,6 +158,7 @@ function sampleVisibility(tabId: number, deps: InputReadinessDeps): Promise<stri
     deps.signal,
     5000,
     deps.deadline,
+    "Timed out reading input target visibility",
   ).then((reply) => reply.result.value);
 }
 
@@ -179,7 +180,13 @@ async function restoreLeasedInput(
   if (!restore)
     return notReady("Input target is hidden despite an owned background-execution lease");
   try {
-    await waitForInputReply(restore(ctx.sessionId, tabId), deps.signal, 5000, deps.deadline);
+    await waitForInputReply(
+      restore(ctx.sessionId, tabId),
+      deps.signal,
+      5000,
+      deps.deadline,
+      "Timed out restoring background-execution lease",
+    );
     // Frames stay suspended while hidden, so check visibility before waiting on them.
     if ((await sampleVisibility(tabId, deps)) !== "visible")
       return notReady("Input target is not visible after restoring its background-execution lease");
@@ -379,7 +386,13 @@ export async function withInputReady<T extends object>(
   };
   const cleanupFocus = async () => {
     try {
-      await waitForInputReply(releaseFocus(), undefined, 1000);
+      await waitForInputReply(
+        releaseFocus(),
+        undefined,
+        1000,
+        Infinity,
+        "Timed out disabling focus emulation after input",
+      );
     } catch (error) {
       // A timed-out reply does not prove the override is gone. Fence the owned
       // attachment so a later operation cannot inherit or be disabled by it.
@@ -447,6 +460,7 @@ export async function withInputReady<T extends object>(
           deps.signal,
           5000,
           deps.deadline,
+          "Timed out enabling focus emulation for hidden input",
         );
         checkActive();
         if (unselect) {
@@ -515,7 +529,13 @@ export async function withInputReady<T extends object>(
   } finally {
     if (releaseTab) {
       try {
-        await waitForInputReply(releaseTab(), undefined, 1000);
+        await waitForInputReply(
+          releaseTab(),
+          undefined,
+          1000,
+          Infinity,
+          "Timed out restoring active tab after input",
+        );
       } catch (error) {
         cleanupError = error instanceof Error ? error.message : String(error);
       }

@@ -256,14 +256,15 @@ pub enum Command {
     Extract(extract::ExtractArgs),
 
     /// Navigate the Agent Window's tab to a URL.
+    #[command(alias = "goto")]
     Navigate(NavigateCommand),
 
     /// Step back in history one entry.
-    #[command(name = "navigate-back")]
+    #[command(name = "navigate-back", alias = "back")]
     NavigateBack(NavigateHistoryArgs),
 
     /// Step forward in history one entry.
-    #[command(name = "navigate-forward")]
+    #[command(name = "navigate-forward", alias = "forward")]
     NavigateForward(NavigateHistoryArgs),
 
     /// Reload the current tab.
@@ -282,7 +283,7 @@ pub enum Command {
     Drag(drag::DragArgs),
 
     /// Scroll a snapshot ref or CSS selector into the visible viewport.
-    #[command(name = "scroll-to")]
+    #[command(name = "scroll-to", alias = "scroll")]
     ScrollTo(ScrollToArgs),
 
     /// Focus a snapshot ref or CSS selector.
@@ -307,6 +308,7 @@ pub enum Command {
     Download(DownloadArgs),
 
     /// Execute arbitrary JavaScript (strict observation required). For passive DOM data use read/extract.
+    #[command(aliases = ["eval", "js"])]
     Evaluate(EvaluateArgs),
 
     /// Wait for a page-lifecycle event.
@@ -314,7 +316,7 @@ pub enum Command {
     WaitForNavigation(WaitForNavigationArgs),
 
     /// Wait until an element becomes visible / hidden / attached / detached.
-    #[command(name = "wait-for-element")]
+    #[command(name = "wait-for-element", alias = "wait")]
     WaitForElement(WaitForElementArgs),
 
     /// Sleep for a duration on the daemon side.

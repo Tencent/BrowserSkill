@@ -106,6 +106,8 @@ interface TabState {
   epoch: number;
   /** Changes to the collected document set, including subframe navigations. */
   frameEpoch: number;
+  /** True only right after an agent-initiated navigation completes on an unshared target-policy tab. */
+  pendingAgentNavReconcile?: boolean;
   held: boolean;
   stopped: boolean;
   working: boolean;
@@ -753,6 +755,7 @@ export class CooperationController implements ControlAuthority {
       state.authorityRevision++;
       state.epoch++;
       state.context = undefined;
+      state.pendingAgentNavReconcile = false;
     }
     if (
       frameId === 0 &&
@@ -796,6 +799,7 @@ export class CooperationController implements ControlAuthority {
     state.accessibilityLease.markNeedsEnable();
     state.epoch++;
     state.context = undefined;
+    state.pendingAgentNavReconcile = false;
     state.routeUrl = undefined;
     state.unavailable = true;
     state.unresponsive = undefined;
@@ -848,6 +852,7 @@ export class CooperationController implements ControlAuthority {
     this.preserve(state);
     state.epoch++;
     state.context = undefined;
+    state.pendingAgentNavReconcile = false;
     // Reserve the transition before awaiting a renderer. A newer hold wins.
     state.held = action === "hold";
     if (state.held) {
@@ -926,6 +931,7 @@ export class CooperationController implements ControlAuthority {
         void state.accessibilityLease.release();
         state.epoch++;
         state.context = undefined;
+        state.pendingAgentNavReconcile = false;
         this.changed(state);
       }
     this.sessionActivity(sessionId);
@@ -1408,6 +1414,7 @@ export class CooperationController implements ControlAuthority {
         };
         state.context = context;
         state.baseline = context;
+        state.pendingAgentNavReconcile = false;
         state.routeUrl = after.get(0)?.url ?? target.url;
         // The agent has now observed the refused change; tolerate it from here on.
         if (state.learned) {
@@ -1720,6 +1727,7 @@ export class CooperationController implements ControlAuthority {
       }
     }
     const epochs = new Map(states.map((state) => [state, state.epoch]));
+    const authorityRevisions = new Map(states.map((state) => [state, state.authorityRevision]));
     let sent = false;
     let revoked: string | undefined;
     const assert = () => {
@@ -1739,7 +1747,7 @@ export class CooperationController implements ControlAuthority {
           (revoked = "Task window control changed; wait and synchronize before changing tabs"),
         );
     };
-    const prepare = async () => {
+    const prepare = async (reconcilePrivateNav = false) => {
       assert();
       // Blank tabs have no collector. Other owned pages must confirm that no
       // human input was missed while a browser lookup/borrow approval was pending.
@@ -1748,6 +1756,25 @@ export class CooperationController implements ControlAuthority {
           if (state.bootstrap) continue;
           try {
             await this.prepareFrames(state, signal);
+            // An unshared target-policy Agent Window tab whose main document changed
+            // from the agent's own prior completed navigation (not a human address-bar
+            // navigation, which clears pendingAgentNavReconcile via invalidate) can
+            // reconcile its frame table before opening/switching tabs instead of
+            // falsely failing as a mid-operation control takeover.
+            if (
+              reconcilePrivateNav &&
+              session.controlPolicy === "target" &&
+              state.pendingAgentNavReconcile === true &&
+              session.agentCreatedTabs.has(state.tabId) &&
+              !state.intervened &&
+              !state.held &&
+              !state.stopped &&
+              !this.humanActive(state) &&
+              state.authorityRevision === authorityRevisions.get(state)
+            ) {
+              epochs.set(state, state.epoch);
+              state.pendingAgentNavReconcile = false;
+            }
           } catch (error) {
             // A blank page or an owned (non-borrowed) agent tab stuck on a settled
             // failed-load error page offers no live document or human input to miss.
@@ -1786,10 +1813,10 @@ export class CooperationController implements ControlAuthority {
       this.changed(state);
     }
     try {
-      await prepare();
+      await prepare(true);
       const result = await invoke(
         guardedRunner(cdp, {
-          prepare,
+          prepare: () => prepare(false),
           dispatch: () => {
             assert();
             sent = true;
@@ -2155,15 +2182,29 @@ export class CooperationController implements ControlAuthority {
       params.capture_id !== undefined ||
       params.image_x !== undefined ||
       params.image_y !== undefined;
+    const privateAgentTab =
+      session.agentCreatedTabs.has(target.tabId) && !state.intervened && !state.held;
+    const privateNavigation =
+      privateAgentTab && isNavigationAction && params.observation_id === undefined;
+    const privateDeltaDrag =
+      req.method === "tool.drag" &&
+      params.target === undefined &&
+      privateAgentTab &&
+      params.observation_id === undefined;
     // Authorized by the control context plus explicit checks, not by a strict
-    // observation of the whole page.
+    // observation of the whole page. On unshared Agent Window tabs, explicit
+    // navigation and DOM-anchored delta drags need only the active control
+    // context unless the caller passes an explicit observation_id to verify.
     const targeted =
       targetPolicy &&
       (scopedScript ||
+        privateNavigation ||
         (policy.domTargeted &&
           !visual &&
           !!(primaryTarget?.ref || primaryTarget?.selector) &&
-          (req.method !== "tool.drag" || !!(params.target?.ref || params.target?.selector))));
+          (req.method !== "tool.drag" ||
+            !!(params.target?.ref || params.target?.selector) ||
+            privateDeltaDrag)));
     let sent = false;
     let finished = false;
     let revoked: string | undefined;
@@ -2199,8 +2240,9 @@ export class CooperationController implements ControlAuthority {
     let mainDocumentAction =
       targeted &&
       (scopedScript ||
+        privateNavigation ||
         (mainDocumentTarget(primaryTarget) &&
-          (req.method !== "tool.drag" || mainDocumentTarget(params.target)))) &&
+          (req.method !== "tool.drag" || mainDocumentTarget(params.target) || privateDeltaDrag))) &&
       expectations.every(({ target }) => !/^@?e\d+$/.test(target) || mainDocumentRef(target));
     const observedFramesChanged = () =>
       !unverified &&
@@ -3143,6 +3185,9 @@ export class CooperationController implements ControlAuthority {
         // DOM mutations; drop the cached baseline so the next cooperate sync
         // re-captures VOM with the newly visible hover surface.
         state.baseline = undefined;
+      }
+      if (completed && isNavigationAction && targetPolicy && privateAgentTab) {
+        state.pendingAgentNavReconcile = true;
       }
       return withUsedSelector(result);
     } catch (error) {
