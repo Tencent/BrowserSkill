@@ -5,6 +5,12 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 变更
+
+- `bsk open` 与 `bsk sync` 的人类文本 `[state ...]` 状态首行在存在短观察别名时直接输出 `obs=oN`（与 `ctx=cN` 并列），消除仅为获取 `--observation` 而执行 `bsk sync --json` 的冗余开销；同时更新 `observation_required` / `observation_changed` 的 CLI 恢复提示，明确引导复用 `bsk open "<url>"` 或直接传入状态行中的 `--observation <obs>`。
+- 普通人类文本模式下的 `bsk sync` 在 `unchanged=true` 时不再重复倾倒整页缓存 VOM，仅输出精简的 `[state ... unchanged=true ...]` 状态行（如有 `activity` 照常输出）；新增 `bsk sync --full` 用于按需重打完整缓存 VOM，同时保持 `bsk open`、`bsk sync --json`、`bsk sync --match-text` 及 `--wait-for` / `--wait-not` 内部缓存复用与完整输出不受影响。
+- 在 2,000 字节规范上限内精炼优化 `crates/bsk-cli/skill/SKILL.md` 工作流引导，明确优先复用 `bsk open "<url>"` 跳转、`bsk plan`/`step` 批处理多步操作，以及对长页面使用 `--max-tokens` 控制预算。
+
 ### 修复
 
 - 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。

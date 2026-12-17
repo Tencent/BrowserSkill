@@ -14,11 +14,10 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## Workflow
 
-1. `bsk open "<url>"` prints VOM for the scoped session (`--scope <name>` isolates runs).
-2. Act on `@eN` (`--expect` guards): `bsk click @e3`, `fill`, `select`, `press`, `read`, `extract`, `plan` ([plan](references/step-and-cache.md)).
-3. `bsk sync` after navigation, human input, or restart. Add `--compact` if you hold the last full VOM.
-4. Firefox: `--trusted` or `bsk browser enhance --wait`.
-5. `bsk close` when done (even on error) unless asked to keep open.
+1. `bsk open "<url>"` starts/reuses session (`--scope`), no `--observation` (`--max-tokens` caps long pages); `navigate` needs `--observation oN`.
+2. Act on `@eN` (`--expect`): `click`, `fill`, `select`, `press`, `read`, `extract`; batch via `bsk plan`/`step` ([plan](references/step-and-cache.md)).
+3. `bsk sync` after changes (`--full` reprints unchanged VOM).
+4. Firefox: `--trusted` or `bsk browser enhance --wait`. `bsk close` when done (even on error).
 
 ## MCP
 

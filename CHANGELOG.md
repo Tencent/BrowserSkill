@@ -9,6 +9,12 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Changed
+
+- `bsk open` and `bsk sync` now include `obs=oN` directly in the human `[state ...]` header whenever a short observation alias is available, eliminating the need to run `bsk sync --json` just to obtain `--observation` (and `observation_required` / `observation_changed` CLI hints now point to `bsk open "<url>"` and `--observation <obs>` from `[state ... obs=oN]`).
+- Plain human `bsk sync` no longer re-dumps the full cached VOM when `unchanged=true`, printing only the slim `[state ... unchanged=true ...]` header (plus any `activity` lines). Added `bsk sync --full` to explicitly reprint the cached VOM, while preserving full VOM hydration for `bsk open`, `bsk sync --json`, `bsk sync --match-text`, and `--wait-for` / `--wait-not`.
+- Tightened `crates/bsk-cli/skill/SKILL.md` workflow guidance to highlight reusing `bsk open "<url>"` without `--observation`, batching multi-step actions with `bsk plan`/`step`, and using `--max-tokens` on long pages within the 2,000-byte canonical skill budget.
+
 ### Fixed
 
 - Fixed `bsk observe`, `bsk sync`, `bsk read` and `bsk extract` returning a password in clear after the page's "show password" toggle switched the field to `type="text"`: the snapshot showed it as `textbox "Password" [filled] ="<password>"`. #799 fixed this for recordings only. A text input whose `name` or `id` contains `password`, `passwd`, `passcode` or `pwd` now keeps its value hidden (`="•••"`), the same fields `bsk fill` already withholds. The rule also covers the field changes `bsk sync` reports and the fill steps `bsk record` writes. Those hid a password only when they had watched its type change, so one already shown when they started, or one whose toggle replaced the input with a new text input, came through in clear. Email, search and other input types are unaffected.

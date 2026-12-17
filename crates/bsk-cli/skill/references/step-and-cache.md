@@ -112,7 +112,7 @@ when you have the immediately preceding full, unfiltered observation for this
 session and tab. An exact unchanged replay can return `vom_omitted=true`.
 Keep the previous page text and use the new context and observation IDs.
 Check the predecessor IDs in JSON when sharing a session. If the predecessor
-doesn't match, or you need the text again, run plain `bsk sync`.
+doesn't match, or you need the text again, run `bsk sync --full` (or `bsk sync --json`).
 Waits, filters and truncated observations retain their usual output.
 
 `sync --compact --json` can also return `kind: "delta"` with

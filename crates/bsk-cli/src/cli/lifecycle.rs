@@ -107,6 +107,11 @@ pub struct SyncArgs {
     #[arg(long)]
     pub compact: bool,
 
+    /// Reprint the full cached VOM on an unchanged human sync (default prints
+    /// only the `[state ... unchanged=true]` header; use `bsk view` for saved files).
+    #[arg(long, conflicts_with = "compact")]
+    pub full: bool,
+
     /// Explicit session ID (omit to resolve via caller scope).
     #[arg(long)]
     pub session: Option<String>,
@@ -311,6 +316,7 @@ pub fn dispatch_sync(
         ReceiptOptions {
             sync: true,
             compact: args.compact,
+            full: args.full,
             has_wait_conditions,
             match_text: &args.match_text,
             context_lines: args.context_lines,
@@ -1043,6 +1049,7 @@ fn format_activity_lines(reply: &Value) -> Vec<String> {
 struct ReceiptOptions<'a> {
     sync: bool,
     compact: bool,
+    full: bool,
     has_wait_conditions: bool,
     match_text: &'a [String],
     context_lines: u32,
@@ -1082,6 +1089,7 @@ fn format_state_receipt(
     let ReceiptOptions {
         sync,
         compact,
+        full,
         has_wait_conditions,
         match_text,
         context_lines,
@@ -1102,10 +1110,11 @@ fn format_state_receipt(
     // Hydrate `observation.text` (along with `cached_vom_truncated` and
     // `cached_vom_next_cursor`) from `ScopeResultMeta` when `cache_reusable`
     // confirms an exact unchanged or text-delta-patched predecessor (`bsk open`,
-    // `bsk sync --json`, or `bsk sync --match-text`). Plain human `bsk sync` on
-    // `delta` (without `--match-text` or `--json`) stays slim; unpatched field
-    // deltas set `cache_reusable = false` and `cached_vom = None`, so stale VOM
-    // is never resurrected.
+    // `bsk sync --json`, `bsk sync --full`, `bsk sync --match-text`, or
+    // `bsk sync --wait-for/--wait-not`). Plain human `bsk sync` on `unchanged`
+    // or `delta` stays slim to avoid re-dumping full cached VOM; unpatched
+    // field deltas set `cache_reusable = false` and `cached_vom = None`, so
+    // stale VOM is never resurrected.
     let reuse =
         compact && sync && !has_wait_conditions && match_text.is_empty() && !carried_activity;
     let omit = reuse && super::orchestration::can_omit_cached_vom(reply, meta);
@@ -1114,7 +1123,11 @@ fn format_state_receipt(
         && super::orchestration::can_return_text_patch(reply, meta);
     let hydrated_from_cache = !omit
         && !patch
-        && (!sync || unchanged || !match_text.is_empty() || matches!(format, Format::Json))
+        && (!sync
+            || full
+            || has_wait_conditions
+            || !match_text.is_empty()
+            || matches!(format, Format::Json))
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
 
@@ -1172,14 +1185,25 @@ fn format_state_receipt(
         .unwrap_or("");
     let obs_truncated = reply
         .pointer("/observation/truncated")
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            (matches!(format, Format::Human) && unchanged && cache_reusable)
+                .then(|| meta.filter(|m| m.cached_vom_truncated).map(|_| true))
+                .flatten()
+        });
     let obs_capture_truncated = reply
         .pointer("/observation/capture_truncated")
         .and_then(Value::as_bool);
     let obs_next_cursor = reply
         .pointer("/observation/next_cursor")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (matches!(format, Format::Human) && unchanged && cache_reusable)
+                .then(|| meta.and_then(|m| m.cached_vom_next_cursor.as_deref()))
+                .flatten()
+                .filter(|s| !s.is_empty())
+        });
 
     match format {
         Format::Json => {
@@ -1262,13 +1286,13 @@ fn format_state_receipt(
             let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
             let quoted_title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
             let mut extra_flags = String::new();
+            if let Some(obs) = short_obs.or_else(|| compact.then_some(observation_id).flatten()) {
+                let _ = write!(extra_flags, " obs={obs}");
+            }
             if sync && unchanged {
                 extra_flags.push_str(" unchanged=true");
             } else if is_delta {
                 extra_flags.push_str(" delta=true");
-            }
-            if compact && let Some(obs) = short_obs.or(observation_id) {
-                let _ = write!(extra_flags, " obs={obs}");
             }
             if omit {
                 extra_flags.push_str(" vom_omitted=true");
@@ -1394,7 +1418,7 @@ mod tests {
             ..Default::default()
         };
         let human = compact_receipt(state.clone(), Default::default(), Format::Human);
-        assert!(human.contains("unchanged=true obs=o2 vom_omitted=true"));
+        assert!(human.contains("obs=o2 unchanged=true vom_omitted=true"));
         assert!(!human.contains("@vom"));
         let slim: Value = serde_json::from_str(&compact_receipt(
             state.clone(),
@@ -1426,8 +1450,8 @@ mod tests {
         let meta = truncated.scope_meta.as_mut().unwrap();
         meta.cached_vom_truncated = true;
         meta.cached_vom_next_cursor = Some("next".into());
-        let out = compact_receipt(truncated, Default::default(), Format::Human);
-        assert!(out.contains("next_cursor=") && out.contains("Save"));
+        let out = compact_receipt(truncated, Default::default(), Format::Json);
+        assert!(out.contains("\"next_cursor\"") && out.contains("Save"));
         for change in [
             json!({"history_complete":false}),
             json!({"previous_observation_id":null}),
@@ -2022,7 +2046,7 @@ mod tests {
 
         assert_eq!(methods, vec![Method::ToolCooperate]);
 
-        let human = format_state_receipt(
+        let human_plain = format_state_receipt(
             state.clone(),
             None,
             None,
@@ -2036,9 +2060,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            human,
-            "[state session=s1 tab=7 ctx=c1 unchanged=true url=\"https://app.test/dashboard\" title=\"Dashboard\"]\nStatus: Ready\n@e1 button \"Submit\"\n"
+            human_plain,
+            "[state session=s1 tab=7 ctx=c1 obs=o2 unchanged=true url=\"https://app.test/dashboard\" title=\"Dashboard\"]\n"
         );
+
+        let human_wait = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            Format::Human,
+        )
+        .unwrap();
+        assert_eq!(
+            human_wait,
+            "[state session=s1 tab=7 ctx=c1 obs=o2 unchanged=true url=\"https://app.test/dashboard\" title=\"Dashboard\"]\nStatus: Ready\n@e1 button \"Submit\"\n"
+        );
+
+        let human_full = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                full: true,
+                ..Default::default()
+            },
+            Format::Human,
+        )
+        .unwrap();
+        assert_eq!(human_full, human_wait);
 
         let json_out: Value = serde_json::from_str(
             &format_state_receipt(
