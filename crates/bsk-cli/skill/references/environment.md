@@ -126,7 +126,7 @@ CLI flags are omitted:
   `bsk daemon start --session-idle <DURATION>`.
 - `BSK_DAEMON_IDLE` (default `10m`): Total inactivity window before an
   unattached local daemon exits (e.g. `30m`, `2h`). Overridden by
-  `bsk daemon start --daemon-idle <DURATION>`; ignored in `--mode server`.
+  `bsk daemon start --daemon-idle <DURATION>`; use `never` to let a host supervisor own the daemon's lifetime. Ignored in `--mode server`.
 
 Both variables apply to automatic startup (`ensure_daemon`) as well as explicit
 `bsk daemon start`, `bsk daemon restart`, and `bsk update` restarts. When a

@@ -105,6 +105,27 @@ uncapped capture for large pages, then local views (`view` accepts saved `step`,
 `cooperate sync`, or `bsk sync --json` files); changing `--max-tokens` on a later
 sync invalidates cached VOM reuse and triggers `baseline_reason: "token_budget_changed"`.
 
+### Avoid repeating a page you already hold
+
+Use `bsk sync --compact` or `bsk_session` with `action=sync` and `compact=true`
+when you have the immediately preceding full, unfiltered observation for this
+session and tab. An exact unchanged replay can return `vom_omitted=true`.
+Keep the previous page text and use the new context and observation IDs.
+Check the predecessor IDs in JSON when sharing a session. If the predecessor
+doesn't match, or you need the text again, run plain `bsk sync`.
+Waits, filters and truncated observations retain their usual output.
+
+`sync --compact --json` can also return `kind: "delta"` with
+`observation_patch.lines`. Match the previous context and observation IDs,
+check each 1-based line against `previous`, then replace it with `text`.
+Keep the new IDs. If any check fails, get the full page with plain `bsk sync`.
+Only an unchanged receipt sets `vom_omitted`.
+
+With `bsk open --compact --json` and `bsk sync --compact --json` the CLI writes
+one copy of any returned page in `observation.text`. The top-level `vom` alias
+is absent. Save a full response for `bsk view`. A receipt with `vom_omitted`
+has no page to view.
+
 To carry a saved baseline through an unchanged sync:
 
 ```sh

@@ -41,6 +41,16 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("frame interaction coverage", () =
           addEventListener(type,e=>keys.push([type,e.isTrusted]));</script>`);
         return;
       }
+      if (request.url === "/password") {
+        // One password is text from the start; the other is swapped for a text
+        // input the way a framework toggle re-renders it. Neither changes type.
+        response.end(`<!doctype html><input name="password" aria-label="Password" value="SHOWN_SECRET">
+          <span id="slot"><input type="password" name="confirm_password" aria-label="Confirm"></span>
+          <input aria-label="City" value="Shanghai"><script>
+          document.querySelector('#slot').innerHTML =
+            '<input type="text" name="confirm_password" aria-label="Confirm" value="SWAPPED_SECRET">';</script>`);
+        return;
+      }
       response.end(
         request.url === "/broken"
           ? brokenFrame
@@ -288,6 +298,19 @@ globalThis.httpCooperationReady = true;`,
               await send("Target.detachFromTarget", { sessionId: human });
             }
           };
+          // A password shown as text stays out of the fields a sync delta reports.
+          const password = await createTab("/password");
+          const { frames: passwordFrames } = await collectCooperationFrames(
+            password.id,
+            COOPERATION_READ,
+            "password",
+          );
+          expect(passwordFrames.get(0)?.fields).toEqual([
+            expect.objectContaining({ label: "City", value: "Shanghai" }),
+          ]);
+          expect(JSON.stringify([...passwordFrames.values()])).not.toMatch(/_SECRET/);
+          await evaluate(`chrome.tabs.remove(${password.id})`);
+
           // Atomic Enter text must remain agent-attributed in the shipped
           // collector, including Chromium's derived keypress/click/submit.
           const enter = await createTab("/enter");
