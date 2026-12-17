@@ -13,6 +13,8 @@ determines which versions can connect.
 
 - Fixed `bsk observe`, `bsk sync`, `bsk read` and `bsk extract` returning a password in clear after the page's "show password" toggle switched the field to `type="text"`: the snapshot showed it as `textbox "Password" [filled] ="<password>"`. #799 fixed this for recordings only. A text input whose `name` or `id` contains `password`, `passwd`, `passcode` or `pwd` now keeps its value hidden (`="•••"`), the same fields `bsk fill` already withholds. The rule also covers the field changes `bsk sync` reports and the fill steps `bsk record` writes. Those hid a password only when they had watched its type change, so one already shown when they started, or one whose toggle replaced the input with a new text input, came through in clear. Email, search and other input types are unaffected.
 
+- Fixed `bsk view` and MCP `bsk_inspect(action="view")` reporting a missing, unreadable, or malformed saved observation file as a daemon failure (`is the daemon running?`, exit code 2) even though `bsk view` never contacts the daemon. File and format failures now use the caller-side `local_file_error` contract (exit code 1, `not_found` for a missing file, `invalid_params` otherwise) with a hint pointing at the saved file, and an empty `--find` is rejected as `invalid_params`.
+
 ## [0.7.0] - 2026-12-14
 
 ### Added
