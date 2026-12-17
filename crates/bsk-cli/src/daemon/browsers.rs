@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, oneshot};
 
-use bsk_protocol::system::BrowserStatusEntry;
+use bsk_protocol::enhance::EnhanceState;
+use bsk_protocol::system::{BrowserEngine, BrowserStatusEntry};
 
 /// After a daemon cold start the MV3 service worker may take several
 /// seconds to wake, discover the WS port, and finish `system.handshake`.
@@ -31,6 +32,20 @@ use bsk_protocol::system::BrowserStatusEntry;
 /// reconnect. Callers that want a snapshot (`bsk status`/`browsers`)
 /// pass their own, shorter wait instead of this constant.
 pub const EXTENSION_CONNECT_WAIT: Duration = Duration::from_secs(35);
+
+pub const DEFAULT_BROWSER_MAX_HEAVY_CONCURRENCY: usize = 2;
+
+pub fn browser_heavy_concurrency() -> usize {
+    std::env::var("BSK_BROWSER_MAX_HEAVY_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n >= 2)
+        .unwrap_or(DEFAULT_BROWSER_MAX_HEAVY_CONCURRENCY)
+}
+
+pub fn default_heavy_permits() -> std::sync::Arc<tokio::sync::Semaphore> {
+    std::sync::Arc::new(tokio::sync::Semaphore::new(browser_heavy_concurrency()))
+}
 
 const EXTENSION_CONNECT_POLL: Duration = Duration::from_millis(50);
 
@@ -318,12 +333,25 @@ impl Liveness {
     }
 }
 
+/// Runtime Firefox enhanced-mode snapshot held per connected browser.
+#[derive(Debug, Clone, Default)]
+pub struct BrowserEnhanceRuntime {
+    pub state: EnhanceState,
+    pub enhanced: bool,
+    pub bidi_mode: Option<String>,
+    pub bidi_port: Option<u16>,
+    pub enhanced_since_ms: Option<i64>,
+}
+
 #[derive(Debug)]
 pub struct BrowserClient {
     /// Logical identifier (the extension's self-allocated stable short id
     /// from `chrome.storage.local.bsk_instance_id`, NOT the Chromium
     /// extension id which only flows through the Origin allow-list).
     pub id: BrowserId,
+    /// Raw WebSocket Origin header (`chrome-extension://...` or `moz-extension://<uuid>`).
+    pub origin: String,
+    pub engine: BrowserEngine,
     pub browser_name: String,
     pub browser_version: String,
     pub extension_version: String,
@@ -351,6 +379,10 @@ pub struct BrowserClient {
     /// reaper to drop a silently-dead connection, and by the CLI to tell a
     /// registered browser apart from a browser that still answers.
     pub liveness: Liveness,
+    /// Per-browser concurrency pacing for heavy page-inspection/navigation RPCs.
+    pub heavy_permits: std::sync::Arc<tokio::sync::Semaphore>,
+    /// Mutable Firefox enhanced-mode state reflected in status snapshots.
+    pub enhance: Mutex<BrowserEnhanceRuntime>,
 }
 
 impl BrowserClient {
@@ -418,7 +450,26 @@ impl BrowserClient {
         self.liveness.idle_for()
     }
 
+    pub fn enhance_snapshot(&self) -> BrowserEnhanceRuntime {
+        match self.enhance.lock() {
+            Ok(g) => g.clone(),
+            Err(poisoned) => poisoned.into_inner().clone(),
+        }
+    }
+
+    pub fn set_enhance_runtime(&self, runtime: BrowserEnhanceRuntime) {
+        match self.enhance.lock() {
+            Ok(mut g) => *g = runtime,
+            Err(poisoned) => *poisoned.into_inner() = runtime,
+        }
+    }
+
+    pub fn is_firefox(&self) -> bool {
+        self.engine == BrowserEngine::Firefox
+    }
+
     pub fn status_entry(&self, session_count: u32) -> BrowserStatusEntry {
+        let enhance = self.enhance_snapshot();
         BrowserStatusEntry {
             instance_id: self.id.0.clone(),
             browser_name: self.browser_name.clone(),
@@ -430,6 +481,14 @@ impl BrowserClient {
             version_skew: self.version_skew,
             extension_protocol_version: self.extension_protocol_version.clone(),
             unresponsive: self.is_unresponsive(),
+            engine: Some(self.engine),
+            enhanced: enhance.enhanced,
+            bidi_mode: enhance.bidi_mode,
+            enhance_state: if self.is_firefox() {
+                Some(enhance.state)
+            } else {
+                None
+            },
         }
     }
 }
@@ -720,6 +779,8 @@ mod tests {
         let (tx, rx) = mpsc::unbounded_channel::<Frame>();
         let client = std::sync::Arc::new(BrowserClient {
             id: BrowserId(id.into()),
+            origin: String::new(),
+            engine: BrowserEngine::Chromium,
             browser_name: "chrome".into(),
             browser_version: "131".into(),
             extension_version: "0.1.0-dev.0".into(),
@@ -731,6 +792,8 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: default_heavy_permits(),
+            enhance: Mutex::new(BrowserEnhanceRuntime::default()),
         });
         (client, rx)
     }
@@ -741,6 +804,8 @@ mod tests {
             id: BrowserId(id.into()),
             browser_name: "chrome".into(),
             browser_version: "131".into(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
+            origin: String::new(),
             extension_version: "0.1.0-dev.0".into(),
             extension_protocol_version: "2.0".into(),
             label: String::new(),
@@ -750,6 +815,8 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: default_heavy_permits(),
+            enhance: Mutex::new(BrowserEnhanceRuntime::default()),
         })
     }
 

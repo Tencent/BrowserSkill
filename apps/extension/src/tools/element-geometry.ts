@@ -70,7 +70,7 @@ export async function scrollNodeIntoView(
       await cdp.send(tabId, "Runtime.callFunctionOn", {
         objectId,
         functionDeclaration: `function() {
-          this.scrollIntoView({ block: 'center', inline: 'center' });
+          this.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
         }`,
         returnByValue: true,
       });

@@ -48,7 +48,9 @@ export function describeFrameOwners(
     focusPath.add(active);
   const owners: Element[] = [];
   const visit = (scope: Document | ShadowRoot) => {
-    for (const element of scope.querySelectorAll("*")) {
+    const walker = root.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+    for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+      const element = current as Element;
       if (OWNER_ELEMENTS.has(element.localName)) owners.push(element);
       if (element.shadowRoot || canHostShadowRoot(element.localName)) {
         const nested = shadowRoot(element);

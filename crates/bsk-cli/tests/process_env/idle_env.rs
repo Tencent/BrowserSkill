@@ -146,6 +146,57 @@ fn foreground_daemon_cli_flag_overrides_env_idle() {
 }
 
 #[test]
+fn foreground_daemon_can_disable_idle_exit_and_still_stop() {
+    let home = TempDir::new().unwrap();
+    let command = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_bsk"));
+        cmd.env("BSK_HOME", home.path())
+            .env("BSK_AUTO_START", "0")
+            .env("BSK_AUTO_UPDATE", "off")
+            .env(DAEMON_IDLE_ENV, "350ms")
+            .env_remove(SESSION_IDLE_ENV);
+        cmd
+    };
+
+    let mut guard = ChildGuard(
+        command()
+            .args([
+                "daemon",
+                "start",
+                "--foreground",
+                "--port",
+                "0",
+                "--daemon-idle",
+                "never",
+            ])
+            .spawn()
+            .expect("start supervised daemon"),
+    );
+    wait_for_daemon_ready(home.path(), Duration::from_secs(4));
+    assert!(
+        wait_child(&mut guard.0, Duration::from_secs(1)).is_none(),
+        "daemon should outlive the 350ms environment timeout"
+    );
+    assert!(
+        command()
+            .args(["daemon", "stop"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    wait_child(&mut guard.0, Duration::from_secs(4))
+        .expect("daemon should exit after explicit stop");
+    assert!(
+        !command()
+            .args(["status", "--json"])
+            .output()
+            .unwrap()
+            .status
+            .success()
+    );
+}
+
+#[test]
 fn foreground_daemon_rejects_malformed_idle_env() {
     let tmp = TempDir::new().unwrap();
     let home = tmp.path().join("bsk");
