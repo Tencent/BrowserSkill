@@ -1507,6 +1507,7 @@ describe("buildFrameVomScene", () => {
         names: { page?: string; row: string; cell: string };
         value: string;
         autocomplete?: string;
+        fieldName?: string;
         expected: { page?: string; row: string | undefined; cell: string | undefined };
       },
     ]
@@ -1546,6 +1547,16 @@ describe("buildFrameVomScene", () => {
       },
     ],
     [
+      "drops a cell name that repeats a password a toggle has shown",
+      {
+        names: { row: "Card hunter2", cell: "hunter2" },
+        value: "hunter2",
+        autocomplete: "off",
+        fieldName: "password",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
       "keeps names around an empty masked field",
       {
         names: { row: "Card details", cell: "Card number" },
@@ -1570,7 +1581,7 @@ describe("buildFrameVomScene", () => {
         expected: { row: "User alice", cell: "alice" },
       },
     ],
-  ])("%s", (_title, { names, value, autocomplete = "cc-number", expected }) => {
+  ])("%s", (_title, { names, value, autocomplete = "cc-number", fieldName, expected }) => {
     const name = (text: string) => ({ type: "computedString", value: text });
     const role = (text: string) => ({ type: "role", value: text });
     const axNodes: CdpAxNode[] = [
@@ -1629,7 +1640,10 @@ describe("buildFrameVomScene", () => {
         box(30, 20, "td"),
         box(40, 20, "td"),
         box(41, 40, "div"),
-        { ...box(50, 41, "input"), attrs: { type: "text", autocomplete } },
+        {
+          ...box(50, 41, "input"),
+          attrs: { type: "text", autocomplete, ...(fieldName ? { name: fieldName } : {}) },
+        },
       ],
     });
     const nameOf = (backendNodeId: number) =>
@@ -1686,6 +1700,51 @@ describe("buildFrameVomScene", () => {
         sensitive: true,
       }),
     );
+  });
+
+  it.each([
+    [{ type: "text", name: "password", id: "password" }, true],
+    [{ name: "user[pass_word]", id: "loginPwd" }, true],
+    [{ type: "TEXT", id: "signin-passwd" }, true],
+    [{ type: "email", name: "password_reset_email" }, false],
+    [{ type: "text", name: "username" }, false],
+  ])("hides the value of a password shown by a toggle: %j", (attrs, hidden) => {
+    const axNodes: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: { type: "role", value: "textbox" },
+        name: { type: "computedString", value: "Password" },
+        value: { value: "hunter2-S3cret" },
+        backendDOMNodeId: 10,
+      },
+    ];
+    const captured: SceneFixture = {
+      viewport: { width: 320, height: 240 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        {
+          backendNodeId: 10,
+          parentBackendNodeId: null,
+          tag: "input",
+          attrs,
+          formValue: "hunter2-S3cret",
+          rect: { x: 10, y: 10, w: 200, h: 30 },
+          paintOrder: 1,
+          position: "static",
+          pointerEvents: "auto",
+        },
+      ],
+    };
+
+    const scene = buildTestScene(axNodes, captured);
+    expect(scene.nodes[0]?.sensitive === true).toBe(hidden);
+    const rendered = renderVom(scene).text;
+    if (hidden) {
+      expect(rendered).toContain('textbox "Password" [filled] ="•••"');
+      expect(rendered).not.toContain("hunter2-S3cret");
+    } else {
+      expect(rendered).toContain('="hunter2-S3cret"');
+    }
   });
 
   it("keeps placeholder separate from the accessible name", () => {
