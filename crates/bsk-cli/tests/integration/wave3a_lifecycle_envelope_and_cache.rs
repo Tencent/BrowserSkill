@@ -4614,3 +4614,232 @@ async fn end_to_end_live_url_title_inactive_frame_gaps_full_sync_diff_and_compac
 
     env.shutdown().await;
 }
+
+/// Search the full cached page behind a compact preview, then replay it explicitly.
+#[tokio::test]
+async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let mut page_v1 = String::from(
+        "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Orders Admin\"\n    complementary \"Admin Menu\"\n",
+    );
+    for i in 1..=80 {
+        let _ = writeln!(page_v1, "      @e{i} link \"Sidebar Item {i} Settings\"");
+    }
+    page_v1.push_str(
+        "    main\n      heading \"Orders\"\n      form \"Search\"\n        @e200 textbox \"Keyword\" [empty]\n        @e201 button \"Filter\"\n      table\n",
+    );
+    for i in 1..=120 {
+        let _ = writeln!(
+            page_v1,
+            "        row \"000000{i:03} Customer {i}\"\n          @e{} checkbox \"Select\" [ctx: 000000{i:03}]\n          @e{} link \"View\" [ctx: 000000{i:03}]\n          cell \"user{i}@shop.test\"",
+            300 + i * 2,
+            300 + i * 2 + 1
+        );
+    }
+    let page_v2 = page_v1.replace("user115@shop.test", "user115-updated@shop.test");
+
+    let phase = Arc::new(AtomicU32::new(1));
+    let phase_ext = Arc::clone(&phase);
+    let p1 = page_v1.clone();
+    let p2 = page_v2.clone();
+    let obs_seq = Arc::new(AtomicU32::new(1));
+    let obs_seq_ext = Arc::clone(&obs_seq);
+    let ctx_gen = Arc::new(AtomicU32::new(1));
+    let ctx_gen_ext = Arc::clone(&ctx_gen);
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 21,
+            "url": "https://admin.test/orders",
+            "final_url": "https://admin.test/orders",
+            "reached": "load"
+        })),
+        Method::ToolClick => ResponseBody::Ok(json!({
+            "tab_id": 21,
+            "clicked": true
+        })),
+        Method::ToolCooperate => {
+            let n = obs_seq_ext.fetch_add(1, Ordering::SeqCst);
+            let cg = ctx_gen_ext.load(Ordering::SeqCst);
+            match phase_ext.load(Ordering::SeqCst) {
+                1 => ResponseBody::Ok(json!({
+                    "tab_id": 21,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "no_previous_observation",
+                    "history_complete": true,
+                    "context_id": format!("ctx-{cg}"),
+                    "observation_id": format!("obs-{n}"),
+                    "changes": [],
+                    "observation": {
+                        "observation_id": format!("obs-{n}"),
+                        "tab_id": 21,
+                        "text": p1,
+                        "ref_count": 320,
+                        "truncated": false
+                    },
+                    "state": {
+                        "mode": "ready",
+                        "revision": n,
+                        "editing": false,
+                        "url": "https://admin.test/orders",
+                        "title": "Orders Admin"
+                    }
+                })),
+                2 => ResponseBody::Ok(json!({
+                    "tab_id": 21,
+                    "control_policy": "target",
+                    "kind": "unchanged",
+                    "history_complete": true,
+                    "previous_context_id": format!("ctx-{cg}"),
+                    "previous_observation_id": format!("obs-{}", n.saturating_sub(1)),
+                    "context_id": format!("ctx-{cg}"),
+                    "observation_id": format!("obs-{n}"),
+                    "changes": [],
+                    "state": {
+                        "mode": "ready",
+                        "revision": n,
+                        "editing": false,
+                        "url": "https://admin.test/orders",
+                        "title": "Orders Admin"
+                    }
+                })),
+                _ => {
+                    let next_cg = ctx_gen_ext.fetch_add(1, Ordering::SeqCst) + 1;
+                    ResponseBody::Ok(json!({
+                        "tab_id": 21,
+                        "control_policy": "target",
+                        "kind": "baseline",
+                        "baseline_reason": "structure_changed",
+                        "history_complete": true,
+                        "context_id": format!("ctx-{next_cg}"),
+                        "observation_id": format!("obs-{n}"),
+                        "changes": [],
+                        "observation": {
+                            "observation_id": format!("obs-{n}"),
+                            "tab_id": 21,
+                            "text": p2,
+                            "ref_count": 320,
+                            "truncated": false
+                        },
+                        "state": {
+                            "mode": "ready",
+                            "revision": n,
+                            "editing": false,
+                            "url": "https://admin.test/orders",
+                            "title": "Orders Admin"
+                        }
+                    }))
+                }
+            }
+        }
+        other => panic!("unexpected RPC {other:?}"),
+    })
+    .await;
+
+    let mut info = DaemonInfo::now(
+        std::process::id(),
+        env.sock.clone(),
+        env.handle.ws_addr().port(),
+        bsk::daemon::state::DAEMON_VERSION,
+    )
+    .with_protocol_version(bsk::daemon::state::PROTOCOL_VERSION)
+    .with_ipc_envelope(true);
+    info.compact_vom = true;
+    info.publish_baseline = true;
+    std::fs::write(
+        env.home.path().join("daemon.json"),
+        serde_json::to_vec(&info).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Compact `bsk open` prioritizes `<main>` over the 80-link sidebar and recommends `--find`.
+    let open_out = env
+        .run_bsk(&["open", "https://admin.test/orders"], &[])
+        .await;
+    assert!(open_out.status.success());
+    let open_txt = String::from_utf8(open_out.stdout).unwrap();
+    assert!(
+        open_txt
+            .contains("recover=\"bsk sync --find '<text>', bsk read/extract, or bsk sync --full\"")
+    );
+    assert!(open_txt.contains("textbox \"Keyword\""));
+    assert!(open_txt.contains("000000001"));
+    assert!(!open_txt.contains("Sidebar Item 70"));
+    assert!(!open_txt.contains("user115@shop.test"));
+
+    // 2. Targeted `bsk sync --find` locates an omitted deep row ref cleanly in < 1 KiB.
+    phase.store(2, Ordering::SeqCst);
+    let find_hit = env
+        .run_bsk(&["sync", "--find", "user115@shop.test"], &[])
+        .await;
+    assert!(find_hit.status.success());
+    let find_txt = String::from_utf8(find_hit.stdout).unwrap();
+    assert!(
+        find_txt.len() < 1200,
+        "find output must be tiny: {find_txt}"
+    );
+    assert!(find_txt.contains("link \"View\" [ctx: 000000115]"));
+    assert!(find_txt.contains("matched_lines=1"));
+
+    // 3. `bsk sync --find` miss never dumps the full page.
+    let find_miss = env.run_bsk(&["sync", "--find", "no-such-order"], &[]).await;
+    assert!(find_miss.status.success());
+    let miss_txt = String::from_utf8(find_miss.stdout).unwrap();
+    assert!(miss_txt.len() < 512);
+    assert!(miss_txt.contains("[no VOM lines matched --find \"no-such-order\""));
+
+    // Repeating --full must work even after a filtered view or an unsuccessful
+    // lookup whose recovery hint explicitly recommends sync --full.
+    for args in [
+        &["sync", "--full"][..],
+        &["sync", "--full"][..],
+        &["sync", "--no-compact"][..],
+        &["sync", "--max-tokens", "0"][..],
+    ] {
+        let output = env.run_bsk(args, &[]).await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("user115@shop.test") && text.contains("Sidebar Item 70"));
+        assert!(!text.contains("vom_omitted=true"));
+    }
+    let miss = env.run_bsk(&["sync", "--find", "absent"], &[]).await;
+    assert!(miss.status.success());
+    assert!(
+        String::from_utf8(miss.stdout)
+            .unwrap()
+            .contains("bsk sync --full")
+    );
+    let recovered = env.run_bsk(&["sync", "--full"], &[]).await;
+    assert!(recovered.status.success());
+    assert!(
+        String::from_utf8(recovered.stdout)
+            .unwrap()
+            .contains("user115@shop.test")
+    );
+
+    // `--full --json` still hydrates full VOM on unchanged pages for programmatic consumers.
+    let full_json = env.run_bsk(&["sync", "--full", "--json"], &[]).await;
+    assert!(full_json.status.success());
+    let parsed: Value = serde_json::from_slice(&full_json.stdout).unwrap();
+    assert!(
+        parsed["vom"]
+            .as_str()
+            .unwrap_or("")
+            .contains("user115@shop.test")
+    );
+
+    // Re-sampled baselines and exact cache hits both replay the updated page.
+    for next_phase in [3, 3, 2] {
+        phase.store(next_phase, Ordering::SeqCst);
+        let output = env.run_bsk(&["sync", "--full"], &[]).await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("user115-updated@shop.test"));
+        assert!(!text.contains("vom_omitted=true"));
+    }
+
+    env.shutdown().await;
+}

@@ -5,8 +5,13 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- 新增 `bsk sync --find <text>`（可重复传入，大小写不敏感字面检索，保留祖先路径与可配置的 `--context-lines`，默认 4 行、默认上限 8 KiB，传 `--full` 可取消上限），让 Agent 可直接从缓存或实时同步的 VOM 中精准定位被预览折叠的 `@eN` 引用，而无需反复倾倒整页。
+
 ### 变更
 
+- CLI 紧凑预览优先展示对话框、告警和 `<main>` 主内容，折叠 `<main>` 外的超长 `complementary` 侧边栏。预览提示优先推荐 `bsk sync --find`、`read` 和 `extract`。未加过滤条件的 `bsk sync --full` 仍会每次输出完整页面。
 - 收紧 CLI 默认紧凑 VOM 预览预算（`presentation.rs`）至 4 KiB 软预算 / 6 KiB 硬上限（首尾各保留 1 KiB），并将恢复提示调整为优先引导 `bsk read`/`extract`（同时保持普通 `bsk sync` 获取紧凑 `@vom-diff 1` 差异），再按需使用 `bsk sync --full`；紧凑模式 `bsk step` / `bsk plan` 在同步完成后省略内部 `post.settle` 字段。同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用设为首选路径、明确标出 `bsk read --fields-json` 的 `"attribute"` 字段名，并对齐未共享标签页导航规则与最新预览预算。
 - 支持通过 `bsk plan -- fill @e1 'Ada Lovelace' click @e2` 或多行 `bsk plan --stdin <<'EOF'` 批量执行常见动作（涵盖 `click`、`hover`、`scroll`/`scroll-to`、`wait`/`wait-for-element`、`fill`、`select`、`press`、`wheel`、`drag` 以及 `--steps -`）。独立命令同步支持位置参数简写（`bsk fill @e1 'Ada'`、`bsk select @e2 'CN'`、`bsk press Enter @e3`、`bsk drag @e1 @e2`、`bsk screenshot out.png`、`bsk tab new "<url>"`）与常用别名（`goto`、`back`、`forward`、`scroll`、`eval`、`wait`、`tab switch|ls|rm`）。两种 plan 写法都在执行前校验全部步骤；带等待或保存完整回执时，`step` 和 `plan` 的默认终端输出也使用紧凑预览；本地参数错误直接指出具体问题。
 - 在 `target` 策略下的私有未共享 Agent Window 标签页中，显式导航（`open`、`navigate`、`reload`、`navigate-back`、`navigate-forward`，含 `bsk back && bsk forward && bsk reload` 连续导航链）、`bsk tab close` 与锚定 DOM 源元素的相对拖拽（`drag @e1 --dx ...`）现可直接凭有效控制上下文执行，无需手动传入单次消费的 `--observation`，且紧随其后的标签页操作（如 `bsk tab new`）会自动对齐已完成的导航文档，不再误报控制权变更；借用/人工介入标签页、`evaluate`、视觉坐标点击及显式传入 `--observation` 仍保持严格校验。同步更新 `SKILL.md`，将 `bsk plan --` / `--stdin` 批处理与 `&&` 链式调用提升为最高优先级。
@@ -21,6 +26,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- 缩短 VOM 的 `[ctx: ...]` 消歧标签，优先使用行主键或评论头部信息。合并可点击表格行中重复的单元格引用，即使行内有其他操作也保留打开该行的入口，并保留不可点击行中各个可独立点击的单元格。
 - 消除 VOM 结构噪声与图标字体乱码（`packages/vom`、`apps/extension`）：在原子链接/按钮内部将无显式 ARIA 角色且无显式标签/事件处理器的内联定位皮肤标签（`span`/`i`/`em`/`strong`/`small`/`b`）及 `<= 2px` 视觉隐藏包裹节点保持按控件皮肤裁剪，避免 `.sr-only` 与角标泄漏重复的嵌套 `@eN button` 引用，同时保留真实的定位弹窗、下拉菜单以及可见且带独立标签或事件处理器的定位控件；从 VOM 显示名称、`StaticText`、`[ctx: ...]` 与 `textDelta` 匹配中剥离私用区（PUA：`U+E000–U+F8FF`、`U+F0000–U+10FFFF`）图标字体字符而不改写表单 `value`/`placeholder` 用户数据（纯图标文本行自动丢弃，纯图标控件回退至 `title`/`alt` 且保留独立可点击纯图标自定义控件的 `@eN` 引用）；阻止无显式无障碍标签的地标容器（`main`、`navigation`、`banner`、`contentinfo`、`complementary`、`form`、`search`）拼接输出 240 字符后代文本杂烩；并裁剪无内容无状态的空 `alert` 占位容器（保留所有非空告警）。
 - 修复 `bsk sync`、`bsk open`、`bsk step` 与 `bsk plan` 丢失页面实时元数据及重复回放完整 VOM 基线的问题（`bsk-protocol`、`apps/extension`、`crates/bsk-cli`）：在 `tool.cooperate` 回执的 `CooperateView`（`state.url` / `state.title`）补齐实时页面 `url` 与 `title`，使状态行和守护进程 `tab_cache.last_url` 准确反映当前页面；修复普通人类文本 `bsk sync` 在未截断 `unchanged=true` 时误回放完整缓存 VOM 的问题，并在 `complete_cached_predecessor` 中忽略 Chrome 预渲染/bfcache 产生的无害 `inactive_document` `frame_gaps`；在本地 IPC 中引入显式声明的 `publish_baseline`（通过 `DaemonInfo.publish_baseline` 能力协商兼容旧版守护进程，对等待轮询、过滤视图、配方及旧客户端默认 fail-closed）与 `cached_vom_unseen` 未展示基线标记，使 `bsk sync --full`、`bsk open --full` 及失败的 `bsk plan` 回执不再污染后续同文档 `@vom-diff 1` 增量差异基线，同时避免未向调用方展示过的缓存基线被 `vom_omitted=true` 静默吞掉。
 - 后台输入就绪检查在隔离环境中使用浏览器的原生动画帧回调。页面暂停自身回调时，只要渲染器就绪便可接收原生输入，超时和取消仍会中止等待中的输入。

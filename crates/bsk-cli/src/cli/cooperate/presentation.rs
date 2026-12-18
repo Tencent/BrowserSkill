@@ -11,7 +11,11 @@ pub(crate) struct Preview {
 const SOFT_PREVIEW_BUDGET: usize = 4 * 1024;
 const HARD_PREVIEW_BUDGET: usize = 6 * 1024;
 const HARD_PREVIEW_EDGE_BUDGET: usize = 1024;
-const HARD_PREVIEW_MARKER_RESERVE: usize = 160;
+const HARD_PREVIEW_MAIN_EDGE_BUDGET: usize = 512;
+const HARD_PREVIEW_MARKER_RESERVE: usize = 192;
+const FIND_OUTPUT_BUDGET: usize = 8 * 1024;
+const FIND_MARKER_RESERVE: usize = 128;
+const FIND_GAP_MARKER_MAX_BYTES: usize = 36;
 const SOFT_PREVIEW_MIN_SAVINGS: usize = 512;
 const CHROME_SUBTREE_MIN_LINES: usize = 12;
 const CHROME_KEEP_HEAD_LINES: usize = 6;
@@ -19,6 +23,8 @@ const DIFF_MIN_PAGE_BYTES: usize = 2 * 1024;
 const DIFF_COLLAPSE_REMOVED_MIN: usize = 5;
 const DIFF_MAX_DP_CELLS: usize = 200_000;
 const SOFT_GAP_MARKER: &str = "[…]\n";
+pub(crate) const PREVIEW_RECOVER_HINT: &str =
+    "bsk sync --find '<text>', bsk read/extract, or bsk sync --full";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalDiff {
@@ -162,7 +168,7 @@ pub(crate) fn preview(text: &str) -> Option<Preview> {
                 let role = role_of(line);
                 let is_target = match pass {
                     0 => role == Some("contentinfo"),
-                    _ => matches!(role, Some("navigation" | "banner")),
+                    _ => matches!(role, Some("navigation" | "banner" | "complementary")),
                 };
                 if !is_target {
                     continue;
@@ -304,6 +310,35 @@ impl PreviewSelection<'_> {
     }
 }
 
+fn include_protected_indices(
+    selection: &mut PreviewSelection<'_>,
+    lines: &[&str],
+    indices: &[usize],
+    budget: usize,
+) {
+    // Keep messages and dialog headings even when page-sized forms consume the rest.
+    for &index in indices {
+        if role_of(lines[index]) != Some("form") {
+            selection.include(index..index + 1, budget);
+        }
+    }
+    let mut oversized = Vec::new();
+    for &index in indices {
+        let subtree = index..selection.tree[index].subtree_end;
+        if !selection.include(subtree.clone(), budget) {
+            oversized.push(subtree);
+        }
+    }
+    // If an entire protected region cannot fit, prioritize its controls over ordinary rows.
+    for subtree in oversized {
+        for index in subtree {
+            if body(lines[index]) != lines[index].trim_start_matches(' ') {
+                selection.include(index..index + 1, budget);
+            }
+        }
+    }
+}
+
 fn hard_preview(lines: &[&str], soft_keep: &[bool]) -> Preview {
     let mut selection = PreviewSelection {
         lines,
@@ -322,57 +357,118 @@ fn hard_preview(lines: &[&str], soft_keep: &[bool]) -> Preview {
         selection.include(index..index + 1, budget);
     }
 
-    // Reserve space for navigation at the head and pagination at the tail.
-    let head_budget = (selection.bytes + HARD_PREVIEW_EDGE_BUDGET).min(budget);
-    for (index, &kept) in soft_keep.iter().enumerate() {
-        if kept && !selection.include(index..index + 1, head_budget) {
-            break;
-        }
-    }
-    let tail_budget = (selection.bytes + HARD_PREVIEW_EDGE_BUDGET).min(budget);
-    for (index, &kept) in soft_keep.iter().enumerate().rev() {
-        if kept && !selection.include(index..index + 1, tail_budget) {
-            break;
+    let mut inside_main = vec![false; lines.len()];
+    let mut has_main = false;
+    for (idx, line) in lines.iter().enumerate() {
+        if role_of(line) == Some("main") {
+            let end = selection.tree[idx].subtree_end;
+            inside_main[idx..end].fill(true);
+            has_main = true;
         }
     }
 
-    let protected: Vec<_> = lines
-        .iter()
-        .enumerate()
-        .filter_map(|(index, line)| protected(line).then_some(index))
-        .collect();
-    // Keep messages and dialog headings even when page-sized forms consume the rest.
-    for &index in &protected {
-        if body(lines[index]).split_whitespace().next() != Some("form") {
-            selection.include(index..index + 1, budget);
+    if has_main {
+        // Urgent overlays/status notices always come first.
+        let urgent: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| {
+                matches!(
+                    role_of(l),
+                    Some("dialog" | "alertdialog" | "alert" | "status")
+                )
+                .then_some(i)
+            })
+            .collect();
+        include_protected_indices(&mut selection, lines, &urgent, budget);
+
+        // Give `<main>` primary budget so admin sidebars and global nav chrome never
+        // crowd out the page's primary forms, tables, and action controls.
+        let main_budget = budget.saturating_sub(HARD_PREVIEW_MAIN_EDGE_BUDGET * 2);
+        let main_protected: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (inside_main[i] && protected(l)).then_some(i))
+            .collect();
+        include_protected_indices(&mut selection, lines, &main_protected, main_budget);
+
+        let main_head_budget = main_budget.saturating_sub(HARD_PREVIEW_MAIN_EDGE_BUDGET);
+        for (index, &kept) in soft_keep.iter().enumerate() {
+            if kept && inside_main[index] && !selection.include(index..index + 1, main_head_budget)
+            {
+                break;
+            }
         }
-    }
-    let mut oversized = Vec::new();
-    for index in protected {
-        let subtree = index..selection.tree[index].subtree_end;
-        if !selection.include(subtree.clone(), budget) {
-            oversized.push(subtree);
+        for (index, &kept) in soft_keep.iter().enumerate().rev() {
+            if kept && inside_main[index] && !selection.include(index..index + 1, main_budget) {
+                break;
+            }
         }
-    }
-    // If an entire protected region cannot fit, prioritize its controls over ordinary rows.
-    for subtree in oversized {
-        for index in subtree {
-            if body(lines[index]) != lines[index].trim_start_matches(' ') {
+
+        // Compact edge context for global header links and footer/pagination.
+        let head_budget = (selection.bytes + HARD_PREVIEW_MAIN_EDGE_BUDGET).min(budget);
+        for (index, &kept) in soft_keep.iter().enumerate() {
+            if kept && !inside_main[index] && !selection.include(index..index + 1, head_budget) {
+                break;
+            }
+        }
+        let tail_budget = (selection.bytes + HARD_PREVIEW_MAIN_EDGE_BUDGET).min(budget);
+        for (index, &kept) in soft_keep.iter().enumerate().rev() {
+            if kept && !inside_main[index] && !selection.include(index..index + 1, tail_budget) {
+                break;
+            }
+        }
+
+        let outer_protected: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(i, l)| (!inside_main[i] && protected(l)).then_some(i))
+            .collect();
+        include_protected_indices(&mut selection, lines, &outer_protected, budget);
+
+        for (index, &kept) in soft_keep.iter().enumerate() {
+            if kept && inside_main[index] {
                 selection.include(index..index + 1, budget);
             }
         }
-    }
-    for (index, &kept) in soft_keep.iter().enumerate() {
-        if kept {
-            selection.include(index..index + 1, budget);
+        for (index, &kept) in soft_keep.iter().enumerate() {
+            if kept && !inside_main[index] {
+                selection.include(index..index + 1, budget);
+            }
+        }
+    } else {
+        // Reserve space for navigation at the head and pagination at the tail.
+        let head_budget = (selection.bytes + HARD_PREVIEW_EDGE_BUDGET).min(budget);
+        for (index, &kept) in soft_keep.iter().enumerate() {
+            if kept && !selection.include(index..index + 1, head_budget) {
+                break;
+            }
+        }
+        let tail_budget = (selection.bytes + HARD_PREVIEW_EDGE_BUDGET).min(budget);
+        for (index, &kept) in soft_keep.iter().enumerate().rev() {
+            if kept && !selection.include(index..index + 1, tail_budget) {
+                break;
+            }
+        }
+
+        let protected_indices: Vec<_> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| protected(line).then_some(index))
+            .collect();
+        include_protected_indices(&mut selection, lines, &protected_indices, budget);
+
+        for (index, &kept) in soft_keep.iter().enumerate() {
+            if kept {
+                selection.include(index..index + 1, budget);
+            }
         }
     }
 
     let omitted_lines = selection.keep.iter().filter(|&&kept| !kept).count();
     let noun = if omitted_lines == 1 { "line" } else { "lines" };
-    let marker = format!(
-        "[… {omitted_lines} {noun} omitted (preview cap); use bsk read/extract or bsk sync --full …]\n"
-    );
+    let marker =
+        format!("[… {omitted_lines} {noun} omitted (preview cap); use {PREVIEW_RECOVER_HINT} …]\n");
     let text = render_preview(lines, &selection.keep, &marker);
     debug_assert!(text.len() <= HARD_PREVIEW_BUDGET);
     Preview {
@@ -407,7 +503,7 @@ pub(crate) fn preview_post(post: &mut Value) {
     post["presentation"] = json!({
         "strategy": view.strategy, "filtered": true, "complete": false,
         "capture_truncated": false, "total_lines": total, "shown_lines": total - omitted,
-        "omitted_lines": omitted, "recover": "bsk read/extract or bsk sync --full",
+        "omitted_lines": omitted, "recover": PREVIEW_RECOVER_HINT,
     });
 }
 
@@ -819,6 +915,304 @@ pub(crate) fn diff_vom(
     })
 }
 
+/// Case-insensitive literal search across a live/cached `@vom 1` observation.
+/// Returns only matching lines with their ancestor chain and `context` nearby lines
+/// within the same layer, safely bounded by `FIND_OUTPUT_BUDGET` unless `cap_output`
+/// is false. Never dumps the entire page on a miss.
+pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_output: bool) {
+    let Some(text) = reply.pointer("/observation/text").and_then(Value::as_str) else {
+        return;
+    };
+    let capture_truncated = reply
+        .pointer("/observation/truncated")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let lines: Vec<&str> = text.lines().collect();
+    let total = lines.len();
+    let lowered_queries: Vec<String> = queries.iter().map(|q| q.to_lowercase()).collect();
+    let hdr_end = lines.iter().take_while(|l| is_framing_header(l)).count();
+
+    let is_layer_line = |line: &str| {
+        let rest = line.strip_prefix('L');
+        rest.is_some_and(|r| {
+            r.split_once(' ')
+                .is_some_and(|(num, _)| !num.is_empty() && num.bytes().all(|b| b.is_ascii_digit()))
+        })
+    };
+
+    // Store the header position itself. Searching backwards for each hit would
+    // make broad queries quadratic on a single large layer.
+    let mut layer_of = Vec::with_capacity(total);
+    let mut cur_layer = None;
+    for (i, line) in lines.iter().enumerate() {
+        if is_layer_line(line) {
+            cur_layer = Some(i);
+        }
+        layer_of.push(cur_layer);
+    }
+
+    let mut counts = vec![0usize; queries.len()];
+    let mut matched_indices = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if i < hdr_end || is_layer_line(line) {
+            continue;
+        }
+        let lower = line.to_lowercase();
+        let mut hit = false;
+        for (qi, q) in lowered_queries.iter().enumerate() {
+            if lower.contains(q.as_str()) {
+                counts[qi] += 1;
+                hit = true;
+            }
+        }
+        if hit {
+            matched_indices.push(i);
+        }
+    }
+
+    let matched = matched_indices.len();
+    if matched == 0 {
+        let mut out: Vec<String> = lines[..hdr_end].iter().map(|l| (*l).to_owned()).collect();
+        out.push(format!(
+            "[no VOM lines matched --find {} (total_lines={total}); try another keyword or bsk sync --full]",
+            queries
+                .iter()
+                .map(|q| serde_json::to_string(q).unwrap_or_else(|_| format!("{q:?}")))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+        // Long or repeated literals must not bypass the cap on a miss.
+        if cap_output && out.iter().map(|line| line.len() + 1).sum::<usize>() > FIND_OUTPUT_BUDGET {
+            out.clear();
+            out.push(format!(
+                "[no VOM lines matched --find (total_lines={total}); try another keyword or bsk sync --full]"
+            ));
+        }
+        let shown = out.len() - 1;
+        let omitted = total.saturating_sub(shown);
+        reply["observation"]["text"] = out.join("\n").into();
+        reply["observation"]["capture_truncated"] = capture_truncated.into();
+        reply["observation"]["truncated"] = true.into();
+        reply["presentation"] = json!({
+            "filtered": true,
+            "complete": false,
+            "capture_truncated": capture_truncated,
+            "strategy": "find_filter",
+            "find": queries,
+            "matches_per_query": counts,
+            "context_lines": context,
+            "matched_lines": 0,
+            "total_lines": total,
+            "shown_lines": shown,
+            "omitted_lines": omitted,
+            "fallback_reason": "no_match",
+        });
+        return;
+    }
+
+    let tree = line_tree(&lines);
+    let mut keep = vec![false; total];
+    for k in &mut keep[..hdr_end] {
+        *k = true;
+    }
+    let budget = if cap_output {
+        FIND_OUTPUT_BUDGET.saturating_sub(FIND_MARKER_RESERVE)
+    } else {
+        usize::MAX
+    };
+    let mut kept_bytes: usize = lines[..hdr_end].iter().map(|l| l.len() + 1).sum();
+    let mut gap_count: usize = usize::from(hdr_end < total);
+    let mut kept_matches = 0usize;
+    let mut omitted_matches = 0usize;
+
+    let try_admit = |keep: &mut [bool],
+                     kept_bytes: &mut usize,
+                     gap_count: &mut usize,
+                     indices: &[usize]|
+     -> bool {
+        let saved_bytes = *kept_bytes;
+        let saved_gaps = *gap_count;
+        let mut flipped = Vec::with_capacity(indices.len());
+        for &k in indices {
+            if keep[k] {
+                continue;
+            }
+            let left_false = k > 0 && !keep[k - 1];
+            let right_false = k + 1 < total && !keep[k + 1];
+            if left_false && right_false {
+                *gap_count += 1;
+            } else if !left_false && !right_false {
+                *gap_count = gap_count.saturating_sub(1);
+            }
+            keep[k] = true;
+            *kept_bytes = kept_bytes.saturating_add(lines[k].len() + 1);
+            flipped.push(k);
+        }
+        if cap_output
+            && kept_bytes.saturating_add(gap_count.saturating_mul(FIND_GAP_MARKER_MAX_BYTES))
+                > budget
+        {
+            for k in flipped {
+                keep[k] = false;
+            }
+            *kept_bytes = saved_bytes;
+            *gap_count = saved_gaps;
+            return false;
+        }
+        true
+    };
+
+    for &mi in &matched_indices {
+        // Compute candidate lines for this match: layer header + ancestor chain + ±context in same layer.
+        let mut needed = Vec::new();
+        let mut anc = tree[mi].parent;
+        while let Some(p) = anc {
+            if !keep[p] {
+                needed.push(p);
+            }
+            anc = tree[p].parent;
+        }
+        // Ensure layer line is kept if match is in L2+.
+        let layer_idx = layer_of[mi];
+        if let Some(li) = layer_idx
+            && !keep[li]
+        {
+            needed.push(li);
+        }
+        let start = mi.saturating_sub(context).max(hdr_end);
+        let end = mi.saturating_add(context).saturating_add(1).min(total);
+        for k in start..end {
+            if layer_of[k] == layer_of[mi] && !keep[k] {
+                needed.push(k);
+            }
+        }
+        needed.sort_unstable();
+        needed.dedup();
+
+        if try_admit(&mut keep, &mut kept_bytes, &mut gap_count, &needed) {
+            kept_matches += 1;
+            continue;
+        }
+        // Fall back to just the match line + layer + ancestors when the full context window is too big.
+        let mut core = Vec::new();
+        let mut a = tree[mi].parent;
+        while let Some(p) = a {
+            if !keep[p] {
+                core.push(p);
+            }
+            a = tree[p].parent;
+        }
+        if let Some(li) = layer_idx
+            && !keep[li]
+        {
+            core.push(li);
+        }
+        if !keep[mi] {
+            core.push(mi);
+        }
+        core.sort_unstable();
+        core.dedup();
+        if try_admit(&mut keep, &mut kept_bytes, &mut gap_count, &core) {
+            kept_matches += 1;
+        } else {
+            omitted_matches += 1;
+        }
+    }
+
+    let (rendered, shown, omitted, final_omitted_matches) = if cap_output && kept_matches == 0 {
+        // Even the first match + ancestors exceeded FIND_OUTPUT_BUDGET: emit a strictly
+        // bounded UTF-8 excerpt of the first matching line instead of exceeding the cap.
+        let first_idx = matched_indices[0];
+        let extra_omitted = matched.saturating_sub(1);
+        let notice = if extra_omitted > 0 {
+            let noun = if extra_omitted == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            format!(
+                "[… matched line truncated and {extra_omitted} more matching {noun} omitted (find cap); pass --full …]"
+            )
+        } else {
+            "[… matched line truncated (find cap); pass --full …]".to_owned()
+        };
+        let mut out: Vec<String> = Vec::new();
+        let mut used = notice.len() + 1;
+        for &hdr in &lines[..hdr_end] {
+            if used.saturating_add(hdr.len() + 1) < FIND_OUTPUT_BUDGET {
+                out.push(hdr.to_owned());
+                used += hdr.len() + 1;
+            }
+        }
+        let max_line_bytes = FIND_OUTPUT_BUDGET.saturating_sub(used + 4);
+        let raw_match = lines[first_idx];
+        let mut end = max_line_bytes.min(raw_match.len());
+        while end > 0 && !raw_match.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(format!("{}…", &raw_match[..end]));
+        out.push(notice);
+        let shown = hdr_end.min(out.len().saturating_sub(2)) + 1;
+        let omitted = total.saturating_sub(shown);
+        (out.join("\n"), shown, omitted, extra_omitted)
+    } else {
+        let mut output = Vec::new();
+        let mut pending = 0usize;
+        for (i, line) in lines.iter().enumerate() {
+            if keep[i] {
+                if pending > 0 {
+                    let noun = if pending == 1 { "line" } else { "lines" };
+                    output.push(format!("[… {pending} {noun} omitted …]"));
+                    pending = 0;
+                }
+                output.push((*line).to_owned());
+            } else {
+                pending += 1;
+            }
+        }
+        if pending > 0 {
+            let noun = if pending == 1 { "line" } else { "lines" };
+            output.push(format!("[… {pending} {noun} omitted …]"));
+        }
+        if omitted_matches > 0 {
+            let noun = if omitted_matches == 1 {
+                "match"
+            } else {
+                "matches"
+            };
+            output.push(format!(
+                "[… {omitted_matches} more matching {noun} omitted (find cap); narrow --find or pass --full …]"
+            ));
+        }
+        let omitted = keep.iter().filter(|&&k| !k).count();
+        let shown = total - omitted;
+        (output.join("\n"), shown, omitted, omitted_matches)
+    };
+    debug_assert!(
+        !cap_output || rendered.len() <= FIND_OUTPUT_BUDGET,
+        "find output exceeded budget: {} > {}",
+        rendered.len(),
+        FIND_OUTPUT_BUDGET
+    );
+    reply["observation"]["text"] = rendered.into();
+    reply["observation"]["capture_truncated"] = capture_truncated.into();
+    reply["observation"]["truncated"] = (capture_truncated || omitted > 0).into();
+    reply["presentation"] = json!({
+        "filtered": omitted > 0 || (cap_output && kept_matches == 0),
+        "complete": !capture_truncated && omitted == 0 && !(cap_output && kept_matches == 0),
+        "capture_truncated": capture_truncated,
+        "strategy": "find_filter",
+        "find": queries,
+        "matches_per_query": counts,
+        "context_lines": context,
+        "matched_lines": matched,
+        "total_lines": total,
+        "shown_lines": shown,
+        "omitted_lines": omitted,
+        "omitted_matches": final_omitted_matches,
+    });
+}
+
 pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
     let Some(text) = reply.pointer("/observation/text").and_then(Value::as_str) else {
         return;
@@ -975,10 +1369,7 @@ mod tests {
         assert!(view.text.contains("heading \"Thread Title\""));
         assert!(view.text.contains("link \"Next page\""));
         assert!(view.text.contains("lines omitted (preview cap)"));
-        assert!(
-            view.text
-                .contains("use bsk read/extract or bsk sync --full")
-        );
+        assert!(view.text.contains(&format!("use {PREVIEW_RECOVER_HINT}")));
         assert!(!view.text.contains("--match-text"));
         assert!(view.omitted_lines > 0 && view.omitted_lines < page.lines().count());
 
@@ -1288,5 +1679,132 @@ mod tests {
         let original = v.clone();
         filter(&mut v, &["x".into()], 12);
         assert_eq!(v, original);
+    }
+
+    #[test]
+    fn hard_preview_prioritizes_main_over_large_sidebar_and_folds_complementary() {
+        use std::fmt::Write as _;
+        let mut page = String::from("@vom 1\n@view 1280x800\nL1 page\n  RootWebArea \"Admin\"\n");
+        page.push_str("    banner\n");
+        for i in 1..=20 {
+            let _ = writeln!(page, "      @e{i} link \"Header Item {i}\"");
+        }
+        page.push_str("    complementary \"Sidebar\"\n");
+        for i in 1..=80 {
+            let _ = writeln!(
+                page,
+                "      @e{} link \"Sidebar Module {i} Configuration\"",
+                100 + i
+            );
+        }
+        page.push_str("    main\n      heading \"Orders\"\n      form \"Filter Orders\"\n        @e500 textbox \"Order ID\" [empty]\n        @e501 button \"Apply Filter\"\n      table\n");
+        for i in 1..=60 {
+            let _ = writeln!(
+                page,
+                "        row \"ORD-{i:04}\"\n          @e{} link \"View\" [ctx: ORD-{i:04}]",
+                600 + i
+            );
+        }
+
+        let view = preview(&page).expect("large admin page must produce compact preview");
+        assert!(view.text.len() <= HARD_PREVIEW_BUDGET);
+        // Main landmark form + leading table rows must survive instead of being crowded out by sidebar.
+        assert!(view.text.contains("main"));
+        assert!(view.text.contains("textbox \"Order ID\""));
+        assert!(view.text.contains("button \"Apply Filter\""));
+        assert!(view.text.contains("ORD-0001"));
+        // Oversized complementary sidebar must not dominate the preview.
+        assert!(!view.text.contains("Sidebar Module 60"));
+    }
+
+    #[test]
+    fn find_keeps_layer_boundaries_on_broad_queries_and_caps_misses() {
+        let text = format!(
+            "@vom 1\n@view 1280x800\n@layers 2 focus=L1\nL1 dialog\n  button \"Dismiss\"\nL2 page\n  main\n{}",
+            "    cell \"Value\"\n".repeat(10_000)
+        );
+        let mut hit = json!({"observation": {"text": text}});
+        find(&mut hit, &["value".into()], 4, true);
+        let rendered = hit["observation"]["text"].as_str().unwrap();
+        assert!(rendered.contains("L2 page\n  main\n    cell"));
+        assert!(!rendered.contains("Dismiss"));
+        assert_eq!(hit["presentation"]["matched_lines"], 10_000);
+        assert!(rendered.len() <= FIND_OUTPUT_BUDGET);
+
+        let mut miss = json!({"observation": {"text": text}});
+        find(&mut miss, &["界".repeat(3000)], 4, true);
+        assert!(miss["observation"]["text"].as_str().unwrap().len() <= FIND_OUTPUT_BUDGET);
+        assert_eq!(miss["presentation"]["fallback_reason"], "no_match");
+        assert_eq!(miss["presentation"]["shown_lines"], 0);
+    }
+
+    #[test]
+    fn find_returns_matching_lines_with_ancestors_bounded_and_never_dumps_on_miss() {
+        use std::fmt::Write as _;
+        let mut text = String::from(
+            "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Orders\"\n    main\n      table\n",
+        );
+        for i in 1..=300 {
+            let _ = writeln!(
+                text,
+                "        row \"000000{i:03} Customer {i}\"\n          @e{} checkbox \"Select\" [ctx: 000000{i:03}]\n          @e{} link \"View\" [ctx: 000000{i:03}]\n          cell \"customer{i}@example.com\"",
+                i * 2,
+                i * 2 + 1
+            );
+        }
+
+        // 1. Targeted case-insensitive search finds exact row + ancestor chain + nearby action refs.
+        let mut hit = json!({"observation": {"text": text, "truncated": false}});
+        find(&mut hit, &["CUSTOMER245@EXAMPLE.COM".into()], 2, true);
+        let hit_text = hit["observation"]["text"].as_str().unwrap();
+        assert!(
+            hit_text.len() < 1024,
+            "targeted find must stay tiny: {hit_text}"
+        );
+        assert!(hit_text.contains("main"));
+        assert!(hit_text.contains("table"));
+        assert!(hit_text.contains("000000245"));
+        assert!(hit_text.contains("link \"View\" [ctx: 000000245]"));
+        assert_eq!(hit["presentation"]["strategy"], "find_filter");
+        assert_eq!(hit["presentation"]["matched_lines"], 1);
+        assert_eq!(hit["presentation"]["filtered"], true);
+
+        // 2. Broad / sparse search is strictly capped <= FIND_OUTPUT_BUDGET (8192 bytes)
+        //    including all gap markers and footer.
+        let mut broad = json!({"observation": {"text": text, "truncated": false}});
+        find(&mut broad, &["example.com".into()], 0, true);
+        let broad_text = broad["observation"]["text"].as_str().unwrap();
+        assert!(
+            broad_text.len() <= FIND_OUTPUT_BUDGET,
+            "sparse find exceeded 8 KiB cap: {} > {FIND_OUTPUT_BUDGET}",
+            broad_text.len()
+        );
+        assert!(broad_text.contains("more matching"));
+        assert_eq!(broad["presentation"]["matched_lines"], 300);
+
+        // 2b. Oversized single first match line (> 8 KiB) is strictly bounded <= FIND_OUTPUT_BUDGET.
+        let huge_line = format!(
+            "@vom 1\nL1 page\n  RootWebArea \"Huge\"\n    paragraph \"Needle {}\"\n",
+            "x".repeat(12_000)
+        );
+        let mut oversized = json!({"observation": {"text": huge_line, "truncated": false}});
+        find(&mut oversized, &["Needle".into()], 2, true);
+        let oversized_text = oversized["observation"]["text"].as_str().unwrap();
+        assert!(
+            oversized_text.len() <= FIND_OUTPUT_BUDGET,
+            "oversized single match exceeded 8 KiB cap: {} > {FIND_OUTPUT_BUDGET}",
+            oversized_text.len()
+        );
+        assert!(oversized_text.contains("Needle"));
+        assert!(oversized_text.contains("matched line truncated (find cap)"));
+
+        // 3. Zero matches NEVER dumps the whole page.
+        let mut miss = json!({"observation": {"text": text, "truncated": false}});
+        find(&mut miss, &["does-not-exist-xyz".into()], 4, true);
+        let miss_text = miss["observation"]["text"].as_str().unwrap();
+        assert!(miss_text.len() < 300);
+        assert!(miss_text.contains("[no VOM lines matched --find \"does-not-exist-xyz\""));
+        assert_eq!(miss["presentation"]["matched_lines"], 0);
+        assert_eq!(miss["presentation"]["fallback_reason"], "no_match");
     }
 }
