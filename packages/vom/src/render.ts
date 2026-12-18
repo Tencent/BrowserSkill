@@ -251,6 +251,7 @@ const MAX_CONTAINER_NAME_MATCH_VISITS = 2048;
 const MAX_CUSTOM_RECOVERY_AREA = 180_000;
 const MAX_RECOVERABLE_SINGLE_INTENT_AREA = 360_000;
 const MAX_HANDLE_CONTEXT_ITEMS = 3;
+const MAX_HANDLE_CONTEXT_CHARS = 48;
 const MAX_SURFACE_ITEMS = 12;
 const MAX_SCOPE_LINES = 40;
 const RECOVERY_HANDLER_ATTRS = ["onclick", "onmousedown", "onkeydown", "onkeyup", "onkeypress"];
@@ -810,6 +811,165 @@ function pruneControlSkinRecoveries(
   }
 }
 
+function isExplicitInteractiveRecovery(node: VomNode): boolean {
+  if (isContentEditable(node) || isFocusable(node)) return true;
+  const explicitRole = node.attrs?.role?.trim().toLowerCase() ?? "";
+  if (
+    EXPLICIT_RECOVERY_ROLES.has(explicitRole) ||
+    explicitRole === "combobox" ||
+    explicitRole === "link"
+  ) {
+    return true;
+  }
+  return hasExplicitDomHandlerAttr(node) || hasExplicitAccessibleLabel(node);
+}
+
+function isTableDataCell(node: VomNode): boolean {
+  const role = normalizedRole(node);
+  const tag = normalizedTag(node);
+  return tag === "td" || role === "cell" || role === "gridcell";
+}
+
+function isTableRowNode(node: VomNode): boolean {
+  return normalizedTag(node) === "tr" || normalizedRole(node) === "row";
+}
+
+function findEnclosingRowForPassiveCell(
+  node: VomNode,
+  byId: ReadonlyMap<number, VomNode>,
+  parentMap: ReadonlyMap<number, number | null>,
+): { row: VomNode; cellId: number } | undefined {
+  let cell: VomNode | undefined;
+  if (isTableDataCell(node)) {
+    cell = node;
+  } else {
+    const role = normalizedRole(node);
+    if (role && !SKIP_ROLES.has(role) && role !== "statictext" && role !== "paragraph") {
+      return undefined;
+    }
+    let curId = parentMap.get(node.id) ?? null;
+    for (let hops = 0; curId !== null && hops < 4; hops += 1) {
+      const cur = byId.get(curId);
+      if (!cur || cur.frameId !== node.frameId) return undefined;
+      if (isSemanticReferenceNode(cur) || isExplicitInteractiveRecovery(cur)) return undefined;
+      if (isTableDataCell(cur)) {
+        cell = cur;
+        break;
+      }
+      const curRole = normalizedRole(cur);
+      if (curRole && !SKIP_ROLES.has(curRole) && curRole !== "paragraph") return undefined;
+      curId = parentMap.get(curId) ?? null;
+    }
+  }
+  if (!cell || isExplicitInteractiveRecovery(cell)) return undefined;
+
+  let curId = parentMap.get(cell.id) ?? null;
+  for (let hops = 0; curId !== null && hops < 2; hops += 1) {
+    const cur = byId.get(curId);
+    if (!cur || cur.frameId !== node.frameId) return undefined;
+    if (isTableRowNode(cur)) return { row: cur, cellId: cell.id };
+    curId = parentMap.get(curId) ?? null;
+  }
+  return undefined;
+}
+
+/**
+ * Suppress row-inherited fake `button` recoveries on plain-display table cells
+ * (`<td>` / `cell` / `gridcell` and passive wrappers inside them). Tables with
+ * row-level click handlers or `cursor: pointer` otherwise turn every data cell
+ * in every row into a separate `@eN button`. Explicit cell controls (`role`,
+ * `tabindex`, `onclick`, `aria-label`/`title`), single interactive cells inside
+ * non-clickable rows, and clickable-only rows (collapsed to 1 ref) are preserved.
+ */
+function prunePassiveTableCellRecoveries(
+  nodes: VomNode[],
+  byId: ReadonlyMap<number, VomNode>,
+  parentMap: ReadonlyMap<number, number | null>,
+  children: Map<number | null, VomNode[]>,
+  recoveredIds: Set<number>,
+  recoveredRoleById: Map<number, string>,
+  recoveredNameById: Map<number, string>,
+): void {
+  const candidatesByRow = new Map<
+    number,
+    { row: VomNode; entries: Array<{ nodeId: number; cellId: number }> }
+  >();
+  for (const nodeId of recoveredIds) {
+    const node = byId.get(nodeId);
+    if (!node || isExplicitInteractiveRecovery(node)) continue;
+    const match = findEnclosingRowForPassiveCell(node, byId, parentMap);
+    if (!match) continue;
+    let bucket = candidatesByRow.get(match.row.id);
+    if (!bucket) {
+      bucket = { row: match.row, entries: [] };
+      candidatesByRow.set(match.row.id, bucket);
+    }
+    bucket.entries.push({ nodeId, cellId: match.cellId });
+  }
+  if (candidatesByRow.size === 0) return;
+
+  // Rows that already expose an explicit navigation/action control (link, button,
+  // menuitem, tab, or explicit interactive cell) do not need a fallback data-cell
+  // ref to open the record; selection-only inputs (checkbox/radio/switch) do NOT
+  // count as row activation actions, so a clickable row with only a checkbox +
+  // passive cells keeps one representative cell ref when the row itself is
+  // blocked by the native-descendant guard.
+  const ROW_ACTIVATION_ROLES = new Set(["link", "button", "menuitem", "tab"]);
+  const rowHasActivationAction = new Set<number>();
+  for (const node of nodes) {
+    const isExplicitActivation =
+      (isSemanticReferenceNode(node) && ROW_ACTIVATION_ROLES.has(normalizedRole(node))) ||
+      (recoveredIds.has(node.id) && isExplicitInteractiveRecovery(node));
+    if (!isExplicitActivation) continue;
+    let curId = parentMap.get(node.id) ?? null;
+    for (let hops = 0; curId !== null && hops < 6; hops += 1) {
+      const cur = byId.get(curId);
+      if (!cur || cur.frameId !== node.frameId) break;
+      if (candidatesByRow.has(cur.id)) {
+        rowHasActivationAction.add(cur.id);
+        break;
+      }
+      if (isTableRowNode(cur)) break;
+      curId = parentMap.get(curId) ?? null;
+    }
+  }
+
+  for (const [rowId, { row, entries }] of candidatesByRow) {
+    const distinctCells = new Set(entries.map((e) => e.cellId)).size;
+    const hasActivationAction = rowHasActivationAction.has(rowId);
+    const rowClickSignal =
+      row.clickable === true || row.cursor === "pointer" || hasExplicitDomHandlerAttr(row);
+    const shouldSuppress =
+      (rowClickSignal && (hasActivationAction || distinctCells >= 2)) ||
+      (hasActivationAction && distinctCells >= 2);
+    if (!shouldSuppress) continue;
+
+    for (const { nodeId } of entries) {
+      recoveredIds.delete(nodeId);
+    }
+
+    // If the row has no explicit activation control (clickable-only row, or a
+    // clickable row whose only native control is a selection checkbox), keep a
+    // single clickable ref on the row (or its first passive data cell when the
+    // row itself cannot be recovered, e.g. due to a native checkbox descendant)
+    // so the record stays openable without emitting a button per data cell.
+    if (!hasActivationAction && !recoveredIds.has(rowId)) {
+      const rowName = recoveryCandidateName(row, children);
+      if (
+        passesStaticRecoveryGuards(row) &&
+        rectArea(row) <= MAX_CUSTOM_RECOVERY_AREA &&
+        rowName !== undefined
+      ) {
+        recoveredIds.add(rowId);
+        recoveredRoleById.set(rowId, "button");
+        recoveredNameById.set(rowId, rowName);
+      } else if (entries.length > 0) {
+        recoveredIds.add(entries[0].nodeId);
+      }
+    }
+  }
+}
+
 export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   // CSS cursors inherit. Expose the handle once instead of assigning refs to
   // every decorative span inside it; retain explicit nested draggable/drop cues.
@@ -882,6 +1042,18 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   pruneControlSkinRecoveries(children, recoveredIds);
   if (recoveredIds.size === 0) return nodes;
 
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  prunePassiveTableCellRecoveries(
+    nodes,
+    byId,
+    parentMap,
+    children,
+    recoveredIds,
+    recoveredRoleById,
+    recoveredNameById,
+  );
+  if (recoveredIds.size === 0) return nodes;
+
   // Never let a nameless icon-only child recovery clobber a named clickable ancestor.
   for (const nodeId of [...recoveredIds]) {
     if (recoveredNameById.has(nodeId)) continue;
@@ -897,7 +1069,6 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
     }
   }
 
-  const byId = new Map(nodes.map((node) => [node.id, node]));
   const prunedAncestors = new Set<number>();
   for (const nodeId of [...recoveredIds]) {
     let current = parentMap.get(nodeId) ?? null;
@@ -986,12 +1157,117 @@ function needsHandleContext(nodeName: string, duplicateRefNames: Set<string>): b
   return duplicateRefNames.has(key);
 }
 
-function contextLabel(node: VomNode, targetName: string): string | undefined {
-  if (!CONTEXT_LABEL_ROLES.has(normalizedRole(node))) return undefined;
-  return weakContextText(
-    cleaned(node.name) ?? cleaned(node.text) ?? cleaned(node.nearbyText),
+function capContextText(raw: string, maxChars = MAX_HANDLE_CONTEXT_CHARS): string {
+  const cps = [...raw];
+  if (cps.length <= maxChars) return raw;
+  let cut = cps.slice(0, maxChars).join("").trimEnd();
+  // Prefer a clean word boundary when trimming space-separated prose.
+  const lastSpace = cut.lastIndexOf(" ");
+  if (lastSpace >= Math.floor(maxChars * 0.6)) {
+    cut = cut.slice(0, lastSpace).trimEnd();
+  }
+  return `${cut}…`;
+}
+
+function rowAnchorContext(node: VomNode, targetName: string): string | undefined {
+  const anchor = cleanSemanticText(node.rowAnchor);
+  if (!anchor) return undefined;
+  const key = normalizeContextKey(anchor);
+  if (
+    !key ||
+    key === normalizeContextKey(targetName) ||
+    key.startsWith("ctx_") ||
+    WEAK_ACTION_LABELS.has(key)
+  ) {
+    return undefined;
+  }
+  return capContextText(anchor);
+}
+
+function conciseRowContext(
+  row: VomNode,
+  target: VomNode,
+  targetName: string,
+  state: RenderState,
+): string | undefined {
+  const anchor = rowAnchorContext(target, targetName);
+  if (anchor) return anchor;
+
+  const full = weakContextText(
+    cleaned(row.name) ?? cleaned(row.text) ?? cleaned(row.nearbyText),
     targetName,
   );
+  if (full && [...full].length <= MAX_HANDLE_CONTEXT_CHARS) return full;
+
+  // Long row text (e.g. multi-column admin tables): prefer the leading non-action cell key
+  // (allowing numeric record/order IDs like "000000245") instead of concatenating all columns.
+  const targetKey = normalizeContextKey(targetName);
+  for (const child of state.children.get(row.id) ?? []) {
+    if (child.id === target.id || isVomReferenceNode(child)) continue;
+    const childRole = normalizedRole(child);
+    if (!TABLE_CELL_ROLES.has(childRole) && normalizedTag(child) !== "td") continue;
+    if (state.hasInteractiveDescendant.has(child.id)) continue;
+    const cellText = cleanSemanticText(collectSubtreeText(child, state.children));
+    if (!cellText) continue;
+    const key = normalizeContextKey(cellText);
+    if (!key || key === targetKey || WEAK_ACTION_LABELS.has(key)) continue;
+    return capContextText(cellText);
+  }
+  return full ? capContextText(full) : undefined;
+}
+
+function conciseContainerContext(
+  container: VomNode,
+  target: VomNode,
+  targetName: string,
+  state: RenderState,
+): string | undefined {
+  if (isTableRowNode(container)) {
+    return conciseRowContext(container, target, targetName, state);
+  }
+  const full = weakContextText(
+    cleaned(container.name) ?? cleaned(container.text) ?? cleaned(container.nearbyText),
+    targetName,
+  );
+  if (!full) return undefined;
+  if ([...full].length <= MAX_HANDLE_CONTEXT_CHARS) return full;
+
+  // Long non-row container (e.g. a comment thread/article with full body text):
+  // prefer a concise leading header/meta label over repeating the entire body.
+  const queue = [...(state.children.get(container.id) ?? [])];
+  for (let scanned = 0; scanned < queue.length && scanned < 12; scanned += 1) {
+    const child = queue[scanned];
+    if (child.id === target.id || !sharesContextScope(target, child)) continue;
+    if (isVomReferenceNode(child) || isContextBoundary(child)) continue;
+    const label = weakLabelContext(child, targetName);
+    if (label && [...label].length <= MAX_HANDLE_CONTEXT_CHARS) {
+      return label;
+    }
+    const childRole = normalizedRole(child);
+    if (
+      childRole === "heading" ||
+      normalizedTag(child) === "header" ||
+      normalizedTag(child) === "time"
+    ) {
+      if (label) return capContextText(label);
+    }
+    if (!label || [...label].length > MAX_HANDLE_CONTEXT_CHARS) {
+      for (const grand of state.children.get(child.id) ?? []) {
+        if (queue.length < 16) queue.push(grand);
+      }
+    }
+  }
+  return capContextText(full);
+}
+
+function contextLabel(
+  node: VomNode,
+  target: VomNode,
+  targetName: string,
+  state: RenderState,
+): string | undefined {
+  if (!CONTEXT_LABEL_ROLES.has(normalizedRole(node))) return undefined;
+  return conciseContainerContext(node, target, targetName, state);
 }
 
 function weakLabelContext(node: VomNode, targetName: string): string | undefined {
@@ -1054,12 +1330,13 @@ function dedupeContexts(contexts: ContextCandidate[]): string[] {
   for (const ctx of sorted) {
     const clean = cleanSemanticText(ctx.text);
     if (!clean) continue;
-    const key = normalizeContextKey(clean);
+    const capped = capContextText(clean);
+    const key = normalizeContextKey(capped);
     const category = `${ctx.source}:${contextCategory(key)}`;
     if (!key || seen.has(key) || seenCategories.has(category)) continue;
     seen.add(key);
     seenCategories.add(category);
-    unique.push(clean);
+    unique.push(capped);
     if (unique.length >= 1) break;
   }
   return unique;
@@ -1107,7 +1384,7 @@ function collectOwnedContext(
     const parent = state.nodesById.get(current);
     if (!parent || isDocumentRootContextStop(parent)) break;
     if (!sharesContextScope(node, parent)) break;
-    const label = contextLabel(parent, nodeName);
+    const label = contextLabel(parent, node, nodeName, state);
     if (label) contexts.push({ text: label, source: "owned", order: contexts.length });
     current = state.parentMap.get(current) ?? null;
     guard += 1;
@@ -1190,7 +1467,7 @@ function collectDomContext(
       ancestor &&
       sharesContextScope(node, ancestor) &&
       !isVomReferenceNode(ancestor) &&
-      weakContextText(cleaned(ancestor.text) ?? cleaned(ancestor.name), nodeName);
+      conciseContainerContext(ancestor, node, nodeName, state);
     if (owned) return [{ text: owned, source: "dom", order: 0 }];
     const contexts: ContextCandidate[] = [];
     for (const candidate of byParent?.get(ancestorId) ?? []) {
@@ -1207,6 +1484,8 @@ function collectDomContext(
 function handleContext(node: VomNode, state: RenderState): string[] {
   const name = cleaned(node.name);
   if (!name || !needsHandleContext(name, state.duplicateRefNames)) return [];
+  const rowAnchor = rowAnchorContext(node, name);
+  if (rowAnchor) return [rowAnchor];
   // Semantic/AX order can flatten a card and place its text after the CTA.
   // Prefer raw DOM containment in either order over preceding unrelated rows.
   if (node.domAncestorIds?.length) return dedupeContexts(collectDomContext(node, name, state));

@@ -650,6 +650,7 @@ fn serve(
         .with_ipc_envelope(true);
         info.compact_vom = true;
         info.publish_baseline = true;
+        info.publish_full_shown = true;
         daemon_info::write(&info).context("write daemon.json")?;
         info!(
             pid = info.pid,

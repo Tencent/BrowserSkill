@@ -136,13 +136,22 @@ pub struct SyncArgs {
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
 
+    /// Return only VOM lines matching this case-insensitive literal, with ancestors and nearby context (repeatable).
+    #[arg(
+        long = "find",
+        value_name = "TEXT",
+        value_parser = nonempty_single_line,
+        conflicts_with = "match_text"
+    )]
+    pub find: Vec<String>,
+
     /// Fold stateless numbered fallback buttons outside literal-match windows (repeatable).
     #[arg(long = "match-text", value_parser = nonempty_single_line)]
     pub match_text: Vec<String>,
 
-    /// Keep numbered fallback buttons within this many lines around each `--match-text`.
-    #[arg(long = "context-lines", default_value_t = 12, value_parser = clap::value_parser!(u32).range(0..=200))]
-    pub context_lines: u32,
+    /// Context lines to keep around each `--find` (default 4) or `--match-text` (default 12) match.
+    #[arg(long = "context-lines", value_parser = clap::value_parser!(u32).range(0..=200))]
+    pub context_lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -239,7 +248,7 @@ pub fn dispatch_open(
     }
 
     let unbounded = args.max_tokens == Some(0);
-    let full = args.output.full || unbounded;
+    let full = args.output.is_full() || unbounded;
     let compact = args.output.is_compact() && !unbounded;
     let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
@@ -258,6 +267,11 @@ pub fn dispatch_open(
         SyncIpcOptions {
             compact_vom: compact && args.wait_for.is_none() && args.wait_not.is_none(),
             publish_baseline: args.wait_for.is_none() && args.wait_not.is_none(),
+            publish_full_shown: matches!(format, Format::Human)
+                && full
+                && (args.max_tokens.is_none() || unbounded)
+                && args.wait_for.is_none()
+                && args.wait_not.is_none(),
         },
     )?;
 
@@ -273,8 +287,10 @@ pub fn dispatch_open(
         ReceiptOptions {
             compact,
             full,
+            no_compact: args.output.no_compact,
             has_wait_conditions: args.wait_for.is_some() || args.wait_not.is_some(),
             explicit_budget: args.max_tokens.is_some(),
+            unbounded,
             ..Default::default()
         },
         format,
@@ -297,11 +313,13 @@ pub fn dispatch_sync(
     let control_policy = ControlPolicy::from(args.policy);
 
     let unbounded = args.max_tokens == Some(0);
-    let full = args.output.full || unbounded;
+    let full = args.output.is_full() || unbounded;
     let compact = args.output.is_compact() && !unbounded;
+    let has_find = !args.find.is_empty();
     let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let info = ensure_daemon().context("ensure daemon is running")?;
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
+    let context_lines = args.context_lines.unwrap_or(if has_find { 4 } else { 12 });
     let reply = settled_sync_with_conditions(
         &info,
         &aux_ctx,
@@ -313,10 +331,16 @@ pub fn dispatch_sync(
         args.wait_not.as_deref(),
         wait_budget,
         "none",
-        full,
+        full || has_find,
         SyncIpcOptions {
-            compact_vom: compact && !has_wait_conditions && args.match_text.is_empty(),
-            publish_baseline: !has_wait_conditions && args.match_text.is_empty(),
+            compact_vom: compact && !has_wait_conditions && args.match_text.is_empty() && !has_find,
+            publish_baseline: !has_wait_conditions && args.match_text.is_empty() && !has_find,
+            publish_full_shown: matches!(format, Format::Human)
+                && full
+                && (args.max_tokens.is_none() || unbounded)
+                && !has_wait_conditions
+                && args.match_text.is_empty()
+                && !has_find,
         },
     )?;
 
@@ -330,10 +354,13 @@ pub fn dispatch_sync(
             sync: true,
             compact,
             full,
+            no_compact: args.output.no_compact,
             has_wait_conditions,
             explicit_budget: args.max_tokens.is_some(),
+            unbounded,
+            find: &args.find,
             match_text: &args.match_text,
-            context_lines: args.context_lines,
+            context_lines,
         },
         format,
     )
@@ -527,6 +554,7 @@ fn verify_explicit_session_browser(
 struct SyncIpcOptions {
     compact_vom: bool,
     publish_baseline: bool,
+    publish_full_shown: bool,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -557,6 +585,7 @@ fn settled_sync_with_conditions(
         |prefix, method, req_val, mut meta| {
             meta.compact_vom = ipc_opts.compact_vom && meta.return_scope_meta;
             meta.publish_baseline = ipc_opts.publish_baseline && meta.return_scope_meta;
+            meta.publish_full_shown = ipc_opts.publish_full_shown && meta.return_scope_meta;
             let ipc_timeout = super::cooperate::cooperate_rpc_ipc_timeout(&method, &req_val);
             ctx.call_envelope(
                 daemon.sock_path.clone(),
@@ -1125,8 +1154,11 @@ struct ReceiptOptions<'a> {
     sync: bool,
     compact: bool,
     full: bool,
+    no_compact: bool,
     explicit_budget: bool,
+    unbounded: bool,
     has_wait_conditions: bool,
+    find: &'a [String],
     match_text: &'a [String],
     context_lines: u32,
 }
@@ -1166,8 +1198,11 @@ fn format_state_receipt(
         sync,
         compact,
         full,
+        no_compact,
         explicit_budget,
+        unbounded,
         has_wait_conditions,
+        find,
         match_text,
         context_lines,
     } = options;
@@ -1187,14 +1222,46 @@ fn format_state_receipt(
     // Hydrate `observation.text` (along with `cached_vom_truncated` and
     // `cached_vom_next_cursor`) from `ScopeResultMeta` when `cache_reusable`
     // confirms an exact unchanged or text-delta-patched predecessor (`bsk open`,
-    // `bsk sync --json`, `bsk sync --full`, `bsk sync --match-text`, or
-    // `bsk sync --wait-for/--wait-not`). Plain human `bsk sync` on `unchanged`
-    // or `delta` stays slim to avoid re-dumping full cached VOM; unpatched
-    // field deltas set `cache_reusable = false` and `cached_vom = None`, so
-    // stale VOM is never resurrected.
-    let reuse =
-        compact && sync && !has_wait_conditions && match_text.is_empty() && !carried_activity;
-    let omit = reuse && super::orchestration::can_omit_cached_vom(reply, meta);
+    // `bsk sync --json`, `bsk sync --full`, `bsk sync --find`, `bsk sync --match-text`,
+    // or `bsk sync --wait-for/--wait-not`). Plain human `bsk sync` on `unchanged`
+    // or `delta` stays slim; repeated unchanged human `bsk sync --full` also omits
+    // already-shown full VOM unless `--no-compact` is passed. Unpatched field deltas
+    // set `cache_reusable = false` and `cached_vom = None`, so stale VOM is never
+    // resurrected.
+    let reuse = compact
+        && sync
+        && !has_wait_conditions
+        && match_text.is_empty()
+        && find.is_empty()
+        && !carried_activity;
+    let full_unchanged_omit = full
+        && !no_compact
+        && sync
+        && matches!(format, Format::Human)
+        && (!explicit_budget || unbounded)
+        && !has_wait_conditions
+        && match_text.is_empty()
+        && find.is_empty()
+        && !carried_activity
+        && !history_incomplete
+        && reply
+            .pointer("/observation/truncated")
+            .and_then(Value::as_bool)
+            != Some(true)
+        && reply
+            .pointer("/observation/capture_truncated")
+            .and_then(Value::as_bool)
+            != Some(true)
+        && reply
+            .pointer("/observation/next_cursor")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .is_none()
+        && meta.is_some_and(|m| m.cached_vom_full_shown)
+        && ((unchanged && super::orchestration::can_omit_cached_vom(reply, meta))
+            || kind.as_deref() == Some("baseline"));
+    let omit =
+        (reuse && super::orchestration::can_omit_cached_vom(reply, meta)) || full_unchanged_omit;
     let patch = reuse
         && matches!(format, Format::Json)
         && super::orchestration::can_return_text_patch(reply, meta);
@@ -1210,12 +1277,15 @@ fn format_state_receipt(
             || full
             || must_hydrate_cached
             || has_wait_conditions
+            || !find.is_empty()
             || !match_text.is_empty()
             || matches!(format, Format::Json))
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
 
-    if !match_text.is_empty() {
+    if !find.is_empty() {
+        cooperate::presentation::find(reply, find, context_lines as usize, !full);
+    } else if !match_text.is_empty() {
         cooperate::presentation::filter(reply, match_text, context_lines as usize);
     }
 
@@ -1373,7 +1443,7 @@ fn format_state_receipt(
             if let Some(obs) = short_obs.or(observation_id) {
                 let _ = write!(extra_flags, " obs={obs}");
             }
-            if sync && unchanged {
+            if sync && (unchanged || full_unchanged_omit) {
                 extra_flags.push_str(" unchanged=true");
             } else if is_delta {
                 extra_flags.push_str(" delta=true");
@@ -1398,12 +1468,18 @@ fn format_state_receipt(
             let preview_eligible = compact
                 && !explicit_budget
                 && !has_wait_conditions
+                && find.is_empty()
                 && match_text.is_empty()
                 && obs_truncated != Some(true)
                 && obs_capture_truncated != Some(true)
                 && obs_next_cursor.is_none()
                 && (!history_incomplete || kind.as_deref() == Some("baseline"));
-            if preview_eligible
+            if full_unchanged_omit {
+                let _ = writeln!(
+                    rendered,
+                    "[full VOM unchanged and already shown; pass --no-compact to reprint or --find '<text>' to search]"
+                );
+            } else if preview_eligible
                 && sync
                 && kind.as_deref() == Some("baseline")
                 && let Some(diff) = meta.and_then(|m| m.incremental_diff.as_ref())
@@ -1418,8 +1494,10 @@ fn format_state_receipt(
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk read/extract or bsk sync --full\"]",
-                    preview.strategy, preview.omitted_lines
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"{}\"]",
+                    preview.strategy,
+                    preview.omitted_lines,
+                    cooperate::presentation::PREVIEW_RECOVER_HINT
                 );
                 let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
             } else if !vom.is_empty() {
@@ -1554,7 +1632,10 @@ mod tests {
         let preview = compact_receipt(state.clone(), Default::default(), Format::Human);
         assert!(
             preview.contains("complete=false")
-                && preview.contains("recover=\"bsk read/extract or bsk sync --full\"")
+                && preview.contains(&format!(
+                    "recover=\"{}\"",
+                    cooperate::presentation::PREVIEW_RECOVER_HINT
+                ))
                 && !preview.contains("--match-text")
         );
         let json: Value = serde_json::from_str(&compact_receipt(
@@ -2851,6 +2932,7 @@ mod tests {
                 cached_title: Some("Shop".into()),
                 cache_reusable: true,
                 cached_vom_unseen: false,
+                cached_vom_full_shown: false,
                 incremental_diff: None,
             }),
             carried_activity: false,

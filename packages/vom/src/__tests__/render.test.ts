@@ -3029,7 +3029,8 @@ describe("selection evidence", () => {
       expect(firstAdd).toBeDefined();
       const ctxMatch = /\[ctx: ([^\]]+)\]/.exec(firstAdd!);
       expect(ctxMatch).not.toBeNull();
-      expect(ctxMatch![1]).toBe(longTitle);
+      expect(ctxMatch![1]).toBe("SONGMICS 10-Tier Shoe Rack 40-50 Pairs Metal…");
+      expect([...ctxMatch![1]].length).toBeLessThanOrEqual(49);
     });
 
     it("skips decorative ListMarker, collapses single-ref nav listitems, suppresses out-of-order/truncated derived names, and folds unnamed select options", () => {
@@ -3372,6 +3373,433 @@ describe("selection evidence", () => {
       expect(out.refs.map((r) => r.backendNodeId)).not.toContain(127);
       expect(out.text).toContain('button "Export CSV"');
       expect(out.refs.map((r) => r.backendNodeId)).toContain(132);
+    });
+
+    it("prunes row-inherited fake button recoveries on passive table data cells and caps [ctx: ...] on Magento-style tables and Reddit comment threads", () => {
+      // 1. Magento Admin orders table: row has click handler / pointer cursor, so CDP marks
+      //    every passive <td> and inner <div> clickable. Only explicit actions (checkbox, View link,
+      //    explicit td[onclick]) should get refs; passive data cells stay lightweight `cell`s, and
+      //    [ctx: ...] uses concise order IDs instead of copying the entire 180-char row.
+      const orderRows = [
+        {
+          id: "000000245",
+          customer: "Jane Doe",
+          total: "$37.50",
+          status: "Canceled",
+          email: "jane.doe@hotmail.com",
+        },
+        {
+          id: "000000246",
+          customer: "John Smith",
+          total: "$128.00",
+          status: "Complete",
+          email: "john.smith@example.com",
+        },
+      ];
+      const tableNodes: RawNode[] = [
+        node({ id: 1, role: "RootWebArea", tag: "#document", name: "Orders / Magento Admin" }),
+        node({ id: 2, parentId: 1, role: "main", tag: "main" }),
+        node({ id: 3, parentId: 2, role: "table", tag: "table" }),
+      ];
+      orderRows.forEach((order, idx) => {
+        const base = 100 + idx * 30;
+        const fullRow = `${order.id} Main Website Main Website Store Default Store View May 2, 2022 11:12:27 AM ${order.customer} ${order.customer} ${order.total} ${order.total} ${order.status} ${order.email}`;
+        tableNodes.push(
+          node({
+            id: base,
+            parentId: 3,
+            backendNodeId: base,
+            role: "row",
+            tag: "tr",
+            name: fullRow,
+            rowAnchor: order.id,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          // Explicit checkbox cell (uses rowAnchor on control, matching Chrome semantic-graph resolve)
+          node({ id: base + 1, parentId: base, role: "cell", tag: "td" }),
+          node({
+            id: base + 2,
+            parentId: base + 1,
+            backendNodeId: base + 2,
+            role: "checkbox",
+            tag: "input",
+            name: "Select",
+            rowAnchor: order.id,
+            domAncestorIds: [base + 1, base, 3],
+            attrs: { type: "checkbox" },
+          }),
+          // Passive data cells with row-inherited clickable + pointer cursor
+          node({
+            id: base + 3,
+            parentId: base,
+            backendNodeId: base + 3,
+            role: "cell",
+            tag: "td",
+            name: order.id,
+            text: order.id,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 4,
+            parentId: base,
+            backendNodeId: base + 4,
+            role: "cell",
+            tag: "td",
+            name: "Main Website Main Website Store Default Store View",
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 5,
+            parentId: base + 4,
+            backendNodeId: base + 5,
+            role: "generic",
+            tag: "div",
+            text: "Main Website Main Website Store Default Store View",
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 6,
+            parentId: base,
+            backendNodeId: base + 6,
+            role: "cell",
+            tag: "td",
+            name: order.customer,
+            text: order.customer,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 7,
+            parentId: base,
+            backendNodeId: base + 7,
+            role: "cell",
+            tag: "td",
+            name: order.status,
+            text: order.status,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 8,
+            parentId: base,
+            backendNodeId: base + 8,
+            role: "cell",
+            tag: "td",
+            name: order.email,
+            text: order.email,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          // Explicit interactive cell with onclick MUST remain a button
+          node({
+            id: base + 9,
+            parentId: base,
+            backendNodeId: base + 9,
+            role: "cell",
+            tag: "td",
+            name: "Quick Note",
+            text: "Quick Note",
+            clickable: true,
+            cursor: "pointer",
+            domAncestorIds: [base, 3],
+            attrs: { onclick: "openNote()" },
+          }),
+          // Explicit View action link (without rowAnchor, proving DOM-ancestor row summary extracts order ID)
+          node({ id: base + 10, parentId: base, role: "cell", tag: "td" }),
+          node({
+            id: base + 11,
+            parentId: base + 10,
+            backendNodeId: base + 11,
+            role: "link",
+            tag: "a",
+            name: "View",
+            domAncestorIds: [base + 10, base, 3],
+            attrs: { href: `/sales/order/view/order_id/${order.id}` },
+          }),
+        );
+      });
+
+      // Clickable-only row (no explicit links/buttons): collapses N cell buttons into 1 ref on the row
+      tableNodes.push(
+        node({
+          id: 300,
+          parentId: 3,
+          backendNodeId: 300,
+          role: "row",
+          tag: "tr",
+          name: "ORD-9001 Alice $50.00 Open",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 301,
+          parentId: 300,
+          backendNodeId: 301,
+          role: "cell",
+          tag: "td",
+          name: "ORD-9001",
+          text: "ORD-9001",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 302,
+          parentId: 300,
+          backendNodeId: 302,
+          role: "cell",
+          tag: "td",
+          name: "Alice",
+          text: "Alice",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 303,
+          parentId: 300,
+          backendNodeId: 303,
+          role: "cell",
+          tag: "td",
+          name: "$50.00",
+          text: "$50.00",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      // Non-clickable row with 1 standalone clickable cell MUST keep its button ref
+      tableNodes.push(
+        node({ id: 400, parentId: 3, role: "row", tag: "tr", name: "ORD-9002 Bob Expand" }),
+        node({
+          id: 401,
+          parentId: 400,
+          role: "cell",
+          tag: "td",
+          name: "ORD-9002",
+          text: "ORD-9002",
+        }),
+        node({
+          id: 402,
+          parentId: 400,
+          backendNodeId: 402,
+          role: "cell",
+          tag: "td",
+          name: "Expand",
+          text: "Expand",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      // Calendar-style row of 3 independently clickable cells with NO row click signal
+      // MUST preserve all 3 cell refs so individual days remain selectable.
+      tableNodes.push(
+        node({ id: 500, parentId: 3, role: "row", tag: "tr", name: "14 15 16" }),
+        node({
+          id: 501,
+          parentId: 500,
+          backendNodeId: 501,
+          role: "cell",
+          tag: "td",
+          name: "14",
+          text: "14",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 502,
+          parentId: 500,
+          backendNodeId: 502,
+          role: "cell",
+          tag: "td",
+          name: "15",
+          text: "15",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 503,
+          parentId: 500,
+          backendNodeId: 503,
+          role: "cell",
+          tag: "td",
+          name: "16",
+          text: "16",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      // Clickable row with a selection checkbox and NO link/button: native-descendant guard
+      // blocks row recovery, so pruning must keep the checkbox AND 1 representative data cell
+      // ref to open the record (while pruning the remaining duplicate data cells).
+      tableNodes.push(
+        node({
+          id: 600,
+          parentId: 3,
+          backendNodeId: 600,
+          role: "row",
+          tag: "tr",
+          name: "Select Subject Line Sender Yesterday",
+          clickable: true,
+          cursor: "pointer",
+          hasNativeDescendant: true,
+        }),
+        node({ id: 601, parentId: 600, role: "cell", tag: "td" }),
+        node({
+          id: 602,
+          parentId: 601,
+          backendNodeId: 602,
+          role: "checkbox",
+          tag: "input",
+          name: "Select",
+          attrs: { type: "checkbox" },
+        }),
+        node({
+          id: 603,
+          parentId: 600,
+          backendNodeId: 603,
+          role: "cell",
+          tag: "td",
+          name: "Subject Line",
+          text: "Subject Line",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 604,
+          parentId: 600,
+          backendNodeId: 604,
+          role: "cell",
+          tag: "td",
+          name: "Sender",
+          text: "Sender",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 605,
+          parentId: 600,
+          backendNodeId: 605,
+          role: "cell",
+          tag: "td",
+          name: "Yesterday",
+          text: "Yesterday",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      const tableOut = renderVom(scene(tableNodes));
+      // Passive cells must NOT become buttons
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(103);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(104);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(105);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(106);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(107);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(108);
+      // Explicit controls (checkbox, View link, explicit onclick cell) stay interactive
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(102);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(109);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(111);
+      // Clickable-only row collapses to 1 ref on the row itself, not 3 cell buttons
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(300);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(301);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(302);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(303);
+      // Single clickable cell in non-clickable row stays clickable
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(402);
+      // Calendar-style row keeps all 3 independently clickable cells
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(501);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(502);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(503);
+      // Clickable row with checkbox + no link keeps checkbox + 1 representative data cell ref
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(602);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(603);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(604);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(605);
+      // Disambiguation [ctx: ...] keeps concise numeric order IDs, never copying the 180-char row
+      expect(tableOut.text).toContain('link "View" [ctx: 000000245]');
+      expect(tableOut.text).toContain('link "View" [ctx: 000000246]');
+      expect(tableOut.text).not.toContain("[ctx: 000000245 Main Website");
+
+      // 2. Reddit-style long comment thread: duplicate "Hide −" checkboxes must extract a concise
+      //    author/meta header instead of duplicating the entire 250-char comment body in [ctx: ...].
+      const longBody1 =
+        "Yes! This is particularly problematic with audiobooks. My partner reads them exclusively and even with the library, has not been able to successfully avoid Audible. A ton of audiobooks are exclusive.";
+      const longBody2 =
+        "Totally agree, and Libby waitlists for popular sci-fi titles can stretch to four months unless your city library consortium purchases additional digital copies.";
+      const redditOut = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", tag: "#document", name: "Forum Thread" }),
+          node({ id: 2, parentId: 1, role: "main", tag: "main" }),
+          node({
+            id: 10,
+            parentId: 2,
+            role: "article",
+            tag: "article",
+            name: `alice_reader wrote 4 years ago Hide − ${longBody1}`,
+          }),
+          node({
+            id: 11,
+            parentId: 10,
+            role: "StaticText",
+            tag: "header",
+            name: "alice_reader wrote 4 years ago",
+          }),
+          node({
+            id: 12,
+            parentId: 10,
+            backendNodeId: 212,
+            role: "checkbox",
+            tag: "input",
+            name: "Hide −",
+            checked: true,
+            attrs: { type: "checkbox" },
+          }),
+          node({ id: 13, parentId: 10, role: "paragraph", tag: "p", name: longBody1 }),
+          node({
+            id: 20,
+            parentId: 2,
+            role: "article",
+            tag: "article",
+            name: `bob_listener wrote 3 years ago Hide − ${longBody2}`,
+          }),
+          node({
+            id: 21,
+            parentId: 20,
+            role: "StaticText",
+            tag: "header",
+            name: "bob_listener wrote 3 years ago",
+          }),
+          node({
+            id: 22,
+            parentId: 20,
+            backendNodeId: 222,
+            role: "checkbox",
+            tag: "input",
+            name: "Hide −",
+            checked: true,
+            attrs: { type: "checkbox" },
+          }),
+          node({ id: 23, parentId: 20, role: "paragraph", tag: "p", name: longBody2 }),
+        ]),
+      );
+      expect(redditOut.text).toContain(
+        'checkbox "Hide −" [ctx: alice_reader wrote 4 years ago] [checked]',
+      );
+      expect(redditOut.text).toContain(
+        'checkbox "Hide −" [ctx: bob_listener wrote 3 years ago] [checked]',
+      );
+      for (const line of redditOut.text.split("\n")) {
+        const m = /\[ctx: ([^\]]+)\]/.exec(line);
+        if (m) {
+          expect([...m[1]].length).toBeLessThanOrEqual(49);
+        }
+      }
     });
   });
 });

@@ -87,6 +87,12 @@ pub struct IpcRequestMeta {
     /// recipes, and older clients). Only sent when daemon.json advertises support.
     #[serde(default, skip_serializing_if = "is_false")]
     pub publish_baseline: bool,
+    /// Opt-in signal that this caller will print the full untruncated VOM to
+    /// human stdout (not a compact preview, JSON file, or omitted MCP sync),
+    /// allowing consecutive unchanged human `bsk sync --full` calls to fold.
+    /// Only sent when daemon.json advertises support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub publish_full_shown: bool,
 }
 
 impl IpcRequestMeta {
@@ -100,6 +106,7 @@ impl IpcRequestMeta {
     pub(crate) fn for_daemon(mut self, info: &crate::daemon::info::DaemonInfo) -> Self {
         self.compact_vom &= info.ipc_envelope && info.compact_vom;
         self.publish_baseline &= info.ipc_envelope && info.publish_baseline;
+        self.publish_full_shown &= info.ipc_envelope && info.publish_full_shown;
         self
     }
 
@@ -111,6 +118,7 @@ impl IpcRequestMeta {
             && !self.return_scope_meta
             && !self.compact_vom
             && !self.publish_baseline
+            && !self.publish_full_shown
     }
 
     /// Strip legacy `"2.0"` `_`-prefixed scope keys from `params` so they never
@@ -236,6 +244,11 @@ pub struct ScopeResultMeta {
     /// triggering hydration on this reply.
     #[serde(default, skip_serializing_if = "is_false")]
     pub cached_vom_unseen: bool,
+    /// True when the exact cached VOM was already printed in full (untruncated,
+    /// non-compact) to the caller, allowing repeated human `bsk sync --full` on
+    /// an unchanged page to stay slim unless `--no-compact` is passed.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached_vom_full_shown: bool,
     /// Compact presentation-only diff against the prior cached observation on the same page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incremental_diff: Option<crate::cli::cooperate::presentation::IncrementalDiff>,
@@ -282,6 +295,7 @@ impl ScopeResultMeta {
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
             cached_vom_unseen: false,
+            cached_vom_full_shown: false,
             incremental_diff: None,
         })
     }
@@ -636,6 +650,7 @@ mod tests {
             return_scope_meta: true,
             compact_vom: false,
             publish_baseline: false,
+            publish_full_shown: false,
         };
         let (wire, legacy_mode) = encode_request_envelope(
             legacy_sock,

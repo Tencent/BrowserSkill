@@ -135,19 +135,23 @@ CLI `open`, `sync`, `step` and `plan` default to `--compact`. Use `--full`
 write any page once in `observation.text` by default. Their top-level `vom`
 alias requires `--full`. Use `sync --full --json` to save a page for `view`.
 
-Long pages first fold standalone plain text and oversized navigation/footer
-chrome (preserving `main`, `search`, `form`, `dialog`, `alert`, `status`
-regions) past a soft 4 KiB display budget; if interactive or structural lines
-still exceed 6 KiB, the preview prioritizes forms, dialogs, alerts, status
-messages, and page head and tail. Kept controls retain their parent context.
+Long pages first fold standalone plain text and oversized navigation/footer/sidebar
+(`complementary`) chrome outside `main` (preserving `main`, `search`, `form`, `dialog`,
+`alert`, `status` regions) past a soft 4 KiB display budget; if interactive or
+structural lines still exceed 6 KiB, the preview prioritizes urgent dialogs/alerts
+and `<main>` content (forms, head, and tail) before compact edge slices of global
+header and footer chrome. Kept controls retain their parent context.
 The cap also applies to fresh page observations after navigation (including
 `bsk snapshot` and `bsk observe`). Human receipts print
 `[presentation truncated=true complete=false ...]` and `step`/`plan` set
 `post.presentation.filtered` and `post.observation.truncated`. Never use a
 partial preview as a patch baseline. Keep using plain `bsk sync` for compact
-`@vom-diff 1` updates and `bsk read`/`extract` for targeted lookups; run
-`bsk sync --full` (or `--max-tokens 0`) on the same tab only when folded VOM is
-truly needed. Use `--json` to keep
+`@vom-diff 1` updates, `bsk sync --find '<text>'` (case-insensitive, bounded to 8 KiB
+with ancestor + nearby `@eN` ref context, zero browser calls when cached) to locate
+omitted refs, and `bsk read`/`extract` for targeted data lookups; run
+`bsk sync --full` (or `--max-tokens 0`) on the same tab only when the entire page is
+truly needed. Repeated unchanged human `bsk sync --full` calls omit an already-shown
+full VOM unless `--no-compact` is passed. Use `--json` to keep
 new baselines intact for scripts. An explicit positive `--max-tokens` overrides
 this preview and limits capture itself; `--max-tokens 0` requests an unbounded
 capture and disables preview folding.

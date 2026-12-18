@@ -93,17 +93,25 @@ pub const TOOL_IPC_TIMEOUT: Duration = Duration::from_secs(35);
 #[derive(Debug, Clone, Args, Default)]
 pub struct PageOutput {
     /// Use compact output (default). Keep the preceding page for unchanged and text patch replies.
-    #[arg(long, conflicts_with = "full")]
+    #[arg(long, conflicts_with_all = ["full", "no_compact"])]
     pub compact: bool,
 
-    /// Disable compaction. Restore full cached text and legacy JSON. Use sync --full to refresh missing text.
-    #[arg(long, visible_alias = "no-compact")]
+    /// Expand preview caps and hydrate full VOM text. Repeated unchanged human `bsk sync --full` omits already-shown full VOM unless `--no-compact` is passed.
+    #[arg(long)]
     pub full: bool,
+
+    /// Disable all compaction, forcing full VOM reprint even on repeated unchanged human `bsk sync --full`.
+    #[arg(long = "no-compact")]
+    pub no_compact: bool,
 }
 
 impl PageOutput {
     pub fn is_compact(&self) -> bool {
-        self.compact || !self.full
+        self.compact || (!self.full && !self.no_compact)
+    }
+
+    pub fn is_full(&self) -> bool {
+        self.full || self.no_compact
     }
 }
 

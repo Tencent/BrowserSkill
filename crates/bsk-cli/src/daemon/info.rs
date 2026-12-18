@@ -49,6 +49,9 @@ pub struct DaemonInfo {
     /// This daemon recognizes the optional publish_baseline request in local IPC.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub publish_baseline: bool,
+    /// This daemon recognizes the optional publish_full_shown request in local IPC.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub publish_full_shown: bool,
 }
 
 impl DaemonInfo {
@@ -67,6 +70,7 @@ impl DaemonInfo {
             ipc_envelope: false,
             compact_vom: false,
             publish_baseline: false,
+            publish_full_shown: false,
         }
     }
 
