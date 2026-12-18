@@ -37,11 +37,11 @@ pub struct IncrementalDiff {
     pub previous_observation_id: Option<String>,
 }
 
-fn indentation(line: &str) -> usize {
+pub(super) fn indentation(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
-fn body(line: &str) -> &str {
+pub(super) fn body(line: &str) -> &str {
     let text = line.trim_start_matches(' ');
     if let Some(rest) = text.strip_prefix("@e")
         && let Some((id, rest)) = rest.split_once(' ')

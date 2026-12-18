@@ -155,8 +155,16 @@ of repeating `--full`. Human searches stay within 8 KiB.
 
 Human `open` and `sync` limit the entire receipt to 12 KiB. When an expanded
 page exceeds 8 KiB, even `--full`, `--no-compact` and `--max-tokens 0` show a
-sampled line index (up to 2 KiB). The numbers refer to VOM lines in the current
-capture. Only `@eN` identifies an element. To inspect an area, use
+sampled line index. Human `observe` and `snapshot` share the same expansion limit.
+The index samples up to 2 KiB of landmarks. For lists, articles and ranked rows
+it can also show the first named link per item, up to 8 KiB in total.
+`list_links` counts detected links in this capture. It cannot establish the
+number of records on a site. For complete rows use `bsk extract discover` and
+`extract list` or `extract table`, then verify pagination and coverage.
+The numbers before `|` are local to the current VOM capture. A subsequent
+`sync` gets a live page, which may differ from a cursor or hover capture.
+Use `observe --json` or `snapshot --json` for the original machine-readable result.
+Only `@eN` identifies an element. To inspect an area, use
 `bsk sync --start-line 420 --line-count 20` (default 100 lines, maximum 2000,
 up to 8 KiB). Follow the returned `next` command. Each call syncs the live
 page, so search again if the page changes. A single oversized line is marked

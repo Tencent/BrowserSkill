@@ -1,9 +1,94 @@
 //! Stateless live views. Never persist a page or change the daemon's capture budget.
+use super::presentation::{self, body, indentation, role_of};
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 
 pub(crate) const PAGE_BYTES: usize = 8 * 1024;
 const OUTLINE_BYTES: usize = 2 * 1024;
+
+/// Standalone captures use the same overflow path as lifecycle receipts.
+/// An explicit capture budget or a cursor may skip folding, never the byte cap.
+pub(crate) fn print_capture(text: &str, compact: bool) {
+    if compact && let Some(view) = presentation::preview(text) {
+        println!(
+            "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"{}\"]",
+            view.strategy,
+            view.omitted_lines,
+            presentation::PREVIEW_RECOVER_HINT
+        );
+        println!("{}", view.text.trim_end_matches('\n'));
+    } else if text.len() > PAGE_BYTES {
+        print!("{}", outline(text));
+    } else {
+        println!("{text}");
+    }
+}
+
+/// Keep one intact, named link per item. Ranked tables can interleave separate
+/// metadata rows (author, timestamp, replies) and unnamed voting links.
+/// Never join fields from different rows or collapse duplicate titles.
+fn list_links(lines: &[&str]) -> String {
+    let mut entries = String::new();
+    let mut found = 0;
+    let mut shown = 0;
+    let mut skip_depth = None;
+    let mut item_depth = None;
+    let mut eligible = false;
+    for (i, line) in lines.iter().enumerate() {
+        let depth = indentation(line);
+        if skip_depth.is_some_and(|d| depth > d) {
+            continue;
+        }
+        skip_depth = None;
+        if item_depth.is_some_and(|d| depth <= d) {
+            item_depth = None;
+        }
+        match role_of(line) {
+            Some("navigation" | "banner" | "complementary" | "contentinfo") => {
+                skip_depth = Some(depth);
+            }
+            Some("listitem" | "article") => {
+                item_depth = Some(depth);
+                eligible = true;
+            }
+            Some("row") => {
+                item_depth = Some(depth);
+                eligible = false;
+            }
+            Some("cell") if item_depth.is_some() && !eligible => {
+                eligible = body(line)
+                    .strip_prefix("cell \"")
+                    .and_then(|s| s.split_once('"'))
+                    .is_some_and(|(label, _)| label.trim_end_matches('.').parse::<u32>().is_ok());
+            }
+            Some("link") if item_depth.is_some() && eligible => {
+                let Some(name) = body(line).strip_prefix("link \"") else {
+                    continue;
+                };
+                if name.starts_with('"') || name.is_empty() {
+                    continue;
+                }
+                item_depth = None;
+                found += 1;
+                // Reserve space for the count and recovery instructions. Never
+                // print a partial title as though it were a complete link.
+                let line = line.trim();
+                if entries.len() + line.len() + 160 <= PAGE_BYTES - OUTLINE_BYTES {
+                    let _ = writeln!(entries, "{} | {line}", i + 1);
+                    shown += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    if found < 4 {
+        return String::new();
+    }
+    format!(
+        "[list_links shown={shown}/{found} omitted={} recover=\"bsk extract discover\"]\n{entries}",
+        found - shown
+    )
+}
 
 /// A compact map of the entire observation, including pages without semantic
 /// headings (tables, trees, generated API indexes). The numbers are VOM lines,
@@ -16,28 +101,32 @@ pub(crate) fn outline(text: &str) -> String {
         text.len()
     );
     // Split into equal spans so early menus cannot consume the whole index.
+    let links = list_links(&lines);
     let width = lines.len().div_ceil(14).max(1);
     for (i, group) in lines.chunks(width).enumerate() {
-        let offset = group
-            .iter()
-            .position(|line| {
-                matches!(
-                    super::presentation::role_of(line),
-                    Some("heading" | "dialog" | "alert" | "table" | "main" | "form")
-                )
-            })
-            .or_else(|| {
-                group
-                    .iter()
-                    .position(|line| line.trim_start().starts_with("@e"))
-            })
-            .unwrap_or(0);
+        let landmark = group.iter().position(|line| {
+            matches!(
+                role_of(line),
+                Some("heading" | "dialog" | "alert" | "table" | "main" | "form")
+            )
+        });
+        let offset = match landmark {
+            Some(i) => i,
+            // Avoid duplicating indexed titles or sampling unrelated metadata links.
+            None if !links.is_empty() => continue,
+            None => group
+                .iter()
+                .position(|l| l.trim_start().starts_with("@e"))
+                .unwrap_or(0),
+        };
         let line = group[offset].trim();
         let end = utf8_prefix(line, 100);
         let suffix = if end < line.len() { "…" } else { "" };
         let _ = writeln!(out, "{} | {}{suffix}", i * width + offset + 1, &line[..end]);
     }
     debug_assert!(out.len() <= OUTLINE_BYTES);
+    out.push_str(&links);
+    debug_assert!(out.len() <= PAGE_BYTES);
     out
 }
 
@@ -125,6 +214,55 @@ pub(crate) fn window(reply: &mut Value, first: u32, count: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ranked_rows_keep_all_primary_links_in_source_order() {
+        let mut text = String::from("@vom 1\nL1 page\n  table\n");
+        for i in 1..=30 {
+            let id = i * 4;
+            writeln!(text,"    row\n      cell \"{i}.\"\n      cell\n        @e{} link\n      cell \"Story {i}\"\n        @e{id} link \"Story {i}\"\n        @e{} link \"site\"\n    row\n      cell \"123 points\"\n        @e{} link \"author\"\n    row",id-1,id+1,id+2).unwrap();
+        }
+        let index = outline(&text);
+        let links = index
+            .split_once("[list_links shown=30/30 omitted=0")
+            .unwrap()
+            .1;
+        assert!(!links.contains("author") && !links.contains("site"));
+        for (i, line) in links.lines().skip(1).enumerate() {
+            let (number, title) = line.split_once(" | ").unwrap();
+            assert_eq!(
+                title,
+                text.lines()
+                    .nth(number.parse::<usize>().unwrap() - 1)
+                    .unwrap()
+                    .trim()
+            );
+            assert!(title.ends_with(&format!("\"Story {}\"", i + 1)));
+        }
+        assert_eq!(links.lines().count(), 31);
+    }
+
+    #[test]
+    fn card_index_counts_omissions_without_splitting_labels_or_including_navigation() {
+        let mut text = String::from(
+            "@vom 1\nL1 page\n  navigation\n    listitem\n      @e1 link \"Menu\"\n  main\n    list\n",
+        );
+        for i in 1..=500 {
+            writeln!(text,"      listitem\n        article\n          @e{} link \"同名商品\"\n          @e{} link \"Details\"",2*i,2*i+1).unwrap();
+        }
+        let index = outline(&text);
+        assert!(index.len() <= PAGE_BYTES);
+        let links = index.split_once("[list_links ").unwrap().1;
+        let shown = links.lines().skip(1).count();
+        assert!(shown > 0 && shown < 500);
+        assert!(links.starts_with(&format!("shown={shown}/500 omitted={}", 500 - shown)));
+        assert!(
+            links
+                .lines()
+                .skip(1)
+                .all(|l| l.ends_with("link \"同名商品\""))
+        );
+    }
 
     #[test]
     fn windows_cover_whole_lines_and_outline_samples_the_tail() {

@@ -88,6 +88,9 @@ async fn run_cli_with_env(
                     json!({"tab_id":9,"window_id":1,"url":request["params"]["url"].as_str().unwrap_or("about:blank")})
                 }
                 "tool.wait_for_element" => json!({"tab_id":7,"satisfied":true}),
+                "tool.observe" | "tool.snapshot" => json!({
+                    "tab_id":7, "text":vom, "ref_count":42, "truncated":false
+                }),
                 "tool.cooperate" => {
                     json!({"tab_id":7,"context_id":"next","observation_id":"obs-next",
                     "control_policy":"target","kind":"baseline","history_complete":false,
@@ -249,6 +252,63 @@ async fn an_invalid_plan_or_global_expect_never_reaches_the_daemon() {
         assert!(!output.status.success(), "{args:?}");
         assert!(requests.is_empty(), "{args:?}");
     }
+}
+
+#[tokio::test]
+async fn standalone_captures_bound_human_output_without_changing_json() {
+    let page = format!(
+        "@vom 1\nL1 page\n{}",
+        "  paragraph \"正文很长\"\n".repeat(5000)
+    );
+    for command in ["observe", "snapshot"] {
+        for flags in [
+            &[][..],
+            &["--full"],
+            &["--max-tokens", "0"],
+            &["--max-tokens", "50000"],
+        ] {
+            let mut args = vec![command, "--session", "s"];
+            args.extend_from_slice(flags);
+            let (output, _) = run_cli_with_vom("2.0", &args, None, &page).await;
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.len() <= 8192 && text.contains("complete=false"));
+            assert!(text.contains("bsk sync --find") && !text.contains(" --full"));
+        }
+        let (raw, _) = run_cli_with_vom(
+            "2.0",
+            &[command, "--session", "s", "--full", "--json"],
+            None,
+            &page,
+        )
+        .await;
+        assert!(raw.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw.stdout).unwrap()["text"],
+            page
+        );
+        let (small, _) = run_cli_with_vom(
+            "2.0",
+            &[command, "--session", "s", "--full"],
+            None,
+            "@vom 1\nL1 page",
+        )
+        .await;
+        assert_eq!(small.stdout, b"@vom 1\nL1 page\n");
+    }
+    let (cursor, _) = run_cli_with_vom(
+        "2.0",
+        &["observe", "--session", "s", "--cursor", "part2", "--full"],
+        None,
+        &page,
+    )
+    .await;
+    assert!(cursor.status.success() && cursor.stdout.len() <= 8192);
+    assert!(
+        String::from_utf8(cursor.stdout)
+            .unwrap()
+            .contains("strategy=line_index")
+    );
 }
 
 #[tokio::test]

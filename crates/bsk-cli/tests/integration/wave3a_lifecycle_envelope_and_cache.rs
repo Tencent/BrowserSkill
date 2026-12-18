@@ -4107,6 +4107,8 @@ async fn token_budget_preview_incremental_diff_and_diagnostic_caps_e2e() {
     assert!(full_out.status.success());
     let human = String::from_utf8(full_out.stdout).unwrap();
     assert!(human.contains("strategy=line_index") && human.len() < 3000);
+    assert!(human.contains("list_links shown=35/35 omitted=0"));
+    assert_eq!(human.matches("Heavy Duty Shoe Rack Model").count(), 35);
     let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
     let full_txt = saved["observation"]["text"].as_str().unwrap();
     assert!(full_txt.contains("Help Policy Topic 45"));

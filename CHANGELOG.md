@@ -16,6 +16,7 @@ determines which versions can connect.
 
 ### Changed
 
+- Human `observe` and `snapshot` also bound large pages with `--full` or explicit capture budgets. Expanded indexes include primary links for lists and ranked rows with visible omission counts. JSON preserves the original capture.
 - Human `open` and `sync` now show a sampled line index for expanded pages over 8 KiB, including repeated `--full`, `--no-compact` and `--max-tokens 0` calls. The entire text receipt is capped at 12 KiB. Use `--full --json` for expanded script output.
 - Prioritized dialogs, alerts and `<main>` in compact CLI previews and folded oversized `complementary` sidebars outside `<main>`. Preview hints now suggest `bsk sync --find`, `read` and `extract`.
 - Tightened default CLI compact VOM preview budgets (`presentation.rs`) to 4 KiB soft / 6 KiB hard (with 1 KiB head/tail edge reserves) and refined recovery hints to guide agents toward `bsk read`/`extract` for data lookups (keeping plain `bsk sync` for compact `@vom-diff 1` updates); compact `bsk step` / `bsk plan` receipts now also omit internal `post.settle` metadata once synchronized. Updated `SKILL.md` and `references/step-and-cache.md` to lead with JSON-free `&&` shell chaining, document the `"attribute"` key in `bsk read --fields-json`, and reflect unshared-tab navigation rules and updated preview budgets.

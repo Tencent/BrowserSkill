@@ -12,6 +12,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 变更
 
+- `observe` 和 `snapshot` 在 `--full` 或指定采集预算时也限制大页面文本输出。展开索引补充列表和排名行的主链接并标记省略数量，JSON 仍保留原始采集内容。
 - `open` 和 `sync` 的文本输出在展开页面超过 8 KiB 时显示按行采样的索引，重复使用 `--full`、`--no-compact` 或 `--max-tokens 0` 也受保护。整条文本回执上限为 12 KiB，脚本仍可用 `--full --json` 获取展开结果。
 - CLI 紧凑预览优先展示对话框、告警和 `<main>` 主内容，折叠 `<main>` 外的超长 `complementary` 侧边栏。预览提示优先推荐 `bsk sync --find`、`read` 和 `extract`。
 - 收紧 CLI 默认紧凑 VOM 预览预算（`presentation.rs`）至 4 KiB 软预算 / 6 KiB 硬上限（首尾各保留 1 KiB），并将恢复提示调整为优先引导 `bsk read`/`extract`（同时保持普通 `bsk sync` 获取紧凑 `@vom-diff 1` 差异）；紧凑模式 `bsk step` / `bsk plan` 在同步完成后省略内部 `post.settle` 字段。同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用设为首选路径、明确标出 `bsk read --fields-json` 的 `"attribute"` 字段名，并对齐未共享标签页导航规则与最新预览预算。
