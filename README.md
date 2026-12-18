@@ -468,6 +468,8 @@ Thank you to everyone who contributes code, documentation, translations, and fee
   <a href="https://github.com/Yzzz88"><img src="https://avatars.githubusercontent.com/u/312846427?s=96&amp;v=4" width="48" height="48" alt="Yzzz88" title="Yzzz88" /></a>
   <a href="https://github.com/cv9970"><img src="https://avatars.githubusercontent.com/u/350187221?s=96&amp;v=4" width="48" height="48" alt="cv9970" title="cv9970" /></a>
   <a href="https://github.com/openviking-superagent"><img src="https://avatars.githubusercontent.com/u/353249164?s=96&amp;v=4" width="48" height="48" alt="openviking-superagent" title="openviking-superagent" /></a>
+  <a href="https://github.com/luo6667"><img src="https://avatars.githubusercontent.com/u/269608594?s=96&amp;v=4" width="48" height="48" alt="luo6667" title="luo6667" /></a>
+  <a href="https://github.com/yan-debuger"><img src="https://avatars.githubusercontent.com/u/365588777?s=96&amp;v=4" width="48" height="48" alt="yan-debuger" title="yan-debuger" /></a>
 </p>
 <!-- CONTRIBUTORS:END -->
 
