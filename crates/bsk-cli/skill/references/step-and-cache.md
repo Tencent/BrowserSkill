@@ -133,7 +133,7 @@ sync invalidates cached VOM reuse and triggers `baseline_reason: "token_budget_c
 CLI `open`, `sync`, `step` and `plan` default to `--compact`. Use `--full`
 (or `--no-compact`) for the previous expanded JSON format. `open` and `sync`
 write any page once in `observation.text` by default. Their top-level `vom`
-alias requires `--full`. Use `sync --full --json` to save a page for `view`.
+alias requires `--full`. Use `bsk sync --save-full new.json` to save a page for `view`.
 
 Long pages first fold standalone plain text and oversized navigation/footer/sidebar
 (`complementary`) chrome outside `main` (preserving `main`, `search`, `form`, `dialog`,
@@ -150,12 +150,33 @@ partial preview as a patch baseline. Keep using plain `bsk sync` for compact
 the synchronized page and `bsk read` or `extract` for targeted data lookups.
 Search is case-insensitive and includes ancestors and four nearby lines by
 default. Repeat `--find` for alternatives or adjust `--context-lines`.
-Adding `--full` lifts the 8 KiB search limit while retaining the filter.
-Run `bsk sync --full` without filters to reprint the entire page, even on
-consecutive unchanged syncs. Use `--json` to keep
-new baselines intact for scripts. An explicit positive `--max-tokens` overrides
-this preview and limits capture itself; `--max-tokens 0` requests an unbounded
-capture and disables preview folding.
+A hit includes the 1-based `first_match_line`. Narrow broad searches instead
+of repeating `--full`. Human searches stay within 8 KiB.
+
+Human `open` and `sync` limit the entire receipt to 12 KiB. When an expanded
+page exceeds 8 KiB, even `--full`, `--no-compact` and `--max-tokens 0` show a
+sampled line index. Human `observe` and `snapshot` share the same expansion limit.
+The index samples up to 2 KiB of landmarks. For lists, articles and ranked rows
+it can also show the first named link per item, up to 8 KiB in total.
+`list_links` counts detected links in this capture. It cannot establish the
+number of records on a site. For complete rows use `bsk extract discover` and
+`extract list` or `extract table`, then verify pagination and coverage.
+The numbers before `|` are local to the current VOM capture. A subsequent
+`sync` gets a live page, which may differ from a cursor or hover capture.
+Use `observe --json` or `snapshot --json` for the original machine-readable result.
+Only `@eN` identifies an element. To inspect an area, use
+`bsk sync --start-line 420 --line-count 20` (default 100 lines, maximum 2000,
+up to 8 KiB). Follow the returned `next` command. Each call syncs the live
+page, so search again if the page changes. A single oversized line is marked
+`line_clipped=true`.
+
+For a stable copy, use `bsk sync --save-full new.json --find 'needle'`, then
+`bsk view new.json --start-line 420 --line-count 20`. The file must be new.
+It contains the synchronized observation before filters or display limits and
+may contain sensitive page text. A positive `--max-tokens` still limits the
+capture. Zero disables the capture budget. Scripts that need expanded output
+can use `--full --json`, which also lifts the search limit. Keep that output
+out of the model context.
 
 Under `target` policy, when a same-document `baseline` reply on `bsk step`,
 `bsk plan`, or human `bsk sync` changes only part of the page (for example,
@@ -163,15 +184,15 @@ checking a filter, updating a badge, or appending list items), the daemon
 computes an incremental VOM diff (`@vom-diff 1`, strategy `incremental_diff`)
 against the previous complete observation while keeping the full new VOM in the
 tab cache. `post.obs` and `post.ctx` expose the short aliases alongside
-`post.observation_id` and `post.context_id`. Run `bsk sync --full` whenever you
-need the entire page back.
+`post.observation_id` and `post.context_id`. Save the latest baseline with
+`bsk sync --save-full new.json`.
 
 Inspect action results and `post` separately. Use `post.obs` with
 `--observation` for the next untargeted action. Successful readiness waits
 still use compact post-action replies. If a wait fails, inspect the preview
 and the wait result. `--save-full` writes the complete receipt before the
 default stdout preview. To retrieve more page evidence after an action, use
-`bsk sync --full` on the same tab or `bsk view <saved-file>`.
+`bsk sync --find '<text>'` on the same tab or `bsk view <saved-file>`.
 
 For `sync` and the `post` of `step` or `plan`, reuse a page only if you hold
 the preceding complete, unfiltered observation for this session and tab.
@@ -179,7 +200,7 @@ Match both predecessor IDs in JSON. If `vom_omitted=true`, retain the old
 text. For `kind: "delta"` with `observation_patch.lines`, verify each
 1-based line against `previous` before replacing it with `text`. Keep the
 new context and observation IDs. On mismatch, incomplete evidence or a
-missing baseline, run `bsk sync --full`. For MCP, compact output remains
+missing baseline, run `bsk sync --save-full new.json`. For MCP, compact output remains
 opt-in via `bsk_session` with `action=sync` and `compact=true`.
 
 To carry a saved baseline through an unchanged sync:
@@ -205,7 +226,7 @@ the patch, saves the merged observation through `--save-full`
 (`observation_origin.kind:merged`, `cache_reuse.reason:exact_text_delta_predecessor`)
 and leaves the page text out of stdout (`cache_reuse.observation:saved`); read it with
 `view`. Chain the next sync from the newly saved file. Without the exact predecessor
-nothing is merged. Apply the line patch or run `bsk sync --full`.
+nothing is merged. Apply the line patch or save a fresh baseline with `bsk sync --save-full new.json`.
 
 Anything the extension cannot express as such a patch returns a fresh `baseline` with
 a `baseline_reason`, for example `structure_changed`, `refs_replaced`, `frame_replaced`,

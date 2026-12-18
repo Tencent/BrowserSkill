@@ -23,7 +23,7 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
    - `bsk read --selector '<css>' --fields-json '[{"key":"t","read":"text"},{"key":"href","read":"attribute","attribute":"href"}]'` (`--ref @eN`; `text|attribute|value|checked|exists`, attr key `"attribute"`; `--full`/`--out`). Fallback: compact `bsk eval '<expr>' --observation oN`.
 4. **Tabs, Media & Diagnostics**:
    - `bsk tab list|new "<url>"|select|close|borrow|return <id>`; `bsk drag @e1 @e2` (`--dx`/`--dy`); `bsk screenshot [out.png]`; `bsk upload`/`download`; `bsk dialog accept|dismiss`.
-   - `bsk sync` after external changes (`@vom-diff 1`; `--find '<s>'` for omitted `@eN` refs; `read`/`extract` for data; `--full` to reprint the entire page; `--save-full <f>` + `view <f> --find 's'`). `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25).
+   - `bsk sync` after external changes (`@vom-diff 1`; `--find '<s>'` for omitted `@eN` refs; `read`/`extract` for data; `--start-line N` for ranges; `--save-full <f>` then `bsk view <f> --find 's'`. Don't repeat `--full`). `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25).
 5. **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always `bsk close` (even on error).
 
 ## MCP

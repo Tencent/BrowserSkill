@@ -13,7 +13,7 @@ const HARD_PREVIEW_BUDGET: usize = 6 * 1024;
 const HARD_PREVIEW_EDGE_BUDGET: usize = 1024;
 const HARD_PREVIEW_MAIN_EDGE_BUDGET: usize = 512;
 const HARD_PREVIEW_MARKER_RESERVE: usize = 192;
-const FIND_OUTPUT_BUDGET: usize = 8 * 1024;
+const FIND_OUTPUT_BUDGET: usize = super::line_view::PAGE_BYTES;
 const FIND_MARKER_RESERVE: usize = 128;
 const FIND_GAP_MARKER_MAX_BYTES: usize = 36;
 const SOFT_PREVIEW_MIN_SAVINGS: usize = 512;
@@ -24,7 +24,7 @@ const DIFF_COLLAPSE_REMOVED_MIN: usize = 5;
 const DIFF_MAX_DP_CELLS: usize = 200_000;
 const SOFT_GAP_MARKER: &str = "[…]\n";
 pub(crate) const PREVIEW_RECOVER_HINT: &str =
-    "bsk sync --find '<text>', bsk read/extract, or bsk sync --full";
+    "bsk sync --find '<text>', --start-line N, or bsk read/extract";
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementalDiff {
@@ -37,11 +37,11 @@ pub struct IncrementalDiff {
     pub previous_observation_id: Option<String>,
 }
 
-fn indentation(line: &str) -> usize {
+pub(super) fn indentation(line: &str) -> usize {
     line.len() - line.trim_start_matches(' ').len()
 }
 
-fn body(line: &str) -> &str {
+pub(super) fn body(line: &str) -> &str {
     let text = line.trim_start_matches(' ');
     if let Some(rest) = text.strip_prefix("@e")
         && let Some((id, rest)) = rest.split_once(' ')
@@ -59,7 +59,7 @@ fn numbered(line: &str) -> bool {
         .and_then(|s| s.strip_suffix('"'))
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
 }
-fn role_of(line: &str) -> Option<&str> {
+pub(super) fn role_of(line: &str) -> Option<&str> {
     body(line).split_whitespace().next()
 }
 
@@ -530,7 +530,7 @@ pub(crate) fn apply_incremental_diff(post: &mut Value, diff: IncrementalDiff) ->
         "total_lines": diff.total_lines,
         "shown_lines": diff.shown_lines,
         "omitted_lines": diff.omitted_lines,
-        "recover": "bsk sync --full",
+        "recover": PREVIEW_RECOVER_HINT,
     });
     if let Some(prev_obs) = diff.previous_observation_id {
         presentation["previous_observation_id"] = prev_obs.into();
@@ -974,7 +974,7 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
     if matched == 0 {
         let mut out: Vec<String> = lines[..hdr_end].iter().map(|l| (*l).to_owned()).collect();
         out.push(format!(
-            "[no VOM lines matched --find {} (total_lines={total}); try another keyword or bsk sync --full]",
+            "[no VOM lines matched --find {} (total_lines={total}); try another keyword or bsk sync --start-line 1]",
             queries
                 .iter()
                 .map(|q| serde_json::to_string(q).unwrap_or_else(|_| format!("{q:?}")))
@@ -985,7 +985,7 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
         if cap_output && out.iter().map(|line| line.len() + 1).sum::<usize>() > FIND_OUTPUT_BUDGET {
             out.clear();
             out.push(format!(
-                "[no VOM lines matched --find (total_lines={total}); try another keyword or bsk sync --full]"
+                "[no VOM lines matched --find (total_lines={total}); try another keyword or bsk sync --start-line 1]"
             ));
         }
         let shown = out.len() - 1;
@@ -1131,10 +1131,10 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
                 "matches"
             };
             format!(
-                "[… matched line truncated and {extra_omitted} more matching {noun} omitted (find cap); pass --full …]"
+                "[… matched line truncated and {extra_omitted} more matching {noun} omitted (find cap); use --save-full page.json …]"
             )
         } else {
-            "[… matched line truncated (find cap); pass --full …]".to_owned()
+            "[… matched line truncated (find cap); use --save-full page.json …]".to_owned()
         };
         let mut out: Vec<String> = Vec::new();
         let mut used = notice.len() + 1;
@@ -1181,7 +1181,7 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
                 "matches"
             };
             output.push(format!(
-                "[… {omitted_matches} more matching {noun} omitted (find cap); narrow --find or pass --full …]"
+                "[… {omitted_matches} more matching {noun} omitted (find cap); narrow --find or use --save-full page.json …]"
             ));
         }
         let omitted = keep.iter().filter(|&&k| !k).count();
@@ -1206,6 +1206,7 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
         "matches_per_query": counts,
         "context_lines": context,
         "matched_lines": matched,
+        "first_match_line": matched_indices[0] + 1,
         "total_lines": total,
         "shown_lines": shown,
         "omitted_lines": omitted,
@@ -1214,6 +1215,15 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
 }
 
 pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
+    filter_with_limit(reply, needles, context, usize::MAX);
+}
+
+pub(crate) fn filter_with_limit(
+    reply: &mut Value,
+    needles: &[String],
+    context: usize,
+    limit: usize,
+) {
     let Some(text) = reply.pointer("/observation/text").and_then(Value::as_str) else {
         return;
     };
@@ -1299,6 +1309,11 @@ pub(crate) fn filter(reply: &mut Value, needles: &[String], context: usize) {
     } else {
         candidate
     };
+    // An overflow index must refer to the original line numbers, never to
+    // synthetic omission markers in a partially filtered page.
+    if result.len() > limit {
+        return;
+    }
     let total = lines.len();
     reply["observation"]["text"] = result.into();
     // Legacy consumers must also see that displayed text is incomplete.

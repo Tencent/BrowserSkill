@@ -88,6 +88,9 @@ async fn run_cli_with_env(
                     json!({"tab_id":9,"window_id":1,"url":request["params"]["url"].as_str().unwrap_or("about:blank")})
                 }
                 "tool.wait_for_element" => json!({"tab_id":7,"satisfied":true}),
+                "tool.observe" | "tool.snapshot" => json!({
+                    "tab_id":7, "text":vom, "ref_count":42, "truncated":false
+                }),
                 "tool.cooperate" => {
                     json!({"tab_id":7,"context_id":"next","observation_id":"obs-next",
                     "control_policy":"target","kind":"baseline","history_complete":false,
@@ -252,6 +255,63 @@ async fn an_invalid_plan_or_global_expect_never_reaches_the_daemon() {
 }
 
 #[tokio::test]
+async fn standalone_captures_bound_human_output_without_changing_json() {
+    let page = format!(
+        "@vom 1\nL1 page\n{}",
+        "  paragraph \"正文很长\"\n".repeat(5000)
+    );
+    for command in ["observe", "snapshot"] {
+        for flags in [
+            &[][..],
+            &["--full"],
+            &["--max-tokens", "0"],
+            &["--max-tokens", "50000"],
+        ] {
+            let mut args = vec![command, "--session", "s"];
+            args.extend_from_slice(flags);
+            let (output, _) = run_cli_with_vom("2.0", &args, None, &page).await;
+            assert!(output.status.success(), "{output:?}");
+            let text = String::from_utf8(output.stdout).unwrap();
+            assert!(text.len() <= 8192 && text.contains("complete=false"));
+            assert!(text.contains("bsk sync --find") && !text.contains(" --full"));
+        }
+        let (raw, _) = run_cli_with_vom(
+            "2.0",
+            &[command, "--session", "s", "--full", "--json"],
+            None,
+            &page,
+        )
+        .await;
+        assert!(raw.status.success());
+        assert_eq!(
+            serde_json::from_slice::<Value>(&raw.stdout).unwrap()["text"],
+            page
+        );
+        let (small, _) = run_cli_with_vom(
+            "2.0",
+            &[command, "--session", "s", "--full"],
+            None,
+            "@vom 1\nL1 page",
+        )
+        .await;
+        assert_eq!(small.stdout, b"@vom 1\nL1 page\n");
+    }
+    let (cursor, _) = run_cli_with_vom(
+        "2.0",
+        &["observe", "--session", "s", "--cursor", "part2", "--full"],
+        None,
+        &page,
+    )
+    .await;
+    assert!(cursor.status.success() && cursor.stdout.len() <= 8192);
+    assert!(
+        String::from_utf8(cursor.stdout)
+            .unwrap()
+            .contains("strategy=line_index")
+    );
+}
+
+#[tokio::test]
 async fn large_fresh_observation_is_capped_with_forms_and_tail_context() {
     use std::fmt::Write as _;
     let mut huge = String::from(
@@ -388,7 +448,46 @@ async fn large_fresh_observation_is_capped_with_forms_and_tail_context() {
         run_cli_with_vom("2.0", &["sync", "--session", "s", "--full"], None, &huge).await;
     assert!(sync_full.status.success(), "{sync_full:?}");
     let full_out = String::from_utf8(sync_full.stdout).unwrap();
-    assert!(full_out.contains(&huge));
+    assert!(full_out.len() < 3000 && full_out.contains("strategy=line_index"));
+    for args in [
+        vec![
+            "open",
+            "https://forum.test/thread",
+            "--session",
+            "s",
+            "--full",
+        ],
+        vec!["sync", "--session", "s", "--full", "--find", "button"],
+        vec![
+            "sync",
+            "--session",
+            "s",
+            "--start-line",
+            "10",
+            "--line-count",
+            "2000",
+        ],
+    ] {
+        let (output, _) = run_cli_with_vom("2.0", &args, None, &huge).await;
+        assert!(output.status.success(), "{args:?} => {output:?}");
+        assert!(output.stdout.len() <= 12 * 1024);
+        assert!(
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .contains("complete=false")
+        );
+    }
+    let (raw, _) = run_cli_with_vom(
+        "2.0",
+        &["sync", "--session", "s", "--full", "--json"],
+        None,
+        &huge,
+    )
+    .await;
+    assert!(raw.status.success());
+    let parsed: Value = serde_json::from_slice(&raw.stdout).unwrap();
+    assert_eq!(parsed["vom"], huge);
+    assert_eq!(parsed["observation"]["text"], huge);
 }
 
 #[tokio::test]

@@ -94,7 +94,7 @@ pub struct OpenArgs {
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
     pub timeout_ms: Option<u32>,
 
-    /// Token budget for the VOM observation (0 = unbounded, disables compact preview).
+    /// Token budget for capture (0 = unbounded). Human output remains bounded.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
 }
@@ -132,9 +132,21 @@ pub struct SyncArgs {
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
     pub timeout_ms: Option<u32>,
 
-    /// Token budget for the VOM observation (0 = unbounded, disables compact preview).
+    /// Token budget for capture (0 = unbounded). Human output remains bounded.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+
+    /// Read a live 1-based VOM window (up to 8 KiB). Use --find if the page changed.
+    #[arg(long, conflicts_with_all = ["find", "match_text"], value_parser = clap::value_parser!(u32).range(1..))]
+    pub start_line: Option<u32>,
+
+    /// Number of lines to request with --start-line (default 100).
+    #[arg(long, requires = "start_line", value_parser = clap::value_parser!(u32).range(1..=2000))]
+    pub line_count: Option<u32>,
+
+    /// Save the unfiltered observation before display limits to a new local JSON file for bsk view.
+    #[arg(long, value_name = "FILE")]
+    pub save_full: Option<std::path::PathBuf>,
 
     /// Return only VOM lines matching this case-insensitive literal, with ancestors and nearby context (repeatable).
     #[arg(
@@ -308,7 +320,22 @@ pub fn dispatch_sync(
     let unbounded = args.max_tokens == Some(0);
     let full = args.output.full || unbounded;
     let compact = args.output.is_compact() && !unbounded;
+    let saved = args
+        .save_full
+        .as_deref()
+        .map(|path| {
+            cooperate::saved_reply::SavedReply::prepare(path)
+                .map(|pending| (pending, path))
+                .map_err(|err| {
+                    CliError::file_validation(
+                        err,
+                        "use a new --save-full path in a writable directory",
+                    )
+                })
+        })
+        .transpose()?;
     let has_find = !args.find.is_empty();
+    let filtered = has_find || !args.match_text.is_empty() || args.start_line.is_some();
     let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let info = ensure_daemon().context("ensure daemon is running")?;
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
@@ -324,10 +351,10 @@ pub fn dispatch_sync(
         args.wait_not.as_deref(),
         wait_budget,
         "none",
-        full || has_find,
+        full || has_find || args.start_line.is_some() || saved.is_some(),
         SyncIpcOptions {
-            compact_vom: compact && !has_wait_conditions && args.match_text.is_empty() && !has_find,
-            publish_baseline: !has_wait_conditions && args.match_text.is_empty() && !has_find,
+            compact_vom: compact && !has_wait_conditions && !filtered && saved.is_none(),
+            publish_baseline: !has_wait_conditions && !filtered,
         },
     )?;
 
@@ -343,6 +370,10 @@ pub fn dispatch_sync(
             full,
             has_wait_conditions,
             explicit_budget: args.max_tokens.is_some(),
+            window: args
+                .start_line
+                .map(|first| (first, args.line_count.unwrap_or(100))),
+            saved,
             find: &args.find,
             match_text: &args.match_text,
             context_lines,
@@ -739,7 +770,7 @@ fn settled_sync_with_output(
                     if start.elapsed() >= deadline {
                         return Err(CliError::from_rpc(RpcError {
                             code: ErrorCode::Timeout,
-                            message: "could not obtain a current VOM for --full".into(),
+                            message: "could not obtain the current observation".into(),
                             data: Some(json!({"effect_state":prior_effect_state})),
                         }));
                     }
@@ -758,7 +789,7 @@ fn settled_sync_with_output(
         if elapsed >= deadline {
             let mut unmet = Vec::new();
             if require_vom && evaluation.is_none() {
-                unmet.push("--full".to_owned());
+                unmet.push("current observation".to_owned());
             }
             if !for_ok && let Some(w) = wait_for {
                 unmet.push(format!("--wait-for {w:?}"));
@@ -1139,6 +1170,8 @@ struct ReceiptOptions<'a> {
     full: bool,
     explicit_budget: bool,
     has_wait_conditions: bool,
+    window: Option<(u32, u32)>,
+    saved: Option<(cooperate::saved_reply::SavedReply, &'a Path)>,
     find: &'a [String],
     match_text: &'a [String],
     context_lines: u32,
@@ -1181,6 +1214,8 @@ fn format_state_receipt(
         full,
         explicit_budget,
         has_wait_conditions,
+        saved,
+        window,
         find,
         match_text,
         context_lines,
@@ -1203,7 +1238,7 @@ fn format_state_receipt(
     // confirms an exact unchanged or text-delta-patched predecessor (`bsk open`,
     // `bsk sync --json`, `bsk sync --full`, `bsk sync --find`, `bsk sync --match-text`,
     // or `bsk sync --wait-for/--wait-not`). Plain human `bsk sync` on `unchanged`
-    // or `delta` stays slim. Explicit full output always replays the page. Unpatched field deltas
+    // or `delta` stays slim. Paging and saving need the entire source. Unpatched field deltas
     // set `cache_reusable = false` and `cached_vom = None`, so stale VOM is never
     // resurrected.
     let reuse = compact
@@ -1211,6 +1246,8 @@ fn format_state_receipt(
         && !has_wait_conditions
         && match_text.is_empty()
         && find.is_empty()
+        && window.is_none()
+        && saved.is_none()
         && !carried_activity;
     let omit = reuse && super::orchestration::can_omit_cached_vom(reply, meta);
     let patch = reuse
@@ -1226,6 +1263,8 @@ fn format_state_receipt(
         && !patch
         && (!sync
             || full
+            || saved.is_some()
+            || window.is_some()
             || must_hydrate_cached
             || has_wait_conditions
             || !find.is_empty()
@@ -1234,10 +1273,53 @@ fn format_state_receipt(
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
 
-    if !find.is_empty() {
-        cooperate::presentation::find(reply, find, context_lines as usize, !full);
+    // Save the hydrated observation before any display projection. Only explicit
+    // saves touch disk, and publication never overwrites an existing file.
+    let saved_path = saved.as_ref().map(|(_, path)| *path);
+    if let Some((pending, _)) = saved {
+        let session = meta
+            .map(|m| m.session_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or(fallback_session)
+            .unwrap_or_default();
+        if reply
+            .pointer("/observation/text")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(CliError::Local(anyhow::anyhow!(
+                "no observation available to save"
+            )));
+        }
+        super::observation_view::attach(reply, session, None);
+        if hydrated_from_cache {
+            reply["observation_origin"]["kind"] = if is_delta { "merged" } else { "reused" }.into();
+        }
+        pending
+            .finish(reply)
+            .context("save unfiltered sync observation")?;
+    }
+
+    if let Some((first, count)) = window {
+        cooperate::line_view::window(reply, first, count);
+    } else if !find.is_empty() {
+        cooperate::presentation::find(
+            reply,
+            find,
+            context_lines as usize,
+            !full || matches!(format, Format::Human),
+        );
     } else if !match_text.is_empty() {
-        cooperate::presentation::filter(reply, match_text, context_lines as usize);
+        let limit = match format {
+            Format::Human => cooperate::line_view::PAGE_BYTES,
+            Format::Json => usize::MAX,
+        };
+        cooperate::presentation::filter_with_limit(
+            reply,
+            match_text,
+            context_lines as usize,
+            limit,
+        );
     }
 
     let session_id = meta
@@ -1321,6 +1403,9 @@ fn format_state_receipt(
                 "url": url,
                 "title": title,
             });
+            if let Some(path) = saved_path {
+                out["full_output_path"] = json!(path);
+            }
             if !compact {
                 out["vom"] = Value::String(vom.to_owned());
             }
@@ -1388,8 +1473,8 @@ fn format_state_receipt(
         }
         Format::Human => {
             let mut rendered = String::new();
-            let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
-            let quoted_title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
+            let quoted_url = cooperate::line_view::quote_field(url);
+            let quoted_title = cooperate::line_view::quote_field(title);
             let mut extra_flags = String::new();
             if let Some(obs) = short_obs.or(observation_id) {
                 let _ = write!(extra_flags, " obs={obs}");
@@ -1398,6 +1483,9 @@ fn format_state_receipt(
                 extra_flags.push_str(" unchanged=true");
             } else if is_delta {
                 extra_flags.push_str(" delta=true");
+            }
+            if let Some(path) = saved_path {
+                let _ = write!(extra_flags, " full_output_path={}", json!(path));
             }
             if omit {
                 extra_flags.push_str(" vom_omitted=true");
@@ -1419,6 +1507,7 @@ fn format_state_receipt(
             let preview_eligible = compact
                 && !explicit_budget
                 && !has_wait_conditions
+                && window.is_none()
                 && find.is_empty()
                 && match_text.is_empty()
                 && obs_truncated != Some(true)
@@ -1432,8 +1521,10 @@ fn format_state_receipt(
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation complete=false strategy=incremental_diff changed_lines={} omitted_lines={} recover=\"bsk sync --full\"]",
-                    diff.changed_lines, diff.omitted_lines
+                    "[presentation complete=false strategy=incremental_diff changed_lines={} omitted_lines={} recover=\"{}\"]",
+                    diff.changed_lines,
+                    diff.omitted_lines,
+                    cooperate::presentation::PREVIEW_RECOVER_HINT
                 );
                 let _ = writeln!(rendered, "{}", diff.text.trim_end_matches('\n'));
             } else if preview_eligible && let Some(preview) = cooperate::presentation::preview(vom)
@@ -1446,6 +1537,8 @@ fn format_state_receipt(
                     cooperate::presentation::PREVIEW_RECOVER_HINT
                 );
                 let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
+            } else if vom.len() > cooperate::line_view::PAGE_BYTES {
+                rendered.push_str(&cooperate::line_view::outline(vom));
             } else if !vom.is_empty() {
                 let _ = writeln!(rendered, "{vom}");
             }
@@ -1461,8 +1554,29 @@ fn format_state_receipt(
                 let total = p.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
                 let omitted = p.get("omitted_lines").and_then(Value::as_u64).unwrap_or(0);
                 let mut line = format!(
-                    "[presentation filtered={filtered} complete={complete} capture_truncated={capture_truncated} matched_lines={matched} shown_lines={shown}/{total} omitted_lines={omitted}"
+                    "[presentation filtered={filtered} complete={complete} capture_truncated={capture_truncated} shown_lines={shown}/{total} omitted_lines={omitted}"
                 );
+                if let Some(first) = p["start_line"].as_u64() {
+                    let _ = write!(line, " strategy=line_window start_line={first}");
+                    if let Some(next) = p["next_line"].as_u64()
+                        && let Some((_, count)) = window
+                    {
+                        let _ = write!(
+                            line,
+                            " next=\"bsk sync --start-line {next} --line-count {count}\""
+                        );
+                    }
+                    if p["line_clipped"] == true {
+                        line.push_str(
+                            " line_clipped=true recover=\"bsk sync --save-full page.json\"",
+                        );
+                    }
+                } else {
+                    let _ = write!(line, " matched_lines={matched}");
+                    if let Some(first) = p["first_match_line"].as_u64() {
+                        let _ = write!(line, " first_match_line={first}");
+                    }
+                }
                 if let Some(reason) = p.get("fallback_reason").and_then(Value::as_str) {
                     let _ = write!(line, " fallback_reason={reason}");
                 }
@@ -1484,6 +1598,7 @@ fn format_state_receipt(
                     let _ = writeln!(rendered, "{line}");
                 }
             }
+            cooperate::line_view::bound_receipt(&mut rendered);
             Ok(rendered)
         }
     }
@@ -1566,7 +1681,7 @@ mod tests {
     }
 
     #[test]
-    fn preview_is_only_for_unbudgeted_human_output() {
+    fn human_overflow_is_bounded_even_when_compact_preview_is_disabled() {
         let text = format!(
             "@vom 1\n{}",
             "  paragraph \"Long text on a product page for review\"\n".repeat(800)
@@ -1606,7 +1721,70 @@ mod tests {
             },
         ] {
             let result = compact_receipt(state.clone(), opts, Format::Human);
-            assert_eq!(result.matches("Long text").count(), 800);
+            assert!(result.len() < 3000 && result.contains("strategy=line_index"));
+            assert!(result.contains("complete=false") && !result.contains("complete=true"));
+        }
+    }
+
+    #[test]
+    fn full_text_is_unchanged_up_to_the_display_limit() {
+        let limit = cooperate::line_view::PAGE_BYTES;
+        for size in [limit, limit + 1] {
+            let mut text = String::from("@vom 1\n  paragraph \"");
+            text.push_str(&"x".repeat(size - text.len() - 1));
+            text.push('"');
+            let human = format_state_receipt(
+                SyncedState {
+                    reply: json!({"observation":{"text":text}}),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+                None,
+                ReceiptOptions {
+                    full: true,
+                    sync: true,
+                    ..Default::default()
+                },
+                Format::Human,
+            )
+            .unwrap();
+            assert_eq!(human.contains(&text), size == limit);
+            assert_eq!(human.contains("strategy=line_index"), size > limit);
+        }
+    }
+
+    #[test]
+    fn large_metadata_and_changes_preserve_state_and_bounded_page() {
+        let state = SyncedState {
+            reply: json!({"context_id":"c42","observation_id":"o17",
+                "observation":{"text":"@vom 1\n  @e1 link \"Read\"","title":"界\"".repeat(9000),"url":"a".repeat(20000)},
+                "changes":[{"value":"z".repeat(20000)}],
+                "activity":[{"type":"input","label":"漢".repeat(9000)}]}),
+            carried_activity: true,
+            ..Default::default()
+        };
+        let human = compact_receipt(state.clone(), Default::default(), Format::Human);
+        assert!(human.len() <= 12 * 1024);
+        assert!(human.contains("ctx=c42 obs=o17") && human.contains("@e1 link"));
+        assert!(human.contains("strategy=receipt_cap") && !human.contains("[change "));
+        let machine = compact_receipt(state, Default::default(), Format::Json);
+        assert!(machine.contains(&"a".repeat(20000)));
+    }
+
+    #[test]
+    fn line_windows_validate_ranges_and_filters_before_sync() {
+        use crate::cli::Cli;
+        use clap::Parser;
+        for args in [
+            &["--start-line", "0"][..],
+            &["--line-count", "3"],
+            &["--start-line", "2", "--line-count", "2001"],
+            &["--start-line", "2", "--find", "needle"],
+            &["--start-line", "2", "--match-text", "needle"],
+        ] {
+            assert!(Cli::try_parse_from(["bsk", "sync"].iter().chain(args)).is_err());
         }
     }
 
