@@ -23,6 +23,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 在 `target` 策略下的私有未共享 Agent Window 标签页中，显式导航（`open`、`navigate`、`reload`、`navigate-back`、`navigate-forward`，含 `bsk back && bsk forward && bsk reload` 连续导航链）、`bsk tab close` 与锚定 DOM 源元素的相对拖拽（`drag @e1 --dx ...`）现可直接凭有效控制上下文执行，无需手动传入单次消费的 `--observation`，且紧随其后的标签页操作（如 `bsk tab new`）会自动对齐已完成的导航文档，不再误报控制权变更；借用/人工介入标签页、`evaluate`、视觉坐标点击及显式传入 `--observation` 仍保持严格校验。
 - 将主 `SKILL.md` 入口字节上限提升至 3,500 字节，并同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用与 `bsk plan --` / `--stdin` 批处理设为首选路径，补齐 `bsk sync --find` / `--start-line` / `--save-full`、低 Token `bsk read`/`extract`（明确 `"attribute"` 字段）与诊断速查，并对齐未共享标签页导航规则与最新有界预览策略。
 
+### 新增
+
+- VOM 快照现在会显示开关按钮和“当前项”的状态：带 `aria-pressed` 的按钮标为 `[pressed]`、`[unpressed]` 或 `[pressed:mixed]`，带 `aria-current` 的元素标为 `[current]`，或 `[current:page]`（`step`、`location`、`date`、`time` 同理）。此前静音、字幕这类按钮无论开还是关，在快照里都一样，导航栏里当前所在的页签也无法和其他页签区分（#844）。
+
 ### 修复
 
 - 缩短 VOM 的 `[ctx: ...]` 消歧标签，优先使用行主键或评论头部信息；合并可点击表格行中重复的单元格引用，即使行内有其他操作也保留打开该行的入口，并保留不可点击行中各个可独立点击的单元格。
