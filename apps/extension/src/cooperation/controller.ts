@@ -603,8 +603,10 @@ export class CooperationController implements ControlAuthority {
   private isLiveTab(state: TabState): boolean {
     return this.tabs.get(state.tabId) === state && this.deps.sessions.has(state.sessionId);
   }
-  private stateView(state: TabState): CooperationView {
+  private stateView(state: TabState, tab?: { url?: string; title?: string }): CooperationView {
     const target = !state.held && !this.humanActive(state) ? state.target : undefined;
+    const url = (tab?.url ?? state.frames.get(0)?.url ?? state.routeUrl)?.trim();
+    const title = tab?.title?.trim();
     return {
       ...(target ? { target } : {}),
       revision: state.revision,
@@ -624,6 +626,8 @@ export class CooperationController implements ControlAuthority {
                     ? "ready"
                     : "syncing",
       editing: [...state.frames.values()].some((frame) => frame.editing),
+      ...(url ? { url } : {}),
+      ...(title ? { title } : {}),
     };
   }
   view(tabId: number): CooperationView | undefined {
@@ -1206,7 +1210,10 @@ export class CooperationController implements ControlAuthority {
           activity: state.activity.filter(
             (event) => event.cursor > (state.baseline?.activityCursor ?? 0),
           ),
-          state: this.stateView(state),
+          state: this.stateView(state, {
+            url: state.frames.get(0)?.url ?? target.url,
+            title: target.title,
+          }),
           ready:
             !state.unavailable &&
             !state.held &&
@@ -1454,7 +1461,13 @@ export class CooperationController implements ControlAuthority {
                 (f.events[0]?.sequence ?? f.human + 1) <= old.human + 1
               );
             }),
-          state: { ...this.stateView(state), mode: "ready" as const },
+          state: {
+            ...this.stateView(state, {
+              url: after.get(0)?.url ?? target.url,
+              title: target.title,
+            }),
+            mode: "ready" as const,
+          },
         };
         if (delta && baseline) {
           return {

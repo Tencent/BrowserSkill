@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "3cb315d365d3c6fae25d09a4d830d758658fb7aeca2e2ed405622f6554bdcb81",
+  "fingerprint": "0910a09c5618d4ab7894e710b5797aa9423740a9230dcf4d1c153fed7506e360",
   "protocol_version": "2.1",
   "min_compatible_protocol": "2.0",
   "events": [

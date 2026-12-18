@@ -255,7 +255,10 @@ pub fn dispatch_open(
         wait_budget,
         "committed",
         full,
-        compact && args.wait_for.is_none() && args.wait_not.is_none(),
+        SyncIpcOptions {
+            compact_vom: compact && args.wait_for.is_none() && args.wait_not.is_none(),
+            publish_baseline: args.wait_for.is_none() && args.wait_not.is_none(),
+        },
     )?;
 
     render_state_receipt(
@@ -311,7 +314,10 @@ pub fn dispatch_sync(
         wait_budget,
         "none",
         full,
-        compact && !has_wait_conditions && args.match_text.is_empty(),
+        SyncIpcOptions {
+            compact_vom: compact && !has_wait_conditions && args.match_text.is_empty(),
+            publish_baseline: !has_wait_conditions && args.match_text.is_empty(),
+        },
     )?;
 
     render_state_receipt(
@@ -517,6 +523,12 @@ fn verify_explicit_session_browser(
     .map_err(CliError::from_rpc)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SyncIpcOptions {
+    compact_vom: bool,
+    publish_baseline: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settled_sync_with_conditions(
     daemon: &crate::daemon::info::DaemonInfo,
@@ -530,7 +542,7 @@ fn settled_sync_with_conditions(
     wait_budget_ms: u32,
     prior_effect_state: &'static str,
     require_vom: bool,
-    compact: bool,
+    ipc_opts: SyncIpcOptions,
 ) -> Result<SyncedState, CliError> {
     settled_sync_with_output(
         explicit_session,
@@ -543,7 +555,8 @@ fn settled_sync_with_conditions(
         prior_effect_state,
         require_vom,
         |prefix, method, req_val, mut meta| {
-            meta.compact_vom = compact && meta.return_scope_meta;
+            meta.compact_vom = ipc_opts.compact_vom && meta.return_scope_meta;
+            meta.publish_baseline = ipc_opts.publish_baseline && meta.return_scope_meta;
             let ipc_timeout = super::cooperate::cooperate_rpc_ipc_timeout(&method, &req_val);
             ctx.call_envelope(
                 daemon.sock_path.clone(),
@@ -1185,11 +1198,17 @@ fn format_state_receipt(
     let patch = reuse
         && matches!(format, Format::Json)
         && super::orchestration::can_return_text_patch(reply, meta);
+    let must_hydrate_cached = meta.is_some_and(|m| {
+        m.cached_vom_unseen
+            || (compact
+                && unchanged
+                && (m.cached_vom_truncated || m.cached_vom_next_cursor.is_some()))
+    });
     let hydrated_from_cache = !omit
         && !patch
         && (!sync
             || full
-            || (compact && unchanged)
+            || must_hydrate_cached
             || has_wait_conditions
             || !match_text.is_empty()
             || matches!(format, Format::Json))
@@ -1399,7 +1418,7 @@ fn format_state_receipt(
             {
                 let _ = writeln!(
                     rendered,
-                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk sync --full\"]",
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"bsk read/extract or bsk sync --full\"]",
                     preview.strategy, preview.omitted_lines
                 );
                 let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
@@ -1533,7 +1552,11 @@ mod tests {
             ..Default::default()
         };
         let preview = compact_receipt(state.clone(), Default::default(), Format::Human);
-        assert!(preview.contains("complete=false") && preview.contains("bsk sync --full"));
+        assert!(
+            preview.contains("complete=false")
+                && preview.contains("recover=\"bsk read/extract or bsk sync --full\"")
+                && !preview.contains("--match-text")
+        );
         let json: Value = serde_json::from_str(&compact_receipt(
             state.clone(),
             Default::default(),
@@ -1619,6 +1642,8 @@ mod tests {
             json!({"history_complete":false}),
             json!({"previous_observation_id":null}),
             json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"frame_gaps":[{"frame_id":2,"reason":"load_error","url":"https://a.test/f"}]}),
+            json!({"frame_gaps":[{"frame_id":2,"reason":"hidden_frame","url":"https://a.test/h"}]}),
             json!({"changes":[{"value":"new"}]}),
             json!({"kind":"delta","observation_patch":{"lines":[]}}),
             json!({"kind":"baseline","observation":{"text":"new"}}),
@@ -1634,6 +1659,36 @@ mod tests {
                 changed.scope_meta.as_ref()
             ));
         }
+        // Benign Chrome prerender/bfcache `inactive_document` frame_gaps must NOT block
+        // predecessor reuse, and even when an active frame_gap blocks `vom_omitted=true`,
+        // plain human `bsk sync` on untruncated `unchanged=true` must NOT re-dump full VOM.
+        let mut warmup_gap = state.clone();
+        warmup_gap.reply["frame_gaps"] = json!([{
+            "frame_id": 12,
+            "reason": "inactive_document",
+            "url": "https://www.google.com/search/warmup.html"
+        }]);
+        assert!(super::super::orchestration::can_omit_cached_vom(
+            &warmup_gap.reply,
+            warmup_gap.scope_meta.as_ref()
+        ));
+        let warmup_human = compact_receipt(warmup_gap, Default::default(), Format::Human);
+        assert!(warmup_human.contains("unchanged=true vom_omitted=true"));
+        assert!(!warmup_human.contains("Save"));
+
+        let mut active_gap = state.clone();
+        active_gap.reply["frame_gaps"] = json!([{
+            "frame_id": 2,
+            "reason": "load_error",
+            "url": "https://a.test/frame"
+        }]);
+        let active_gap_human = compact_receipt(active_gap, Default::default(), Format::Human);
+        assert!(active_gap_human.contains("unchanged=true"));
+        assert!(!active_gap_human.contains("vom_omitted"));
+        assert!(
+            !active_gap_human.contains("Save"),
+            "plain human unchanged sync must not re-dump untruncated cached VOM: {active_gap_human}"
+        );
         let mut uncached = state;
         uncached.scope_meta.as_mut().unwrap().cache_reusable = false;
         let out = compact_receipt(uncached, Default::default(), Format::Human);
@@ -2795,6 +2850,7 @@ mod tests {
                 cached_url: Some("https://app.test/shop".into()),
                 cached_title: Some("Shop".into()),
                 cache_reusable: true,
+                cached_vom_unseen: false,
                 incremental_diff: None,
             }),
             carried_activity: false,

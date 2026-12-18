@@ -4548,4 +4548,33 @@ describe("tool.record_start cooperation guard", () => {
     f.controller.syncSessions();
     expect(f.controller.isUserHeld("shared")).toBe(false);
   });
+
+  it("populates live url and title on cooperate sync and status state views", async () => {
+    const f = await fixture({ url: "https://shop.test/shoes", sync: false });
+    const tab = {
+      id: 7,
+      windowId: 100,
+      active: true,
+      url: "https://shop.test/shoes",
+      title: "Shoes — OneStopShop",
+      pendingUrl: undefined as string | undefined,
+    };
+    vi.stubGlobal("chrome", { tabs: { get: async () => tab, query: async () => [tab] } });
+    f.change({ url: "https://shop.test/shoes?page=2" });
+
+    const synced = await f.command("sync");
+    expect(validateToolResult("tool.cooperate", synced)).toBeUndefined();
+    expect(synced.state).toMatchObject({
+      mode: "ready",
+      url: "https://shop.test/shoes?page=2",
+      title: "Shoes — OneStopShop",
+    });
+
+    const status = await f.command("status");
+    expect(validateToolResult("tool.cooperate", status)).toBeUndefined();
+    expect(status.state).toMatchObject({
+      url: "https://shop.test/shoes?page=2",
+      title: "Shoes — OneStopShop",
+    });
+  });
 });

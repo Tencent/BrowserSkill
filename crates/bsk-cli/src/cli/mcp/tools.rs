@@ -415,6 +415,7 @@ impl CallControl {
 #[derive(Clone)]
 struct Link {
     sock: PathBuf,
+    supports_publish_baseline: bool,
     control: Arc<CallControl>,
 }
 
@@ -442,9 +443,10 @@ impl Link {
         ctx: &ClientContext,
         method: Method,
         params: Value,
-        meta: crate::ipc_client::IpcRequestMeta,
+        mut meta: crate::ipc_client::IpcRequestMeta,
         timeout: Duration,
     ) -> Result<(Value, crate::ipc_client::IpcResponseMeta), CliError> {
+        meta.publish_baseline &= self.supports_publish_baseline;
         let (params, meta) = ctx.prepare_envelope(&method, Some(params), meta)?;
         let params = params.unwrap_or(Value::Null);
         let rpc_id = format!("mcp-{}", uuid::Uuid::new_v4());
@@ -683,8 +685,8 @@ async fn connect(daemon: &Daemon, control: &Arc<CallControl>) -> Result<Link, Cl
             })),
         }));
     }
-    let (sock, protocol) = match daemon {
-        Daemon::Fixed { sock, protocol } => (sock.clone(), protocol.clone()),
+    let (sock, protocol, supports_publish_baseline) = match daemon {
+        Daemon::Fixed { sock, protocol } => (sock.clone(), protocol.clone(), true),
         Daemon::Discover => {
             let (info, protocol) =
                 tokio::task::spawn_blocking(ensure_daemon::ensure_daemon_with_protocol)
@@ -693,7 +695,11 @@ async fn connect(daemon: &Daemon, control: &Arc<CallControl>) -> Result<Link, Cl
                         CliError::Local(anyhow::anyhow!("daemon discovery failed: {err}"))
                     })?
                     .map_err(|err| CliError::Local(err.context("ensure daemon is running")))?;
-            (info.sock_path, protocol)
+            (
+                info.sock_path,
+                protocol,
+                info.ipc_envelope && info.publish_baseline,
+            )
         }
     };
     if !bsk_protocol::catalog::is_protocol_compatible(&protocol) {
@@ -716,6 +722,7 @@ async fn connect(daemon: &Daemon, control: &Arc<CallControl>) -> Result<Link, Cl
     }
     Ok(Link {
         sock,
+        supports_publish_baseline,
         control: Arc::clone(control),
     })
 }
@@ -1519,6 +1526,7 @@ async fn session(
                             let is_sync = matches!(mode, CooperateAction::Sync);
                             let meta = crate::ipc_client::IpcRequestMeta {
                                 return_scope_meta: is_sync,
+                                publish_baseline: is_sync && !has_match_text,
                                 ..Default::default()
                             };
                             let ipc_timeout = cooperate::cooperate_ipc_timeout(current.timeout_ms);
@@ -1540,6 +1548,7 @@ async fn session(
                 } else {
                     let meta = crate::ipc_client::IpcRequestMeta {
                         return_scope_meta: syncing,
+                        publish_baseline: syncing && !has_match_text,
                         ..Default::default()
                     };
                     let ipc_timeout = cooperate::cooperate_ipc_timeout(params.timeout_ms);
@@ -1567,7 +1576,10 @@ async fn session(
                 }
                 let should_hydrate = reply.get("kind").and_then(Value::as_str) == Some("unchanged")
                     || has_wait_conditions
-                    || has_match_text;
+                    || has_match_text
+                    || sync_scope_meta
+                        .as_ref()
+                        .is_some_and(|m| m.cached_vom_unseen);
                 if args.compact == Some(true)
                     && !has_wait_conditions
                     && !has_match_text
@@ -4139,6 +4151,7 @@ async fn stop_record_session_uncancelled(
 ) -> Result<(), CliError> {
     let cleanup_link = Link {
         sock: sock.to_path_buf(),
+        supports_publish_baseline: false,
         control: Arc::new(CallControl::default()),
     };
     let params = if recording {

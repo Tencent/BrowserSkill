@@ -49,8 +49,24 @@ const SENSITIVE_INPUT_TYPES = new Set([
   "new-password",
 ]);
 
+const AUTHOR_NAMED_LANDMARK_ROLES = new Set([
+  "main",
+  "navigation",
+  "banner",
+  "contentinfo",
+  "complementary",
+  "form",
+  "search",
+]);
+const PUA_GLYPH_RE = /[\uE000-\uF8FF]|[\u{F0000}-\u{10FFFF}]/gu;
+
 function clean(value: string | undefined): string | undefined {
   const normalized = value?.replace(/\s+/g, " ").trim();
+  return normalized || undefined;
+}
+
+function cleanDisplay(value: string | undefined): string | undefined {
+  const normalized = value?.replace(PUA_GLYPH_RE, " ").replace(/\s+/g, " ").trim();
   return normalized || undefined;
 }
 
@@ -770,23 +786,26 @@ function resolvedName(
   const axIgnored = node.ax?.ignored === true;
   const skipTaintedAxName =
     !axIgnored && node.ax !== undefined && indexes.hasExcludedAxTextDescendant(node.id);
-  const axName = axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name);
+  const rawAxName = axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name);
   // Chrome names a cell or grid row from its content, which includes the value
   // of a text field inside it. None of the sources below read a field's value.
   const repeatsMaskedValue =
-    axName !== undefined && maskedValuesInside?.some((value) => axName.includes(value));
+    rawAxName !== undefined && maskedValuesInside?.some((value) => rawAxName.includes(value));
+  const axName = repeatsMaskedValue ? undefined : cleanDisplay(rawAxName);
+  const roleLower = role?.toLowerCase() ?? "";
+  const skipDerivedContentName =
+    isSensitive || tag === "select" || AUTHOR_NAMED_LANDMARK_ROLES.has(roleLower);
   let name =
-    (repeatsMaskedValue ? undefined : axName) ??
-    (attrs["aria-labelledby"] ? ariaLabelledText(node, indexes) : undefined) ??
-    clean(attrs["aria-label"]) ??
-    nativeLabelText(node, indexes) ??
-    clean(attrs.title) ??
-    clean(attrs.alt) ??
-    // Sensitive controls and native <select> must never derive their name from
-    // inner StaticText/DOM content (plaintext value on unlabelled inputs, or
-    // concatenated <option> labels on unlabelled <select>).
-    (isSensitive || axIgnored || tag === "select" ? undefined : indexes.axText(node.id)) ??
-    (isSensitive || tag === "select" ? undefined : indexes.domText(node.id));
+    axName ??
+    (attrs["aria-labelledby"] ? cleanDisplay(ariaLabelledText(node, indexes)) : undefined) ??
+    cleanDisplay(attrs["aria-label"]) ??
+    cleanDisplay(nativeLabelText(node, indexes)) ??
+    cleanDisplay(attrs.title) ??
+    cleanDisplay(attrs.alt) ??
+    // Sensitive controls, native <select>, and author-named landmarks must never
+    // derive their name from inner StaticText/DOM content.
+    (skipDerivedContentName || axIgnored ? undefined : cleanDisplay(indexes.axText(node.id))) ??
+    (skipDerivedContentName ? undefined : cleanDisplay(indexes.domText(node.id)));
   if (name === undefined) {
     const formControl = FORM_TAGS.has(tag);
     if (formControl) {

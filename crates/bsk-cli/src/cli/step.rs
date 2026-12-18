@@ -322,6 +322,7 @@ pub(crate) struct PostSyncOptions<'a> {
     pub(crate) max_tokens: Option<u32>,
     pub(crate) hydrate_cache: bool,
     pub(crate) compact: bool,
+    pub(crate) publish_baseline: bool,
 }
 
 /// The read-only sync that ends an operation, stored as `post` or `post_error`.
@@ -356,6 +357,7 @@ pub(crate) fn post_sync_with_meta(
             ipc_timeout,
             crate::ipc_client::IpcRequestMeta {
                 compact_vom: is_sync && opts.hydrate_cache && opts.compact && *exit == 0,
+                publish_baseline: is_sync && opts.publish_baseline,
                 ..crate::ipc_client::IpcRequestMeta::scope(is_sync)
             },
         )?;
@@ -372,6 +374,12 @@ pub(crate) fn post_sync_with_meta(
         Ok(mut value) => {
             if value["context_id"].as_str().is_none() {
                 *exit = (*exit).max(1);
+            }
+            if opts.compact
+                && value.pointer("/settle/outcome").and_then(Value::as_str) == Some("synchronized")
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.remove("settle");
             }
             if let Some(meta) = latest_meta.as_ref() {
                 if value.get("obs").is_none()
@@ -528,6 +536,7 @@ fn run_with_output(
             max_tokens: super::effective_max_tokens(args.max_tokens),
             hydrate_cache,
             compact: compact_post(args, compact),
+            publish_baseline: hydrate_cache && args.match_text.is_empty(),
         },
         &mut result,
         &mut exit,

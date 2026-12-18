@@ -3145,5 +3145,233 @@ describe("selection evidence", () => {
       expect(out.text).not.toContain('option "Price"');
       expect(out.text).toContain('option "Metal"');
     });
+
+    it("prunes positioned inline control skins, strips PUA icon glyphs without mutating form values, suppresses large landmark derived names, and prunes empty alerts", () => {
+      const filler = Array.from({ length: 14 }, (_, i) => `Product ${i + 1} $${20 + i}.99`).join(
+        " ",
+      );
+      const longMainName = `Shoes Sort By ${filler}`.slice(0, 240);
+      const out = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", tag: "#document", name: "Catalog" }),
+          // Empty live-region alert placeholder is pruned; non-empty alert is preserved.
+          node({ id: 2, parentId: 1, role: "alert", tag: "div" }),
+          node({ id: 3, parentId: 1, role: "alert", tag: "div", name: "Checkout notice" }),
+          // Large unlabeled <main> with bound field caption and 240-char derived name.
+          node({ id: 4, parentId: 1, role: "main", tag: "main", name: longMainName }),
+          node({ id: 5, parentId: 4, role: "heading", tag: "h1", name: "Shoes" }),
+          node({ id: 6, parentId: 4, role: "StaticText", tag: "#text", name: "Sort By" }),
+          node({
+            id: 7,
+            parentId: 4,
+            backendNodeId: 107,
+            role: "combobox",
+            tag: "select",
+            value: "price",
+          }),
+          // PUA icon-font noise: standalone StaticText dropped, display name stripped,
+          // LayoutTable stripped, [ctx:] ignores PUA-only sibling, form value/placeholder intact.
+          node({ id: 8, parentId: 4, role: "StaticText", tag: "#text", name: "\uE608" }),
+          node({
+            id: 9,
+            parentId: 4,
+            role: "LayoutTable",
+            tag: "div",
+            name: "\uE605\uE605\uE605 \u{F0001} 20%",
+          }),
+          node({
+            id: 10,
+            parentId: 4,
+            backendNodeId: 110,
+            role: "button",
+            tag: "button",
+            name: "\uE615 Search",
+          }),
+          node({
+            id: 11,
+            parentId: 4,
+            backendNodeId: 111,
+            role: "textbox",
+            tag: "input",
+            name: "\uE615 Filter",
+            placeholder: "Keep \uE615 placeholder",
+            value: "Keep \uE609 value",
+          }),
+          // Duplicate buttons with a PUA-only sibling before the real label.
+          node({ id: 12, parentId: 4, role: "article", tag: "article" }),
+          node({ id: 13, parentId: 12, role: "StaticText", tag: "#text", name: "\uE608" }),
+          node({ id: 14, parentId: 12, role: "StaticText", tag: "#text", name: "Trail Runner" }),
+          node({
+            id: 15,
+            parentId: 12,
+            backendNodeId: 115,
+            role: "button",
+            tag: "button",
+            name: "Compare",
+          }),
+          node({ id: 16, parentId: 4, role: "article", tag: "article" }),
+          node({ id: 17, parentId: 16, role: "StaticText", tag: "#text", name: "Road Runner" }),
+          node({
+            id: 18,
+            parentId: 16,
+            backendNodeId: 118,
+            role: "button",
+            tag: "button",
+            name: "Compare",
+          }),
+          // Link with position:absolute .sr-only span, nested inline spans, and 1x1 hidden div:
+          // none of them may leak duplicate @eN button refs inside the link.
+          node({
+            id: 20,
+            parentId: 4,
+            backendNodeId: 120,
+            role: "link",
+            tag: "a",
+            name: "Add to Wish List",
+            cursor: "pointer",
+            clickable: true,
+          }),
+          node({
+            id: 21,
+            parentId: 20,
+            backendNodeId: 121,
+            tag: "span",
+            role: "generic",
+            text: "Add to Wish List",
+            position: "absolute",
+            cursor: "pointer",
+            clickable: true,
+            rect: { x: 0, y: 0, w: 1, h: 1 },
+          }),
+          node({
+            id: 22,
+            parentId: 21,
+            backendNodeId: 122,
+            tag: "span",
+            role: "generic",
+            text: "item",
+            cursor: "pointer",
+            clickable: true,
+          }),
+          node({
+            id: 23,
+            parentId: 20,
+            backendNodeId: 123,
+            tag: "div",
+            role: "generic",
+            text: "SR hidden div",
+            position: "absolute",
+            cursor: "pointer",
+            clickable: true,
+            rect: { x: 0, y: 0, w: 1, h: 1 },
+          }),
+          // Visible positioned <span> with explicit title/handler inside a link stays independent.
+          node({
+            id: 24,
+            parentId: 20,
+            backendNodeId: 124,
+            tag: "span",
+            role: "generic",
+            attrs: { title: "Favorite" },
+            position: "absolute",
+            cursor: "pointer",
+            clickable: true,
+            rect: { x: 180, y: 8, w: 28, h: 28 },
+          }),
+          // Standalone icon-only clickable <i> preserves an unnamed button ref without PUA noise;
+          // an icon-only <i> inside a named clickable wrapper does not clobber its parent.
+          node({
+            id: 25,
+            parentId: 4,
+            backendNodeId: 125,
+            tag: "i",
+            role: "generic",
+            text: "\uE615",
+            clickable: true,
+            cursor: "pointer",
+            rect: { x: 220, y: 8, w: 24, h: 24 },
+          }),
+          node({
+            id: 26,
+            parentId: 4,
+            backendNodeId: 126,
+            tag: "div",
+            role: "generic",
+            name: "Quick Search",
+            clickable: true,
+            cursor: "pointer",
+            rect: { x: 250, y: 8, w: 100, h: 28 },
+          }),
+          node({
+            id: 27,
+            parentId: 26,
+            backendNodeId: 127,
+            tag: "i",
+            role: "generic",
+            text: "\uE615",
+            clickable: true,
+            cursor: "pointer",
+            rect: { x: 254, y: 12, w: 16, h: 16 },
+          }),
+          // Real positioned popup inside a button/combobox (non-skin div or explicit role menu) stays intact.
+          node({
+            id: 30,
+            parentId: 4,
+            backendNodeId: 130,
+            role: "button",
+            tag: "div",
+            name: "Actions",
+            cursor: "pointer",
+          }),
+          node({
+            id: 31,
+            parentId: 30,
+            tag: "span",
+            role: "menu",
+            attrs: { role: "menu" },
+            position: "absolute",
+            rect: { x: 10, y: 40, w: 160, h: 80 },
+          }),
+          node({
+            id: 32,
+            parentId: 31,
+            backendNodeId: 132,
+            tag: "div",
+            role: "generic",
+            text: "Export CSV",
+            cursor: "pointer",
+            rect: { x: 12, y: 44, w: 150, h: 28 },
+          }),
+        ]),
+      );
+
+      expect(out.text).toContain("    main\n");
+      expect(out.text).not.toContain('main "Shoes');
+      expect(out.text).not.toContain("\n    alert\n");
+      expect(out.text).toContain('    alert "Checkout notice"\n');
+      expect(out.text).not.toContain('StaticText "\\u');
+      expect(out.text).not.toContain("\uE608");
+      expect(out.text).not.toContain("\uE605");
+      expect(out.text).not.toContain("\u{F0001}");
+      expect(out.text).toContain('LayoutTable "20%"');
+      expect(out.text).toContain('button "Search"');
+      expect(out.text).toContain(
+        'textbox "Filter" [filled] placeholder="Keep \uE615 placeholder" ="Keep \uE609 value"',
+      );
+      expect(out.text).toContain('button "Compare" [ctx: Trail Runner]');
+      expect(out.text).toContain('button "Compare" [ctx: Road Runner]');
+      expect(out.text).toContain('link "Add to Wish List"');
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(121);
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(122);
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(123);
+      expect(out.text).toContain('button "Favorite"');
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(124);
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(125);
+      expect(out.text).toContain('button "Quick Search"');
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(126);
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(127);
+      expect(out.text).toContain('button "Export CSV"');
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(132);
+    });
   });
 });

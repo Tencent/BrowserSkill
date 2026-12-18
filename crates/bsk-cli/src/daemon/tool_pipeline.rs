@@ -143,6 +143,7 @@ struct CooperateSyncPlan {
     req_tab_id: Option<i64>,
     requested_max_tokens: Option<u32>,
     compact_vom: bool,
+    publish_baseline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -182,6 +183,7 @@ impl ToolReconcilePlan {
                         req_tab_id,
                         requested_max_tokens,
                         compact_vom: req_meta.compact_vom,
+                        publish_baseline: req_meta.publish_baseline,
                     })
                 } else {
                     None
@@ -235,6 +237,7 @@ async fn reconcile_completed_tool_rpc(
             &coop.session_id,
             coop.requested_max_tokens,
             coop.compact_vom,
+            (coop.compact_vom || coop.publish_baseline) && plan.return_scope_meta,
             value,
         );
         if coop.is_sync {
