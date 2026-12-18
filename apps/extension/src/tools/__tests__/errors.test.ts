@@ -1,4 +1,9 @@
 import { describe, expect, it } from "vitest";
+import {
+  CdpReadTimeoutError,
+  READ_TIMEOUT_MS,
+  RENDERER_READ_TIMEOUT,
+} from "@/browser-driver/command-deadline";
 import type { RpcError } from "@/transport/types";
 import { cdpError, classifyCdpError } from "../errors";
 
@@ -35,5 +40,30 @@ describe("CDP extension access errors", () => {
     ] satisfies RpcError[]) {
       expect(classifyCdpError(error)).toBe(error);
     }
+  });
+
+  it("preserves structured renderer_read_timeout metadata on CdpReadTimeoutError", () => {
+    const deadline = new CdpReadTimeoutError("DOM.querySelectorAll", 4, READ_TIMEOUT_MS);
+    expect(cdpError(deadline)).toEqual({
+      code: "cdp_failed",
+      message: deadline.message,
+      data: {
+        reason: RENDERER_READ_TIMEOUT,
+        phase: "deadline",
+        method: "DOM.querySelectorAll",
+        process: "renderer",
+      },
+    });
+
+    const blocked = CdpReadTimeoutError.stillPending("DOM.getDocument", 4);
+    expect(cdpError(blocked)).toEqual({
+      code: "cdp_failed",
+      message: blocked.message,
+      data: {
+        reason: RENDERER_READ_TIMEOUT,
+        phase: "blocked",
+        method: "DOM.getDocument",
+      },
+    });
   });
 });
