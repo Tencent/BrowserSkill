@@ -1,6 +1,6 @@
 ---
 name: browserskill-release-test
-description: 使用 Bsk 执行 BrowserSkill 的 PR 前可选端到端自测、发版全量测评与多轮 Benchmark：验证当前分支或指定候选构建，覆盖对抗级高仿真本地靶场（高密度 DOM、三表联动复杂表单、三层嵌套 Shadow DOM 与同/跨源嵌套 iframe、H5 原生 video/audio 双轨演播室、现代 SPA/真实 bfcache/5000行虚拟滚动/oklch 与隐写剥离）、边缘场景、八大真实公网网站及全部动态发现的 CLI 命令，保存逐步证据并统计运行成功率、交互轮次、动作压缩比与耗时分布。不用于普通网页浏览。
+description: 使用 Bsk 执行 BrowserSkill 的 PR 前可选端到端自测、发版全量测评与多轮 Benchmark：验证当前分支或指定候选构建，覆盖对抗级高仿真本地靶场（高密度 DOM、三表联动复杂表单、三层嵌套 Shadow DOM 与同/跨源嵌套 iframe、H5 原生 video/audio 双轨演播室、现代 SPA/真实 bfcache/5000行虚拟滚动/oklch 与隐写剥离）、边缘场景、十五个真实公网网站及全部动态发现的 CLI 命令，保存逐步证据并统计运行成功率、交互轮次、动作压缩比与耗时分布。不用于普通网页浏览。
 ---
 
 # BrowserSkill 发版前测试与真实场景 Benchmark
@@ -16,7 +16,7 @@ description: 使用 Bsk 执行 BrowserSkill 的 PR 前可选端到端自测、�
 - 所有浏览器读取、输入、批量计划（`bsk plan`）、流程回放（`bsk recipe`）、有界 DOM 读取（`bsk read`）、脚本、截图、调试、录制、标签操作都经过本轮固定构建的 **Bsk**。不能用 Playwright、CDP、CUA、其他浏览器 MCP 或直接 HTTP 抓取页面代做。shell 可编译、启动本地合成服务器、调用 Bsk、解析产物；图片/视频工具可检查 Bsk 产物。
 - 阅读候选仓库的 `crates/bsk-cli/skill/SKILL.md`、`docs/recipes.md` 及对应 references，确保操作规范与候选匹配；不得凭本技能编造命令参数。
 - 按 [candidate-setup.md](references/candidate-setup.md) 选择候选：PR 自测默认当前分支 HEAD；发版测指定 release commit 或固定的 main SHA。CLI 与独立命名扩展来自同一源码，固定 browser 并核对 build/文件哈希。本轮中途换版本必须新开完整一轮。测试安装按用户要求保留供复查。
-- 业务操作前读取页面。target 政策 DOM 动作及 `bsk plan` 使用返回的 context；evaluate、已有页面的 navigate/back/forward/reload、视觉或首步无目标动作还使用 fresh sync 的**顶层 observation_id**。strict 独立会话每次重新 sync。不能猜 refs、补造 receipt 或用关闭 guard 消除失败。
+- 业务操作前读取页面。target 政策 DOM 动作、未共享 Agent Window 标签上的 navigate/back/forward/reload 及 `bsk plan` 使用返回的 context；evaluate、借用或人工介入后的导航/历史/reload、视觉或首步无目标动作还使用 fresh sync 的**顶层 observation_id**。strict 独立会话每次重新 sync。不能猜 refs、补造 receipt 或用关闭 guard 消除失败。
 - 轮播保持运行。不得暂停、冻结 DOM、隐藏动画、注入 CSS 或换后端使巨量引擎/淘宝的 active 测试通过。`observation_changed` 等错误原样留证；判断实际原因，不把用户猜测直接写成已证实缺陷。
 - 每秒变化页和轮播页都必须独立测 evaluate、`read` 与 wheel，包含即时及跨更新周期的规划延迟、实际滚动和持续更新核验，按 [dynamic-pages.md](references/dynamic-pages.md) 执行。不能只在静态页测过命令就给动态页打勾。
 - **必测新引入命令与边缘场景**：
@@ -30,7 +30,7 @@ description: 使用 Bsk 执行 BrowserSkill 的 PR 前可选端到端自测、�
 
 ## 执行
 
-1. **建立候选与清单。** 读 [candidate-setup.md](references/candidate-setup.md)；以当前 CLI 的递归帮助（含隐藏的实验子命令树 `bsk recipe`）发现命令及枚举动作，不能沿用旧版本固定数量。读 [evidence-contract.md](references/evidence-contract.md)，运行 `scripts/release_audit.py init` 生成全命令用例及 [scenarios.json](references/scenarios.json) 的全部 145 个必测场景。帮助只算发现，不算操作覆盖。
+1. **建立候选与清单。** 读 [candidate-setup.md](references/candidate-setup.md)；以当前 CLI 的递归帮助（含 `bsk recipe` 子命令树）发现命令及枚举动作，不能沿用旧版本固定数量。读 [evidence-contract.md](references/evidence-contract.md)，运行 `scripts/release_audit.py init` 生成全命令用例及 [scenarios.json](references/scenarios.json) 的全部 145 个必测场景。帮助只算发现，不算操作覆盖。
 2. **搭建本轮合成页面。** init 会复制 assets（含高复杂度对抗靶场 `arena-joint-forms`、`arena-shadow-iframe`、`arena-frame-outer`、`arena-frame-inner`、`arena-media-studio`、`arena-modern-spa-grid`、`arena-bfcache-detail` 以及 `workbench`、`plan-recipe-lab`、`video-portal`、`district-map`、`service-desk`、`offer-check`、`social-research`、`forum-hub`、`nested-menu`、`edgecases`、`extra`、`carousel`、`live-update` 等）到全新 RUN；用 `scripts/serve.py --root RUN/fixtures --port PORT` 启动 loopback 服务器。每轮重新建立事件、上传和输出文件，不能复制旧通过记录。
 3. **逐步操作并检查实际结果。** 读 [command-recipes.md](references/command-recipes.md)。每秒变化页及轮播页另按 [dynamic-pages.md](references/dynamic-pages.md) 测试 evaluate/read/wheel。每次 Bsk 调用通过 recorder，读取原始输出后再构造下一条命令；session start 和依赖它的命令分开。每项检查 DOM/业务事件/目标记录/文件内容等 oracle，不能仅看 exit 0。MCP 通道同样使用候选 `bsk mcp`，保留协议输入输出和逐工具（含 `bsk_recipe`）检查。
 4. **按场景完成公网实战，记录实际使用的站点。** 读 [public-sites.md](references/public-sites.md)：
