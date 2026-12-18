@@ -564,7 +564,7 @@ fn write_human_hint(out: &mut dyn std::io::Write, err: &CliError, hint: Option<&
     {
         let _ = writeln!(
             out,
-            "CLI: use the current obs=oN as --observation oN. If the page changed or you lack the VOM, inspect `bsk sync --full` first."
+            "CLI: use the current obs=oN as --observation oN. If the page changed or you lack the VOM, inspect `bsk sync --find '<text>'` first."
         );
     }
 }

@@ -7,17 +7,19 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 新增
 
-- 新增 `bsk sync --find <text>`（可重复传入，大小写不敏感字面检索，保留祖先路径与可配置的 `--context-lines`，默认 4 行、默认上限 8 KiB，传 `--full` 可取消上限），让 Agent 可直接从缓存或实时同步的 VOM 中精准定位被预览折叠的 `@eN` 引用，而无需反复倾倒整页。
+- 可用 `bsk sync --start-line N [--line-count K]` 从搜索命中行或页面索引分段读取实时内容。用 `--save-full FILE` 保存过滤前的观察，供 `bsk view` 离线读取，已有文件不会被覆盖。
+- 新增 `bsk sync --find <text>`（可重复传入，大小写不敏感字面检索，保留祖先路径与可配置的 `--context-lines`，默认 4 行、默认上限 8 KiB，传 `--full --json` 可取消上限），让 Agent 可直接从缓存或实时同步的 VOM 中精准定位被预览折叠的 `@eN` 引用，而无需反复倾倒整页。
 
 ### 变更
 
-- CLI 紧凑预览优先展示对话框、告警和 `<main>` 主内容，折叠 `<main>` 外的超长 `complementary` 侧边栏。预览提示优先推荐 `bsk sync --find`、`read` 和 `extract`。未加过滤条件的 `bsk sync --full` 仍会每次输出完整页面。
-- 收紧 CLI 默认紧凑 VOM 预览预算（`presentation.rs`）至 4 KiB 软预算 / 6 KiB 硬上限（首尾各保留 1 KiB），并将恢复提示调整为优先引导 `bsk read`/`extract`（同时保持普通 `bsk sync` 获取紧凑 `@vom-diff 1` 差异），再按需使用 `bsk sync --full`；紧凑模式 `bsk step` / `bsk plan` 在同步完成后省略内部 `post.settle` 字段。同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用设为首选路径、明确标出 `bsk read --fields-json` 的 `"attribute"` 字段名，并对齐未共享标签页导航规则与最新预览预算。
+- `open` 和 `sync` 的文本输出在展开页面超过 8 KiB 时显示按行采样的索引，重复使用 `--full`、`--no-compact` 或 `--max-tokens 0` 也受保护。整条文本回执上限为 12 KiB，脚本仍可用 `--full --json` 获取展开结果。
+- CLI 紧凑预览优先展示对话框、告警和 `<main>` 主内容，折叠 `<main>` 外的超长 `complementary` 侧边栏。预览提示优先推荐 `bsk sync --find`、`read` 和 `extract`。
+- 收紧 CLI 默认紧凑 VOM 预览预算（`presentation.rs`）至 4 KiB 软预算 / 6 KiB 硬上限（首尾各保留 1 KiB），并将恢复提示调整为优先引导 `bsk read`/`extract`（同时保持普通 `bsk sync` 获取紧凑 `@vom-diff 1` 差异）；紧凑模式 `bsk step` / `bsk plan` 在同步完成后省略内部 `post.settle` 字段。同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用设为首选路径、明确标出 `bsk read --fields-json` 的 `"attribute"` 字段名，并对齐未共享标签页导航规则与最新预览预算。
 - 支持通过 `bsk plan -- fill @e1 'Ada Lovelace' click @e2` 或多行 `bsk plan --stdin <<'EOF'` 批量执行常见动作（涵盖 `click`、`hover`、`scroll`/`scroll-to`、`wait`/`wait-for-element`、`fill`、`select`、`press`、`wheel`、`drag` 以及 `--steps -`）。独立命令同步支持位置参数简写（`bsk fill @e1 'Ada'`、`bsk select @e2 'CN'`、`bsk press Enter @e3`、`bsk drag @e1 @e2`、`bsk screenshot out.png`、`bsk tab new "<url>"`）与常用别名（`goto`、`back`、`forward`、`scroll`、`eval`、`wait`、`tab switch|ls|rm`）。两种 plan 写法都在执行前校验全部步骤；带等待或保存完整回执时，`step` 和 `plan` 的默认终端输出也使用紧凑预览；本地参数错误直接指出具体问题。
 - 在 `target` 策略下的私有未共享 Agent Window 标签页中，显式导航（`open`、`navigate`、`reload`、`navigate-back`、`navigate-forward`，含 `bsk back && bsk forward && bsk reload` 连续导航链）、`bsk tab close` 与锚定 DOM 源元素的相对拖拽（`drag @e1 --dx ...`）现可直接凭有效控制上下文执行，无需手动传入单次消费的 `--observation`，且紧随其后的标签页操作（如 `bsk tab new`）会自动对齐已完成的导航文档，不再误报控制权变更；借用/人工介入标签页、`evaluate`、视觉坐标点击及显式传入 `--observation` 仍保持严格校验。同步更新 `SKILL.md`，将 `bsk plan --` / `--stdin` 批处理与 `&&` 链式调用提升为最高优先级。
 - CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`。使用 `--full` 或 `--no-compact` 可恢复展开的 JSON。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`。当页面未变或仅有文本变更时，校验通过后可复用上一份完整观察，`post` 同样适用。
-- CLI 对大页面现优先按 8 KiB 软预算折叠独立纯文本与过长导航栏/页脚外壳（保留 `main`、`search`、`form`、`dialog`、`alert`、`status` 区域），超过 12 KiB 的预览会进一步裁剪，适用于导航后新观察以及 `bsk snapshot`、`bsk observe`。人类文本预览会提示 `[presentation truncated=true complete=false ...]`，`step` 和 `plan` 的部分结果继续标记 `post.presentation.filtered` 与 `post.observation.truncated`。传入 `--max-tokens 0` 可显式关闭采集预算与展示折叠；`--full` 与 `--json` 仍保留完整基线，兼容的守护进程继续省去本地 IPC 重复缓存正文。
-- `target` 策略下，`bsk step`、`bsk plan` 和人类文本 `bsk sync` 的同文档 `baseline` 更新现默认输出紧凑增量 VOM 差异（`@vom-diff 1`，`strategy=incremental_diff`），附带祖先上下文并折叠大段删除，同时在守护进程标签页缓存中保留完整新 VOM（可用 `bsk sync --full` 随时取回整页）。`step` 和 `plan` 的 `post` 回执同步暴露短别名 `obs` 与 `ctx`。
+- CLI 对大页面现优先按 8 KiB 软预算折叠独立纯文本与过长导航栏/页脚外壳（保留 `main`、`search`、`form`、`dialog`、`alert`、`status` 区域），超过 12 KiB 的预览会进一步裁剪，适用于导航后新观察以及 `bsk snapshot`、`bsk observe`。人类文本预览会提示 `[presentation truncated=true complete=false ...]`，`step` 和 `plan` 的部分结果继续标记 `post.presentation.filtered` 与 `post.observation.truncated`。传入 `--max-tokens 0` 可显式关闭采集预算，`--full --json` 仍保留完整基线，兼容的守护进程继续省去本地 IPC 重复缓存正文。
+- `target` 策略下，`bsk step`、`bsk plan` 和人类文本 `bsk sync` 的同文档 `baseline` 更新现默认输出紧凑增量 VOM 差异（`@vom-diff 1`，`strategy=incremental_diff`），附带祖先上下文并折叠大段删除，同时在守护进程标签页缓存中保留完整新 VOM（可用 `bsk sync --save-full FILE` 保存完整观察）。`step` 和 `plan` 的 `post` 回执同步暴露短别名 `obs` 与 `ctx`。
 - 从源头降低主流网页的 VOM Token 体积（`packages/vom`、`apps/extension`）：抑制无显式无障碍标签容器（含乱序子节点及 240 字符截断拼接，保留规范 `heading` 名称与 `[ctx: ...]` 以兼容配方匹配）的冗余派生名称，过滤装饰性 `ListMarker` 行，透传单控件纯包裹 `listitem` 与重复 `LabelText` 包装，裁剪空无名被动结构容器，并对无标签原生 `<select>` 下拉框折叠 `<option>` 子行且不再把选项文本拼进名称或误借前序复选框的 `<label>`。
 - 为数据读取与诊断类 CLI 命令增加默认标准输出体量保护及 `--out <file>` / `--full` 选项：`bsk read` 折叠多余 HTML 空白并将人类输出限制在 8 KiB；`bsk extract` 默认以紧凑表格/发现摘要输出（上限 12 KiB，人类默认省略 `row_sources`）；`bsk network` 与 `bsk console` 默认 `--limit` 降至 25，新增 `--failed`/`--url`（`network`）与 `--level`（`console`）过滤，并限制输出体积（人类 8 KiB / JSON 12 KiB）同时将 `next_since` 无损推进至最后输出条目；`bsk get-html` 人类默认上限调整为 16 KiB；`bsk evaluate` 人类标准输出安全上限为 24 KiB。同步更新 `SKILL.md` 及参考文档中的低 Token 列表提取与诊断指引。
 - `bsk open` 和 `bsk sync` 的文本状态行在有观察短别名时显示 `obs=oN`。在同一 target 会话中再次导航时，通过 `--observation` 传入当前标识。

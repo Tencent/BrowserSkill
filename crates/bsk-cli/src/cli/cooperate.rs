@@ -11,6 +11,7 @@ use bsk_protocol::{
 use clap::{Args, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
+pub(crate) mod line_view;
 pub(crate) mod presentation;
 pub(crate) mod saved_reply;
 pub(crate) mod settle;

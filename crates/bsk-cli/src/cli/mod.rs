@@ -96,7 +96,7 @@ pub struct PageOutput {
     #[arg(long, conflicts_with = "full")]
     pub compact: bool,
 
-    /// Disable compaction. Restore full cached text and legacy JSON. Use sync --full to refresh missing text.
+    /// Disable compaction and restore expanded JSON. Human open/sync index pages over 8 KiB.
     #[arg(long, visible_alias = "no-compact")]
     pub full: bool,
 }
@@ -108,7 +108,7 @@ impl PageOutput {
 }
 
 /// Normalize CLI `--max-tokens`: `Some(0)` requests an unbounded observation
-/// (omits `max_tokens` from protocol params and bypasses presentation folding).
+/// (omits `max_tokens` from protocol params). Human output limits still apply.
 pub(crate) fn effective_max_tokens(raw: Option<u32>) -> Option<u32> {
     raw.filter(|&n| n > 0)
 }

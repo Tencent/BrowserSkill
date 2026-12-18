@@ -4090,10 +4090,25 @@ async fn token_budget_preview_incremental_diff_and_diagnostic_caps_e2e() {
     assert!(diff_text.contains("+       paragraph \"Filtered 1-12\""));
     assert!(!diff_text.contains("Help Policy Topic 25"));
 
-    // 3. `bsk sync --max-tokens 0` restores complete unfiltered VOM from daemon cache and sends `max_tokens: null`.
-    let full_out = env.run_bsk(&["sync", "--max-tokens", "0"], &[]).await;
+    // 3. Unbounded capture still limits stdout. Verify the full cached VOM separately.
+    let file = env.home.path().join("unbounded.json");
+    let full_out = env
+        .run_bsk(
+            &[
+                "sync",
+                "--max-tokens",
+                "0",
+                "--save-full",
+                file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
     assert!(full_out.status.success());
-    let full_txt = String::from_utf8(full_out.stdout).unwrap();
+    let human = String::from_utf8(full_out.stdout).unwrap();
+    assert!(human.contains("strategy=line_index") && human.len() < 3000);
+    let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let full_txt = saved["observation"]["text"].as_str().unwrap();
     assert!(full_txt.contains("Help Policy Topic 45"));
     assert!(full_txt.contains("paragraph \"Filtered 1-12\""));
     assert_eq!(seen_max_tokens.lock().unwrap().last().copied(), Some(None));
@@ -4537,7 +4552,7 @@ async fn end_to_end_live_url_title_inactive_frame_gaps_full_sync_diff_and_compac
     let diff_txt = String::from_utf8(sync_diff.stdout).unwrap();
     assert!(
         diff_txt.contains("strategy=incremental_diff")
-            && diff_txt.contains("recover=\"bsk sync --full\"")
+            && diff_txt.contains("recover=\"bsk sync --find")
             && !diff_txt.contains("--match-text")
             && diff_txt.contains("@vom-diff 1"),
         "sync after `bsk sync --full` must emit incremental diff without recommending --match-text: {diff_txt}"
@@ -4763,7 +4778,7 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
     let open_txt = String::from_utf8(open_out.stdout).unwrap();
     assert!(
         open_txt
-            .contains("recover=\"bsk sync --find '<text>', bsk read/extract, or bsk sync --full\"")
+            .contains("recover=\"bsk sync --find '<text>', --start-line N, or bsk read/extract\"")
     );
     assert!(open_txt.contains("textbox \"Keyword\""));
     assert!(open_txt.contains("000000001"));
@@ -4791,8 +4806,7 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
     assert!(miss_txt.len() < 512);
     assert!(miss_txt.contains("[no VOM lines matched --find \"no-such-order\""));
 
-    // Repeating --full must work even after a filtered view or an unsuccessful
-    // lookup whose recovery hint explicitly recommends sync --full.
+    // Explicit full sync must stay bounded without depending on any previously shown page.
     for args in [
         &["sync", "--full"][..],
         &["sync", "--full"][..],
@@ -4802,22 +4816,85 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
         let output = env.run_bsk(args, &[]).await;
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
-        assert!(text.contains("user115@shop.test") && text.contains("Sidebar Item 70"));
+        assert!(text.len() < 3000 && text.contains("strategy=line_index"));
+        assert!(text.contains("--start-line") && text.contains("--save-full"));
         assert!(!text.contains("vom_omitted=true"));
     }
-    let miss = env.run_bsk(&["sync", "--find", "absent"], &[]).await;
-    assert!(miss.status.success());
-    assert!(
-        String::from_utf8(miss.stdout)
-            .unwrap()
-            .contains("bsk sync --full")
-    );
-    let recovered = env.run_bsk(&["sync", "--full"], &[]).await;
-    assert!(recovered.status.success());
-    assert!(
-        String::from_utf8(recovered.stdout)
-            .unwrap()
-            .contains("user115@shop.test")
+    assert!(miss_txt.contains("bsk sync --start-line 1") && !miss_txt.contains("--full"));
+    let target = page_v1
+        .lines()
+        .position(|l| l.contains("user115@shop.test"))
+        .unwrap()
+        + 1;
+    assert!(find_txt.contains(&format!("first_match_line={target}")));
+
+    // Paging a cached result must keep the original live references. Save before
+    // presenting a window and verify that the file includes both ends of the page.
+    let path = env.home.path().join("orders.json");
+    let args = [
+        "sync",
+        "--start-line",
+        &target.to_string(),
+        "--line-count",
+        "2",
+        "--save-full",
+        path.to_str().unwrap(),
+    ];
+    let window = env.run_bsk(&args, &[]).await;
+    assert!(window.status.success(), "{window:?}");
+    let text = String::from_utf8(window.stdout).unwrap();
+    assert!(text.contains("user115@shop.test") && !text.contains("Sidebar Item 70"));
+    assert!(text.contains(&format!(
+        "next=\"bsk sync --start-line {} --line-count 2\"",
+        target + 2
+    )));
+    let data = std::fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(saved["observation"]["text"], page_v1);
+    assert_eq!(saved["observation_origin"]["kind"], "reused");
+    let before = obs_seq.load(Ordering::SeqCst);
+    assert!(!env.run_bsk(&args, &[]).await.status.success());
+    assert_eq!(obs_seq.load(Ordering::SeqCst), before);
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    let local = env
+        .run_bsk(
+            &[
+                "view",
+                path.to_str().unwrap(),
+                "--find",
+                "Sidebar Item 70",
+                "--line-count",
+                "3",
+            ],
+            &[],
+        )
+        .await;
+    assert!(local.status.success());
+    let local: Value = serde_json::from_slice(&local.stdout).unwrap();
+    assert_eq!(local["browser_calls"], 0);
+    assert!(local["text"].as_str().unwrap().contains("Sidebar Item 70"));
+
+    let ranged = env
+        .run_bsk(
+            &[
+                "sync",
+                "--start-line",
+                &target.to_string(),
+                "--line-count",
+                "1",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert!(ranged.status.success());
+    let partial: Value = serde_json::from_slice(&ranged.stdout).unwrap();
+    assert_eq!(partial["presentation"]["next_line"], target + 1);
+    assert_eq!(partial["observation"]["truncated"], true);
+    assert_eq!(partial["capture_truncated"], false);
+    assert_eq!(
+        partial["observation"]["text"],
+        page_v1.lines().nth(target - 1).unwrap()
     );
 
     // `--full --json` still hydrates full VOM on unchanged pages for programmatic consumers.
@@ -4831,10 +4908,21 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
             .contains("user115@shop.test")
     );
 
-    // Re-sampled baselines and exact cache hits both replay the updated page.
+    // Both re-sampled and cached observations keep the new value addressable.
     for next_phase in [3, 3, 2] {
         phase.store(next_phase, Ordering::SeqCst);
-        let output = env.run_bsk(&["sync", "--full"], &[]).await;
+        let output = env
+            .run_bsk(
+                &[
+                    "sync",
+                    "--start-line",
+                    &target.to_string(),
+                    "--line-count",
+                    "1",
+                ],
+                &[],
+            )
+            .await;
         assert!(output.status.success());
         let text = String::from_utf8(output.stdout).unwrap();
         assert!(text.contains("user115-updated@shop.test"));
