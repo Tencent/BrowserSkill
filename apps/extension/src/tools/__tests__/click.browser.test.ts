@@ -800,7 +800,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
     );
   }, 30_000);
 
-  it("allows clicking a wide horizontally-scrolled table row while still rejecting recycled virtual rows", async () => {
+  it("preserves row and cell actions alongside buttons and rejects recycled rows after scrolling", async () => {
     const server = createServer((_request, response) => {
       response.setHeader("Content-Type", "text/html");
       response.end(`<!doctype html>
@@ -815,7 +815,30 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
             </tbody>
           </table>
         </div>
+        <table>
+          <thead><tr><th>Name</th><th>Status</th><th>Action</th></tr></thead>
+          <tbody>
+            <tr id="order" style="cursor:pointer">
+              <td><div>Order 4123</div></td><td><div>Processing</div></td>
+              <td><button id="delete">Delete</button></td>
+            </tr>
+            <tr>
+              <td class="day">Mon 14</td><td class="day">Tue 15</td>
+              <td><button>Clear week</button></td>
+            </tr>
+          </tbody>
+        </table>
         <script>
+          window.actions = [];
+          document.querySelector('#order').addEventListener('click', e => actions.push(['open', e.isTrusted]));
+          document.querySelector('#delete').addEventListener('click', e => {
+            e.stopPropagation();
+            actions.push(['delete', e.isTrusted]);
+          });
+          for (const day of document.querySelectorAll('.day')) {
+            day.style.cursor = 'pointer';
+            day.addEventListener('click', e => actions.push([day.textContent, e.isTrusted]));
+          }
           window.edits = 0;
           document.querySelector('#edit').addEventListener('click', () => { window.edits += 1; });
         </script>`);
@@ -901,6 +924,27 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", ()
           expect(editMatch).not.toBeNull();
           const editRef = `@${editMatch![1]}`;
           expect(ctx.refStore.resolveEntry(editRef)).toMatchObject({ rowAnchor: "ORD-9001" });
+
+          // Delete does not open the order. Clear week does not select either day.
+          if (!("text" in observed)) throw new Error("Observation failed");
+          expect(observed.text).not.toContain('button "Processing"');
+          expect(observed.text).toContain('button "Clear week"');
+          for (const name of ["Order 4123", "Mon 14", "Tue 15", "Delete"]) {
+            const ref = observed.text.match(new RegExp(`(@e\\d+) button "${name}"`))?.[1];
+            if (!ref) throw new Error(`Missing ${name} in ${observed.text}`);
+            const result = await handleClick(
+              manager,
+              { session_id: ctx.sessionId, tab_id: 4, ref },
+              { cdp, tabsApi },
+            );
+            expect(result).not.toHaveProperty("code");
+          }
+          expect(await evaluate("window.actions")).toEqual([
+            ["open", true],
+            ["Mon 14", true],
+            ["Tue 15", true],
+            ["delete", true],
+          ]);
 
           // Scroll the wide table horizontally past 500px so the first column sits at rect.right < -500
           // while the rightmost Edit button sits inside the visible scroller viewport.

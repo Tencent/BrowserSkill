@@ -149,10 +149,6 @@ struct TabContextCache {
     /// loops or filtered views), so unseen wait polls can never become the next
     /// diff baseline while `bsk sync --full` keeps subsequent diffs eligible.
     last_vom_diff_eligible: bool,
-    /// True when the current `last_vom` has already been displayed in full
-    /// (untruncated `--full` / non-compact baseline), so back-to-back unchanged
-    /// human `bsk sync --full` calls do not re-dump identical multi-100 KiB pages.
-    last_vom_full_shown: bool,
     /// The cached VOM was cut to a `max_tokens` budget.
     last_vom_truncated: bool,
     last_vom_next_cursor: Option<String>,
@@ -177,7 +173,6 @@ struct SessionContextSlot {
     latest_short_obs: Option<String>,
     last_vom: Option<String>,
     last_vom_diff_eligible: bool,
-    last_vom_full_shown: bool,
     last_vom_truncated: bool,
     last_vom_next_cursor: Option<String>,
     last_vom_max_tokens: Option<u32>,
@@ -838,25 +833,6 @@ impl ImplicitScopeRegistry {
         baseline_visible: bool,
         result: &Value,
     ) -> ScopeResultMeta {
-        self.record_cooperate_result_with_visibility(
-            session_id,
-            requested_max_tokens,
-            emit_diff,
-            baseline_visible,
-            false,
-            result,
-        )
-    }
-
-    pub fn record_cooperate_result_with_visibility(
-        &self,
-        session_id: &SessionId,
-        requested_max_tokens: Option<u32>,
-        emit_diff: bool,
-        baseline_visible: bool,
-        full_shown_here: bool,
-        result: &Value,
-    ) -> ScopeResultMeta {
         let mut guard = self.inner.lock().expect("implicit scope registry poisoned");
         let slot = guard.sessions.entry(session_id.clone()).or_default();
 
@@ -1003,19 +979,6 @@ impl ImplicitScopeRegistry {
             .or_else(|| result.pointer("/state/title").and_then(Value::as_str));
 
         let target_policy = slot.control_policy.as_deref() == Some("target");
-        let full_shown_here = full_shown_here && baseline_visible && !emit_diff;
-        let baseline_clean_for_full_fold = !obs_truncated
-            && obs_next_cursor.is_none()
-            && result.get("history_complete").and_then(Value::as_bool) == Some(true)
-            && !crate::cli::orchestration::has_active_frame_gaps(result)
-            && result
-                .get("changes")
-                .and_then(Value::as_array)
-                .is_none_or(|c| c.is_empty())
-            && result
-                .get("activity")
-                .and_then(Value::as_array)
-                .is_none_or(|a| a.is_empty());
         let (
             cached_vom,
             cached_truncated,
@@ -1024,7 +987,6 @@ impl ImplicitScopeRegistry {
             cached_title,
             cache_reusable,
             cached_vom_unseen,
-            cached_vom_full_shown,
             incremental_diff,
         ) = if let Some(tid) = effective_tab_id {
             let tab_cache = slot.tabs.entry(tid).or_default();
@@ -1057,21 +1019,9 @@ impl ImplicitScopeRegistry {
                 None
             };
             let mut cached_vom_unseen = false;
-            let mut cached_vom_full_shown = false;
             let reusable = if let Some(text) = obs_text {
-                let same_as_shown_full = tab_cache.last_vom_full_shown
-                    && baseline_clean_for_full_fold
-                    && !tab_cache.last_vom_truncated
-                    && tab_cache.last_vom_next_cursor.is_none()
-                    && tab_cache.last_vom.as_deref() == Some(text)
-                    && obs_url.is_none_or(|u| tab_cache.last_url.as_deref() == Some(u))
-                    && obs_title.is_none_or(|t| tab_cache.last_title.as_deref() == Some(t));
-                cached_vom_full_shown = same_as_shown_full;
                 tab_cache.last_vom = Some(text.to_string());
                 tab_cache.last_vom_diff_eligible = baseline_visible;
-                tab_cache.last_vom_full_shown = (full_shown_here || same_as_shown_full)
-                    && !obs_truncated
-                    && obs_next_cursor.is_none();
                 tab_cache.last_vom_truncated = obs_truncated;
                 tab_cache.last_vom_next_cursor = obs_next_cursor.map(str::to_string);
                 tab_cache.last_vom_max_tokens = requested_max_tokens;
@@ -1081,13 +1031,6 @@ impl ImplicitScopeRegistry {
                     if baseline_visible {
                         cached_vom_unseen = !tab_cache.last_vom_diff_eligible;
                         tab_cache.last_vom_diff_eligible = true;
-                    }
-                    cached_vom_full_shown = tab_cache.last_vom_full_shown;
-                    if full_shown_here
-                        && !tab_cache.last_vom_truncated
-                        && tab_cache.last_vom_next_cursor.is_none()
-                    {
-                        tab_cache.last_vom_full_shown = true;
                     }
                     true
                 } else {
@@ -1104,14 +1047,10 @@ impl ImplicitScopeRegistry {
                     cached_vom_unseen = !tab_cache.last_vom_diff_eligible;
                 }
                 tab_cache.last_vom_diff_eligible = baseline_visible;
-                tab_cache.last_vom_full_shown = full_shown_here
-                    && !tab_cache.last_vom_truncated
-                    && tab_cache.last_vom_next_cursor.is_none();
                 true
             } else {
                 tab_cache.last_vom = None;
                 tab_cache.last_vom_diff_eligible = false;
-                tab_cache.last_vom_full_shown = false;
                 tab_cache.last_vom_truncated = false;
                 tab_cache.last_vom_next_cursor = None;
                 tab_cache.last_vom_max_tokens = None;
@@ -1131,7 +1070,6 @@ impl ImplicitScopeRegistry {
                 tab_cache.last_title.clone(),
                 reusable,
                 cached_vom_unseen,
-                cached_vom_full_shown,
                 diff,
             )
         } else {
@@ -1151,21 +1089,9 @@ impl ImplicitScopeRegistry {
                 None
             };
             let mut cached_vom_unseen = false;
-            let mut cached_vom_full_shown = false;
             let reusable = if let Some(text) = obs_text {
-                let same_as_shown_full = slot.last_vom_full_shown
-                    && baseline_clean_for_full_fold
-                    && !slot.last_vom_truncated
-                    && slot.last_vom_next_cursor.is_none()
-                    && slot.last_vom.as_deref() == Some(text)
-                    && obs_url.is_none_or(|u| slot.last_url.as_deref() == Some(u))
-                    && obs_title.is_none_or(|t| slot.last_title.as_deref() == Some(t));
-                cached_vom_full_shown = same_as_shown_full;
                 slot.last_vom = Some(text.to_string());
                 slot.last_vom_diff_eligible = baseline_visible;
-                slot.last_vom_full_shown = (full_shown_here || same_as_shown_full)
-                    && !obs_truncated
-                    && obs_next_cursor.is_none();
                 slot.last_vom_truncated = obs_truncated;
                 slot.last_vom_next_cursor = obs_next_cursor.map(str::to_string);
                 slot.last_vom_max_tokens = requested_max_tokens;
@@ -1175,13 +1101,6 @@ impl ImplicitScopeRegistry {
                     if baseline_visible {
                         cached_vom_unseen = !slot.last_vom_diff_eligible;
                         slot.last_vom_diff_eligible = true;
-                    }
-                    cached_vom_full_shown = slot.last_vom_full_shown;
-                    if full_shown_here
-                        && !slot.last_vom_truncated
-                        && slot.last_vom_next_cursor.is_none()
-                    {
-                        slot.last_vom_full_shown = true;
                     }
                     true
                 } else {
@@ -1198,14 +1117,10 @@ impl ImplicitScopeRegistry {
                     cached_vom_unseen = !slot.last_vom_diff_eligible;
                 }
                 slot.last_vom_diff_eligible = baseline_visible;
-                slot.last_vom_full_shown = full_shown_here
-                    && !slot.last_vom_truncated
-                    && slot.last_vom_next_cursor.is_none();
                 true
             } else {
                 slot.last_vom = None;
                 slot.last_vom_diff_eligible = false;
-                slot.last_vom_full_shown = false;
                 slot.last_vom_truncated = false;
                 slot.last_vom_next_cursor = None;
                 slot.last_vom_max_tokens = None;
@@ -1225,7 +1140,6 @@ impl ImplicitScopeRegistry {
                 slot.last_title.clone(),
                 reusable,
                 cached_vom_unseen,
-                cached_vom_full_shown,
                 diff,
             )
         };
@@ -1247,7 +1161,6 @@ impl ImplicitScopeRegistry {
             cached_title,
             cache_reusable,
             cached_vom_unseen,
-            cached_vom_full_shown,
             incremental_diff,
         }
     }

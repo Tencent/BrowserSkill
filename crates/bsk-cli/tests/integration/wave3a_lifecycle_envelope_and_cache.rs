@@ -4498,7 +4498,6 @@ async fn end_to_end_live_url_title_inactive_frame_gaps_full_sync_diff_and_compac
     .with_ipc_envelope(true);
     info.compact_vom = true;
     info.publish_baseline = true;
-    info.publish_full_shown = true;
     std::fs::write(
         env.home.path().join("daemon.json"),
         serde_json::to_vec(&info).unwrap(),
@@ -4616,16 +4615,9 @@ async fn end_to_end_live_url_title_inactive_frame_gaps_full_sync_diff_and_compac
     env.shutdown().await;
 }
 
-/// End-to-end CLI + daemon test verifying:
-/// 1) Main-first compact preview surfaces `<main>` controls and recommends `bsk sync --find`.
-/// 2) `bsk sync --find` extracts targeted `@eN` refs from cached VOM without dumping the page,
-///    and emits a 1-line miss notice on zero matches.
-/// 3) First human `bsk sync --full` after compact `bsk open` expands full VOM, while a second
-///    consecutive unchanged `bsk sync --full` (and `--full --max-tokens 0`) folds to
-///    `vom_omitted=true`; `--no-compact` and `--full --json` still reprint full VOM; and a new
-///    baseline invalidates `cached_vom_full_shown` so the next `--full` prints the updated page.
+/// Search the full cached page behind a compact preview, then replay it explicitly.
 #[tokio::test]
-async fn end_to_end_targeted_sync_find_main_first_preview_and_repeated_full_folding() {
+async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
     use std::fmt::Write as _;
     use std::sync::atomic::{AtomicU32, Ordering};
 
@@ -4757,7 +4749,6 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_repeated_full_fold
     .with_ipc_envelope(true);
     info.compact_vom = true;
     info.publish_baseline = true;
-    info.publish_full_shown = true;
     std::fs::write(
         env.home.path().join("daemon.json"),
         serde_json::to_vec(&info).unwrap(),
@@ -4800,57 +4791,36 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_repeated_full_fold
     assert!(miss_txt.len() < 512);
     assert!(miss_txt.contains("[no VOM lines matched --find \"no-such-order\""));
 
-    // 3b. Compact `bsk step --save-full` saves full output to disk while printing a
-    //     compact preview to stdout — it must NOT mark `last_vom_full_shown = true`!
-    let saved_path = env.home.path().join("step-saved.json");
-    let step_save = env
-        .run_bsk(
-            &[
-                "step",
-                "--action",
-                "click",
-                "--params",
-                r#"{"ref":"e201"}"#,
-                "--save-full",
-                saved_path.to_str().unwrap(),
-            ],
-            &[],
-        )
-        .await;
-    assert!(step_save.status.success());
-
-    // 4. First human `bsk sync --full` after compact `open` + `step --save-full` MUST
-    //    still expand the full VOM (neither compact open nor --save-full showed it to stdout).
-    let full_1 = env.run_bsk(&["sync", "--full"], &[]).await;
-    assert!(full_1.status.success());
-    let full_1_txt = String::from_utf8(full_1.stdout).unwrap();
-    assert!(full_1_txt.contains("user115@shop.test"));
-    assert!(!full_1_txt.contains("vom_omitted=true"));
-
-    // 5. Second consecutive unchanged `bsk sync --full` and `--full --max-tokens 0` fold cleanly.
+    // Repeating --full must work even after a filtered view or an unsuccessful
+    // lookup whose recovery hint explicitly recommends sync --full.
     for args in [
         &["sync", "--full"][..],
-        &["sync", "--full", "--max-tokens", "0"][..],
+        &["sync", "--full"][..],
+        &["sync", "--no-compact"][..],
+        &["sync", "--max-tokens", "0"][..],
     ] {
-        let full_repeat = env.run_bsk(args, &[]).await;
-        assert!(full_repeat.status.success());
-        let repeat_txt = String::from_utf8(full_repeat.stdout).unwrap();
-        assert!(
-            repeat_txt.contains("unchanged=true vom_omitted=true")
-                && repeat_txt.contains("--no-compact")
-                && !repeat_txt.contains("user115@shop.test"),
-            "repeated unchanged {args:?} must fold: {repeat_txt}"
-        );
+        let output = env.run_bsk(args, &[]).await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("user115@shop.test") && text.contains("Sidebar Item 70"));
+        assert!(!text.contains("vom_omitted=true"));
     }
+    let miss = env.run_bsk(&["sync", "--find", "absent"], &[]).await;
+    assert!(miss.status.success());
+    assert!(
+        String::from_utf8(miss.stdout)
+            .unwrap()
+            .contains("bsk sync --full")
+    );
+    let recovered = env.run_bsk(&["sync", "--full"], &[]).await;
+    assert!(recovered.status.success());
+    assert!(
+        String::from_utf8(recovered.stdout)
+            .unwrap()
+            .contains("user115@shop.test")
+    );
 
-    // 6. `--no-compact` forces full VOM reprint even on repeated unchanged pages.
-    let no_compact = env.run_bsk(&["sync", "--no-compact"], &[]).await;
-    assert!(no_compact.status.success());
-    let no_compact_txt = String::from_utf8(no_compact.stdout).unwrap();
-    assert!(no_compact_txt.contains("user115@shop.test"));
-    assert!(!no_compact_txt.contains("vom_omitted=true"));
-
-    // 7. `--full --json` still hydrates full VOM on unchanged pages for programmatic consumers.
+    // `--full --json` still hydrates full VOM on unchanged pages for programmatic consumers.
     let full_json = env.run_bsk(&["sync", "--full", "--json"], &[]).await;
     assert!(full_json.status.success());
     let parsed: Value = serde_json::from_slice(&full_json.stdout).unwrap();
@@ -4861,33 +4831,15 @@ async fn end_to_end_targeted_sync_find_main_first_preview_and_repeated_full_fold
             .contains("user115@shop.test")
     );
 
-    // 8. When the page actually changes, `bsk sync --full` prints the new page, then folds on repeat.
-    phase.store(3, Ordering::SeqCst);
-    let full_new = env.run_bsk(&["sync", "--full"], &[]).await;
-    assert!(full_new.status.success());
-    let full_new_txt = String::from_utf8(full_new.stdout).unwrap();
-    assert!(full_new_txt.contains("user115-updated@shop.test"));
-    assert!(!full_new_txt.contains("vom_omitted=true"));
-
-    // 8b. Even when the extension re-emits `kind: "baseline"` with `baseline_reason: "fields_incomplete"`
-    //     (e.g. tables/threads with >64 checkboxes + selects) whose rendered VOM is byte-for-byte
-    //     identical to the already-shown full VOM, consecutive human `bsk sync --full` still folds!
-    phase.store(3, Ordering::SeqCst);
-    let full_same_baseline = env.run_bsk(&["sync", "--full"], &[]).await;
-    assert!(full_same_baseline.status.success());
-    let full_same_baseline_txt = String::from_utf8(full_same_baseline.stdout).unwrap();
-    assert!(
-        full_same_baseline_txt.contains("unchanged=true vom_omitted=true")
-            && !full_same_baseline_txt.contains("user115-updated@shop.test"),
-        "identical repeat baseline on fields_incomplete page must fold: {full_same_baseline_txt}"
-    );
-
-    phase.store(2, Ordering::SeqCst);
-    let full_new_repeat = env.run_bsk(&["sync", "--full"], &[]).await;
-    assert!(full_new_repeat.status.success());
-    let full_new_repeat_txt = String::from_utf8(full_new_repeat.stdout).unwrap();
-    assert!(full_new_repeat_txt.contains("unchanged=true vom_omitted=true"));
-    assert!(!full_new_repeat_txt.contains("user115-updated@shop.test"));
+    // Re-sampled baselines and exact cache hits both replay the updated page.
+    for next_phase in [3, 3, 2] {
+        phase.store(next_phase, Ordering::SeqCst);
+        let output = env.run_bsk(&["sync", "--full"], &[]).await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("user115-updated@shop.test"));
+        assert!(!text.contains("vom_omitted=true"));
+    }
 
     env.shutdown().await;
 }

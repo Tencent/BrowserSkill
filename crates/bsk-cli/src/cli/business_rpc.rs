@@ -402,7 +402,6 @@ impl ClientContext {
         if sock != effective {
             meta.compact_vom = false;
             meta.publish_baseline = false;
-            meta.publish_full_shown = false;
         }
         let mut sock = effective;
         let parent_cancel = stdin_cancellation();

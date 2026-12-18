@@ -3377,8 +3377,8 @@ describe("selection evidence", () => {
 
     it("prunes row-inherited fake button recoveries on passive table data cells and caps [ctx: ...] on Magento-style tables and Reddit comment threads", () => {
       // 1. Magento Admin orders table: row has click handler / pointer cursor, so CDP marks
-      //    every passive <td> and inner <div> clickable. Only explicit actions (checkbox, View link,
-      //    explicit td[onclick]) should get refs; passive data cells stay lightweight `cell`s, and
+      //    every passive <td> and inner <div> clickable. Keep one row-opening cell alongside
+      //    explicit controls. The other passive cells stay lightweight `cell`s, and
       //    [ctx: ...] uses concise order IDs instead of copying the entire 180-char row.
       const orderRows = [
         {
@@ -3413,6 +3413,7 @@ describe("selection evidence", () => {
             tag: "tr",
             name: fullRow,
             rowAnchor: order.id,
+            hasNativeDescendant: true,
             clickable: true,
             cursor: "pointer",
           }),
@@ -3694,8 +3695,10 @@ describe("selection evidence", () => {
       );
 
       const tableOut = renderVom(scene(tableNodes));
-      // Passive cells must NOT become buttons
-      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(103);
+      // The extension recovers once before projecting the graph and again during rendering.
+      expect(renderVom(scene(applyVomInteractionRecovery(tableNodes))).text).toBe(tableOut.text);
+      // Keep one row-opening cell even when other actions are present.
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(103);
       expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(104);
       expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(105);
       expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(106);

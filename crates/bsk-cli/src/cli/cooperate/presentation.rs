@@ -940,14 +940,15 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
         })
     };
 
-    // Assign each line to its layer index so context windows never cross layers.
-    let mut layer_of = vec![0usize; total];
-    let mut cur_layer = 0usize;
+    // Store the header position itself. Searching backwards for each hit would
+    // make broad queries quadratic on a single large layer.
+    let mut layer_of = Vec::with_capacity(total);
+    let mut cur_layer = None;
     for (i, line) in lines.iter().enumerate() {
         if is_layer_line(line) {
-            cur_layer += 1;
+            cur_layer = Some(i);
         }
-        layer_of[i] = cur_layer;
+        layer_of.push(cur_layer);
     }
 
     let mut counts = vec![0usize; queries.len()];
@@ -980,7 +981,14 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
                 .collect::<Vec<_>>()
                 .join(", ")
         ));
-        let shown = hdr_end;
+        // Long or repeated literals must not bypass the cap on a miss.
+        if cap_output && out.iter().map(|line| line.len() + 1).sum::<usize>() > FIND_OUTPUT_BUDGET {
+            out.clear();
+            out.push(format!(
+                "[no VOM lines matched --find (total_lines={total}); try another keyword or bsk sync --full]"
+            ));
+        }
+        let shown = out.len() - 1;
         let omitted = total.saturating_sub(shown);
         reply["observation"]["text"] = out.join("\n").into();
         reply["observation"]["capture_truncated"] = capture_truncated.into();
@@ -1065,7 +1073,7 @@ pub(crate) fn find(reply: &mut Value, queries: &[String], context: usize, cap_ou
             anc = tree[p].parent;
         }
         // Ensure layer line is kept if match is in L2+.
-        let layer_idx = (0..=mi).rev().find(|&k| is_layer_line(lines[k]));
+        let layer_idx = layer_of[mi];
         if let Some(li) = layer_idx
             && !keep[li]
         {
@@ -1707,6 +1715,27 @@ mod tests {
         assert!(view.text.contains("ORD-0001"));
         // Oversized complementary sidebar must not dominate the preview.
         assert!(!view.text.contains("Sidebar Module 60"));
+    }
+
+    #[test]
+    fn find_keeps_layer_boundaries_on_broad_queries_and_caps_misses() {
+        let text = format!(
+            "@vom 1\n@view 1280x800\n@layers 2 focus=L1\nL1 dialog\n  button \"Dismiss\"\nL2 page\n  main\n{}",
+            "    cell \"Value\"\n".repeat(10_000)
+        );
+        let mut hit = json!({"observation": {"text": text}});
+        find(&mut hit, &["value".into()], 4, true);
+        let rendered = hit["observation"]["text"].as_str().unwrap();
+        assert!(rendered.contains("L2 page\n  main\n    cell"));
+        assert!(!rendered.contains("Dismiss"));
+        assert_eq!(hit["presentation"]["matched_lines"], 10_000);
+        assert!(rendered.len() <= FIND_OUTPUT_BUDGET);
+
+        let mut miss = json!({"observation": {"text": text}});
+        find(&mut miss, &["界".repeat(3000)], 4, true);
+        assert!(miss["observation"]["text"].as_str().unwrap().len() <= FIND_OUTPUT_BUDGET);
+        assert_eq!(miss["presentation"]["fallback_reason"], "no_match");
+        assert_eq!(miss["presentation"]["shown_lines"], 0);
     }
 
     #[test]

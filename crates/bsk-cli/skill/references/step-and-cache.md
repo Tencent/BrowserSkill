@@ -146,12 +146,13 @@ The cap also applies to fresh page observations after navigation (including
 `[presentation truncated=true complete=false ...]` and `step`/`plan` set
 `post.presentation.filtered` and `post.observation.truncated`. Never use a
 partial preview as a patch baseline. Keep using plain `bsk sync` for compact
-`@vom-diff 1` updates, `bsk sync --find '<text>'` (case-insensitive, bounded to 8 KiB
-with ancestor + nearby `@eN` ref context, zero browser calls when cached) to locate
-omitted refs, and `bsk read`/`extract` for targeted data lookups; run
-`bsk sync --full` (or `--max-tokens 0`) on the same tab only when the entire page is
-truly needed. Repeated unchanged human `bsk sync --full` calls omit an already-shown
-full VOM unless `--no-compact` is passed. Use `--json` to keep
+`@vom-diff 1` updates. Use `bsk sync --find '<text>'` to locate omitted refs in
+the synchronized page and `bsk read` or `extract` for targeted data lookups.
+Search is case-insensitive and includes ancestors and four nearby lines by
+default. Repeat `--find` for alternatives or adjust `--context-lines`.
+Adding `--full` lifts the 8 KiB search limit while retaining the filter.
+Run `bsk sync --full` without filters to reprint the entire page, even on
+consecutive unchanged syncs. Use `--json` to keep
 new baselines intact for scripts. An explicit positive `--max-tokens` overrides
 this preview and limits capture itself; `--max-tokens 0` requests an unbounded
 capture and disables preview folding.

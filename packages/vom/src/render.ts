@@ -874,22 +874,15 @@ function findEnclosingRowForPassiveCell(
 }
 
 /**
- * Suppress row-inherited fake `button` recoveries on plain-display table cells
- * (`<td>` / `cell` / `gridcell` and passive wrappers inside them). Tables with
- * row-level click handlers or `cursor: pointer` otherwise turn every data cell
- * in every row into a separate `@eN button`. Explicit cell controls (`role`,
- * `tabindex`, `onclick`, `aria-label`/`title`), single interactive cells inside
- * non-clickable rows, and clickable-only rows (collapsed to 1 ref) are preserved.
+ * Collapse repeated passive cell refs only when the row itself is clickable.
+ * An unrelated action (e.g. Delete) cannot substitute for opening the row.
  */
 function prunePassiveTableCellRecoveries(
-  nodes: VomNode[],
   byId: ReadonlyMap<number, VomNode>,
   parentMap: ReadonlyMap<number, number | null>,
-  children: Map<number | null, VomNode[]>,
   recoveredIds: Set<number>,
-  recoveredRoleById: Map<number, string>,
-  recoveredNameById: Map<number, string>,
-): void {
+): Set<number> {
+  const suppressed = new Set<number>();
   const candidatesByRow = new Map<
     number,
     { row: VomNode; entries: Array<{ nodeId: number; cellId: number }> }
@@ -898,7 +891,7 @@ function prunePassiveTableCellRecoveries(
     const node = byId.get(nodeId);
     if (!node || isExplicitInteractiveRecovery(node)) continue;
     const match = findEnclosingRowForPassiveCell(node, byId, parentMap);
-    if (!match) continue;
+    if (!match || (!hasRecoveryHandler(match.row) && match.row.cursor !== "pointer")) continue;
     let bucket = candidatesByRow.get(match.row.id);
     if (!bucket) {
       bucket = { row: match.row, entries: [] };
@@ -906,68 +899,41 @@ function prunePassiveTableCellRecoveries(
     }
     bucket.entries.push({ nodeId, cellId: match.cellId });
   }
-  if (candidatesByRow.size === 0) return;
+  if (candidatesByRow.size === 0) return suppressed;
 
-  // Rows that already expose an explicit navigation/action control (link, button,
-  // menuitem, tab, or explicit interactive cell) do not need a fallback data-cell
-  // ref to open the record; selection-only inputs (checkbox/radio/switch) do NOT
-  // count as row activation actions, so a clickable row with only a checkbox +
-  // passive cells keeps one representative cell ref when the row itself is
-  // blocked by the native-descendant guard.
-  const ROW_ACTIVATION_ROLES = new Set(["link", "button", "menuitem", "tab"]);
-  const rowHasActivationAction = new Set<number>();
-  for (const node of nodes) {
-    const isExplicitActivation =
-      (isSemanticReferenceNode(node) && ROW_ACTIVATION_ROLES.has(normalizedRole(node))) ||
-      (recoveredIds.has(node.id) && isExplicitInteractiveRecovery(node));
-    if (!isExplicitActivation) continue;
-    let curId = parentMap.get(node.id) ?? null;
+  // A surviving nested recovery will prune its ancestor later. In that case
+  // (or when a native control blocked row recovery), retain a data-cell ref.
+  const rowsWithControls = new Set<number>();
+  for (const id of recoveredIds) {
+    const node = byId.get(id);
+    if (!node || !isExplicitInteractiveRecovery(node)) continue;
+    let curId = parentMap.get(id) ?? null;
     for (let hops = 0; curId !== null && hops < 6; hops += 1) {
       const cur = byId.get(curId);
       if (!cur || cur.frameId !== node.frameId) break;
-      if (candidatesByRow.has(cur.id)) {
-        rowHasActivationAction.add(cur.id);
+      if (isTableRowNode(cur)) {
+        rowsWithControls.add(curId);
         break;
       }
-      if (isTableRowNode(cur)) break;
       curId = parentMap.get(curId) ?? null;
     }
   }
 
   for (const [rowId, { row, entries }] of candidatesByRow) {
-    const distinctCells = new Set(entries.map((e) => e.cellId)).size;
-    const hasActivationAction = rowHasActivationAction.has(rowId);
-    const rowClickSignal =
-      row.clickable === true || row.cursor === "pointer" || hasExplicitDomHandlerAttr(row);
-    const shouldSuppress =
-      (rowClickSignal && (hasActivationAction || distinctCells >= 2)) ||
-      (hasActivationAction && distinctCells >= 2);
-    if (!shouldSuppress) continue;
-
+    if (!entries.some((entry) => entry.cellId !== entries[0].cellId)) continue;
+    const useRow =
+      recoveredIds.has(rowId) && row.referenceable !== false && !rowsWithControls.has(rowId);
+    const fallback = useRow
+      ? undefined
+      : entries.find(({ nodeId }) => byId.get(nodeId)?.referenceable !== false);
     for (const { nodeId } of entries) {
-      recoveredIds.delete(nodeId);
-    }
-
-    // If the row has no explicit activation control (clickable-only row, or a
-    // clickable row whose only native control is a selection checkbox), keep a
-    // single clickable ref on the row (or its first passive data cell when the
-    // row itself cannot be recovered, e.g. due to a native checkbox descendant)
-    // so the record stays openable without emitting a button per data cell.
-    if (!hasActivationAction && !recoveredIds.has(rowId)) {
-      const rowName = recoveryCandidateName(row, children);
-      if (
-        passesStaticRecoveryGuards(row) &&
-        rectArea(row) <= MAX_CUSTOM_RECOVERY_AREA &&
-        rowName !== undefined
-      ) {
-        recoveredIds.add(rowId);
-        recoveredRoleById.set(rowId, "button");
-        recoveredNameById.set(rowId, rowName);
-      } else if (entries.length > 0) {
-        recoveredIds.add(entries[0].nodeId);
+      if (nodeId !== fallback?.nodeId) {
+        recoveredIds.delete(nodeId);
+        suppressed.add(nodeId);
       }
     }
   }
+  return suppressed;
 }
 
 export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
@@ -995,6 +961,7 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   for (const node of nodes) {
     // Drag evidence adds a capability; it must not suppress existing role/name recovery.
     if (
+      !node.rowActionSuppressed &&
       !isSemanticReferenceNode(node) &&
       passesStaticRecoveryGuards(node) &&
       !editableContent.has(node.id)
@@ -1043,16 +1010,7 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   if (recoveredIds.size === 0) return nodes;
 
   const byId = new Map(nodes.map((node) => [node.id, node]));
-  prunePassiveTableCellRecoveries(
-    nodes,
-    byId,
-    parentMap,
-    children,
-    recoveredIds,
-    recoveredRoleById,
-    recoveredNameById,
-  );
-  if (recoveredIds.size === 0) return nodes;
+  const suppressedCells = prunePassiveTableCellRecoveries(byId, parentMap, recoveredIds);
 
   // Never let a nameless icon-only child recovery clobber a named clickable ancestor.
   for (const nodeId of [...recoveredIds]) {
@@ -1084,6 +1042,7 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
   }
 
   return nodes.map((node) => {
+    if (suppressedCells.has(node.id)) return { ...node, rowActionSuppressed: true };
     if (!recoveredIds.has(node.id)) return node;
     return {
       ...node,
@@ -1203,7 +1162,12 @@ function conciseRowContext(
   // (allowing numeric record/order IDs like "000000245") instead of concatenating all columns.
   const targetKey = normalizeContextKey(targetName);
   for (const child of state.children.get(row.id) ?? []) {
-    if (child.id === target.id || isVomReferenceNode(child)) continue;
+    // The retained row-opening cell can still supply the record key.
+    if (
+      child.id === target.id ||
+      (isVomReferenceNode(child) && isExplicitInteractiveRecovery(child))
+    )
+      continue;
     const childRole = normalizedRole(child);
     if (!TABLE_CELL_ROLES.has(childRole) && normalizedTag(child) !== "td") continue;
     if (state.hasInteractiveDescendant.has(child.id)) continue;

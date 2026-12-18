@@ -144,7 +144,6 @@ struct CooperateSyncPlan {
     requested_max_tokens: Option<u32>,
     compact_vom: bool,
     publish_baseline: bool,
-    publish_full_shown: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -185,7 +184,6 @@ impl ToolReconcilePlan {
                         requested_max_tokens,
                         compact_vom: req_meta.compact_vom,
                         publish_baseline: req_meta.publish_baseline,
-                        publish_full_shown: req_meta.publish_full_shown,
                     })
                 } else {
                     None
@@ -235,12 +233,11 @@ async fn reconcile_completed_tool_rpc(
     if let (Some(coop), ResponseBody::Ok(value)) = (&plan.cooperate, body)
         && state.sessions.get(&coop.session_id).is_some()
     {
-        let recorded = state.scopes.record_cooperate_result_with_visibility(
+        let recorded = state.scopes.record_cooperate_result_with_options(
             &coop.session_id,
             coop.requested_max_tokens,
             coop.compact_vom,
             (coop.compact_vom || coop.publish_baseline) && plan.return_scope_meta,
-            coop.publish_full_shown && plan.return_scope_meta,
             value,
         );
         if coop.is_sync {

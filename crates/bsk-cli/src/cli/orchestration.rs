@@ -268,7 +268,7 @@ pub fn check_explicit_session_browser_conflict(
 /// Benign Chrome prerender/bfcache documents (`inactive_document`) are outside
 /// the active page observation and do not invalidate predecessor reuse; active
 /// missing frames (`load_error`, `hidden_frame`, or untyped gaps) still block reuse.
-pub(crate) fn has_active_frame_gaps(reply: &Value) -> bool {
+fn has_active_frame_gaps(reply: &Value) -> bool {
     reply.get("frame_gaps").is_some_and(|gaps| {
         gaps.as_array().is_none_or(|items| {
             items
@@ -525,7 +525,6 @@ mod tests {
             cached_title: Some("App".into()),
             cache_reusable: true,
             cached_vom_unseen: false,
-            cached_vom_full_shown: false,
             incremental_diff: None,
         };
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
