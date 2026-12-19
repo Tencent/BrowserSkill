@@ -340,6 +340,22 @@ pub fn reason_info_for_error(
     let base = info_for(code);
     let raw_reason = reason_for_data(data)?;
     let reason = RpcErrorReason::from_wire(raw_reason)?;
+    // A lost input reply keeps its replay guard in data.reason. The session
+    // may be gone, so show the link recovery hint before suggesting observation.
+    let reason = match (code, reason) {
+        (ErrorCode::ProtocolError, RpcErrorReason::InputOutcomeUnknown) => match data
+            .and_then(|d| d.get("transport_reason"))
+            .and_then(|v| v.as_str())
+            .and_then(RpcErrorReason::from_wire)
+        {
+            Some(
+                link @ (RpcErrorReason::ExtensionDisconnected
+                | RpcErrorReason::ExtensionReconnected),
+            ) => link,
+            _ => reason,
+        },
+        _ => reason,
+    };
     let info = |summary, hint, mcp_hint, exit_code| Some(info(summary, hint, mcp_hint, exit_code));
     let detail = data
         .and_then(|d| d.get("component"))
@@ -1803,6 +1819,24 @@ mod tests {
         assert_eq!(disconnected.summary, "extension disconnected");
         assert_eq!(disconnected.exit_code, 2);
         assert!(!disconnected.hint.unwrap().contains("protocol version"));
+
+        for (cause, expected) in [
+            ("extension_disconnected", disconnected),
+            ("extension_reconnected", reconnected),
+        ] {
+            let input = info_for_error(
+                ErrorCode::ProtocolError,
+                Some(&serde_json::json!({
+                    "reason": "input_outcome_unknown",
+                    "effect_state": "unknown",
+                    "transport_reason": cause,
+                })),
+            );
+            assert_eq!(input.summary, expected.summary);
+            assert!(input.hint.unwrap().contains("do not repeat"));
+            assert!(input.mcp_hint.unwrap().contains("bsk_session"));
+            assert!(input.mcp_hint.unwrap().contains("do not repeat"));
+        }
     }
 
     /// Issue #465: a dead session surfaces *why* it stopped instead of
