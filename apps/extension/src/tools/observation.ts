@@ -1,4 +1,5 @@
 import { parsePngDimensions } from "./png";
+import { BoundedWaitError, waitBounded } from "./transfer-transaction";
 import { clearVisualCapture, issueVisualCapture } from "./visual-capture";
 import { captureVisualScreenshot } from "./visual-screenshot";
 import { deduplicateVisualCandidates } from "./vom/visual-dedup";
@@ -189,13 +190,18 @@ async function captureElementScreenshot(
   if (!clip) return { code: "cdp_failed", message: "invalid screenshot coordinate space" };
 
   try {
-    const shot = await cdp.send<{ data?: string }>(tabId, "Page.captureScreenshot", {
-      format: "png",
-      clip: {
-        ...clip.rect,
-        scale: 1,
-      },
-    });
+    const shot = await waitBounded(
+      cdp.send<{ data?: string }>(tabId, "Page.captureScreenshot", {
+        format: "png",
+        clip: {
+          ...clip.rect,
+          scale: 1,
+        },
+      }),
+      Date.now() + 10_000,
+      signal,
+      "Element screenshot capture timed out",
+    );
     if (signal?.aborted) return cancelled("screenshot");
     const image_base64 = shot.data ?? "";
     if (!image_base64) {
@@ -207,6 +213,12 @@ async function captureElementScreenshot(
     };
     return { image_base64, width: dims.width, height: dims.height };
   } catch (err) {
+    if (signal?.aborted || (err instanceof BoundedWaitError && err.kind === "aborted")) {
+      return cancelled("screenshot");
+    }
+    if (err instanceof BoundedWaitError && err.kind === "timeout") {
+      return rpcError("timeout", "screenshot_capture_failed", err.message);
+    }
     return {
       code: "cdp_failed",
       message: err instanceof Error ? err.message : String(err),
