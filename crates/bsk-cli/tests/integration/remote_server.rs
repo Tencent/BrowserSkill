@@ -379,6 +379,7 @@ fn cli(home: &Path) -> Command {
     command
         .env("BSK_HOME", home)
         .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("USERPROFILE", home)
         .env("BSK_AUTO_START", "0")
         .env("BSK_AUTO_UPDATE", "off")

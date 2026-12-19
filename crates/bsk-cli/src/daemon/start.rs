@@ -1831,6 +1831,7 @@ mod tests {
         #[cfg(not(windows))]
         {
             command
+                .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
                 .env("HOME", home)
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::null())
@@ -1843,9 +1844,15 @@ mod tests {
             let mut env: Vec<_> = std::env::vars_os()
                 .filter(|(key, _)| {
                     let key = key.to_string_lossy();
-                    !key.eq_ignore_ascii_case("HOME") && !key.eq_ignore_ascii_case("USERPROFILE")
+                    !key.eq_ignore_ascii_case("HOME")
+                        && !key.eq_ignore_ascii_case("USERPROFILE")
+                        && !key.eq_ignore_ascii_case("CLAUDE_CONFIG_DIR")
                 })
                 .collect();
+            env.push((
+                "CLAUDE_CONFIG_DIR".into(),
+                home.join(".claude").into_os_string(),
+            ));
             env.push(("HOME".into(), home.as_os_str().to_owned()));
             env.push(("USERPROFILE".into(), home.into_os_string()));
             let input = std::fs::File::open("NUL").unwrap();

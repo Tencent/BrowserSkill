@@ -47,6 +47,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("standalone remote browser", () =>
       KIMI_CODE_HOME: path.join(directory, ".kimi-code"),
       HERMES_HOME: path.join(directory, ".hermes"),
       DSH_HOME: path.join(directory, ".dsh"),
+      CLAUDE_CONFIG_DIR: path.join(directory, ".claude"),
       BSK_HOME: directory,
       BSK_AUTO_START: "0",
       BSK_AUTO_UPDATE: "off",

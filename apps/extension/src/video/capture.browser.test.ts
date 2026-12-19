@@ -59,6 +59,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("video CLI browser integration", (
       KIMI_CODE_HOME: path.join(fixtureHome, ".kimi-code"),
       HERMES_HOME: path.join(fixtureHome, ".hermes"),
       DSH_HOME: path.join(fixtureHome, ".dsh"),
+      CLAUDE_CONFIG_DIR: path.join(fixtureHome, ".claude"),
       CODEX_HOME: path.join(fixtureHome, ".codex"),
       BSK_HOME: path.join(directory, "state"),
       BSK_AUTO_START: "0",

@@ -28,6 +28,7 @@ const env = {
   ...process.env,
   HOME: home,
   DSH_HOME: home,
+  CLAUDE_CONFIG_DIR: home,
   BSK_HOME: home,
   BSK_AUTO_START: "0",
   BSK_AUTO_UPDATE: "off",
