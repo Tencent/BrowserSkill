@@ -419,6 +419,47 @@ describe("handleScreenshot", () => {
     expect(sent.some((c) => c.method === "Page.captureScreenshot")).toBe(true);
   });
 
+  it.each(["timeout", "cancelled"])("handles %s during a pending element capture", async (code) => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e5", 999, { tabId: 7 });
+    let finish!: (value: { data: string }) => void;
+    const delayed = new Promise<{ data: string }>((resolve) => {
+      finish = resolve;
+    });
+    const capture = vi.fn().mockReturnValueOnce(delayed).mockResolvedValue({ data: TINY_PNG });
+    const { cdp } = makeFakeCdp({
+      "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
+      "Page.captureScreenshot": capture,
+    });
+    const params = { session_id: "aa11", ref: "e5", tab_id: 7 };
+    const deps = makeScreenshotDeps({ cdp });
+    const abort = new AbortController();
+    vi.useFakeTimers();
+    try {
+      const pending = handleScreenshot(sm, params, deps, abort.signal);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(capture).toHaveBeenCalledTimes(1);
+      if (code === "cancelled") abort.abort();
+      else await vi.advanceTimersByTimeAsync(10_000);
+      const result = await pending;
+      expect(result).toMatchObject({ code });
+      if (code === "timeout") {
+        expect(result).toMatchObject({
+          data: { reason: "screenshot_capture_failed" },
+          message: expect.stringContaining("Element screenshot"),
+        });
+      }
+      // A new request can finish even while Chrome still owes the first reply.
+      expect(await handleScreenshot(sm, params, deps)).toMatchObject({ image_base64: TINY_PNG });
+      finish({ data: TINY_PNG });
+      expect(capture).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("returns not_found when ref belongs to another tab", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     const ctx = await sm.start("aa11");
