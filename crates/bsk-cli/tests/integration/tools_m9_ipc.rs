@@ -5,8 +5,6 @@
 //! callback for that method (it would be a sign of a regression if
 //! the daemon dispatched it).
 
-use crate::support;
-
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
@@ -37,7 +35,8 @@ use tokio_tungstenite::tungstenite::handshake::client::generate_key;
 use tokio_tungstenite::tungstenite::http::Request;
 use tokio_tungstenite::tungstenite::protocol::Message;
 
-use support::wait_for_abort_registered;
+#[cfg(unix)]
+use crate::support::wait_for_abort_registered;
 
 const TEST_EXT_ID: &str = "abcdefghijklmnopabcdefghijklmnop";
 
