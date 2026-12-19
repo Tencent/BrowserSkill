@@ -1034,11 +1034,17 @@ export type ToolEffect = "passive_read" | "transient_input" | "browser_mutation"
 const CDP_BLOCKED_PROTOCOLS = new Set([
   "chrome:",
   "chrome-extension:",
+  "chrome-search:",
+  "chrome-untrusted:",
   "devtools:",
   "edge:",
   "brave:",
   "vivaldi:",
   "opera:",
+  // The Firefox build runs under moz-extension:// and its internal pages
+  // use resource://, so both need the same guard chrome-extension: gets.
+  "moz-extension:",
+  "resource:",
 ]);
 
 export function cdpBlockedUrlReason(url: string | undefined): string | null {
@@ -1050,7 +1056,7 @@ export function cdpBlockedUrlReason(url: string | undefined): string | null {
     return null;
   }
   if (CDP_BLOCKED_PROTOCOLS.has(parsed.protocol)) return parsed.protocol;
-  if (parsed.protocol === "about:" && parsed.pathname !== "blank") return "about:";
+  if (parsed.protocol === "about:" && parsed.pathname.toLowerCase() !== "blank") return "about:";
   return null;
 }
 

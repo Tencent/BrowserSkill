@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 修复 CDP 目标 URL 守卫漏掉 Firefox 扩展与内部页面：`moz-extension:` 与 `resource:` URL（以及 Chrome 的 `chrome-search:` / `chrome-untrusted:`）现在与 `chrome-extension:` 页面一样返回结构化的 `restricted_tab_url` 错误，不再落到低层 CDP 失败；`about:BLANK` 也会被识别为它本身的空白页。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增

@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed the CDP target URL guard missing Firefox extension and internal pages: `moz-extension:` and `resource:` URLs (and Chrome's `chrome-search:` / `chrome-untrusted:`) are now rejected with the same structured `restricted_tab_url` error as `chrome-extension:` pages instead of falling through to low-level CDP failures, and `about:BLANK` is recognised as the blank page it is.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
