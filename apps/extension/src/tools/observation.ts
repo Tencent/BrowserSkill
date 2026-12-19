@@ -10,6 +10,7 @@ import {
   publishObservationPage,
   renderObservationOutput,
 } from "./vom/visual-observation";
+import { discoverWebMcp } from "./webmcp";
 
 export { parsePngDimensions } from "./png";
 
@@ -1565,6 +1566,8 @@ async function handleVomObservation(
       deps.conditionalSurfaceProbe ?? conditionalSurfaceProbe;
     const cursor = toolName === "observe" ? (params as ObserveParams).cursor : undefined;
     if (cursor) {
+      if (params.webmcp)
+        return { code: "invalid_params", message: "WebMCP discovery requires a fresh observation" };
       if (
         params.max_depth !== undefined ||
         (params as ObserveParams).probe_hover ||
@@ -1597,6 +1600,9 @@ async function handleVomObservation(
     await deps.cdp.ensureAttachedToUrl?.(target.tabId, target.url, signal);
     throwIfAborted(signal, toolName);
     const documentRevision = sessionRefs.documentRevision(target.tabId);
+    const webmcp = params.webmcp
+      ? await discoverWebMcp(ctx, deps.cdp, target.tabId, signal)
+      : undefined;
     const observation = await captureVomObservation(deps.cdp, target.tabId, target.url, {
       refStore,
       accessibilityLease: deps.accessibilityLease,
@@ -1642,6 +1648,7 @@ async function handleVomObservation(
     readSucceeded = true;
     return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
       ...page,
+      ...(webmcp ? { webmcp } : {}),
       ...(toolName === "observe" && observation.hoverProbe?.performed
         ? {
             hover_probe: {

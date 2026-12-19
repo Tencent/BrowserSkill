@@ -10,6 +10,7 @@ describe("automation settings", () => {
     vi.spyOn(interactionPreferences, "get").mockReturnValue({
       confirmTabBorrow: true,
       requestHelpEnabled: true,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     vi.spyOn(interactionPreferences, "subscribe").mockReturnValue(() => {});
@@ -25,6 +26,7 @@ describe("automation settings", () => {
     for (const [name, scopeKey] of [
       ["借用标签页确认说明", "popup.interaction.scope"],
       ["人工协助说明", "popup.interaction.scope"],
+      ["WebMCP 工具调用说明", "popup.interaction.scope"],
       ["最小化打开 Agent 窗口说明", "popup.interaction.openAgentWindowMinimizedScope"],
     ] as const) {
       const info = screen.getByRole("button", { name });
@@ -34,12 +36,20 @@ describe("automation settings", () => {
       fireEvent.click(info);
     }
     expect(interactionPreferences.set).not.toHaveBeenCalled();
-    expect(screen.getAllByRole("tooltip")).toHaveLength(3);
+    expect(screen.getAllByRole("tooltip")).toHaveLength(4);
     expect(document.querySelector('[data-slot="popup-interaction-settings"] > p')).toBeNull();
   });
 
   it("saves borrowing, help, and minimized window preferences independently without another confirmation", async () => {
     render(<InteractionSettings />);
+    const webmcp = screen.getByRole("switch", { name: "允许调用网页 WebMCP 工具" });
+    await waitFor(() => expect((webmcp as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(webmcp);
+    await waitFor(() =>
+      expect(interactionPreferences.set).toHaveBeenCalledWith(
+        expect.objectContaining({ allowWebMcp: true }),
+      ),
+    );
     const borrow = screen.getByRole("switch", { name: "借用标签页前确认" });
     await waitFor(() => expect((borrow as HTMLButtonElement).disabled).toBe(false));
     fireEvent.click(borrow);
@@ -47,6 +57,7 @@ describe("automation settings", () => {
       expect(interactionPreferences.set).toHaveBeenCalledWith({
         confirmTabBorrow: false,
         requestHelpEnabled: true,
+        allowWebMcp: false,
         openAgentWindowMinimized: false,
       }),
     );
@@ -57,6 +68,7 @@ describe("automation settings", () => {
       expect(interactionPreferences.set).toHaveBeenCalledWith({
         confirmTabBorrow: true,
         requestHelpEnabled: false,
+        allowWebMcp: false,
         openAgentWindowMinimized: false,
       }),
     );
@@ -67,6 +79,7 @@ describe("automation settings", () => {
       expect(interactionPreferences.set).toHaveBeenCalledWith({
         confirmTabBorrow: true,
         requestHelpEnabled: true,
+        allowWebMcp: false,
         openAgentWindowMinimized: true,
       }),
     );

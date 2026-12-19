@@ -106,6 +106,7 @@ import {
 } from "./tabs";
 import { handleUpload } from "./upload";
 import { handleWaitForElement, handleWaitForNavigation } from "./waits";
+import { handleWebMcpCall } from "./webmcp";
 import { handleWheel } from "./wheel";
 import { chromeWindowResizeApi, handleWindowResize } from "./window";
 
@@ -1258,6 +1259,16 @@ export class ToolDispatcher {
               } satisfies RpcError),
         signal,
       );
+    },
+    "tool.webmcp_call": async (params, { signal, cdp }) => {
+      if (!cdp) return { code: "unsupported", message: "WebMCP requires CDP" };
+      await this.interactionPreferences?.readyOrFallback();
+      return handleWebMcpCall(this.sessions, params, {
+        cdp,
+        tabsApi: chromeTabsApi,
+        signal,
+        allowed: () => this.interactionPreferences?.get().allowWebMcp === true,
+      });
     },
     "tool.evaluate": async (params, { signal, cdp }) => {
       if (!cdp) return { code: "unsupported", message: "evaluate requires CDP" };

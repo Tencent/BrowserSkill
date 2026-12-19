@@ -163,6 +163,7 @@ describe("handleRequestHelp", () => {
     vi.spyOn(preferences, "get").mockReturnValue({
       confirmTabBorrow: true,
       requestHelpEnabled: false,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     const deps = baseDeps({ preferences });
@@ -184,6 +185,7 @@ describe("handleRequestHelp", () => {
     vi.spyOn(preferences, "get").mockImplementation(() => ({
       confirmTabBorrow: true,
       requestHelpEnabled: enabled,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     }));
     let respond!: (value: unknown) => void;
@@ -226,6 +228,7 @@ describe("handleRequestHelp", () => {
     vi.spyOn(preferences, "get").mockImplementation(() => ({
       confirmTabBorrow: true,
       requestHelpEnabled: enabled,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     }));
     vi.spyOn(preferences, "subscribe").mockImplementation((listener) => {
@@ -270,6 +273,7 @@ describe("handleRequestHelp", () => {
     vi.spyOn(preferences, "get").mockImplementation(() => ({
       confirmTabBorrow: true,
       requestHelpEnabled: enabled,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     }));
     vi.spyOn(preferences, "subscribe").mockImplementation((listener) => {

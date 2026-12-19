@@ -2,6 +2,7 @@ import type { InteractionPolicy } from "@/transport/types";
 import { defaultStorage, type StorageBackend } from "./instance-id";
 
 export interface InteractionPreferences {
+  allowWebMcp: boolean;
   confirmTabBorrow: boolean;
   requestHelpEnabled: boolean;
   openAgentWindowMinimized: boolean;
@@ -9,6 +10,7 @@ export interface InteractionPreferences {
 
 export const INTERACTION_STORAGE_KEY = "bsk_interaction_preferences";
 export const DEFAULT_INTERACTION_PREFERENCES: InteractionPreferences = {
+  allowWebMcp: false,
   confirmTabBorrow: true,
   requestHelpEnabled: true,
   openAgentWindowMinimized: false,
@@ -17,6 +19,7 @@ export const DEFAULT_INTERACTION_PREFERENCES: InteractionPreferences = {
 export function normalizeInteractionPreferences(value: unknown): InteractionPreferences {
   const prefs = value as Partial<InteractionPreferences> | null | undefined;
   return {
+    allowWebMcp: prefs?.allowWebMcp === true,
     confirmTabBorrow: prefs?.confirmTabBorrow !== false,
     requestHelpEnabled: prefs?.requestHelpEnabled !== false,
     openAgentWindowMinimized: prefs?.openAgentWindowMinimized === true,
@@ -57,6 +60,7 @@ export class InteractionPreferenceStore {
     this.loaded = true;
     this.revision += 1;
     if (
+      next.allowWebMcp === this.value.allowWebMcp &&
       next.confirmTabBorrow === this.value.confirmTabBorrow &&
       next.requestHelpEnabled === this.value.requestHelpEnabled &&
       next.openAgentWindowMinimized === this.value.openAgentWindowMinimized

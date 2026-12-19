@@ -304,6 +304,7 @@ impl IntentWal {
                     format!("debug:{action}")
                 }
             }
+            Method::ToolWebMcpCall => "webmcp_call".to_string(),
             Method::ToolEvaluate => {
                 let len = params
                     .get("expression")
@@ -1563,6 +1564,7 @@ mod tests {
             (Method::ToolUpload, json!({})),
             (Method::ToolDownload, json!({})),
             (Method::ToolDrag, json!({})),
+            (Method::ToolWebMcpCall, json!({})),
             (Method::ToolEvaluate, json!({})),
             (Method::ToolNavigate, json!({})),
             (Method::ToolNavigateBack, json!({})),

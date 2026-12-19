@@ -48,5 +48,6 @@ export const canonical_UploadResult: Validator;
 export const canonical_VideoResult: Validator;
 export const canonical_WaitForElementResult: Validator;
 export const canonical_WaitForNavigationResult: Validator;
+export const canonical_WebMcpCallResult: Validator;
 export const canonical_WheelResult: Validator;
 export const canonical_WindowResizeResult: Validator;

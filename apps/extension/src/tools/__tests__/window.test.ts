@@ -552,6 +552,7 @@ describe("handleSessionStart window size", () => {
     vi.spyOn(preferences, "get").mockReturnValue({
       confirmTabBorrow,
       requestHelpEnabled,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100, 101]) });
@@ -613,6 +614,7 @@ describe("handleSessionStart window size", () => {
     vi.spyOn(preferences, "get").mockReturnValue({
       confirmTabBorrow: true,
       requestHelpEnabled: true,
+      allowWebMcp: false,
       openAgentWindowMinimized: true,
     });
     const aw = fakeAgentWindow([100, 101, 102]);
