@@ -1048,6 +1048,8 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
       if (isSemanticReferenceNode(item)) continue;
       recoveredIds.add(item.id);
       recoveredRoleById.set(item.id, "button");
+      const name = cleaned(item.name) ?? cleaned(item.text);
+      if (name) recoveredNameById.set(item.id, name);
     }
   }
 

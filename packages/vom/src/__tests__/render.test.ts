@@ -3825,7 +3825,7 @@ describe("delegated popover actions", () => {
             parentId: 2,
             tag: "li",
             role: "listitem",
-            name,
+            ...(i === 0 ? { name } : { text: name }),
             attrs: keyboard ? { tabindex: i === 0 ? "-1" : "0" } : {},
             disabled: i === 1 && disabled,
           }),
@@ -3847,6 +3847,9 @@ describe("delegated popover actions", () => {
     expect(render(false, true, false, { position: "relative", zIndex: 10 }).text).not.toMatch(
       /@e\d+ button "Price"/,
     );
+  });
+  it("keeps text-only labels when a menu item has no accessible name", () => {
+    expect(render(true, true).text).toMatch(/@e\d+ button "Stock"/);
   });
   it("does not promote disabled items", () => {
     const result = render(true, true, true);
