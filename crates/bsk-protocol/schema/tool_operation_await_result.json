@@ -118,6 +118,7 @@
         "tool.console",
         "tool.debug",
         "tool.network",
+        "tool.webmcp_call",
         "tool.evaluate",
         "tool.dialog_status",
         "tool.dialog_accept",

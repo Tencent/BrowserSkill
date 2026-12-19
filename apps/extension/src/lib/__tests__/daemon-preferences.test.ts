@@ -321,6 +321,7 @@ describe("interaction preferences", () => {
       store.set({
         confirmTabBorrow: false,
         requestHelpEnabled: false,
+        allowWebMcp: false,
         openAgentWindowMinimized: false,
       }),
     ).rejects.toThrow("read failed");
@@ -344,6 +345,7 @@ describe("interaction preferences", () => {
     expect(store.get()).toEqual({
       confirmTabBorrow: false,
       requestHelpEnabled: false,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     expect(storage.get).toHaveBeenCalledTimes(2);
@@ -361,6 +363,7 @@ describe("interaction preferences", () => {
     const preferences = {
       confirmTabBorrow: enabled,
       requestHelpEnabled: enabled,
+      allowWebMcp: false,
       openAgentWindowMinimized: !enabled,
     };
     listener({ [INTERACTION_STORAGE_KEY]: { newValue: preferences } }, "local");
@@ -386,6 +389,7 @@ describe("interaction preferences", () => {
     expect(store.get()).toEqual({
       confirmTabBorrow: true,
       requestHelpEnabled: false,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
   });
@@ -413,6 +417,7 @@ describe("interaction preferences", () => {
     expect(store.get()).toEqual({
       confirmTabBorrow: false,
       requestHelpEnabled: true,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     expect(addListener).toHaveBeenCalledOnce();
@@ -430,11 +435,13 @@ describe("interaction preferences", () => {
     expect(normalizeInteractionPreferences({ confirmTabBorrow: false })).toEqual({
       confirmTabBorrow: false,
       requestHelpEnabled: true,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     expect(normalizeInteractionPreferences({ openAgentWindowMinimized: true })).toEqual({
       confirmTabBorrow: true,
       requestHelpEnabled: true,
+      allowWebMcp: false,
       openAgentWindowMinimized: true,
     });
   });
@@ -464,6 +471,7 @@ describe("interaction preferences", () => {
       store.set({
         confirmTabBorrow: false,
         requestHelpEnabled: false,
+        allowWebMcp: false,
         openAgentWindowMinimized: true,
       }),
     ).rejects.toThrow("disk full");
@@ -483,6 +491,7 @@ describe("interaction preferences", () => {
     const pending = store.set({
       confirmTabBorrow: false,
       requestHelpEnabled: true,
+      allowWebMcp: false,
       openAgentWindowMinimized: false,
     });
     await vi.waitFor(() => expect(written).toBeDefined());
@@ -492,6 +501,7 @@ describe("interaction preferences", () => {
           newValue: {
             confirmTabBorrow: true,
             requestHelpEnabled: false,
+            allowWebMcp: false,
             openAgentWindowMinimized: true,
           },
         },
@@ -503,6 +513,7 @@ describe("interaction preferences", () => {
     expect(store.get()).toEqual({
       confirmTabBorrow: true,
       requestHelpEnabled: false,
+      allowWebMcp: false,
       openAgentWindowMinimized: true,
     });
   });

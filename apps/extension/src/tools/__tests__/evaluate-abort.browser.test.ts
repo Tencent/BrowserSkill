@@ -8,6 +8,10 @@ import { describe, expect, it, vi } from "vitest";
 import { type CdpDebuggerApi, ChromiumCdp } from "@/browser-driver/chromium-cdp";
 import { CooperationController } from "@/cooperation/controller";
 import type { FrameState } from "@/cooperation/types";
+import {
+  DEFAULT_INTERACTION_PREFERENCES,
+  InteractionPreferenceStore,
+} from "@/lib/interaction-preferences";
 import { SessionManager } from "@/session-manager/manager";
 import type { Transport } from "@/transport/transport";
 import type { ProtocolFrame, ResponseFrame } from "@/transport/types";
@@ -166,6 +170,187 @@ function createChromeBridge(send: Send, targetId: string, tabId: number) {
 describe.skipIf(!process.env.BSK_TEST_CHROME)(
   "real browser evaluate AbortSignal cancellation and session recovery",
   () => {
+    it("guards WebMCP calls and expires refs when a document or registration changes", async () => {
+      const server = createServer((_req, res) => {
+        res.setHeader("Content-Type", "text/html");
+        res.end("<!doctype html><button>Search</button><script>window.runs=[]</script>");
+      });
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const url = `http://127.0.0.1:${(server.address() as { port: number }).port}/`;
+      try {
+        const { withChrome } = await import(
+          new URL(
+            "../../../../../evals/browser/cases/regression/snapshot-coordinates/chrome.mjs",
+            import.meta.url,
+          ).href
+        );
+
+        let forwardEvent: ((event: CdpEvent) => void) | undefined;
+        await withChrome(
+          {
+            executable: process.env.BSK_TEST_CHROME,
+            extraArgs: ["--enable-experimental-web-platform-features"],
+            deviceScale: 1,
+            zoom: 1,
+            startupTimeout: 30_000,
+            onEvent: (event: CdpEvent) => forwardEvent?.(event),
+          },
+          async (send: Send) => {
+            const { targetId } = await send<{ targetId: string }>("Target.createTarget", { url });
+            const { sessionId: monitorSession } = await send<{ sessionId: string }>(
+              "Target.attachToTarget",
+              { targetId, flatten: true },
+            );
+            const evalHost = async <T>(expression: string): Promise<T> => {
+              const reply = await send<{ result?: { value?: T } }>(
+                "Runtime.evaluate",
+                { expression, awaitPromise: true, returnByValue: true },
+                monitorSession,
+              );
+              return reply.result?.value as T;
+            };
+            await expect.poll(() => evalHost<string>("location.href")).toBe(url);
+            await expect.poll(() => evalHost<string>("document.readyState")).toBe("complete");
+
+            const tabId = 4;
+            const windowId = 100;
+            stubChromeForTab(tabId, windowId, url);
+
+            const bridge = createChromeBridge(send, targetId, tabId);
+            forwardEvent = bridge.onEvent;
+            const cdp = new ChromiumCdp(bridge.api);
+            vi.spyOn(cdp, "prepareInputTimestamp").mockImplementation(async () => ({
+              timestamp: Date.now(),
+              nativeTimestamp: Date.now() / 1000,
+              assertValid: () => {},
+            }));
+
+            const sessions = new SessionManager({
+              agentWindow: {
+                create: async () => ({ windowId, initialTabIds: [tabId] }),
+                remove: async () => {},
+                ensureActiveTab: async () => tabId,
+              },
+            });
+            await sessions.start("webmcp");
+
+            const cooperation = new CooperationController({
+              sessions,
+              readFrames: async (_tabId, _input, _lease, _repairs, _hidden, _timeoutMs, signal) => {
+                signal?.throwIfAborted();
+                return { frames: new Map([[0, makeFrameState(url)]]), gaps: [] };
+              },
+              resumeFrames: async () => {},
+              changed: () => {},
+            });
+            cooperation.startSession("webmcp");
+
+            let allowed = false;
+            const prefs = new InteractionPreferenceStore();
+            vi.spyOn(prefs, "readyOrFallback").mockResolvedValue(undefined);
+            vi.spyOn(prefs, "get").mockImplementation(() => ({
+              ...DEFAULT_INTERACTION_PREFERENCES,
+              allowWebMcp: allowed,
+            }));
+            const { transport, deliver, waitForResponse } = fakeTransport();
+            const dispatcher = new ToolDispatcher({
+              transport,
+              sessions,
+              cooperation,
+              cdp,
+              interactionPreferences: prefs,
+            });
+            dispatcher.start();
+            try {
+              const request = async (method: string, params: Record<string, unknown> = {}) => {
+                const id = crypto.randomUUID();
+                deliver({ id, method, params: { session_id: "webmcp", tab_id: tabId, ...params } });
+                return waitForResponse(id);
+              };
+              const discover = async () => {
+                const obs = await request("tool.observe", { webmcp: true });
+                expect(obs).toMatchObject({
+                  result: { webmcp: [{ name: "lookup", origin: new URL(url).origin }] },
+                });
+                return (obs as { result: { webmcp: { tool_id: string }[] } }).result.webmcp[0]!
+                  .tool_id;
+              };
+              const call = async (tool_id: string, args_json = '{"key":"A"}') => {
+                const sync = await request("tool.cooperate", {
+                  action: "sync",
+                  control_policy: "target",
+                });
+                const { context_id, observation_id } = (
+                  sync as { result: { context_id: string; observation_id: string } }
+                ).result;
+                return request("tool.webmcp_call", {
+                  context_id,
+                  observation_id,
+                  tool_id,
+                  args_json,
+                });
+              };
+              const empty = await request("tool.observe", { webmcp: true });
+              expect(empty).toHaveProperty("result.text");
+              expect(empty).not.toHaveProperty("result.webmcp");
+              // Chromium channels without the experimental API must retain regular observation.
+              if (
+                !(await evalHost(
+                  "!!document.modelContext?.getTools && !!document.modelContext?.executeTool",
+                ))
+              )
+                return;
+              const register = `(async()=>{
+                window.registration = new AbortController();
+                await document.modelContext.registerTool({
+                  name:"lookup",description:"Find a value",
+                  inputSchema:{type:"object",properties:{key:{type:"string"}},required:["key"]},
+                  execute:({key})=>{window.runs.push(key);return {content:[{type:"text",text:key}]}}
+                },{signal:window.registration.signal});
+                return true;
+              })()`;
+              expect(await evalHost(register)).toBe(true);
+              expect(await request("tool.observe")).not.toHaveProperty("result.webmcp");
+              expect(await request("tool.snapshot", { webmcp: true })).toMatchObject({
+                result: { webmcp: [{ name: "lookup" }] },
+              });
+              const id = await discover();
+              expect(await call(id)).toMatchObject({ error: { code: "permission_denied" } });
+              allowed = true;
+              expect(await call(id, '{"key":1}')).toMatchObject({
+                error: { code: "invalid_params" },
+              });
+              expect(await evalHost("window.runs")).toEqual([]);
+              expect(await call(id)).toMatchObject({
+                result: { navigated: false, output: expect.stringContaining('"A"') },
+              });
+              expect(await call(id)).toMatchObject({ error: { code: "not_found" } });
+              const stale = await discover();
+              await evalHost("window.registration.abort()");
+              await expect
+                .poll(() => evalHost("document.modelContext.getTools().then(tools=>tools.length)"))
+                .toBe(0);
+              expect(await evalHost(register)).toBe(true);
+              expect(await call(stale)).toMatchObject({ error: { code: "not_found" } });
+              expect(await evalHost("window.runs")).toEqual(["A"]);
+              const old = await discover();
+              await send("Page.navigate", { url: url + "?next" }, monitorSession);
+              await expect.poll(() => evalHost("location.search")).toBe("?next");
+              expect(await evalHost(register)).toBe(true);
+              expect(await call(old)).toMatchObject({ error: { code: "not_found" } });
+              expect(await evalHost("window.runs")).toEqual([]);
+            } finally {
+              dispatcher.stop();
+              cdp.dispose();
+              vi.unstubAllGlobals();
+            }
+          },
+        );
+      } finally {
+        server.close();
+      }
+    }, 60000);
+
     it("unblocks hanging evaluate on cancel, releases activeDialogOperations, recovers click/observe/evaluate, and avoids unhandled rejections", async () => {
       const server = createServer((_req, res) => {
         res.setHeader("Content-Type", "text/html; charset=utf-8");

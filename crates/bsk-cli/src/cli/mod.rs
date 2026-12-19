@@ -53,6 +53,7 @@ pub mod update;
 pub mod upload;
 pub mod video;
 pub mod waits;
+pub mod webmcp;
 pub mod wheel;
 pub mod window;
 
@@ -311,6 +312,10 @@ pub enum Command {
     #[command(aliases = ["eval", "js"])]
     Evaluate(EvaluateArgs),
 
+    /// Invoke a page tool explicitly discovered with observe --webmcp or snapshot --webmcp.
+    #[command(name = "webmcp-call")]
+    WebMcpCall(webmcp::WebMcpArgs),
+
     /// Wait for a page-lifecycle event.
     #[command(name = "wait-for-navigation")]
     WaitForNavigation(WaitForNavigationArgs),
@@ -382,6 +387,7 @@ fn command_caller_action_metadata_policy(command: &Command) -> bsk_protocol::Act
         Command::Fill(_) => (Method::ToolFill, None),
         Command::Press(_) => (Method::ToolPress, None),
         Command::Select(_) => (Method::ToolSelect, None),
+        Command::WebMcpCall(_) => (Method::ToolWebMcpCall, None),
         Command::Evaluate(_) => (Method::ToolEvaluate, None),
         Command::Emulate(_) => (Method::ToolEmulate, None),
         Command::Window(WindowCmd {

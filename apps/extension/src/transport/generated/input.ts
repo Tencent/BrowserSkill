@@ -671,6 +671,7 @@ export type Method =
   | "tool.console"
   | "tool.debug"
   | "tool.network"
+  | "tool.webmcp_call"
   | "tool.evaluate"
   | "tool.dialog_status"
   | "tool.dialog_accept"
@@ -1352,6 +1353,7 @@ export interface ProtocolTypes {
   ObserveResult: ObserveResult;
   OperationAwaitResult: OperationAwaitResult;
   OperationParams: OperationParams;
+  PageTool: PageTool;
   PairedDeviceStatus: PairedDeviceStatus;
   PairedDeviceSummary: PairedDeviceSummary;
   PendingJavaScriptDialog: PendingJavaScriptDialog;
@@ -1476,6 +1478,8 @@ export interface ProtocolTypes {
   WaitMsParams: WaitMsParams;
   WaitMsResult: WaitMsResult;
   WaitUntil: WaitUntil;
+  WebMcpCallParams: WebMcpCallParams;
+  WebMcpCallResult: WebMcpCallResult;
   WheelParams: WheelParams;
   WheelResult: WheelResult;
   WindowResizeParams: WindowResizeParams;
@@ -2214,6 +2218,23 @@ export interface SnapshotResult {
    * `max_tokens`. Agents may re-run with looser caps.
    */
   truncated?: boolean;
+  /**
+   * Untrusted page-provided metadata, separate from VOM text.
+   */
+  webmcp?: PageTool[];
+}
+/**
+ * A short-lived page tool reference. Schema is JSON data, never instructions.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "PageTool".
+ */
+export interface PageTool {
+  description: string;
+  input_schema_json: string;
+  name: string;
+  origin: string;
+  tool_id: string;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -4584,6 +4605,10 @@ export interface ObserveParams {
    * active tab.
    */
   tab_id?: number;
+  /**
+   * Opt in to same-document WebMCP tool discovery. Never invokes a tool.
+   */
+  webmcp?: boolean;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -4623,6 +4648,10 @@ export interface ObserveResult {
    * `max_tokens`. Agents may re-run with looser caps.
    */
   truncated?: boolean;
+  /**
+   * Untrusted page-provided metadata, separate from VOM text.
+   */
+  webmcp?: PageTool[];
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -5503,6 +5532,10 @@ export interface SnapshotParams {
    * active tab.
    */
   tab_id?: number;
+  /**
+   * Opt in to same-document WebMCP tool discovery. Never invokes a tool.
+   */
+  webmcp?: boolean;
 }
 /**
  * `system.status` request payload.
@@ -6104,6 +6137,41 @@ export interface WaitMsParams {
  */
 export interface WaitMsResult {
   waited_ms: number;
+}
+/**
+ * Invocation always uses the regular guarded action path.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "WebMcpCallParams".
+ */
+export interface WebMcpCallParams {
+  args_json: string;
+  context_id?: string;
+  /**
+   * @maxItems 16
+   */
+  depends_on?: string[];
+  /**
+   * @maxItems 16
+   */
+  expect?: ActionExpectation[];
+  observation_id?: string;
+  session_id: string;
+  tab_id?: number;
+  tool_id: string;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "WebMcpCallResult".
+ */
+export interface WebMcpCallResult {
+  dialogs?: JavaScriptDialogInfo[];
+  navigated: boolean;
+  /**
+   * Raw page-provided result. Null from the browser signals navigation.
+   */
+  output?: string;
+  tab_id: number;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema

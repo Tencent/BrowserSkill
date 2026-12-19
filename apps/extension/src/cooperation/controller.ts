@@ -2163,8 +2163,11 @@ export class CooperationController implements ControlAuthority {
         message: "depends_on requires strict policy; use explicit expect checks with target policy",
         data: { phase: "precondition", effect_state: "none" },
       };
-    const script = req.method === "tool.evaluate";
-    if (params.unverified !== undefined && (!script || typeof params.unverified !== "boolean"))
+    const script = req.method === "tool.evaluate" || req.method === "tool.webmcp_call";
+    if (
+      params.unverified !== undefined &&
+      (req.method !== "tool.evaluate" || typeof params.unverified !== "boolean")
+    )
       return {
         code: "invalid_params",
         message: "unverified is a boolean accepted only by evaluate",
@@ -2987,14 +2990,11 @@ export class CooperationController implements ControlAuthority {
           onInputClockError: (error) => {
             checkFailure = error.toRpcError();
           },
-          scriptedEffect: req.method === "tool.evaluate",
+          scriptedEffect: script,
           prepare: async (input, method, stepParams) => {
             const completing = boundObjectCompletion(input, method, stepParams);
             assert(completing);
-            if (
-              (targeted || completing) &&
-              isInternalActionStep(input, method, req.method === "tool.evaluate")
-            ) {
+            if ((targeted || completing) && isInternalActionStep(input, method, script)) {
               if (!nativeInputStarted && primaryEffect(method ?? "") && expectations.length > 0) {
                 await verifyExpectations();
               }
@@ -3136,7 +3136,7 @@ export class CooperationController implements ControlAuthority {
       if (
         !signal.aborted &&
         !state.stopped &&
-        ["tool.evaluate", "tool.upload"].includes(req.method)
+        ["tool.evaluate", "tool.webmcp_call", "tool.upload"].includes(req.method)
       ) {
         const intact = !state.unavailable && state.epoch === epoch;
         const postActionReplyTimeoutMs =

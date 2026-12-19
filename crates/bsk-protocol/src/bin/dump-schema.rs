@@ -196,6 +196,7 @@ mod tests {
             "screenshot_full_page",
             "debug",
             "evaluate",
+            "webmcp_call",
         ] {
             let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
                 .join(format!("schema/tool_{operation}_params.json"));

@@ -292,6 +292,7 @@ methods! {
     ToolConsole => ("tool.console", ConsoleParams, ConsoleResult),
     ToolDebug => ("tool.debug", DebugParams, DebugResult),
     ToolNetwork => ("tool.network", NetworkParams, NetworkResult),
+    ToolWebMcpCall => ("tool.webmcp_call", WebMcpCallParams, WebMcpCallResult),
     ToolEvaluate => ("tool.evaluate", EvaluateParams, EvaluateResult),
     ToolDialogStatus => ("tool.dialog_status", DialogStatusParams, DialogStatusResult),
     ToolDialogAccept => ("tool.dialog_accept", DialogHandleParams, DialogHandleResult),
@@ -880,6 +881,13 @@ impl Method {
                 wal: Always, dialog: Gated, queue: Serial, implicit_session: Always, auto_inject: Always, tab_transition: false,
                 background: Accessible, resume: Effect, opens_tabs: false, auto_borrow_write: true, cooperation: GuardedAction, dom_targeted: false, bootstrap: false,
                 debug_evidence: Action, audit_key: Some("evaluate"), recipe: Skip { reason: "script" }
+            ),
+            Self::ToolWebMcpCall => method_spec!(
+                owner: Extension, effect: BrowserMutation, action_metadata: Full, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: true, outcome: EffectAwarePage,
+                wal: Always, dialog: Gated, queue: Serial, implicit_session: Always, auto_inject: Always, tab_transition: false,
+                background: Accessible, resume: Effect, opens_tabs: false, auto_borrow_write: true, cooperation: GuardedAction, dom_targeted: false, bootstrap: false,
+                debug_evidence: Action, audit_key: Some("webmcp_call"), recipe: Skip { reason: "document-scoped tool" }
             ),
             Self::ToolDialogStatus => method_spec!(
                 owner: Extension, effect: PassiveRead, action_metadata: None, remote_allowed: true,
