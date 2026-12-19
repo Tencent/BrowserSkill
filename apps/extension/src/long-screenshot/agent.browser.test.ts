@@ -90,6 +90,7 @@ async function withAgent(
     KIMI_CODE_HOME: path.join(fixtureHome, ".kimi-code"),
     HERMES_HOME: path.join(fixtureHome, ".hermes"),
     DSH_HOME: path.join(fixtureHome, ".dsh"),
+    CLAUDE_CONFIG_DIR: path.join(fixtureHome, ".claude"),
     BSK_HOME: directory,
     BSK_AUTO_START: "0",
     BSK_AUTO_UPDATE: "off",

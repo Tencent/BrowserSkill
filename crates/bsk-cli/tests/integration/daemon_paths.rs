@@ -64,6 +64,7 @@ fn doctor_reports_unwritable_resolved_home_without_changing_resolution() {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_bsk"));
         cmd.args(["--json", "doctor"])
             .env("HOME", &blocked)
+            .env("CLAUDE_CONFIG_DIR", blocked.join(".claude"))
             .env_remove("BSK_HOME")
             .env("BSK_AUTO_START", "0")
             .env("BSK_AUTO_UPDATE", "off")

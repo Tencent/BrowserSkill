@@ -16,6 +16,7 @@ fn command(home: &Path, args: &[&str]) -> Command {
     cmd.args(args)
         .env("BSK_HOME", home)
         .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env_remove("BSK_AUTO_START")
         .env("BSK_AUTO_UPDATE", "off")
         // Disabling installation still allows a background manifest fetch.
