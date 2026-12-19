@@ -81,12 +81,17 @@ describe("CDP target URL guard", () => {
     expect(cdpBlockedUrlReason("https://example.test/path")).toBeNull();
     expect(cdpBlockedUrlReason("http://example.test/path")).toBeNull();
     expect(cdpBlockedUrlReason("about:blank")).toBeNull();
+    expect(cdpBlockedUrlReason("about:BLANK")).toBeNull();
   });
 
   it("blocks browser and extension internal pages", () => {
     expect(cdpBlockedUrlReason("chrome-extension://abc/options.html")).toBe("chrome-extension:");
     expect(cdpBlockedUrlReason("chrome://extensions")).toBe("chrome:");
     expect(cdpBlockedUrlReason("about:newtab")).toBe("about:");
+    expect(cdpBlockedUrlReason("moz-extension://abc/options.html")).toBe("moz-extension:");
+    expect(cdpBlockedUrlReason("resource://gre/modules/")).toBe("resource:");
+    expect(cdpBlockedUrlReason("chrome-search://local-ntp/")).toBe("chrome-search:");
+    expect(cdpBlockedUrlReason("chrome-untrusted://terminal/")).toBe("chrome-untrusted:");
   });
 
   it("returns a structured permission error before page CDP access", () => {
