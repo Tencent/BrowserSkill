@@ -3806,3 +3806,54 @@ describe("selection evidence", () => {
     });
   });
 });
+
+describe("delegated popover actions", () => {
+  const render = (
+    popup: boolean,
+    keyboard: boolean,
+    disabled = false,
+    layer: Partial<VomNode> = {},
+  ) =>
+    renderVom(
+      scene([
+        node({ id: 1, tag: "div", attrs: popup ? { popover: "manual" } : {}, ...layer }),
+        node({ id: 2, parentId: 1, tag: "ul", role: "list", clickable: true, name: "Price Stock" }),
+        ...["Price", "Stock"].map((name, i) =>
+          node({
+            id: 3 + i,
+            rect: { x: 0, y: i * 32, w: 140, h: 30 },
+            parentId: 2,
+            tag: "li",
+            role: "listitem",
+            ...(i === 0 ? { name } : { text: name }),
+            attrs: keyboard ? { tabindex: i === 0 ? "-1" : "0" } : {},
+            disabled: i === 1 && disabled,
+          }),
+        ),
+      ]),
+    );
+  it("keeps plain lists and passive text out of popup action recovery", () => {
+    for (const result of [render(false, true), render(true, false)]) {
+      expect(result.text).not.toMatch(/@e\d+ button "Price"/);
+    }
+  });
+  it("requires positive stacking evidence for a custom floating menu", () => {
+    for (const position of ["absolute", "fixed"]) {
+      expect(render(false, true, false, { position, zIndex: 10 }).text).toMatch(
+        /@e\d+ button "Price"/,
+      );
+      expect(render(false, true, false, { position }).text).not.toMatch(/@e\d+ button "Price"/);
+    }
+    expect(render(false, true, false, { position: "relative", zIndex: 10 }).text).not.toMatch(
+      /@e\d+ button "Price"/,
+    );
+  });
+  it("keeps text-only labels when a menu item has no accessible name", () => {
+    expect(render(true, true).text).toMatch(/@e\d+ button "Stock"/);
+  });
+  it("does not promote disabled items", () => {
+    const result = render(true, true, true);
+    expect(result.text).toMatch(/@e\d+ button "Price"/);
+    expect(result.text).not.toMatch(/@e\d+ button "Stock"/);
+  });
+});

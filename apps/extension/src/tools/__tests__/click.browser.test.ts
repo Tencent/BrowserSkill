@@ -38,6 +38,115 @@ interface CdpEvent {
 type CdpEventListener = Parameters<CdpDebuggerApi["onEvent"]["addListener"]>[0];
 
 describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser click readiness", () => {
+  it("targets the visible popup across shadow boundaries despite a hidden duplicate", async () => {
+    const { withChrome } = await import(
+      new URL(
+        "../../../../../evals/browser/cases/regression/snapshot-coordinates/chrome.mjs",
+        import.meta.url,
+      ).href
+    );
+    await withChrome(
+      { executable: process.env.BSK_TEST_CHROME, deviceScale: 1, zoom: 1, startupTimeout: 30_000 },
+      async (send: Send) => {
+        const url = "about:blank";
+        const { targetId } = await send<{ targetId: string }>("Target.createTarget", { url });
+        const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", {
+          targetId,
+          flatten: true,
+        });
+        await send("Page.bringToFront", {}, sessionId);
+        const evaluate = async (expression: string) => {
+          const r = await send<{ result: { value: unknown }; exceptionDetails?: unknown }>(
+            "Runtime.evaluate",
+            { expression, returnByValue: true },
+            sessionId,
+          );
+          expect(r.exceptionDetails).toBeUndefined();
+          return r.result.value;
+        };
+        const manager = new SessionManager({
+          agentWindow: {
+            create: async () => ({ windowId: 100, initialTabIds: [] }),
+            remove: async () => {},
+            ensureActiveTab: async () => 4,
+          },
+        });
+        const ctx = await manager.start("popup");
+        ctx.agentCreatedTabs.add(4);
+        const cdp: CdpRunner = createStubCdpRunner({
+          send: <T>(_tabId: number, method: string, params?: object) =>
+            send<T>(method, params, sessionId),
+          getAttachmentId: () => sessionId,
+        });
+        const tab = { id: 4, windowId: 100, url, active: true };
+        const tabsApi = {
+          get: async () => tab,
+          query: async () => [tab],
+        } as unknown as typeof chrome.tabs;
+        const params = { session_id: ctx.sessionId, tab_id: 4 };
+        for (const mode of ["light", "open", "closed", "floating", "nested"]) {
+          await evaluate(`(()=>{
+            document.body.innerHTML='<button class="item" hidden onclick="window.clicked=1">Change price</button><div id="host"></div>';
+            window.clicked=0;
+            const host=document.querySelector("#host");
+            const mode="${mode}";
+            const custom=mode==="floating" || mode==="nested";
+            let root=host;
+            if(mode==="open" || mode==="closed") root=host.attachShadow({mode});
+            if(mode==="nested"){
+              const inner=host.attachShadow({mode:"closed"}).appendChild(document.createElement("div"));
+              root=inner.attachShadow({mode:"closed"});
+            }
+            const popup=custom ? 'style="position:absolute;z-index:2100;top:80px;left:80px"' : 'popover="manual"';
+            const dialog=custom ? '<div role="dialog" hidden style="position:fixed;top:60px;left:60px;z-index:2101"><button>Confirm</button></div>' : '<dialog><button>Confirm</button></dialog>';
+            root.innerHTML='<div '+popup+'><ul style="list-style:none"><li tabindex="-1" class="item"><span>Change price</span></li><li tabindex="-1">Change stock</li></ul></div>'+dialog;
+            const menu=root.firstElementChild;
+            const confirm=root.lastElementChild;
+            if(!custom) menu.showPopover();
+            root.querySelector("ul").addEventListener("click", e=>{
+              window.clicked = !e.isTrusted ? -1 : e.target.closest(".item") ? 2 : e.target.closest("li") ? 3 : 0;
+              if (window.clicked === 3) {
+                if(custom){ menu.hidden=true; confirm.hidden=false; }
+                else { menu.hidePopover(); confirm.showModal(); }
+              }
+            });
+            confirm.querySelector("button").addEventListener("click", e=>{
+              window.clicked = e.isTrusted ? 4 : -1;
+              if(custom) confirm.hidden=true; else confirm.close();
+            });
+          })()`);
+          const obs = await handleObserve(manager, params, { cdp, tabsApi });
+          if (!("text" in obs)) throw new Error(JSON.stringify(obs));
+          expect(obs.text).not.toContain('button "Change price Change stock"');
+          for (const [name, expected] of [
+            ["Change price", 2],
+            ["Change stock", 3],
+          ] as const) {
+            const matches = Array.from(
+              obs.text.matchAll(new RegExp('(@e\\d+) button "' + name + '"', "g")),
+            );
+            expect(matches, mode + ": " + obs.text).toHaveLength(1);
+            const ref = matches[0]![1]!;
+            const clicked = await handleClick(manager, { ...params, ref }, { cdp, tabsApi });
+            expect(clicked, mode).not.toHaveProperty("code");
+            expect(await evaluate("window.clicked"), mode).toBe(expected);
+          }
+          const dialog = await handleObserve(manager, params, { cdp, tabsApi });
+          if (!("text" in dialog)) throw new Error(JSON.stringify(dialog));
+          expect(dialog.text).not.toContain("Change stock");
+          const confirm = /(@e\d+) button "Confirm"/.exec(dialog.text);
+          expect(confirm, mode + ": " + dialog.text).not.toBeNull();
+          const result = await handleClick(
+            manager,
+            { ...params, ref: confirm![1]! },
+            { cdp, tabsApi },
+          );
+          expect(result, mode).not.toHaveProperty("code");
+          expect(await evaluate("window.clicked"), mode).toBe(4);
+        }
+      },
+    );
+  }, 60000);
   it("delivers hidden native input, preserves disabled semantics and restores visibility", async () => {
     const server = createServer((_request, response) => {
       response.setHeader("Content-Type", "text/html");
