@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 设置非空的 `CLAUDE_CONFIG_DIR` 后，`bsk install-skill --harness claude-code` 会在指定目录安装技能，并在加上 `--mcp` 时写入 MCP 服务器配置。此前命令虽报告成功，文件却写到了默认位置，Claude Code 因此无法在指定目录中找到它们。如果对应进程也设置了该变量，`--list`、`bsk doctor` 和技能自动同步也会使用指定目录。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增

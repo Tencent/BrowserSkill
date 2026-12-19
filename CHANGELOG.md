@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- When `CLAUDE_CONFIG_DIR` is set to a non-empty value, `bsk install-skill --harness claude-code` installs the skill in that directory, and `--mcp` writes the MCP server entry there. The command previously reported success but wrote to the default locations, so Claude Code did not find them in that directory. `--list`, `bsk doctor`, and automatic skill sync also use that directory if their own process has the variable.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
