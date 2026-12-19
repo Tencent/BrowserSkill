@@ -22,13 +22,21 @@ export function isCdpExtensionAccessDenied(error: unknown): boolean {
 
 /** Preserve more specific reasons, especially file-transfer outcome/cleanup details. */
 export function classifyCdpError(error: RpcError): RpcError {
+  if (error.code !== "cdp_failed" || error.data?.reason) return error;
   if (
-    error.code !== "cdp_failed" ||
-    error.data?.reason ||
-    !isCdpExtensionAccessDenied(error.message)
+    !error.data?.recovery &&
+    /^host access is restricted by policy\.?$/i.test(error.message.trim())
   ) {
-    return error;
+    return {
+      ...error,
+      data: {
+        ...error.data,
+        recovery:
+          "This browser blocked debugger access. Check the extension host policies with your administrator. If no policy is configured, this browser build may not support debugger access. Try a supported browser where access is permitted.",
+      },
+    };
   }
+  if (!isCdpExtensionAccessDenied(error.message)) return error;
   return {
     ...error,
     data: { ...error.data, reason: "cdp_extension_access_denied" },
