@@ -94,7 +94,9 @@ impl HarnessId {
         match self {
             HarnessId::Codex => home.join(".agents").join("skills"),
             HarnessId::CodexInternal => home.join(".codex-internal").join("skills"),
-            HarnessId::ClaudeCode => home.join(".claude").join("skills"),
+            HarnessId::ClaudeCode => claude_config_dir(home)
+                .unwrap_or_else(|| home.join(".claude"))
+                .join("skills"),
             HarnessId::ClaudeCodeInternal => home.join(".claude-internal").join("skills"),
             HarnessId::Cursor => home.join(".cursor").join("skills"),
             HarnessId::Openclaw => home.join(".openclaw").join("skills"),
@@ -155,7 +157,11 @@ impl HarnessId {
                 }
             }
             HarnessId::ClaudeCode => {
-                if home.join(".claude").is_dir() {
+                if let Some(config_dir) = claude_config_dir(home) {
+                    if config_dir.is_dir() {
+                        push(&format!("$CLAUDE_CONFIG_DIR ({})", config_dir.display()));
+                    }
+                } else if home.join(".claude").is_dir() {
                     push("~/.claude");
                 }
                 if command_exists("claude") {
@@ -359,6 +365,19 @@ pub fn parse_harness_id(raw: &str) -> Result<HarnessId> {
 
 pub(crate) fn home_dir() -> Result<PathBuf> {
     dirs::home_dir().ok_or_else(|| anyhow::anyhow!("could not resolve home directory"))
+}
+
+/// `$CLAUDE_CONFIG_DIR` when set and non-empty, used exactly as supplied. It replaces
+/// `~/.claude` and also holds `.claude.json`
+/// (<https://code.claude.com/docs/en/claude-directory#directory-locations>).
+/// It describes the current user's profile, so it never redirects another `home`.
+pub(super) fn claude_config_dir(home: &Path) -> Option<PathBuf> {
+    if dirs::home_dir().as_deref() != Some(home) {
+        return None;
+    }
+    std::env::var_os("CLAUDE_CONFIG_DIR")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
 }
 
 /// Kimi Code CLI 的数据根目录：`KIMI_CODE_HOME` 设置时用之，否则 `~/.kimi-code`
@@ -571,6 +590,10 @@ mod tests {
         assert_eq!(
             HarnessId::CodexInternal.skills_dir_for_home(home),
             PathBuf::from("/home/user/.codex-internal/skills")
+        );
+        assert_eq!(
+            HarnessId::ClaudeCode.skills_dir_for_home(home),
+            PathBuf::from("/home/user/.claude/skills")
         );
         assert_eq!(
             HarnessId::ClaudeCodeInternal.skills_dir_for_home(home),
