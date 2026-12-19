@@ -234,8 +234,7 @@ async fn tab_list_round_trips_through_ipc_queue_and_ws() {
     handle.shutdown().await;
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_call_in_flight_when_the_extension_disconnects_names_the_disconnect() {
+async fn disconnect_during_call(method: Method, mut params: Value) -> (String, RpcError) {
     let (handle, sock) = spawn_daemon().await;
     let mut ws = connect_ext(handle.ws_addr()).await;
     let _ = do_handshake(&mut ws).await;
@@ -262,7 +261,7 @@ async fn a_call_in_flight_when_the_extension_disconnects_names_the_disconnect() 
                         .await
                         .unwrap();
                 }
-                Method::ToolTabList => {
+                Method::ToolTabList | Method::ToolClick => {
                     let _ = ws.close(None).await;
                     return;
                 }
@@ -272,26 +271,42 @@ async fn a_call_in_flight_when_the_extension_disconnects_names_the_disconnect() 
     });
 
     let session_id = ipc_session_start(&sock).await;
+    params["session_id"] = json!(session_id);
     let started = std::time::Instant::now();
-    let err = ipc_tool_call::<_, TabListResult>(
-        &sock,
-        Method::ToolTabList,
-        TabListParams {
-            session_id,
-            scope: TabScope::User,
-        },
-    )
-    .await
-    .expect_err("the socket closed before answering");
+    let err = ipc_tool_call::<_, Value>(&sock, method, params)
+        .await
+        .expect_err("the socket closed before answering");
     assert!(
         started.elapsed() < Duration::from_secs(5),
         "the disconnect must settle the call, elapsed {:?}",
         started.elapsed()
     );
-    assert_eq!(err.code, ErrorCode::ProtocolError);
-    assert_eq!(err.data.unwrap()["reason"], "extension_disconnected");
     extension.await.unwrap();
     handle.shutdown().await;
+    (session_id, err)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_call_in_flight_when_the_extension_disconnects_names_the_disconnect() {
+    let (_, err) =
+        disconnect_during_call(Method::ToolTabList, json!({"scope": TabScope::User})).await;
+    assert_eq!(err.code, ErrorCode::ProtocolError);
+    assert_eq!(err.data.unwrap()["reason"], "extension_disconnected");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn click_disconnect_preserves_the_link_cause_and_uncertain_effect() {
+    let (session_id, err) =
+        disconnect_during_call(Method::ToolClick, json!({"ref": "@e1", "tab_id": 42})).await;
+    assert_eq!(err.code, ErrorCode::ProtocolError);
+    let data = err.data.unwrap();
+    assert_eq!(data["reason"], "input_outcome_unknown");
+    assert_eq!(data["effect_state"], "unknown");
+    assert_eq!(data["phase"], "transport");
+    assert_eq!(data["transport_reason"], "extension_disconnected");
+    assert_eq!(data["session_id"], session_id);
+    assert_eq!(data["browser_id"], TEST_EXT_ID);
+    assert_eq!(data["tab_id"], 42);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

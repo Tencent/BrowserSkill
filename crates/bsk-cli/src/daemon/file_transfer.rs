@@ -664,6 +664,8 @@ fn new_id() -> String {
 }
 
 fn set_private_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = path;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -673,6 +675,8 @@ fn set_private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 fn set_private_file(file: &File) -> std::io::Result<()> {
+    #[cfg(not(unix))]
+    let _ = file;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
