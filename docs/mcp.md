@@ -20,9 +20,10 @@ The MCP option supports those three harnesses. It uses the absolute path to the
 running `bsk` executable and preserves other settings. An existing different
 `browser-skill` server entry is left untouched; edit it manually if you want to
 replace it. Codex uses `$CODEX_HOME/config.toml` when `CODEX_HOME` is set, or
-`~/.codex/config.toml` otherwise. Claude Code uses `~/.claude.json` and Cursor
-uses `~/.cursor/mcp.json`. Restart the client after changing its configuration.
-If the executable is moved, update the entry to its new path.
+`~/.codex/config.toml` otherwise. Claude Code uses `$CLAUDE_CONFIG_DIR/.claude.json`
+when `CLAUDE_CONFIG_DIR` is set to a non-empty value, or `~/.claude.json`
+otherwise. Cursor uses `~/.cursor/mcp.json`. Restart the client after changing
+its configuration. If the executable is moved, update the entry to its new path.
 
 Alternatively, configure Codex with `codex mcp add browser-skill -- bsk mcp`,
 or add the following server entry to a client's MCP configuration:
