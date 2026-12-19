@@ -519,6 +519,84 @@ describe("WSTransport physical connect timeout", () => {
     await t.disconnect();
   });
 
+  it.each(["open", "close"])("keeps the replacement timeout after a stale %s", async (event) => {
+    const t = makeTransport(10);
+    const interrupted = expect(t.connect()).rejects.toThrow("disconnect during connect");
+    const first = lastSocket();
+    await t.disconnect();
+    await interrupted;
+
+    t.setUrl("ws://127.0.0.1:9222");
+    const pending = t.connect();
+    const replacement = lastSocket();
+    await vi.advanceTimersByTimeAsync(5);
+    if (event === "open") first.open();
+    else first.emitClose();
+    expect(t.state).toBe("connecting");
+    await vi.advanceTimersByTimeAsync(5);
+    expect(replacement.closeCalls).toBe(1);
+    await vi.advanceTimersByTimeAsync(5);
+    expect(FakeSocket.instances).toHaveLength(3);
+    expect(lastSocket().url).toBe(replacement.url);
+    lastSocket().open();
+    await pending;
+    expect(t.state).toBe("connected");
+    await t.disconnect();
+  });
+
+  it("does not reject a new connect started by a disconnect listener", async () => {
+    const t = makeTransport(10);
+    const interrupted = t.connect();
+    const rejection = expect(interrupted).rejects.toThrow("disconnect during connect");
+    let retry: Promise<void> | undefined;
+    const listener = t.onConnectionStateChange((state) => {
+      if (state === "disconnected") retry = t.connect();
+    });
+    await t.disconnect();
+    listener.dispose();
+    await rejection;
+    expect(retry).toBeDefined();
+    expect(retry).not.toBe(interrupted);
+    lastSocket().open();
+    await retry;
+    expect(t.state).toBe("connected");
+    await t.disconnect();
+  });
+
+  it("settles an opened connection before a listener switches endpoints", async () => {
+    const t = makeTransport(10);
+    const initial = t.connect();
+    let next: Promise<void> | undefined;
+    const listener = t.onConnectionStateChange((state) => {
+      if (state !== "connected") return;
+      listener.dispose();
+      void t.disconnect();
+      t.setUrl("ws://127.0.0.1:9222");
+      next = t.connect();
+    });
+    lastSocket().open();
+    await initial;
+    expect(next).toBeDefined();
+    expect(t.connect()).toBe(next);
+    lastSocket().open();
+    await next;
+    expect(t.state).toBe("connected");
+    await t.disconnect();
+  });
+
+  it("closes a pending socket when disabled from the connecting notification", async () => {
+    const t = makeTransport(10);
+    t.onConnectionStateChange((state) => {
+      if (state === "connecting") void t.disconnect();
+    });
+    await expect(t.connect()).rejects.toThrow("disconnect during connect");
+    expect(lastSocket().closeCalls).toBe(1);
+    lastSocket().open();
+    await vi.advanceTimersByTimeAsync(100);
+    expect(t.state).toBe("disconnected");
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+
   it("leaves a socket that opens in time untouched", async () => {
     const t = makeTransport(10);
     const pending = t.connect();
