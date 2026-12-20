@@ -1826,7 +1826,14 @@ def gate(root):
             if not set(c.get("required_commands", [])).issubset(actual):
                 raise ValueError("Required commands not executed")
             for cmd, minimum in c.get("required_command_counts", {}).items():
-                count = sum(m["command"] == cmd and m["exit_code"] == 0 for m in metas)
+                if c.get("negative") and not c.get("allow_zero_rejection"):
+                    count = sum(
+                        m["command"] == cmd and m["exit_code"] != 0 for m in metas
+                    )
+                else:
+                    count = sum(
+                        m["command"] == cmd and m["exit_code"] == 0 for m in metas
+                    )
                 if count < minimum:
                     raise ValueError(
                         "Insufficient actual calls for "

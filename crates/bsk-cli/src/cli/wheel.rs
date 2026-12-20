@@ -46,6 +46,10 @@ pub struct WheelArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 pub fn dispatch(
@@ -76,6 +80,7 @@ pub fn dispatch(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: WheelResult = op_ctx.call(
         info.sock_path,
@@ -93,8 +98,9 @@ pub fn dispatch(
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = crate::cli::interaction::synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "wheel ok tab={} target={target} at=({}, {}) delta=({}, {})",
+                "wheel ok tab={} target={target} at=({}, {}) delta=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y, reply.delta_x, reply.delta_y
             );
             print_dialog_summaries(&reply.dialogs);
@@ -194,29 +200,33 @@ mod tests {
         assert!(validate_deltas(0.0, f64::NAN).is_err());
     }
 
+    /// A target conflict is caller-side validation (exit code 1); the other
+    /// rejected flags keep the transport-class local exit code 2.
     #[test]
     fn rejects_invalid_commands_before_starting_the_daemon() {
         use crate::cli::{Cli, Command};
         use clap::Parser;
-        for options in [
-            vec![],
-            vec!["--delta-y", "120", "--ref", ""],
-            vec!["--delta-y", "120", "--ref", "e3", "--selector", "#panel"],
-            vec!["--delta-y", "120", "--modifiers", "invalid"],
+        for (options, expected_exit) in [
+            (vec![], 2),
+            (vec!["--delta-y", "120", "--ref", ""], 2),
+            (
+                vec!["--delta-y", "120", "--ref", "e3", "--selector", "#panel"],
+                1,
+            ),
+            (vec!["--delta-y", "120", "--modifiers", "invalid"], 2),
         ] {
             let mut argv = vec!["bsk", "wheel", "--session", "s1"];
-            argv.extend(options);
+            argv.extend(options.clone());
             let Command::Wheel(args) = Cli::try_parse_from(argv).unwrap().command else {
                 panic!("wheel");
             };
-            assert!(matches!(
-                dispatch(
-                    args,
-                    &crate::cli::business_rpc::ClientContext::default(),
-                    Format::Json
-                ),
-                Err(CliError::Local(_))
-            ));
+            let error = dispatch(
+                args,
+                &crate::cli::business_rpc::ClientContext::default(),
+                Format::Json,
+            )
+            .expect_err("invalid wheel flags must fail locally");
+            assert_eq!(error.exit_code(), expected_exit, "{options:?}");
         }
     }
 }

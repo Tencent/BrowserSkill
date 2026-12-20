@@ -397,7 +397,13 @@ impl ClientContext {
         P: Serialize,
         R: DeserializeOwned + Send + 'static,
     {
-        let mut sock = super::ensure_daemon::resolve_effective_sock(&sock);
+        let mut meta = meta;
+        let effective = super::ensure_daemon::resolve_effective_sock(&sock);
+        if sock != effective {
+            meta.compact_vom = false;
+            meta.publish_baseline = false;
+        }
+        let mut sock = effective;
         let parent_cancel = stdin_cancellation();
         if cancel_requested() || parent_cancel.as_ref().is_some_and(|rx| *rx.borrow()) {
             CANCEL_REQUESTED.store(true, Ordering::Relaxed);
@@ -410,7 +416,7 @@ impl ClientContext {
             }));
         }
         let rpc_id: RpcId = format!("{}-{}", rpc_id_prefix, random_short_id());
-        let (params, meta) = self.prepare_envelope(&method, params, meta)?;
+        let (params, mut meta) = self.prepare_envelope(&method, params, meta)?;
         // Optimistic single-UDS fast path: connect once and send the target RPC directly.
         // Fail-safe auto-spawn: ONLY if initial connect() fails before any bytes are written
         // (NotFound / ConnectionRefused on an unverified optimistic daemon.json candidate),
@@ -429,6 +435,7 @@ impl ClientContext {
                         .map_err(CliError::Local)?;
                 check_daemon_protocol(&fresh_protocol).map_err(CliError::Local)?;
                 super::ensure_daemon::record_redirected_sock(&stale_sock, &fresh_info.sock_path);
+                meta = meta.for_daemon(&fresh_info);
                 sock = fresh_info.sock_path;
                 IpcClient::connect(sock.clone()).await?
             }
@@ -628,11 +635,21 @@ pub(crate) fn random_short_id() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+static STDIN_CONSUMED: AtomicBool = AtomicBool::new(false);
+
+/// Mark stdin as already consumed by CLI input (e.g. `plan --stdin` / `plan --steps -`)
+/// so `BSK_CANCEL_ON_STDIN_CLOSE=1` does not treat input EOF as parent cancellation.
+pub(crate) fn mark_stdin_consumed() {
+    STDIN_CONSUMED.store(true, Ordering::Relaxed);
+}
+
 /// Opt-in control pipe for parent processes that cannot send Ctrl-C (Node on
 /// Windows). One reader survives the short-lived runtimes used by multi-RPC
 /// commands such as upload. Ordinary CLI stdin and terminal Ctrl-C are unchanged.
 fn stdin_cancellation() -> Option<tokio::sync::watch::Receiver<bool>> {
-    if std::env::var("BSK_CANCEL_ON_STDIN_CLOSE").as_deref() != Ok("1") {
+    if STDIN_CONSUMED.load(Ordering::Relaxed)
+        || std::env::var("BSK_CANCEL_ON_STDIN_CLOSE").as_deref() != Ok("1")
+    {
         return None;
     }
     static CANCEL: std::sync::OnceLock<tokio::sync::watch::Receiver<bool>> =

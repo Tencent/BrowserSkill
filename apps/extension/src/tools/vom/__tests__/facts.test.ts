@@ -17,6 +17,33 @@ function node(id: number, parent: number | null): DecodedNode {
 }
 
 describe("document facts", () => {
+  it("matches reordered layout rows, including row zero, without conflating styles or bounds", async () => {
+    const { nodes } = await decodeDocument(
+      {
+        nodes: { backendNodeId: [1, 2, 3, 4], nodeName: [0, 0, 0, 0] },
+        layout: {
+          nodeIndex: [3, 0, 1],
+          styles: [
+            [1, 2],
+            [1, 3],
+            [1, 3],
+          ],
+          bounds: [
+            [0, 0, 20, 30],
+            [5, 5, 10, 10],
+            [5, 6, 10, 10],
+          ],
+        },
+      },
+      ["DIV", "static", "none", "auto"],
+    );
+    expect(nodes.map((n) => n.pointerEvents)).toEqual(["auto", "auto", "auto", "none"]);
+    expect(nodes[2].layout).toBeUndefined();
+    expect(nodes[0].layout?.styles).toBe(nodes[1].layout?.styles);
+    expect(nodes[0].layout?.bounds).not.toEqual(nodes[1].layout?.bounds);
+    expect(nodes[3].layout?.bounds).toEqual([0, 0, 20, 30]);
+  });
+
   it.each([
     1_000, 10_000, 100_000,
   ])("indexes deep and wide inputs of %i without copying ancestors", async (count) => {
@@ -894,6 +921,36 @@ describe("computed-style stealth prompt-injection stripper", () => {
     expect([...index.excludedBackendNodeIds].sort((a, b) => a - b)).toEqual([
       15, 16, 17, 18, 19, 40, 41,
     ]);
+  });
+
+  it("excludes zero-height or zero-width overflow:hidden/clip containers with hidden text", async () => {
+    const nodes: DecodedNode[] = [
+      styledNode(1, null, "body", { bounds: [0, 0, 1000, 800] }),
+      // Collapsed height:0 overflow:hidden container
+      styledNode(10, 1, "div", {
+        bounds: [10, 10, 300, 0],
+        styles: { "overflow-x": "visible", "overflow-y": "hidden" },
+        textContent: "COLLAPSED_HIDDEN_TEXT",
+      }),
+      styledNode(11, 10, "#text", { textContent: "COLLAPSED_HIDDEN_TEXT" }),
+      // Zero-width overflow:clip container
+      styledNode(20, 1, "div", {
+        bounds: [10, 40, 0, 24],
+        styles: { "overflow-x": "clip", "overflow-y": "visible" },
+        textContent: "CLIPPED_WIDTH_ZERO_TEXT",
+      }),
+      styledNode(21, 20, "#text", { textContent: "CLIPPED_WIDTH_ZERO_TEXT" }),
+      // Zero-height overflow:visible container (does NOT clip overflowing visible child)
+      styledNode(30, 1, "div", {
+        bounds: [10, 80, 300, 0],
+        styles: { "overflow-x": "visible", "overflow-y": "visible" },
+        textContent: "OVERFLOWING_VISIBLE_TEXT",
+      }),
+      styledNode(31, 30, "#text", { textContent: "OVERFLOWING_VISIBLE_TEXT" }),
+    ];
+
+    const index = await buildDocumentIndex(nodes);
+    expect([...index.excludedBackendNodeIds].sort((a, b) => a - b)).toEqual([10, 11, 20, 21]);
   });
 
   it("preserves font-size:0 <svg> icon badges with aria-label and >80-char accessible labels while stripping >80-char stealth payloads beside visible button text", async () => {

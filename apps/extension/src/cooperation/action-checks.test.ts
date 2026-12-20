@@ -325,7 +325,10 @@ describe("target actionability", () => {
     '<input autocomplete="one-time-code" value="private-value">',
     '<input autocomplete="billing cc-number" value="private-value">',
     '<input autocomplete="section-login Current-Password" value="private-value">',
-  ])("does not expose code or card values in condition failures: %s", async (html) => {
+    // A password shown as text, named or id'd like one.
+    '<input type="text" name="password" value="private-value">',
+    '<input id="login-pwd" value="private-value">',
+  ])("does not expose code, card or shown-password values in condition failures: %s", async (html) => {
     const f = fixture(html);
     const result = await checkExpectations(f.cdp, session, tab, [
       { target: "@e1", field: "value", equals: "old-value" },
