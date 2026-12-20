@@ -28,7 +28,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-**BrowserSkill 把你的 AI Agent 连接到 Chrome 或 Microsoft Edge，直接使用你已有的登录状态。** 交给它读取、点击、填表或排查问题。任务在独立、可见的 **Agent Window（代理窗口）** 中运行，需要时由你接手；也可以显式借用已有标签页，任务结束后归还。
+**BrowserSkill 把你的 AI Agent 连接到 Chrome、Microsoft Edge 或 Firefox，直接使用你已有的登录状态。** 交给它读取、点击、填表或排查问题。任务在独立、可见的 **Agent Window（代理窗口）** 中运行，需要时由你接手；也可以显式借用已有标签页，任务结束后归还。
 
 ## 看看实际效果
 
@@ -61,7 +61,9 @@ https://github.com/user-attachments/assets/959cb520-80ba-4b9e-b6d8-d94523b03693
   </tr>
 </table>
 
-这些 Agent，以及其他能调用 Shell 的 Agent，都可以通过同一套 **`bsk` CLI** 使用。**[DeepSeek Harness](#deepseek-harness-插件)** 还提供专用插件，直接使用浏览器工具并查看任务预览。Agent 和模型由你选择，BrowserSkill 负责连接浏览器。
+Qoder、Qoder CN 与 DeepSeek Harness 同样作为 skill 安装目标支持（`bsk install-skill --harness qoder`、`--harness qoder-cn` 和 `--harness dsh`）；**[DeepSeek Harness](#deepseek-harness-插件)** 同时提供轻量插件（`@wxg-prc-cpg/browser-skill-dsh-plugin`），自带 skill 注册与按需 `bsk` 安装引导。
+
+这些 Agent，以及其他能调用 Shell 的 Agent，都可以通过同一套 **`bsk` CLI** 使用；支持 MCP 的客户端也可通过 **`bsk mcp`** 接入（[MCP 配置](docs/mcp.md)）。Agent 和模型由你选择，BrowserSkill 负责连接浏览器。
 
 ## 能做什么
 
@@ -85,8 +87,8 @@ https://github.com/user-attachments/assets/959cb520-80ba-4b9e-b6d8-d94523b03693
 | 组件 | 支持环境 |
 | --- | --- |
 | CLI / daemon | macOS：Apple Silicon、Intel；Linux：x64、ARM64；Windows：x64 |
-| 浏览器扩展 | 基于 Chromium 125 或更新版本的 Chrome、Microsoft Edge。其他 Chromium 浏览器可能可用，但不保证兼容。 |
-| Agent 接入 | 能调用 Shell 的 Agent 配合 BrowserSkill skill，或 DeepSeek Harness 配合 [DSH 插件](#deepseek-harness-插件)。 |
+| 浏览器扩展 | Chrome、Microsoft Edge（Chromium 125+）以及 Firefox 153+（[Firefox 指南](docs/firefox.md)）。其他 Chromium 浏览器可能可用，但不保证兼容。 |
+| Agent 接入 | 能调用 Shell 或支持 MCP 的 Agent 配合 BrowserSkill skill（[MCP 配置](docs/mcp.md)）。 |
 
 ### 让 Agent 帮你安装
 
@@ -96,9 +98,9 @@ https://github.com/user-attachments/assets/959cb520-80ba-4b9e-b6d8-d94523b03693
 按照 https://raw.githubusercontent.com/Tencent/BrowserSkill/main/AGENT_INSTALL.md 的说明，在本机安装并配置 browser-skill。
 ```
 
-安装指南会引导 Agent 安装 CLI、选择对应的 skill 或 DSH 插件、检查连接，并完成第一次浏览器任务。你仍需在想使用的浏览器中安装扩展：
+安装指南会引导 Agent 安装 CLI、安装对应的 skill、检查连接，并完成第一次浏览器任务。你仍需在想使用的浏览器中安装扩展：
 
-**[安装 Chrome 扩展](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)** · **[安装 Edge 扩展](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)**
+**[安装 Chrome 扩展](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)** · **[安装 Edge 扩展](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)** · **[Firefox 指南与构建](docs/firefox.md)**
 
 <details>
 <summary><b>手动安装步骤</b></summary>
@@ -128,7 +130,7 @@ bsk --version
 
 #### 2. 连接扩展
 
-从 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) 或 [Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 安装扩展，开启连接后即可使用。本机配对是可选的：未配对仍可正常使用，扩展会提示连接身份未经验证。如需配对，运行 `bsk daemon pair`，将链接粘贴到**连接设置 → 配对链接**并保存。重启和升级后无需重复配对；已配对后验证失败不会自动跳过验证。详见[本机配对指南](docs/local-pairing.zh-CN.md)。
+从 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)、[Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 或 [GitHub Releases](https://github.com/Tencent/BrowserSkill/releases) 的 Firefox MV3 扩展包（详见[Firefox 指南](docs/firefox.md)）安装扩展，开启连接后即可使用。本机配对是可选的：未配对仍可正常使用，扩展会提示连接身份未经验证。如需配对，运行 `bsk daemon pair`，将链接粘贴到**连接设置 → 配对链接**并保存。重启和升级后无需重复配对；已配对后验证失败不会自动跳过验证。详见[本机配对指南](docs/local-pairing.zh-CN.md)。
 
 #### 3. 给 Agent 安装 skill
 
@@ -144,7 +146,7 @@ bsk install-skill --harness cursor --json
 
 用 `bsk install-skill --list` 查看支持的目标和安装路径。已有安装默认跳过，只有显式使用 `--force` 才会覆盖。其他 Agent 可将完整的 [`crates/bsk-cli/skill/`](crates/bsk-cli/skill/) 目录复制到其 skill 目录下，命名为 `browser-skill/`，保留其中的 `references/`。
 
-DSH 用户安装 [插件](#deepseek-harness-插件) 即可，插件已包含 skill。
+支持 MCP 的客户端还可以通过 `bsk install-skill --harness codex --mcp` 一并配置本地 stdio 服务（同样支持 `claude-code` 和 `cursor`），详见 [MCP 配置与工作流](docs/mcp.md)。
 
 #### 4. 验证连接
 
@@ -164,7 +166,9 @@ bsk doctor
 使用 browser-skill 打开 https://example.com，总结页面内容，完成后结束浏览器会话。
 ```
 
-Agent 默认在后台打开独立代理窗口、读取页面、返回总结，并结束任务。误入代理窗口的外部链接或手动新建标签会移回最近使用的普通用户窗口；没有用户窗口时会新建一个。分流发生在标签创建之后，可能短暂显示在代理窗口中。页面打开的子标签、人类协助和录制流程会保留。支持 skill 斜杠命令的 Agent，也可以通过 `/browser-skill` 调用。
+Agent 默认在后台打开独立代理窗口、读取页面、返回总结，并结束任务。支持 skill 斜杠命令的 Agent，也可以通过 `/browser-skill` 调用。
+
+从外部应用打开的链接可能短暂出现在代理窗口中，随后会移到最近使用的普通窗口。如果没有普通窗口，BrowserSkill 会新建一个。用 **+**、**Ctrl+T** 或 **Cmd+T** 新建的标签页在导航后仍会留在代理窗口。网页打开的子标签页，以及你接管、协助或录制时加入的标签页也会保留。标签页留在窗口内不会自动授予 Agent 控制权。
 
 将任一受控标签移出原代理窗口会结束整个浏览器会话，保留全部页面并清除控制标识；借用页也留在当前位置。拖回标签不会恢复任务，需要由用户决定是否重新开始。同窗口内调整标签顺序不受影响，正常结束会话仍按原规则归还借用页、清理任务页。
 
@@ -194,20 +198,29 @@ bsk session stop <id>
 
 在 WorkBuddy/CodeBuddy 或会回收命令子进程的宿主中，Agent 应先复用已有 daemon；需要启动时，在宿主管理的后台任务中运行 `bsk daemon start --foreground`，并在另一条工具调用中验证连接。[宿主配置指南](docs/sandboxed-agents.md)说明了如何共用 `BSK_HOME`、设置 `BSK_AUTO_START=0`，以及宿主无法维持任务时的独立终端兜底方式。
 
+### 关闭闲置的代理窗口
+
+任务完成后，可以让 Agent 结束浏览器会话。如果任务中断后代理窗口仍然开着，请在同一个 daemon 上查看会话列表：
+
+```sh
+bsk session list
+bsk session stop SESSION_ID
+```
+
+根据 `BROWSER`、`AGENT WINDOW` 和 `CONTROLLER / PROJECT` 列找到闲置的任务，将 `SESSION_ID` 替换为 `SESSION` 列的值。清理成功后，BrowserSkill 会归还借用的标签页，并在窗口中没有剩余用户标签页时关闭任务窗口。如果希望保存正在录制的操作记录，请使用 `bsk record stop`。
+
+如果窗口不在列表中，先确认使用的是任务当时的 `BSK_HOME`。如果窗口已经不属于任何会话，可以保存其中的工作后，在浏览器中手动关闭。
+
 ## DeepSeek Harness 插件
 
-[DSH 插件](packages/dsh-plugin-browserskill/README.md) 在 DeepSeek Harness Web UI 中提供原生 `bsk_*` 工具、浏览器任务预览和截图结果。它使用同一套 `bsk` CLI 与扩展，并自带 BrowserSkill skill。
-
-**升级到 0.4.1：**先更新 CLI 和正在运行的 daemon，再更新扩展和插件。重启 DSH profile，并重新调用 `/browser-skill`，让已有对话加载新的 target 策略及控制、观察指引。详见 [0.4.1 升级指南](packages/dsh-plugin-browserskill/README.md#upgrading-to-041)；从 0.3.3 以前的版本升级时，还需要完成[工具名称迁移](packages/dsh-plugin-browserskill/README.md#breaking-tool-api-migration-033)。
-
-安装好 DeepSeek Harness、pnpm 和 `bsk`，连接扩展后，将插件加入你的 profile：
+轻量版 [DSH 插件](packages/dsh-plugin-browserskill/README.md)（`@wxg-prc-cpg/browser-skill-dsh-plugin`）为 DeepSeek Harness profile 内置主仓统一的 `browser-skill` CLI skill，自动将 `~/.local/bin`（或配置的 `bskPath`）补入宿主 `PATH`，并在本机尚未安装 `bsk` 时提供按需自动安装与浏览器扩展连接引导；底层与其他所有 Agent 共享同一套 `bsk` CLI、daemon（自动识别 `DSH_SESSION_ID` 隔离会话）与独立 Agent Window 运行时。
 
 ```sh
 dsh plugin --profile web add @wxg-prc-cpg/browser-skill-dsh-plugin
 dsh --profile web
 ```
 
-将 `web` 替换为自己的 profile 名称。确保启动 DSH 的环境能通过 PATH 找到 `bsk`，或配置插件的 `bskPath`。在对话中调用 `/browser-skill` 并描述任务即可，无需再执行 `bsk install-skill`。
+将 `web` 替换为自己的 profile 名称。在对话中调用 `/browser-skill` 并描述任务即可——若本机未安装 `bsk`，Agent 会自动调用包内安装脚本并引导开启浏览器扩展，无需额外执行 `bsk install-skill`。
 
 [插件使用与配置](packages/dsh-plugin-browserskill/README.md) · [npm 包](https://www.npmjs.com/package/@wxg-prc-cpg/browser-skill-dsh-plugin)
 
@@ -283,7 +296,7 @@ BrowserSkill 没有必须使用的云服务，也不收集产品遥测。自动�
 | **网站调试** | 当前浏览器配置中，远程模式也一样 | 保存采集到的数据，包括可获取的正文和字段值。已停止记录 30 天后过期，保留预算为 50 条／50 MiB，达到限制时可能提前清理。删除记录前需先停止采集。 |
 | **操作审计** | daemon 所在主机的 `BSK_HOME/audit` | 默认关闭。记录任务与操作元数据，不记录输入值、页面正文、截图或文件内容。已结束任务 30 天后过期。 |
 | **任务视频** | 当前浏览器配置；导出副本保存在指定位置 | 主动开启后，录制一个已授权标签页的无声视频；单个视频上限为 10 分钟／256 MiB，创建 24 小时后过期，临时视频预算为 1 GiB。视频库支持预览、导出和删除。 |
-| **观察结果及 step 响应** | CLI 所在计算机上明确指定的 JSON 路径，也可能是远程服务器 | `--save-full`／DSH `saveFull` 会在显示过滤前保存完整响应。文件不会自动过期，需要在该计算机上删除；`view` 读取历史数据，不会刷新浏览器状态。 |
+| **观察结果及 step 响应** | CLI 所在计算机上明确指定的 JSON 路径，也可能是远程服务器 | `--save-full` 会在显示过滤前保存完整响应。文件不会自动过期，需要在该计算机上删除；`view` 读取历史数据，不会刷新浏览器状态。 |
 
 这些功能均支持导出和删除。结束任务或断开连接不会删除保留的历史或视频，过期数据会在访问或清理时处理。导出的文件、Agent 或网关已经收到的副本需要另行管理。调试数据会过滤已知敏感信息，但不能保证完全脱敏。视频画面不会自动脱敏，分享前请检查可见内容。
 
@@ -291,9 +304,9 @@ BrowserSkill 没有必须使用的云服务，也不收集产品遥测。自动�
 
 ## 升级
 
-**升级到 0.4.1 时，先更新 CLI 并重启正在运行的 daemon，再更新扩展，最后更新 DSH。** CLI/daemon 和扩展 0.4.1 使用协议 1.8，新的默认 target 策略要求两端均支持 1.8。仅替换二进制不会更新通过前台或外部进程管理器运行的旧 daemon，仍需在所属宿主中重启。使用新流程时请配套使用 0.4.1 组件。
+**请保持 CLI、运行中的 daemon 与浏览器扩展使用配套的协议 2.x 版本（当前 `2.1`，向下兼容 `2.0`）。** 仅替换二进制不会更新通过前台或外部进程管理器运行的旧 daemon，仍需在所属宿主中重启。
 
-已有脚本需要遵循[共享控制流程](crates/bsk-cli/skill/references/cooperation.md)：首次导航后执行 `bsk cooperate sync`，将返回的 `context_id` 作为 `--context` 传入。target 策略下，DOM 操作和补充观察可以复用该控制上下文，决策依赖的业务事实用 `--expect` 显式校验。脚本、无目标按键和视觉操作还需将同步返回的 `observation_id` 作为 `--observation` 传入。人工介入或导航后重新同步；若要保留每个上下文只执行一次操作的流程，在首次同步时指定 `--policy strict`。继续任务前请加载新版 skill。
+脚本与 Agent 需遵循[共享控制流程](crates/bsk-cli/skill/references/cooperation.md)：首次导航后执行 `bsk cooperate sync`，将返回的 `context_id` 作为 `--context` 传入。target 策略下，DOM 操作和补充观察可以复用该控制上下文，决策依赖的业务事实用 `--expect` 显式校验。脚本、无目标按键和视觉操作还需将同步返回的 `observation_id` 作为 `--observation` 传入。人工介入或导航后重新同步；若要保留每个上下文只执行一次操作的流程，在首次同步时指定 `--policy strict`。继续任务前请加载新版 skill。
 
 先结束正在执行的浏览器任务，再更新 CLI：
 
@@ -309,13 +322,7 @@ bsk update --yes
 
 `bsk doctor` 会显示最近一次更新的结果；bsk home 下的 `update-state.json` 记录了它的阶段、结果和错误原因。同一个可执行文件的更新会依次进行，即使来自不同的 bsk home 也是如此，靠的是它旁边的 `.bsk.update.lock`（Windows 上为 `.bsk.exe.update.lock`），这个文件会一直保留。更新确认成功前，旧版本会以 `.bsk.old-*`（Windows 上为 `.bsk.exe.old-*`）的名字留在新版本旁边；仍在运行的旧版本会保留到对应进程退出，之后再启动 daemon 时会清理。Windows 上的自更新依赖重命名正在运行的可执行文件，NTFS 支持这一操作；文件系统不支持时，更新会失败，已安装的版本保持不变。bsk 支持 Windows 10 和 Windows Server 2016 及以上版本。
 
-扩展通过浏览器商店更新。DSH 插件需要单独更新，完成后重启对应 profile：
-
-```sh
-dsh plugin --profile web update @wxg-prc-cpg/browser-skill-dsh-plugin --latest
-```
-
-通过 `bsk --version`、`bsk status` 和 `bsk doctor` 检查版本与连接。使用新功能时，保持 CLI、正在运行的 daemon、扩展和可选 DSH 插件版本匹配。本 README 介绍当前仓库的能力，商店版本可能因审核而滞后；已发布内容以[更新日志](CHANGELOG.md)和 [Releases](https://github.com/Tencent/BrowserSkill/releases) 为准。
+扩展通过浏览器商店更新。如使用 DeepSeek Harness 插件，可在对应 profile 中单独更新（`dsh plugin --profile web update @wxg-prc-cpg/browser-skill-dsh-plugin --latest`）并重启该 profile。通过 `bsk --version`、`bsk status` 和 `bsk doctor` 检查版本与连接。使用新功能时，保持 CLI、正在运行的 daemon、扩展和可选 DSH 插件版本匹配。本 README 介绍当前仓库的能力，商店版本可能因审核而滞后；已发布内容以[更新日志](CHANGELOG.md)和 [Releases](https://github.com/Tencent/BrowserSkill/releases) 为准。
 
 受管理的 CLI skill 在文件未被修改时，会随 daemon 启动、`session start` 或 `doctor` 自动同步；本地修改和自定义 skill 会保留。开启新的 Agent 会话以加载更新后的指令，doctor 会提示暂停同步的安装。
 
@@ -335,14 +342,17 @@ dsh plugin --profile web update @wxg-prc-cpg/browser-skill-dsh-plugin --latest
 | 截取长页面 | [长截图](docs/long-screenshot.md) |
 | 录制并保存任务视频 | [任务视频录制](docs/video-recording.md) |
 | 导出表格或列表 | [结构化提取](docs/structured-extraction.md) |
+| 读取动画中的实时 DOM 字段 | [动态页面读取](docs/dynamic-reading.md) |
 | 等待元素条件 | [元素等待](docs/wait-for-element.md) |
 | 一次执行多个已决定的动作 | [Plan 命令](docs/plan.md) |
 | 保存并回放已审阅的流程 | [Recipe 命令](docs/recipes.md) |
 | 使用指定账号或 Profile | [浏览器 Profile](docs/browser-profiles.md) |
+| 在 Firefox 中使用（普通与增强模式） | [Firefox 指南](docs/firefox.md) |
 | 连接服务器上的 Agent | [远程浏览器连接](docs/remote-extension-connection.md) |
 | 在沙盒中使用 | [沙盒环境配置](docs/sandboxed-agents.md) |
 | 回看任务操作元数据 | [操作审计](docs/operation-audit.md) |
 | 接入 DeepSeek Harness | [DSH 插件](packages/dsh-plugin-browserskill/README.md) |
+| 通过 MCP 接入 | [MCP 服务](docs/mcp.md) |
 | 了解项目实现 | [架构](docs/architecture.md) · [协议](crates/bsk-protocol/README.md) |
 
 ## 面向开发者
@@ -355,14 +365,14 @@ cargo build --release --locked
 pnpm ext:build
 ```
 
-CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作为解压后的扩展加载。开发扩展时使用 `pnpm ext:dev`。
+CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作为解压后的 Chrome/Edge 扩展加载（Firefox 构建请运行 `pnpm ext:build:firefox`，产物位于 `apps/extension/dist/firefox-mv3/`）。开发扩展时使用 `pnpm ext:dev` 或 `pnpm ext:dev:firefox`。
 
 | 目录 | 内容 |
 | --- | --- |
 | `crates/bsk-cli` | CLI、daemon 和内置 Agent skill |
 | `crates/bsk-protocol` | 通信类型与 JSON Schema |
 | `apps/extension` | 浏览器自动化、调试工作区和扩展界面 |
-| `packages/dsh-plugin-browserskill` | DeepSeek Harness 集成 |
+| `packages/dsh-plugin-browserskill` | 轻量 DeepSeek Harness skill 与按需安装引导插件 |
 | `packages/ui`、`packages/i18n`、`packages/vom` | 共享 UI、多语言和页面观察 |
 | `evals/browser` | 本地测试页面与浏览器能力评测 |
 
@@ -422,6 +432,35 @@ CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作�
   <a href="https://github.com/KennyMcSimpson"><img src="https://avatars.githubusercontent.com/u/70093673?s=96&amp;v=4" width="48" height="48" alt="KennyMcSimpson" title="KennyMcSimpson" /></a>
   <a href="https://github.com/MakerFlyFly"><img src="https://avatars.githubusercontent.com/u/223868679?s=96&amp;v=4" width="48" height="48" alt="MakerFlyFly" title="MakerFlyFly" /></a>
   <a href="https://github.com/claude"><img src="https://avatars.githubusercontent.com/u/81847?s=96&amp;v=4" width="48" height="48" alt="claude" title="claude" /></a>
+  <br />
+  <a href="https://github.com/gadzan"><img src="https://avatars.githubusercontent.com/u/1629308?s=96&amp;v=4" width="48" height="48" alt="gadzan" title="gadzan" /></a>
+  <a href="https://github.com/guuguo"><img src="https://avatars.githubusercontent.com/u/12984352?s=96&amp;v=4" width="48" height="48" alt="guuguo" title="guuguo" /></a>
+  <a href="https://github.com/yaou-li"><img src="https://avatars.githubusercontent.com/u/15572298?s=96&amp;v=4" width="48" height="48" alt="yaou-li" title="yaou-li" /></a>
+  <a href="https://github.com/anhtahaylove"><img src="https://avatars.githubusercontent.com/u/37265396?s=96&amp;v=4" width="48" height="48" alt="anhtahaylove" title="anhtahaylove" /></a>
+  <a href="https://github.com/LilMGenius"><img src="https://avatars.githubusercontent.com/u/97161055?s=96&amp;v=4" width="48" height="48" alt="LilMGenius" title="LilMGenius" /></a>
+  <a href="https://github.com/shengzhaowei"><img src="https://avatars.githubusercontent.com/u/104672881?s=96&amp;v=4" width="48" height="48" alt="shengzhaowei" title="shengzhaowei" /></a>
+  <a href="https://github.com/kesmeey"><img src="https://avatars.githubusercontent.com/u/107767849?s=96&amp;v=4" width="48" height="48" alt="kesmeey" title="kesmeey" /></a>
+  <a href="https://github.com/Kidz0419"><img src="https://avatars.githubusercontent.com/u/112308498?s=96&amp;v=4" width="48" height="48" alt="Kidz0419" title="Kidz0419" /></a>
+  <a href="https://github.com/TheeCoderAhmed"><img src="https://avatars.githubusercontent.com/u/151373555?s=96&amp;v=4" width="48" height="48" alt="TheeCoderAhmed" title="TheeCoderAhmed" /></a>
+  <a href="https://github.com/Winoren"><img src="https://avatars.githubusercontent.com/u/158550716?s=96&amp;v=4" width="48" height="48" alt="Winoren" title="Winoren" /></a>
+  <br />
+  <a href="https://github.com/tlysanhuo"><img src="https://avatars.githubusercontent.com/u/166924864?s=96&amp;v=4" width="48" height="48" alt="tlysanhuo" title="tlysanhuo" /></a>
+  <a href="https://github.com/REI-330"><img src="https://avatars.githubusercontent.com/u/173389910?s=96&amp;v=4" width="48" height="48" alt="REI-330" title="REI-330" /></a>
+  <a href="https://github.com/CuSO41108"><img src="https://avatars.githubusercontent.com/u/177388097?s=96&amp;v=4" width="48" height="48" alt="CuSO41108" title="CuSO41108" /></a>
+  <a href="https://github.com/wzxsdf"><img src="https://avatars.githubusercontent.com/u/178989639?s=96&amp;v=4" width="48" height="48" alt="wzxsdf" title="wzxsdf" /></a>
+  <a href="https://github.com/wannT-1"><img src="https://avatars.githubusercontent.com/u/200890097?s=96&amp;v=4" width="48" height="48" alt="wannT-1" title="wannT-1" /></a>
+  <a href="https://github.com/AriaLEntropy"><img src="https://avatars.githubusercontent.com/u/222311930?s=96&amp;v=4" width="48" height="48" alt="AriaLEntropy" title="AriaLEntropy" /></a>
+  <a href="https://github.com/shunxinyi-ljs"><img src="https://avatars.githubusercontent.com/u/225855512?s=96&amp;v=4" width="48" height="48" alt="shunxinyi-ljs" title="shunxinyi-ljs" /></a>
+  <a href="https://github.com/ZombossHarry"><img src="https://avatars.githubusercontent.com/u/228429270?s=96&amp;v=4" width="48" height="48" alt="ZombossHarry" title="ZombossHarry" /></a>
+  <a href="https://github.com/Zhl0906"><img src="https://avatars.githubusercontent.com/u/247363795?s=96&amp;v=4" width="48" height="48" alt="Zhl0906" title="Zhl0906" /></a>
+  <a href="https://github.com/columbia11"><img src="https://avatars.githubusercontent.com/u/247627690?s=96&amp;v=4" width="48" height="48" alt="columbia11" title="columbia11" /></a>
+  <br />
+  <a href="https://github.com/yuanfengxixi"><img src="https://avatars.githubusercontent.com/u/273913168?s=96&amp;v=4" width="48" height="48" alt="yuanfengxixi" title="yuanfengxixi" /></a>
+  <a href="https://github.com/Yzzz88"><img src="https://avatars.githubusercontent.com/u/312846427?s=96&amp;v=4" width="48" height="48" alt="Yzzz88" title="Yzzz88" /></a>
+  <a href="https://github.com/cv9970"><img src="https://avatars.githubusercontent.com/u/350187221?s=96&amp;v=4" width="48" height="48" alt="cv9970" title="cv9970" /></a>
+  <a href="https://github.com/openviking-superagent"><img src="https://avatars.githubusercontent.com/u/353249164?s=96&amp;v=4" width="48" height="48" alt="openviking-superagent" title="openviking-superagent" /></a>
+  <a href="https://github.com/luo6667"><img src="https://avatars.githubusercontent.com/u/269608594?s=96&amp;v=4" width="48" height="48" alt="luo6667" title="luo6667" /></a>
+  <a href="https://github.com/yan-debuger"><img src="https://avatars.githubusercontent.com/u/365588777?s=96&amp;v=4" width="48" height="48" alt="yan-debuger" title="yan-debuger" /></a>
 </p>
 <!-- CONTRIBUTORS:END -->
 
@@ -433,10 +472,3 @@ CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作�
 ## 许可证
 
 [MIT](LICENSE)
-
-### 动态页面读取（未发布，协议 1.9）
-
-持续动画中的 DOM 字段使用 `bsk read`，表格/列表使用 `extract`；MCP、DSH 对应
-`bsk_inspect(action=read)`。任意 evaluate 仍要求严格观察；读取结果不会更新操作凭证，
-业务判断须用 expect 保护。查询格式、安全边界、兼容性和可复现浏览器测试见
-[动态页面读取说明](docs/dynamic-reading.md)。

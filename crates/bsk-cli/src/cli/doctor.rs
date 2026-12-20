@@ -207,9 +207,9 @@ fn collect_checks(state: DaemonState) -> Vec<CheckResult> {
         check_daemon_management(&state),
         check_version_compatible(state.status()),
         check_auto_update(state.status(), state.host_managed()),
-        check_extension_connected(state.status()),
+        check_extension_connected(state.status(), state.host_managed()),
         check_local_auth(state.status()),
-        check_browsers_protocol_compatible(state.status()),
+        check_browsers_protocol_compatible(state.status(), state.host_managed()),
     ]
 }
 
@@ -486,6 +486,9 @@ fn skill_check_from_report(report: &crate::skill_install::sync::SyncReport) -> C
     if !details.is_empty() {
         details.insert(0, format!("bundled bsk v{}", env!("CARGO_PKG_VERSION")));
     }
+    if !report.updated.is_empty() {
+        details.push("reload the updated BrowserSkill skill in the agent, or start a new agent conversation; an existing conversation may retain old instructions".into());
+    }
     let detail = details.join("; ");
 
     if !report.errors.is_empty() {
@@ -570,24 +573,35 @@ fn check_version_compatible(status: Option<&StatusResult>) -> CheckResult {
     let Some(status) = status else {
         return CheckResult::fail(name, "daemon status unavailable", "start the daemon first");
     };
-    let ok = status.protocol_version == PROTOCOL_VERSION;
-    if ok {
-        CheckResult::ok(
+    match bsk_protocol::evaluate_handshake_compat(
+        &status.protocol_version,
+        None,
+        PROTOCOL_VERSION,
+        bsk_protocol::catalog::MIN_COMPATIBLE_PROTOCOL,
+    ) {
+        bsk_protocol::HandshakeCompat::Ok => CheckResult::ok(
             name,
             format!(
                 "daemon protocol {} (app {})",
                 status.protocol_version, status.daemon_version
             ),
-        )
-    } else {
-        CheckResult::fail(
+        ),
+        bsk_protocol::HandshakeCompat::Skew => CheckResult::warn(
+            name,
+            format!(
+                "daemon protocol {} and CLI protocol {} differ within compatible minor range",
+                status.protocol_version, PROTOCOL_VERSION
+            ),
+            "upgrade and restart the older component if any newer option is unavailable",
+        ),
+        bsk_protocol::HandshakeCompat::Reject { reason } => CheckResult::fail(
             name,
             format!(
                 "daemon protocol {} (expected {}), app {}",
                 status.protocol_version, PROTOCOL_VERSION, status.daemon_version
             ),
-            "upgrade or restart bsk so CLI and daemon speak the same protocol version",
-        )
+            format!("{reason}; update bsk and restart its daemon (`bsk daemon stop`)"),
+        ),
     }
 }
 
@@ -600,7 +614,10 @@ fn check_version_compatible(status: Option<&StatusResult>) -> CheckResult {
 /// check has nothing to compare against, so it now reports
 /// [`CheckStatus::NotApplicable`] ("N/A") instead of falsely turning
 /// green.
-fn check_browsers_protocol_compatible(status: Option<&StatusResult>) -> CheckResult {
+fn check_browsers_protocol_compatible(
+    status: Option<&StatusResult>,
+    host_managed: bool,
+) -> CheckResult {
     let name = "browser protocol compatible";
     let Some(status) = status else {
         return CheckResult::fail(
@@ -609,6 +626,18 @@ fn check_browsers_protocol_compatible(status: Option<&StatusResult>) -> CheckRes
             "start the daemon and load the extension first",
         );
     };
+    if let Some(mismatch) = status.last_protocol_mismatch.as_ref() {
+        let detail = format!(
+            "rejected extension handshake: {} (ext v{}, daemon v{})",
+            mismatch.reason, mismatch.peer_version, mismatch.daemon_version
+        );
+        let hint = protocol_mismatch_hint(mismatch, host_managed);
+        return if status.browsers.is_empty() {
+            CheckResult::fail(name, detail, hint)
+        } else {
+            CheckResult::warn(name, detail, hint)
+        };
+    }
     if status.browsers.is_empty() {
         return CheckResult::na(name, "no browsers online, nothing to compare");
     }
@@ -674,7 +703,31 @@ fn check_local_auth(status: Option<&StatusResult>) -> CheckResult {
     }
 }
 
-fn check_extension_connected(status: Option<&StatusResult>) -> CheckResult {
+fn protocol_mismatch_hint(
+    mismatch: &bsk_protocol::RejectedHandshake,
+    host_managed: bool,
+) -> String {
+    match bsk_protocol::compare_protocol(
+        &mismatch.peer_protocol_version,
+        &mismatch.daemon_protocol_version,
+    ) {
+        Some(std::cmp::Ordering::Greater) => {
+            if host_managed {
+                "the browser extension is newer than bsk; run `bsk update -y`, then restart the daemon in its host app or terminal".to_string()
+            } else {
+                "the browser extension is newer than bsk; run `bsk update -y` and restart the daemon (`bsk daemon restart`)".to_string()
+            }
+        }
+        Some(std::cmp::Ordering::Less) => {
+            "the browser extension is older than bsk; update the BrowserSkill extension in your browser (or reload it if unpacked)".to_string()
+        }
+        _ => {
+            "update both bsk (`bsk update -y`) and the browser extension to matching releases, then restart the daemon".to_string()
+        }
+    }
+}
+
+fn check_extension_connected(status: Option<&StatusResult>, host_managed: bool) -> CheckResult {
     let name = "extension connected";
     let Some(status) = status else {
         return CheckResult::fail(
@@ -693,6 +746,18 @@ fn check_extension_connected(status: Option<&StatusResult>) -> CheckResult {
             name,
             "extension is waiting for local pairing",
             "run `bsk daemon pair`, then paste the link into the extension's connection settings",
+        );
+    }
+    if status.browsers.is_empty()
+        && let Some(mismatch) = status.last_protocol_mismatch.as_ref()
+    {
+        return CheckResult::fail(
+            name,
+            format!(
+                "extension rejected due to protocol mismatch: {} (ext v{}, daemon v{})",
+                mismatch.reason, mismatch.peer_version, mismatch.daemon_version
+            ),
+            protocol_mismatch_hint(mismatch, host_managed),
         );
     }
     let browsers = status.browsers.len();
@@ -824,7 +889,7 @@ mod m2_tests {
         StatusResult {
             local_auth: None,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
-            protocol_version: "1.0".into(),
+            protocol_version: "2.0".into(),
             pid: 1,
             uptime_secs: 0,
             ws_port: 0,
@@ -832,6 +897,8 @@ mod m2_tests {
             browsers,
             sessions: Vec::new(),
             version_skew_browsers: skew,
+            last_protocol_mismatch: None,
+            ipc_envelope: true,
         }
     }
 
@@ -1186,7 +1253,7 @@ mod m2_tests {
     #[test]
     fn extension_check_includes_store_url_when_no_browser_connected() {
         let status = fake_status(Vec::new(), Vec::new());
-        let check = check_extension_connected(Some(&status));
+        let check = check_extension_connected(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Fail);
         assert!(check.detail.contains("0 browsers connected"));
         let hint = check
@@ -1211,7 +1278,7 @@ mod m2_tests {
 
     #[test]
     fn style_hint_preserves_every_store_url() {
-        let hint = check_extension_connected(Some(&fake_status(Vec::new(), Vec::new())))
+        let hint = check_extension_connected(Some(&fake_status(Vec::new(), Vec::new())), false)
             .hint
             .expect("extension disconnected should include a hint");
         let styled = style_hint(&hint);
@@ -1251,17 +1318,21 @@ mod m2_tests {
             session_count: 1,
             connected_at_ms: 1,
             version_skew: false,
-            extension_protocol_version: "1.0".into(),
+            extension_protocol_version: "2.0".into(),
             unresponsive: true,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         };
         let status = fake_status(vec![entry.clone()], Vec::new());
-        let check = check_extension_connected(Some(&status));
+        let check = check_extension_connected(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Warning);
         assert!(check.detail.contains("not responding"));
         assert!(check.ok);
 
         entry.unresponsive = false;
-        let healthy = check_extension_connected(Some(&fake_status(vec![entry], Vec::new())));
+        let healthy = check_extension_connected(Some(&fake_status(vec![entry], Vec::new())), false);
         assert_eq!(healthy.status, CheckStatus::Ok);
     }
 
@@ -1271,7 +1342,7 @@ mod m2_tests {
         // against; the check must surface `N/A`, not a false-positive
         // green.
         let status = fake_status(Vec::new(), Vec::new());
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::NotApplicable);
         assert!(check.detail.contains("no browsers online"));
         assert!(check.hint.is_none(), "N/A checks should not surface a hint");
@@ -1289,12 +1360,16 @@ mod m2_tests {
                 session_count: 0,
                 connected_at_ms: 1,
                 version_skew: false,
-                extension_protocol_version: "1.0".into(),
+                extension_protocol_version: "2.0".into(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             Vec::new(),
         );
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("compatible with the daemon"));
     }
@@ -1311,8 +1386,12 @@ mod m2_tests {
                 session_count: 0,
                 connected_at_ms: 1,
                 version_skew: true,
-                extension_protocol_version: "1.1".into(),
+                extension_protocol_version: "2.1".into(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             vec![VersionSkewEntry {
                 instance_id: "alpha".into(),
@@ -1320,11 +1399,11 @@ mod m2_tests {
                 label: "Personal".into(),
                 server_version: env!("CARGO_PKG_VERSION").into(),
                 client_version: "0.0.9".into(),
-                server_protocol_version: "1.0".into(),
-                client_protocol_version: "1.1".into(),
+                server_protocol_version: "2.0".into(),
+                client_protocol_version: "2.1".into(),
             }],
         );
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("alpha"));
         assert!(
@@ -1352,6 +1431,10 @@ mod m2_tests {
                 version_skew: true,
                 extension_protocol_version: String::new(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             vec![VersionSkewEntry {
                 instance_id: "legacy".into(),
@@ -1363,7 +1446,7 @@ mod m2_tests {
                 client_protocol_version: String::new(),
             }],
         );
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(
             check
@@ -1391,5 +1474,53 @@ mod m2_tests {
         assert_eq!(json["status"], serde_json::json!("fail"));
         assert_eq!(json["ok"], serde_json::json!(false));
         assert_eq!(json["hint"], serde_json::json!("please fix"));
+    }
+
+    #[test]
+    fn doctor_surfaces_rejected_protocol_mismatch_instead_of_generic_not_connected() {
+        let mut status = fake_status(Vec::new(), Vec::new());
+        status.last_protocol_mismatch = Some(bsk_protocol::RejectedHandshake {
+            at: "2026-12-14T00:00:00Z".into(),
+            reason: "protocol major mismatch (peer=3.0, local=2.1)".into(),
+            peer_protocol_version: "3.0".into(),
+            peer_version: "1.0.0".into(),
+            daemon_protocol_version: "2.1".into(),
+            daemon_version: "0.7.0".into(),
+        });
+
+        let ext = check_extension_connected(Some(&status), false);
+        assert_eq!(ext.status, CheckStatus::Fail);
+        assert!(ext.detail.contains("protocol major mismatch"));
+        let hint = ext
+            .hint
+            .expect("protocol mismatch must provide upgrade hint");
+        assert!(hint.contains("bsk update -y"), "{hint}");
+        assert!(hint.contains("bsk daemon restart"), "{hint}");
+
+        let ext_host = check_extension_connected(Some(&status), true);
+        let host_hint = ext_host.hint.expect("host-managed mismatch hint");
+        assert!(host_hint.contains("bsk update -y"), "{host_hint}");
+        assert!(host_hint.contains("host app"), "{host_hint}");
+
+        let proto = check_browsers_protocol_compatible(Some(&status), false);
+        assert_eq!(proto.status, CheckStatus::Fail);
+        assert!(proto.detail.contains("protocol major mismatch"));
+
+        // Older extension rejected by newer daemon points to updating the extension.
+        status.last_protocol_mismatch = Some(bsk_protocol::RejectedHandshake {
+            at: "2026-12-14T00:00:00Z".into(),
+            reason: "protocol major mismatch (peer=1.8, local=2.1)".into(),
+            peer_protocol_version: "1.8".into(),
+            peer_version: "0.4.2".into(),
+            daemon_protocol_version: "2.1".into(),
+            daemon_version: "0.7.0".into(),
+        });
+        let older_ext = check_extension_connected(Some(&status), false);
+        assert_eq!(older_ext.status, CheckStatus::Fail);
+        let older_hint = older_ext.hint.expect("older extension hint");
+        assert!(
+            older_hint.contains("update the BrowserSkill extension"),
+            "{older_hint}"
+        );
     }
 }

@@ -13,6 +13,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
+use super::ActionExpectation;
+
 /// One entry of CDP `Emulation.UserAgentBrandVersion` (UA client hints).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct UserAgentBrandVersion {
@@ -81,6 +83,7 @@ pub struct EmulateOverrides {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
 pub struct EmulateParams {
     pub session_id: String,
     /// Target tab. Defaults to the Agent Window's active tab.
@@ -93,6 +96,28 @@ pub struct EmulateParams {
     /// Overrides to apply. Required unless `off` is set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub overrides: Option<EmulateOverrides>,
+    /// Context actually returned by sync. Reusable for target-policy DOM actions;
+    /// strict policy consumes it after one action. Never fill it from cached state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "String")]
+    pub context_id: Option<String>,
+    /// Sync's single-use baseline for untargeted/visual actions under target policy,
+    /// including untargeted keys and displacement-only drags. Drags with a
+    /// target ref/selector need only context_id. A script needs it only when it
+    /// states no expect facts; passing both checks the whole page as well.
+    /// Strict-policy drag instead accepts its legacy ref-map observation token.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
+    /// Strict policy only: observed decision regions. Target policy requires exact
+    /// business facts in expect; regions cannot be translated to facts automatically.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<String>", length(max = 16))]
+    pub depends_on: Option<Vec<String>>,
+    /// Literal conditions checked before input. Selectors search the main document;
+    /// use observed refs for iframe/shadow-root targets. Text includes all whitespace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Vec<ActionExpectation>", length(max = 16))]
+    pub expect: Option<Vec<super::ActionExpectation>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -107,6 +132,9 @@ pub struct EmulateResult {
     /// not inherited by new tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Non-fatal capability warnings (e.g. `["touch_unsupported"]` on Firefox).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]
@@ -121,6 +149,10 @@ mod tests {
             tab_id: None,
             off: None,
             overrides: None,
+            context_id: None,
+            observation_id: None,
+            depends_on: None,
+            expect: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v, json!({ "session_id": "abcd" }));
@@ -180,6 +212,10 @@ mod tests {
             tab_id: Some(7),
             off: Some(true),
             overrides: None,
+            context_id: None,
+            observation_id: None,
+            depends_on: None,
+            expect: None,
         };
         let v = serde_json::to_value(&p).unwrap();
         assert_eq!(v, json!({ "session_id": "abcd", "tab_id": 7, "off": true }));
@@ -198,6 +234,7 @@ mod tests {
                 ..EmulateOverrides::default()
             }),
             note: Some("per-tab".into()),
+            warnings: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
         let round: EmulateResult = serde_json::from_value(v).unwrap();
@@ -211,6 +248,7 @@ mod tests {
             cleared: true,
             applied: None,
             note: None,
+            warnings: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v, json!({ "tab_id": 7, "cleared": true }));

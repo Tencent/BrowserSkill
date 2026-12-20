@@ -1,5 +1,9 @@
 import type { Viewport } from "@browser-skill/vom";
-import { type CdpFrame, type CdpTarget, cdpTargetKey } from "@/browser-driver/frame-graph";
+import {
+  type FrameDocumentInfo,
+  type FrameProcessBoundary,
+  frameProcessIdentityKey,
+} from "@/browser-driver/frame-handles";
 import { type GeometryProjection, projectRectToViewport } from "../geometry";
 import {
   type FrameProjectionState,
@@ -19,10 +23,13 @@ import {
   throwIfAborted as throwCaptureAborted,
 } from "./capture-abort";
 import {
+  applyHiddenTextExclusions,
   buildDocumentIndex,
   type CaptureIssue,
+  type DecodedNode,
   type DocumentGeometry,
   type DocumentIndex,
+  inferLayoutScale,
   type NodeFacts,
 } from "./facts";
 import {
@@ -39,8 +46,9 @@ export interface FrameContext {
   ownerFrameBackendNodeId: number | null;
   projection: FrameProjectionState | null;
   targetProjection?: GeometryProjection | null;
-  target: CdpTarget;
+  process: FrameProcessBoundary;
   coordinates: SnapshotCoordinates | null;
+  layoutScale?: number;
   pageScale?: number;
 }
 
@@ -49,6 +57,27 @@ export interface NormalizedDocument {
   nodes: NodeFacts[];
   index: DocumentIndex;
   documentElementBackendNodeId?: number;
+  hiddenExclusionsPending?: boolean;
+}
+
+/** Finalize deferred hidden-text exclusions once `layoutScale` is known (or fall back when geometry is unavailable). */
+export function finalizeDocumentHiddenExclusions(
+  document: NormalizedDocument,
+  layoutScale?: number,
+): void {
+  if (!document.hiddenExclusionsPending) return;
+  document.hiddenExclusionsPending = false;
+  const excluded = new Set(document.index.excludedBackendNodeIds);
+  applyHiddenTextExclusions(
+    [...document.index.nodes.values()],
+    document.index.nodes,
+    excluded,
+    layoutScale,
+  );
+  if (excluded.size !== document.index.excludedBackendNodeIds.size) {
+    document.index = { ...document.index, excludedBackendNodeIds: excluded };
+    document.nodes = document.nodes.filter((node) => !excluded.has(node.backendNodeId));
+  }
 }
 
 /** Custom progress widgets have no native .form owner. Preserve their raw
@@ -113,6 +142,80 @@ async function captureCustomProgressFormMembership(
   }
 }
 
+function parseNodeOpacity(raw: string | undefined): number {
+  if (!raw || raw === "1") return 1;
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) ? Math.min(1, Math.max(0, parsed)) : 1;
+}
+
+function createsFixedContainingBlock(
+  styles: Readonly<Record<string, string>> | undefined,
+): boolean {
+  if (!styles) return false;
+  const transform = styles.transform;
+  if (transform && transform !== "none") return true;
+  const perspective = styles.perspective;
+  if (perspective && perspective !== "none") return true;
+  const rotate = styles.rotate;
+  if (rotate && rotate !== "none") return true;
+  const scale = styles.scale;
+  if (scale && scale !== "none") return true;
+  const contain = styles.contain;
+  if (contain && /\b(?:paint|layout|strict|content)\b/.test(contain)) return true;
+  return false;
+}
+
+function isClippedByCollapsedOverflowAncestor(
+  node: DecodedNode,
+  byBackendId: ReadonlyMap<number, DecodedNode>,
+  layoutScale: number,
+): boolean {
+  if (node.tag === "input" && (node.attrs.type ?? "").toLowerCase() === "file") {
+    return false;
+  }
+  const onePx = 1.5 * layoutScale;
+  const wideSpan = 4 * layoutScale;
+  let mode: "flow" | "absolute" | "fixed" =
+    node.position === "fixed" ? "fixed" : node.position === "absolute" ? "absolute" : "flow";
+  let curId = node.parentBackendNodeId;
+  let guard = 0;
+  while (curId !== null && guard++ < 64) {
+    const anc = byBackendId.get(curId);
+    if (!anc) break;
+    // CSS propagates overflow on <html>/<body> to the viewport, so a zero-height
+    // body with overflow:hidden does not clip its descendants to 0px.
+    if (anc.tag === "html" || anc.tag === "body") break;
+    const st = anc.layout?.styles;
+    const fixedCb = createsFixedContainingBlock(st);
+    const establishesCb =
+      mode === "flow" ||
+      (mode === "absolute" && (anc.position !== "static" || fixedCb)) ||
+      (mode === "fixed" && fixedCb);
+    if (establishesCb) {
+      const b = anc.layout?.bounds;
+      if (st && b && b.length >= 4) {
+        const ox = st["overflow-x"];
+        const oy = st["overflow-y"];
+        const clipX = ox === "hidden" || ox === "clip";
+        const clipY = oy === "hidden" || oy === "clip";
+        if ((clipX && !(b[2] > 0)) || (clipY && !(b[3] > 0))) {
+          return true;
+        }
+        if (
+          anc.tag !== "label" &&
+          ((clipX && b[2] <= onePx && b[3] > wideSpan) ||
+            (clipY && b[3] <= onePx && b[2] > wideSpan))
+        ) {
+          return true;
+        }
+      }
+      mode = anc.position === "fixed" ? "fixed" : anc.position === "absolute" ? "absolute" : "flow";
+    }
+    curId = anc.parentBackendNodeId;
+  }
+  return false;
+}
+
 /** Interpret one document using a supplied projection. No live reads or frame scheduling. */
 export async function normalizeDocument(
   doc: SnapshotDocument,
@@ -120,9 +223,32 @@ export async function normalizeDocument(
   context: FrameContext,
   signal?: AbortSignal,
   profile: SnapshotProfile = BASIC_SNAPSHOT,
+  deferHiddenTextExclusions = false,
 ): Promise<NormalizedDocument> {
   const decoded = await decodeDocument(doc, strings, signal, profile);
   const checkpoint = createCaptureCheckpoint(signal);
+  const decodedById = new Map<number, DecodedNode>();
+  for (let i = 0; i < decoded.nodes.length; i++) {
+    decodedById.set(decoded.nodes[i].backendNodeId, decoded.nodes[i]);
+  }
+  const effectiveScale = inferLayoutScale(
+    decoded.nodes,
+    context.coordinates?.layoutUnitsPerCssPixel ?? context.layoutScale,
+  );
+  const opacityMemo = new Map<number, number>();
+  const effectiveOpacity = (node: DecodedNode, depth = 0): number => {
+    const hit = opacityMemo.get(node.backendNodeId);
+    if (hit !== undefined) return hit;
+    const own = parseNodeOpacity(node.layout?.styles.opacity);
+    if (own <= 0 || node.parentBackendNodeId === null || depth >= 64) {
+      opacityMemo.set(node.backendNodeId, own);
+      return own;
+    }
+    const parent = decodedById.get(node.parentBackendNodeId);
+    const val = parent ? own * effectiveOpacity(parent, depth + 1) : own;
+    opacityMemo.set(node.backendNodeId, val);
+    return val;
+  };
   const nodes: NodeFacts[] = [];
   for (let i = 0; i < decoded.nodes.length; i++) {
     if (i % 256 === 0) {
@@ -132,30 +258,48 @@ export async function normalizeDocument(
     const node = decoded.nodes[i];
     const bounds = node.layout?.bounds ?? [];
     const visibility = node.layout?.styles.visibility || "visible";
-    const opacity = node.layout?.styles.opacity || "1";
-    nodes.push({
-      ...node,
-      ...(context.frameId ? { frameId: context.frameId } : {}),
+    const zeroClipped = isClippedByCollapsedOverflowAncestor(node, decodedById, effectiveScale);
+    // This decode belongs only to this normalization. Keep one node for
+    // the index, form enrichment and projection instead of cloning each row.
+    const normalized: NodeFacts = Object.assign(node, {
       ownerFrameBackendNodeId: context.ownerFrameBackendNodeId,
       localRect: null,
       rect: null,
       rendered:
+        !zeroClipped &&
         bounds.length >= 4 &&
-        bounds.slice(0, 4).every(Number.isFinite) &&
+        Number.isFinite(bounds[0]) &&
+        Number.isFinite(bounds[1]) &&
+        Number.isFinite(bounds[2]) &&
+        Number.isFinite(bounds[3]) &&
         bounds[2] > 0 &&
         bounds[3] > 0 &&
         visibility !== "hidden" &&
         visibility !== "collapse" &&
-        (Number.parseFloat(opacity) || 0) > 0,
+        effectiveOpacity(node) >= 0.05,
     });
+    if (context.frameId) normalized.frameId = context.frameId;
+    if (zeroClipped) {
+      normalized.pointerEvents = "none";
+      normalized.clickable = undefined;
+      normalized.clippedOut = true;
+    }
+    nodes.push(normalized);
   }
-  const index = await buildDocumentIndex(nodes, signal, profile.includeVisualFacts);
+  const index = await buildDocumentIndex(
+    nodes,
+    signal,
+    profile.includeVisualFacts,
+    context.coordinates?.layoutUnitsPerCssPixel ?? context.layoutScale,
+    deferHiddenTextExclusions ? { deferHiddenTextExclusions: true } : undefined,
+  );
   await captureCustomProgressFormMembership(index, signal);
   const document: NormalizedDocument = {
     nodes: nodes.filter(
       (node) => !node.tag.startsWith("#") && !index.excludedBackendNodeIds.has(node.backendNodeId),
     ),
     index,
+    ...(deferHiddenTextExclusions ? { hiddenExclusionsPending: true } : {}),
     documentElementBackendNodeId: nodes.find(
       (node) =>
         node.nodeType === 1 &&
@@ -175,6 +319,10 @@ async function projectDocument(
   signal?: AbortSignal,
   profile: SnapshotProfile = BASIC_SNAPSHOT,
 ): Promise<void> {
+  finalizeDocumentHiddenExclusions(
+    document,
+    context.coordinates?.layoutUnitsPerCssPixel ?? context.layoutScale,
+  );
   const checkpoint = createCaptureCheckpoint(signal);
   let i = 0;
   for (const node of document.index.nodes.values()) {
@@ -182,10 +330,15 @@ async function projectDocument(
       const pending = checkpoint();
       if (pending) await pending;
     }
+    if (node.clippedOut) {
+      node.localRect = null;
+      node.rect = null;
+      continue;
+    }
     const bounds = node.layout?.bounds ?? [];
     const input = snapshotViewportRect(
       bounds,
-      { target: context.target, frameId: context.frameId },
+      { process: context.process, frameId: context.frameId },
       context.coordinates,
     );
     const local = input?.rect;
@@ -221,7 +374,7 @@ async function projectDocument(
 }
 
 export interface NormalizedFrameDocument extends NormalizedDocument {
-  frame: CdpFrame;
+  frame: FrameDocumentInfo;
 }
 
 export interface PreparedFrameDocument extends NormalizedFrameDocument {
@@ -232,8 +385,8 @@ export interface PreparedFrameDocument extends NormalizedFrameDocument {
  * before optional geometry is allowed to time out and close the read gate. */
 export async function prepareSnapshot(
   snapshot: SnapshotReply,
-  target: CdpTarget,
-  frames: readonly CdpFrame[],
+  process: FrameProcessBoundary,
+  frames: readonly FrameDocumentInfo[],
   issues: CaptureIssue[],
   signal?: AbortSignal,
   profile: SnapshotProfile = BASIC_SNAPSHOT,
@@ -247,7 +400,8 @@ export async function prepareSnapshot(
     const frame = id ? frameById.get(id) : undefined;
     if (!id || !frame || seen.has(id)) {
       issues.push({
-        target,
+        tabId: process.tabId,
+        processKey: process.processKey,
         frameId: id,
         stage: "ownership",
         reason: "frame-ownership-unresolved",
@@ -260,13 +414,14 @@ export async function prepareSnapshot(
       strings,
       {
         frameId: id,
-        target,
+        process,
         ownerFrameBackendNodeId: frame.ownerBackendNodeId ?? null,
         projection: null,
         coordinates: null,
       },
       signal,
       profile,
+      true,
     );
     documents.push({ ...normalized, frame, snapshot: doc });
   }
@@ -276,8 +431,8 @@ export async function prepareSnapshot(
 /** Apply optional geometry after collection and document verification. */
 export async function projectSnapshot(
   documents: readonly PreparedFrameDocument[],
-  target: CdpTarget,
-  frames: readonly CdpFrame[],
+  process: FrameProcessBoundary,
+  frames: readonly FrameDocumentInfo[],
   geometry: GeometryContext,
   issues: CaptureIssue[],
   signal?: AbortSignal,
@@ -291,13 +446,13 @@ export async function projectSnapshot(
       if (id !== undefined) ownerIds.add(id);
     }
   }
-  geometry.registerSnapshotOwners(target, ownerIds);
+  geometry.registerSnapshotOwners(process, ownerIds);
   const frameById = new Map(frames.map((frame) => [frame.frameId, frame]));
   const sources = new Map(documents.map((doc) => [doc.frame.frameId, doc.snapshot]));
   const prepared = new Map(documents.map((doc) => [doc.frame.frameId, doc]));
   let metrics: LayoutMetrics = {};
   try {
-    metrics = await geometry.layoutMetrics(target);
+    metrics = await geometry.layoutMetrics(process);
   } catch (error) {
     if (isCaptureAbort(error)) throw error;
   }
@@ -310,8 +465,8 @@ export async function projectSnapshot(
     (size) => Number.isFinite(size) && size > 0,
   );
 
-  const children = new Map<string, CdpFrame[]>();
-  const pending: CdpFrame[] = [];
+  const children = new Map<string, FrameDocumentInfo[]>();
+  const pending: FrameDocumentInfo[] = [];
   for (const frame of frames) {
     if (!frame.parentFrameId || !frameById.has(frame.parentFrameId)) pending.push(frame);
     else {
@@ -323,10 +478,14 @@ export async function projectSnapshot(
   const projections = new Map<string, FrameProjectionState | null>();
   let targetProjection: GeometryProjection | null = null;
   const targetRoot = rootFrameId ? frameById.get(rootFrameId) : undefined;
-  if (target.sessionId && targetRoot) {
+  if (process.isOutOfProcess && targetRoot) {
     try {
       const known = await geometry.frame(targetRoot.frameId);
-      if (known && cdpTargetKey(known.target) === cdpTargetKey(target))
+      if (
+        known &&
+        frameProcessIdentityKey({ tabId: known.handle.tabId, processKey: known.processKey }) ===
+          frameProcessIdentityKey(process)
+      )
         targetProjection = await geometry.targetProjection(targetRoot.frameId);
     } catch (error) {
       if (isCaptureAbort(error)) throw error;
@@ -352,7 +511,7 @@ export async function projectSnapshot(
     for (const child of children.get(frame.frameId) ?? []) pending.push(child);
     const doc = sources.get(frame.frameId);
     if (!doc) continue;
-    const source = { target, frameId: frame.frameId };
+    const source = { process, frameId: frame.frameId };
     const coordinates = snapshotCoordinates(
       doc,
       layoutUnitsPerCssPixel,
@@ -374,7 +533,8 @@ export async function projectSnapshot(
         : (projections.get(frame.frameId) ?? null);
     if (!state && frame.frameId !== rootFrameId)
       issues.push({
-        target,
+        tabId: process.tabId,
+        processKey: process.processKey,
         frameId: frame.frameId,
         stage: "ownership",
         reason: "frame-ownership-unresolved",
@@ -383,9 +543,10 @@ export async function projectSnapshot(
       state = { status: "unavailable", source, reason: "snapshot-coordinates-unavailable" };
     projections.set(frame.frameId, state);
     const projection = state?.status === "available" ? state.projection : null;
-    if (!projection || (target.sessionId && !targetProjection))
+    if (!projection || (process.isOutOfProcess && !targetProjection))
       issues.push({
-        target,
+        tabId: process.tabId,
+        processKey: process.processKey,
         frameId: frame.frameId,
         stage: "geometry",
         reason: "geometry-unavailable",
@@ -407,7 +568,7 @@ export async function projectSnapshot(
       Array.from({ length: Math.min(4, siblings.length) }, async () => {
         while (next < siblings.length && !signal?.aborted && !failure) {
           const child = siblings[next++];
-          const childSource = { target, frameId: child.frameId };
+          const childSource = { process, frameId: child.frameId };
           if (!projection) {
             projections.set(
               child.frameId,
@@ -461,9 +622,10 @@ export async function projectSnapshot(
         ...(profile.includeVisualFacts
           ? { pageScale: metrics.cssVisualViewport?.scale ?? metrics.visualViewport?.scale }
           : {}),
-        target,
-        ...(target.sessionId ? { targetProjection } : {}),
+        process,
+        ...(process.isOutOfProcess ? { targetProjection } : {}),
         coordinates,
+        layoutScale: layoutUnitsPerCssPixel ?? undefined,
       },
       signal,
       profile,

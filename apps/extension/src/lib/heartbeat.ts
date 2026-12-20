@@ -37,6 +37,12 @@ export interface HeartbeatOptions {
   /** Send a frame over the live transport. */
   send: (frame: ProtocolFrame) => void;
   /**
+   * Optional hook invoked on each heartbeat tick. Used on Firefox MV3 event
+   * pages to trigger a lightweight WebExtension API call so the browser resets
+   * the 30s event-page idle timer (WebSocket traffic alone does not reset it).
+   */
+  onBeat?: () => void;
+  /**
    * Subscribe to "is the post-handshake link live" changes. Must invoke
    * the callback with the current value immediately and again on every
    * transition, and return an unsubscribe function.
@@ -51,6 +57,8 @@ export interface HeartbeatOptions {
 export interface HeartbeatHandle {
   /** Stop beating and detach the active-state listener. */
   dispose(): void;
+  /** Emit one application-level heartbeat frame immediately. */
+  beat(): void;
   /** Test hook: emit one heartbeat frame right now. */
   beatForTest(): void;
 }
@@ -81,6 +89,11 @@ export function startHeartbeat(options: HeartbeatOptions): HeartbeatHandle {
       // notification anyway).
       console.debug("[bsk heartbeat] send failed", err);
     }
+    try {
+      options.onBeat?.();
+    } catch (err) {
+      console.debug("[bsk heartbeat] onBeat hook failed", err);
+    }
   };
 
   const stop = () => {
@@ -105,6 +118,7 @@ export function startHeartbeat(options: HeartbeatOptions): HeartbeatHandle {
       unsubscribe();
       stop();
     },
+    beat,
     beatForTest: beat,
   };
 }

@@ -1,5 +1,5 @@
 import type { Viewport, VomNode } from "@browser-skill/vom";
-import type { CdpTarget } from "@/browser-driver/frame-graph";
+import type { FrameDocumentHandle } from "@/browser-driver/frame-handles";
 import type { CapturedNode } from "../capture";
 
 export interface SemanticAxNode {
@@ -16,15 +16,18 @@ export interface SemanticAxNode {
   childIds?: string[];
 }
 
-export type SemanticNodeId = string;
+/** Positive, local to a single graph. Only frame/backend keys cross captures. */
+export type SemanticNodeId = number;
 
 export interface SemanticFrame {
   frameId: string;
+  loaderId?: string;
   parentFrameId?: string;
   ownerBackendNodeId?: number;
   ownerNodeId?: SemanticNodeId;
   contextScopeId: string;
-  target: CdpTarget;
+  handle: FrameDocumentHandle;
+  processKey: string;
   url?: string;
   order: number;
 }
@@ -46,19 +49,21 @@ export interface SemanticGraph {
   viewport: Viewport;
   rootFrameId: string;
   frames: Map<string, SemanticFrame>;
+  /** Insertion order is frame order, then DOM rows, then unmatched AX nodes. */
   nodes: Map<SemanticNodeId, SemanticGraphNode>;
-  nodeIdsByFrame: Map<string, SemanticNodeId[]>;
   nodeByFrameBackend: Map<string, SemanticNodeId>;
 }
 
 export interface ResolvedSemanticNode extends SemanticGraphNode {
-  vom: Omit<VomNode, "id" | "parentId" | "backendNodeId" | "frameId" | "contextScopeId">;
-  referenceable: boolean;
+  /** Uses graph-local IDs until projection assigns the final scene IDs. */
+  vom: VomNode;
   roleSource: "ax" | "ax-ignored" | "dom-explicit" | "dom-native" | "none";
 }
 
 export interface ResolvedSemanticGraph extends Omit<SemanticGraph, "nodes"> {
   nodes: Map<SemanticNodeId, ResolvedSemanticNode>;
+  domChildren: ReadonlyMap<SemanticNodeId, SemanticNodeId[]>;
+  axChildren: ReadonlyMap<SemanticNodeId, SemanticNodeId[]>;
 }
 
 export type StructureDecision =
@@ -81,8 +86,4 @@ export interface StructuredSemanticGraph extends Omit<ResolvedSemanticGraph, "no
 
 export function frameBackendKey(frameId: string, backendNodeId: number): string {
   return `${frameId}\u0000${backendNodeId}`;
-}
-
-export function frameAxKey(frameId: string, axNodeId: string): string {
-  return `${frameId}\u0000${axNodeId}`;
 }

@@ -5,23 +5,25 @@
 //! the target and `expect` immediately before every input. It is not a transaction:
 //! the first step that does not complete ends the plan, and nothing is retried.
 use super::{
-    GlobalFlags, TOOL_IPC_TIMEOUT, business_rpc, cooperate, ensure_daemon,
+    GlobalFlags, business_rpc, cooperate, ensure_daemon,
     error::{CliError, Format},
-    step,
+    orchestration, step,
 };
 use anyhow::{Context, ensure};
 use bsk_protocol::{
     ErrorCode, Method,
-    tools::{TARGET_CONTROL_PROTOCOL, WaitForElementParams, parse_expectations},
+    tools::{WaitForElementParams, parse_expectations},
 };
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 use std::{
+    io::Read,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 const MAX_STEPS: usize = 20;
+const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Checked between steps. A step in flight finishes under its own timeout, because
 /// cutting it short would turn a clean result into an unknown effect.
@@ -48,20 +50,41 @@ const RECEIPT_NOISE: [&str; 15] = [
 #[derive(Debug, Clone, Args)]
 pub struct PlanArgs {
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
     #[arg(long)]
     pub tab_id: Option<i64>,
-    /// JSON array of 1-20 steps. Each is an object with `action` (click, fill, select,
-    /// press, hover, scroll-to, wheel, drag or wait-for-element), that action's protocol
-    /// fields (ref/selector/value/values/key/etc.) and optional `expect`.
-    #[arg(long)]
-    pub steps: String,
-    /// Known main-document CSS selector that should become visible after the last step.
+    /// JSON array of 1-20 steps with action fields and optional per-step expect checks
+    /// (pass `-` to read JSON from stdin). Supports wheel, drag, multiple select values
+    /// and custom action fields.
+    #[arg(
+        long,
+        required_unless_present_any = ["actions", "stdin"],
+        conflicts_with_all = ["actions", "stdin"]
+    )]
+    pub steps: Option<String>,
+    /// Read one inline action per line from stdin (heredoc friendly; supports quotes and `#` comments).
+    #[arg(long, conflicts_with_all = ["steps", "actions"])]
+    pub stdin: bool,
+    /// Actions after --, e.g. `bsk plan -- fill @e1 'Ada Lovelace' click @e2`.
+    ///
+    /// Pass TARGET after click, hover, scroll-to (scroll) or wait-for-element (wait).
+    /// Use fill TARGET VALUE, select TARGET VALUE, press TARGET KEY, wheel TARGET DELTA_Y
+    /// or drag SOURCE TARGET for other actions. A target is a ref or CSS selector.
+    #[arg(last = true, value_name = "ACTION", num_args = 1..)]
+    pub actions: Vec<String>,
+    /// Known CSS selector (main document and accessible iframes) that should become visible after the last step.
     #[arg(long)]
     pub until_visible: Option<String>,
     /// Readiness budget in milliseconds, independent of the steps' timeouts.
     #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=25000))]
     pub wait_timeout_ms: u32,
+    /// Token budget for the post-plan VOM observation (0 = unbounded, disables compact preview). Keep the same budget across syncs, steps, and plans to preserve cache reuse.
+    #[arg(long = "max-tokens")]
+    pub max_tokens: Option<u32>,
+    #[command(flatten)]
+    pub output: super::PageOutput,
     /// Save the unfiltered combined result, atomically, without overwriting.
     #[arg(long)]
     pub save_full: Option<PathBuf>,
@@ -97,6 +120,10 @@ pub(crate) struct Plan {
     pub(crate) steps: Vec<Step>,
     pub(crate) until_visible: Option<String>,
     pub(crate) wait_timeout_ms: u32,
+    pub(crate) max_tokens: Option<u32>,
+    pub(crate) hydrate_cache: bool,
+    pub(crate) compact: bool,
+    pub(crate) publish_baseline: bool,
     pub(crate) budget: Duration,
 }
 
@@ -141,19 +168,32 @@ impl Plan {
             steps,
             until_visible: None,
             wait_timeout_ms: DEFAULT_WAIT_MS as u32,
+            max_tokens: None,
+            hydrate_cache: true,
+            compact: false,
+            publish_baseline: false,
             budget: BUDGET,
         })
     }
 
-    fn request(&self, step: &Step, tab: Option<i64>) -> Value {
+    fn request_pinned(
+        &self,
+        step: &Step,
+        session: Option<&str>,
+        tab: Option<i64>,
+        context: Option<&str>,
+    ) -> Value {
         let mut params = step.params.clone();
+        if let Some(sid) = session.filter(|s| !s.trim().is_empty()) {
+            params["session_id"] = sid.into();
+        }
         if let Some(tab) = tab {
             params["tab_id"] = tab.into();
         }
         if !step.wait
-            && let Some(context) = &self.context
+            && let Some(context) = context
         {
-            params["context_id"] = context.as_str().into();
+            params["context_id"] = context.into();
         }
         if step.strict
             && let Some(observation) = &self.observation
@@ -193,13 +233,14 @@ fn prepare_step(session: &str, step: &Value) -> anyhow::Result<Step> {
         let conditions = parse_expectations(&expect.to_string()).map_err(anyhow::Error::msg)?;
         params["expect"] = serde_json::to_value(conditions)?;
     }
+    let timeout = orchestration::tool_ipc_timeout(&method, &params);
     Ok(Step {
         action,
         method,
         params,
         strict,
         wait: false,
-        timeout: TOOL_IPC_TIMEOUT,
+        timeout,
     })
 }
 
@@ -219,16 +260,212 @@ fn wait_step(
     fields
         .entry("state")
         .or_insert_with(|| Value::from("visible"));
-    let params = step::typed::<WaitForElementParams>(&Value::Object(fields))?;
-    step::target(&params, true)?;
+    let shape = r#"wait-for-element expects {"selector":"...","state":"visible"} or {"ref":"eN","state":"visible"}"#;
+    let params = step::typed::<WaitForElementParams>(&Value::Object(fields)).context(shape)?;
+    step::target(&params, true).context(shape)?;
+    let timeout = orchestration::tool_ipc_timeout(&Method::ToolWaitForElement, &params);
     Ok(Step {
         action,
         method: Method::ToolWaitForElement,
         params,
         strict: false,
         wait: true,
-        timeout: Duration::from_millis(timeout_ms + 5000),
+        timeout,
     })
+}
+
+fn target_object(target: &str) -> Value {
+    let field = if super::interaction::looks_like_ref(target) {
+        "ref"
+    } else {
+        "selector"
+    };
+    json!({ (field): target })
+}
+
+fn read_bounded_stdin() -> anyhow::Result<String> {
+    super::business_rpc::mark_stdin_consumed();
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut raw)
+        .context("read plan from stdin")?;
+    ensure!(
+        raw.len() as u64 <= MAX_STDIN_BYTES,
+        "stdin plan exceeds 1 MiB limit"
+    );
+    String::from_utf8(raw).context("stdin plan must be valid UTF-8")
+}
+
+/// Split shell-style quoted lines into action tokens, skipping blank lines and `#` comments.
+pub(crate) fn parse_stdin_actions(input: &str) -> anyhow::Result<Vec<String>> {
+    let mut out = Vec::new();
+    for (line_idx, line) in input.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let line_no = line_idx + 1;
+        let mut chars = trimmed.chars().peekable();
+        while let Some(&ch) = chars.peek() {
+            if ch.is_whitespace() {
+                chars.next();
+                continue;
+            }
+            let mut token = String::new();
+            while let Some(&c) = chars.peek() {
+                if c.is_whitespace() {
+                    break;
+                }
+                match c {
+                    '\'' => {
+                        chars.next();
+                        let mut closed = false;
+                        for next in chars.by_ref() {
+                            if next == '\'' {
+                                closed = true;
+                                break;
+                            }
+                            token.push(next);
+                        }
+                        ensure!(closed, "line {line_no}: unclosed single quote");
+                    }
+                    '"' => {
+                        chars.next();
+                        let mut closed = false;
+                        while let Some(next) = chars.next() {
+                            if next == '"' {
+                                closed = true;
+                                break;
+                            }
+                            if next == '\\' {
+                                let escaped = chars
+                                    .next()
+                                    .with_context(|| format!("line {line_no}: dangling escape"))?;
+                                match escaped {
+                                    '\\' | '"' => token.push(escaped),
+                                    'n' => token.push('\n'),
+                                    't' => token.push('\t'),
+                                    other => {
+                                        token.push('\\');
+                                        token.push(other);
+                                    }
+                                }
+                            } else {
+                                token.push(next);
+                            }
+                        }
+                        ensure!(closed, "line {line_no}: unclosed double quote");
+                    }
+                    _ => {
+                        token.push(c);
+                        chars.next();
+                    }
+                }
+            }
+            out.push(token);
+        }
+    }
+    ensure!(
+        !out.is_empty(),
+        "stdin plan is empty; write one action per line, e.g. `fill @e1 'Ada'`"
+    );
+    Ok(out)
+}
+
+/// Translate shell arguments into the same step objects as --steps.
+fn inline_steps(words: &[String]) -> anyhow::Result<Value> {
+    let mut steps = Vec::new();
+    let mut words = words.iter().map(String::as_str);
+    while let Some(raw_action) = words.next() {
+        let index = steps.len();
+        ensure!(index < MAX_STEPS, "a plan needs 1 to {MAX_STEPS} steps");
+        let action = match raw_action {
+            "scroll" => "scroll-to",
+            "wait" => "wait-for-element",
+            other => other,
+        };
+        let step = match action {
+            "click" | "hover" | "scroll-to" | "wait-for-element" => {
+                let target = words
+                    .next()
+                    .with_context(|| format!("step {index}: use {action} TARGET"))?;
+                let mut obj = target_object(target);
+                obj["action"] = action.into();
+                obj
+            }
+            "fill" => {
+                let missing = || format!("step {index}: use fill TARGET VALUE");
+                let target = words.next().with_context(missing)?;
+                let value = words.next().with_context(missing)?;
+                let mut obj = target_object(target);
+                obj["action"] = "fill".into();
+                obj["value"] = value.into();
+                obj
+            }
+            "select" => {
+                let missing = || format!("step {index}: use select TARGET VALUE");
+                let target = words.next().with_context(missing)?;
+                let value = words.next().with_context(missing)?;
+                let mut obj = target_object(target);
+                obj["action"] = "select".into();
+                obj["values"] = json!([value]);
+                obj
+            }
+            "press" => {
+                let missing = || format!("step {index}: use press TARGET KEY");
+                let first = words.next().with_context(missing)?;
+                let second = words.next().with_context(missing)?;
+                // Accept both `press @e5 Enter` and `press Enter @e5`; never send a ref as key.
+                let (target, key) = if !super::interaction::looks_like_ref(first)
+                    && super::interaction::looks_like_ref(second)
+                {
+                    (second, first)
+                } else {
+                    (first, second)
+                };
+                ensure!(
+                    !super::interaction::looks_like_ref(key),
+                    "step {index}: use press TARGET KEY (e.g. press @e5 Enter)"
+                );
+                let mut obj = target_object(target);
+                obj["action"] = "press".into();
+                obj["key"] = key.into();
+                obj
+            }
+            "wheel" => {
+                let missing = || format!("step {index}: use wheel TARGET DELTA_Y");
+                let target = words.next().with_context(missing)?;
+                let raw_dy = words.next().with_context(missing)?;
+                let dy: f64 = raw_dy
+                    .parse()
+                    .ok()
+                    .filter(|v: &f64| v.is_finite() && *v != 0.0)
+                    .with_context(|| {
+                        format!("step {index}: wheel DELTA_Y must be a nonzero number")
+                    })?;
+                let mut obj = target_object(target);
+                obj["action"] = "wheel".into();
+                obj["delta_y"] = json!(dy);
+                obj
+            }
+            "drag" => {
+                let missing = || format!("step {index}: use drag SOURCE TARGET");
+                let source = words.next().with_context(missing)?;
+                let dest = words.next().with_context(missing)?;
+                json!({
+                    "action": "drag",
+                    "source": target_object(source),
+                    "target": target_object(dest),
+                })
+            }
+            _ => anyhow::bail!(
+                "step {index}: unsupported inline action {raw_action:?}; use click, fill, select, press, hover, scroll-to (scroll), wheel, drag, wait-for-element (wait), or --steps JSON"
+            ),
+        };
+        steps.push(step);
+    }
+    Ok(Value::Array(steps))
 }
 
 /// Mirrors what the extension's target policy treats as a DOM-targeted action.
@@ -248,6 +485,7 @@ fn is_strict(kind: step::Action, params: &Value) -> bool {
 fn effect_state(error: &CliError) -> Value {
     let data = error.data();
     match data {
+        Some(data) if data["dispatched"] == false => "none".into(),
         Some(data) if data["effect_state"].is_string() => data["effect_state"].clone(),
         Some(data) if data["reason"] == "cancelled_before_dispatch" => "none".into(),
         // Without evidence that nothing was sent, the caller must not assume so.
@@ -282,8 +520,37 @@ pub(crate) fn run(
     plan: &Plan,
     mut call: impl FnMut(Method, Value, Duration) -> Result<Value, CliError>,
 ) -> (Value, u8) {
+    run_with_meta(plan, |method, params, timeout, _| {
+        call(method, params, timeout).map(|val| (val, None))
+    })
+}
+
+pub(crate) fn run_with_meta(
+    plan: &Plan,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        bool,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
+    run_with_output(plan, |m, p, t, meta| call(m, p, t, meta.return_scope_meta))
+}
+
+fn run_with_output(
+    plan: &Plan,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        crate::ipc_client::IpcRequestMeta,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
     let start = Instant::now();
-    // Pin every request to the plan's tab; never follow a human's active tab.
+    // Pin every request to the plan's resolved session, tab, and context; never follow
+    // a human's active tab or re-resolve an implicit context mid-batch.
+    let mut pinned_session = (!plan.session.trim().is_empty()).then(|| plan.session.clone());
+    let mut pinned_context = plan.context.clone();
     let mut tab = plan.tab_id;
     let mut completed = 0;
     let mut notes = Vec::new();
@@ -300,8 +567,36 @@ pub(crate) fn run(
             ));
             break;
         }
-        match call(step.method.clone(), plan.request(step, tab), step.timeout) {
-            Ok(receipt) => {
+        let want_meta = pinned_session.is_none()
+            || (!step.wait
+                && (pinned_context.is_none()
+                    || pinned_context
+                        .as_deref()
+                        .is_some_and(|c| crate::daemon::scopes::is_short_alias(c, 'c'))));
+        let req = plan.request_pinned(
+            step,
+            pinned_session.as_deref(),
+            tab,
+            pinned_context.as_deref(),
+        );
+        match call(
+            step.method.clone(),
+            req,
+            step.timeout,
+            crate::ipc_client::IpcRequestMeta::scope(want_meta),
+        ) {
+            Ok((receipt, scope_meta)) => {
+                if let Some(sm) = scope_meta {
+                    if !sm.session_id.is_empty() {
+                        pinned_session = Some(sm.session_id);
+                    }
+                    tab = tab.or(sm.tab_id);
+                    if !step.wait
+                        && let Some(ctx) = sm.short_ctx.filter(|s| !s.is_empty())
+                    {
+                        pinned_context = Some(ctx);
+                    }
+                }
                 tab = tab.or(receipt["tab_id"].as_i64());
                 if step.wait && receipt["satisfied"] != true {
                     exit = 1;
@@ -337,25 +632,34 @@ pub(crate) fn run(
         reply["stopped"] = stop;
         reply["not_run"] = (index + 1..not_run).collect::<Vec<_>>().into();
     }
-    if finished
-        && let Some(selector) = &plan.until_visible
-        && step::await_ready(
-            &plan.session,
+    let final_session = pinned_session.as_deref().unwrap_or(&plan.session);
+    if finished && let Some(selector) = &plan.until_visible {
+        let mut plain_call = |method: Method, params: Value, timeout: Duration| {
+            call(method, params, timeout, Default::default()).map(|(val, _)| val)
+        };
+        if step::await_ready(
+            final_session,
             tab,
             selector,
             plan.wait_timeout_ms,
             &mut reply,
             &mut exit,
-            &mut call,
-        )
-    {
-        read_after = false;
+            &mut plain_call,
+        ) {
+            read_after = false;
+        }
     }
     if read_after {
-        step::post_sync(
-            &plan.session,
-            cooperate::Policy::Auto,
-            tab,
+        step::post_sync_with_meta(
+            step::PostSyncOptions {
+                session: final_session,
+                policy: cooperate::Policy::Auto,
+                tab,
+                max_tokens: plan.max_tokens,
+                hydrate_cache: plan.hydrate_cache,
+                compact: plan.compact,
+                publish_baseline: plan.publish_baseline,
+            },
             &mut reply,
             &mut exit,
             &mut call,
@@ -366,24 +670,41 @@ pub(crate) fn run(
     (reply, exit)
 }
 
-/// A plan reuses one context across actions, which only target control allows.
+/// Validate daemon protocol compatibility before running a plan.
 pub(crate) fn check_protocol(protocol: &str) -> anyhow::Result<()> {
-    ensure!(
-        bsk_protocol::tools::supports_target_control(protocol),
-        "plan requires daemon protocol {TARGET_CONTROL_PROTOCOL} or a later compatible 1.x version; update the CLI and restart its daemon"
-    );
-    Ok(())
+    business_rpc::check_daemon_protocol(protocol)
 }
 
-fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
+fn compact_post(args: &PlanArgs) -> bool {
+    args.output.is_compact()
+        && args.max_tokens != Some(0)
+        && args.baseline.is_none()
+        && args.save_full.is_none()
+        && args.match_text.is_empty()
+}
+
+fn prepare_with_stdin(
+    args: &PlanArgs,
+    flags: &GlobalFlags,
+    read_stdin: impl FnOnce() -> anyhow::Result<String>,
+) -> anyhow::Result<Plan> {
     ensure!(
         flags.expect.is_none() && flags.depends_on.is_empty(),
         "--expect and --depends-on do not apply to a plan; put expect on the steps it protects"
     );
     step::check_follow_args(args.until_visible.as_deref(), &args.match_text)?;
-    let steps: Value = serde_json::from_str(&args.steps).context("parse --steps JSON")?;
+    let steps = if args.stdin {
+        let words = parse_stdin_actions(&read_stdin()?)?;
+        inline_steps(&words)?
+    } else {
+        match args.steps.as_deref() {
+            Some("-") => serde_json::from_str(&read_stdin()?).context("parse --steps JSON")?,
+            Some(steps) => serde_json::from_str(steps).context("parse --steps JSON")?,
+            None => inline_steps(&args.actions)?,
+        }
+    };
     let mut plan = Plan::prepare(
-        args.session.clone(),
+        args.session.clone().unwrap_or_default(),
         &steps,
         flags.context.clone(),
         flags.observation.clone(),
@@ -391,37 +712,178 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     plan.tab_id = args.tab_id;
     plan.until_visible = args.until_visible.clone();
     plan.wait_timeout_ms = args.wait_timeout_ms;
+    plan.max_tokens = super::effective_max_tokens(args.max_tokens);
+    plan.hydrate_cache = args.baseline.is_none();
+    plan.compact = compact_post(args);
+    plan.publish_baseline = plan.hydrate_cache && args.match_text.is_empty();
     Ok(plan)
 }
 
-pub fn dispatch(args: PlanArgs, flags: &GlobalFlags, _format: Format) -> Result<(), CliError> {
-    let plan = prepare(&args, flags)?;
+fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
+    prepare_with_stdin(args, flags, read_bounded_stdin)
+}
+
+pub fn dispatch(
+    args: PlanArgs,
+    flags: &GlobalFlags,
+    ctx: &business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
+    let plan = prepare(&args, flags).map_err(CliError::invalid_params)?;
+    let session = args.session.as_deref().unwrap_or_default();
     let output = step::Output::prepare(
-        &args.session,
+        session,
         args.baseline.as_deref(),
         args.save_full.as_deref(),
         &args.match_text,
         args.context_lines,
     )?;
-    let (daemon, protocol) =
-        ensure_daemon::ensure_daemon_with_protocol().context("ensure daemon is running")?;
+    let op_ctx = ctx
+        .with_scope(args.scope.as_deref())
+        .without_action_metadata();
+    let (daemon, protocol) = ensure_daemon::ensure_daemon_optimistic_with_protocol()
+        .context("ensure daemon is running")?;
     check_protocol(&protocol)?;
-    let (reply, exit) = run(&plan, |method, params, timeout| {
-        business_rpc::call(
+    let mut resolved_session: Option<String> = None;
+    let mut incremental_diff = None;
+    let (reply, exit) = run_with_output(&plan, |method, params, timeout, meta| {
+        let is_cooperate = method == Method::ToolCooperate;
+        let (val, resp_meta) = op_ctx.call_envelope(
             daemon.sock_path.clone(),
             "plan",
             method,
             Some(params),
+            meta.for_daemon(&daemon),
             timeout,
-        )
+        )?;
+        if let Some(ref sm) = resp_meta.scope_meta {
+            if !sm.session_id.is_empty() {
+                resolved_session = Some(sm.session_id.clone());
+            }
+            if is_cooperate {
+                incremental_diff = sm.incremental_diff.clone();
+            }
+        }
+        Ok((val, resp_meta.scope_meta))
     });
-    output.finish(reply, exit)
+    output
+        .with_resolved_session(resolved_session.as_deref())
+        .with_incremental_diff(incremental_diff)
+        .finish(
+            reply,
+            exit,
+            args.output.is_compact() && args.max_tokens != Some(0),
+            matches!(format, Format::Human)
+                && args.output.is_compact()
+                && args.max_tokens.is_none()
+                && args.baseline.is_none(),
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use bsk_protocol::RpcError;
+    use clap::Parser;
+
+    #[test]
+    fn inline_actions_use_the_same_plan_validation_and_keep_literal_arguments() {
+        let cli = super::super::Cli::try_parse_from([
+            "bsk",
+            "plan",
+            "--context",
+            "c1",
+            "--",
+            "fill",
+            "@e1",
+            "--Ada Lovelace",
+            "select",
+            "#preferences select",
+            "monthly plan",
+            "wait-for-element",
+            "#summary",
+            "press",
+            "e5",
+            "Enter",
+        ])
+        .unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let plan = prepare(&args, &cli.flags).unwrap();
+        assert_eq!(plan.context.as_deref(), Some("c1"));
+        assert_eq!(plan.steps.len(), 4);
+        assert_eq!(plan.steps[0].params["ref"], "@e1");
+        assert_eq!(plan.steps[0].params["value"], "--Ada Lovelace");
+        assert_eq!(plan.steps[1].params["selector"], "#preferences select");
+        assert_eq!(plan.steps[1].params["values"], json!(["monthly plan"]));
+        assert_eq!(plan.steps[2].params["state"], "visible");
+        assert_eq!(plan.steps[3].params["key"], "Enter");
+        assert!(plan.compact);
+    }
+
+    #[test]
+    fn inline_plan_rejects_incomplete_or_mixed_inputs_before_running() {
+        let parse = |argv: &[&str]| {
+            super::super::Cli::try_parse_from(
+                ["bsk", "plan"].into_iter().chain(argv.iter().copied()),
+            )
+        };
+        assert!(parse(&[]).is_err());
+        assert!(parse(&["--steps", "[]", "--", "click", "@e1"]).is_err());
+        let cli = parse(&["--", "click", "@e1", "fill", "@e2"]).unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let error = prepare(&args, &cli.flags).unwrap_err();
+        assert_eq!(error.to_string(), "step 1: use fill TARGET VALUE");
+    }
+
+    #[test]
+    fn inline_and_stdin_plans_support_extended_actions_and_press_order() {
+        let cli = super::super::Cli::try_parse_from([
+            "bsk", "plan", "--", "press", "Enter", "@e5", "wheel", "@e2", "600", "drag", "@e1",
+            "@e3", "scroll", "@e4", "wait", "#done",
+        ])
+        .unwrap();
+        let super::super::Command::Plan(args) = cli.command else {
+            panic!("expected plan");
+        };
+        let plan = prepare(&args, &cli.flags).unwrap();
+        assert_eq!(plan.steps.len(), 5);
+        assert_eq!(plan.steps[0].params["ref"], "@e5");
+        assert_eq!(plan.steps[0].params["key"], "Enter");
+        assert_eq!(plan.steps[1].params["ref"], "@e2");
+        assert_eq!(plan.steps[1].params["delta_y"], 600.0);
+        assert_eq!(plan.steps[2].params["source"]["ref"], "@e1");
+        assert_eq!(plan.steps[2].params["target"]["ref"], "@e3");
+        assert_eq!(plan.steps[3].method, Method::ToolScrollTo);
+        assert_eq!(plan.steps[4].method, Method::ToolWaitForElement);
+
+        let bad_press =
+            super::super::Cli::try_parse_from(["bsk", "plan", "--", "press", "@e1", "@e2"])
+                .unwrap();
+        let super::super::Command::Plan(bad_args) = bad_press.command else {
+            panic!();
+        };
+        assert!(prepare(&bad_args, &bad_press.flags).is_err());
+
+        let stdin_cli = super::super::Cli::try_parse_from(["bsk", "plan", "--stdin"]).unwrap();
+        let super::super::Command::Plan(stdin_args) = stdin_cli.command else {
+            panic!();
+        };
+        let stdin_plan = prepare_with_stdin(&stdin_args, &stdin_cli.flags, || {
+            Ok(
+                "# fill form\nfill @e1 \"Ada \\\"Lovelace\\\"\"\nselect @e2 'CN'\nclick @e3\n"
+                    .into(),
+            )
+        })
+        .unwrap();
+        assert_eq!(stdin_plan.steps.len(), 3);
+        assert_eq!(stdin_plan.steps[0].params["value"], "Ada \"Lovelace\"");
+        assert_eq!(stdin_plan.steps[1].params["values"], json!(["CN"]));
+        assert_eq!(stdin_plan.steps[2].params["ref"], "@e3");
+    }
 
     fn prepared(steps: Value) -> Plan {
         Plan::prepare("s".into(), &steps, Some("c".into()), Some("o".into())).unwrap()
@@ -442,6 +904,38 @@ mod tests {
     }
     fn sync() -> Value {
         json!({"tab_id":42,"context_id":"next","control_policy":"target","observation":{"text":"done"}})
+    }
+
+    #[test]
+    fn compact_plan_preserves_verified_text_patch_and_action_counts() {
+        use crate::ipc_client::ScopeResultMeta;
+        let mut plan = prepared(json!([{"action":"click","ref":"e1"}]));
+        plan.compact = true;
+        let (r, exit) = run_with_meta(&plan, |method, _, _, _| match method {
+            Method::ToolClick => Ok((json!({"tab_id":7}), None)),
+            Method::ToolCooperate => Ok((
+                json!({
+                    "tab_id":7,"control_policy":"target","kind":"delta",
+                    "context_id":"ctx","previous_context_id":"ctx","history_complete":true,
+                    "observation_id":"second","previous_observation_id":"first",
+                    "changes":[{"kind":"text"}],
+                    "observation_patch":{"lines":[{"line":2,"previous":"  status \"A\"","text":"  status \"B\""}]}
+                }),
+                Some(ScopeResultMeta {
+                    cached_vom: Some("@vom 1\n  status \"B\"".into()),
+                    cache_reusable: true,
+                    ..Default::default()
+                }),
+            )),
+            _ => panic!("unexpected RPC"),
+        });
+        assert_eq!(exit, 0);
+        assert_eq!(r["completed"], 1);
+        assert!(r["post"].get("observation").is_none());
+        assert!(r["post"].get("vom_omitted").is_none());
+        assert_eq!(r["post"]["observation_patch"]["lines"][0]["line"], 2);
+        assert_eq!(r["post"]["previous_observation_id"], "first");
+        assert_eq!(r["post"]["observation_id"], "second");
     }
 
     #[test]
@@ -777,5 +1271,19 @@ mod tests {
         let untargeted = json!([{"action":"press","key":"Tab"}]);
         let error = Plan::prepare("s".into(), &untargeted, Some("c".into()), None).unwrap_err();
         assert!(error.to_string().contains("observation_id"));
+    }
+
+    #[test]
+    fn dispatched_false_overrides_generic_unknown_effect_state() {
+        let err = CliError::from_rpc(RpcError {
+            code: ErrorCode::CdpFailed,
+            message: "clock unavailable".into(),
+            data: Some(json!({
+                "reason": "input_clock_unavailable",
+                "effect_state": "unknown",
+                "dispatched": false
+            })),
+        });
+        assert_eq!(effect_state(&err), json!("none"));
     }
 }

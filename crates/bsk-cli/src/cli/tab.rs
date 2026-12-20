@@ -15,7 +15,7 @@ use clap::{Args, Subcommand, ValueEnum};
 use serde::Serialize;
 
 use crate::cli::TOOL_IPC_TIMEOUT;
-use crate::cli::ensure_daemon::ensure_daemon;
+use crate::cli::ensure_daemon::ensure_daemon_optimistic as ensure_daemon;
 use crate::cli::error::{CliError, Format};
 
 #[derive(Debug, Clone, Args)]
@@ -27,12 +27,16 @@ pub struct TabCmd {
 #[derive(Debug, Clone, Subcommand)]
 pub enum TabSub {
     /// List tabs visible to the session, filtered by scope.
+    #[command(alias = "ls")]
     List(TabListArgs),
     /// Open a new tab inside the session's Agent Window.
+    #[command(alias = "new")]
     Create(TabCreateArgs),
     /// Close a tab in the session's Agent Window.
+    #[command(alias = "rm")]
     Close(TabCloseArgs),
     /// Activate (focus) a tab in the session's Agent Window.
+    #[command(alias = "switch")]
     Select(TabSelectArgs),
     /// Borrow a user tab into the session's Agent Window.
     Borrow(TabBorrowArgs),
@@ -63,9 +67,9 @@ impl From<CliScope> for TabScope {
 
 #[derive(Debug, Clone, Args)]
 pub struct TabListArgs {
-    /// Session id (must be active).
+    /// Session id (omit to resolve via caller scope).
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
 
     /// View scope (defaults to `all`).
     #[arg(long, value_enum, default_value_t = CliScope::All)]
@@ -74,9 +78,14 @@ pub struct TabListArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct TabCreateArgs {
-    /// Session id (must be active).
+    /// Destination URL (positional shortcut for `--url`; default `chrome://newtab/`).
+    #[arg(value_name = "URL", conflicts_with = "url")]
+    pub url_pos: Option<String>,
+    /// Session id (omit to resolve via caller scope).
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
     /// Destination URL (default `chrome://newtab/`).
     #[arg(long)]
     pub url: Option<String>,
@@ -93,7 +102,9 @@ pub struct TabCloseArgs {
     /// Tab id to close (must be in the session's Agent Window).
     pub tab_id: i64,
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -101,7 +112,9 @@ pub struct TabSelectArgs {
     /// Tab id to activate.
     pub tab_id: i64,
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -109,7 +122,9 @@ pub struct TabBorrowArgs {
     /// User-window tab id to borrow into the session's Agent Window.
     pub tab_id: i64,
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
     /// Deprecated compatibility flag. The extension decides whether confirmation is required.
     #[arg(long = "no-confirm", action = clap::ArgAction::SetTrue)]
     pub no_confirm: bool,
@@ -123,18 +138,24 @@ pub struct TabReturnArgs {
     /// Borrowed tab id to return to its origin window.
     pub tab_id: i64,
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+    #[arg(long)]
+    pub scope: Option<String>,
 }
 
-pub fn dispatch(cmd: TabCmd, format: Format) -> Result<(), CliError> {
+pub fn dispatch(
+    cmd: TabCmd,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
     let info = ensure_daemon().context("ensure daemon is running")?;
     match cmd.sub {
-        TabSub::List(args) => run_list(info.sock_path, args, format),
-        TabSub::Create(args) => run_create(info.sock_path, args, format),
-        TabSub::Close(args) => run_close(info.sock_path, args, format),
-        TabSub::Select(args) => run_select(info.sock_path, args, format),
-        TabSub::Borrow(args) => run_borrow(info.sock_path, args, format),
-        TabSub::Return(args) => run_return(info.sock_path, args, format),
+        TabSub::List(args) => run_list(info.sock_path, ctx, args, format),
+        TabSub::Create(args) => run_create(info.sock_path, ctx, args, format),
+        TabSub::Close(args) => run_close(info.sock_path, ctx, args, format),
+        TabSub::Select(args) => run_select(info.sock_path, ctx, args, format),
+        TabSub::Borrow(args) => run_borrow(info.sock_path, ctx, args, format),
+        TabSub::Return(args) => run_return(info.sock_path, ctx, args, format),
     }
 }
 
@@ -154,14 +175,21 @@ fn print_payload<T: Serialize>(
     Ok(())
 }
 
-fn run_create(sock: PathBuf, args: TabCreateArgs, format: Format) -> Result<(), CliError> {
+fn run_create(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    args: TabCreateArgs,
+    format: Format,
+) -> Result<(), CliError> {
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = TabCreateParams {
-        session_id: args.session,
-        url: args.url,
+        session_id: args.session.unwrap_or_default(),
+        url: args.url.or(args.url_pos),
         active: if args.no_active { Some(false) } else { None },
         index: args.index,
     };
-    let reply: TabCreateResult = ipc_call("tab-create-1", Method::ToolTabCreate, sock, params)?;
+    let reply: TabCreateResult =
+        ipc_call("tab-create-1", &op_ctx, Method::ToolTabCreate, sock, params)?;
     print_payload(&reply, format, || {
         println!(
             "tab_id={} window_id={} url={}",
@@ -176,23 +204,41 @@ fn run_create(sock: PathBuf, args: TabCreateArgs, format: Format) -> Result<(), 
     })
 }
 
-fn run_close(sock: PathBuf, args: TabCloseArgs, format: Format) -> Result<(), CliError> {
+fn run_close(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    args: TabCloseArgs,
+    format: Format,
+) -> Result<(), CliError> {
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = TabCloseParams {
-        session_id: args.session,
+        session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
     };
-    let reply: TabCloseResult = ipc_call("tab-close-1", Method::ToolTabClose, sock, params)?;
+    let reply: TabCloseResult =
+        ipc_call("tab-close-1", &op_ctx, Method::ToolTabClose, sock, params)?;
     print_payload(&reply, format, || {
         println!("closed tab_id={}", reply.tab_id)
     })
 }
 
-fn run_select(sock: PathBuf, args: TabSelectArgs, format: Format) -> Result<(), CliError> {
+fn run_select(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    args: TabSelectArgs,
+    format: Format,
+) -> Result<(), CliError> {
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = TabSelectParams {
-        session_id: args.session,
+        session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
     };
-    let reply: TabSelectResult = ipc_call("tab-select-1", Method::ToolTabSelect, sock, params)?;
+    let reply: TabSelectResult =
+        ipc_call("tab-select-1", &op_ctx, Method::ToolTabSelect, sock, params)?;
     print_payload(&reply, format, || {
         println!(
             "selected tab_id={} window_id={}",
@@ -201,20 +247,23 @@ fn run_select(sock: PathBuf, args: TabSelectArgs, format: Format) -> Result<(), 
     })
 }
 
-fn run_borrow(sock: PathBuf, args: TabBorrowArgs, format: Format) -> Result<(), CliError> {
+fn run_borrow(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    args: TabBorrowArgs,
+    format: Format,
+) -> Result<(), CliError> {
     if args.no_confirm {
         crate::cli::interaction_policy::warn_legacy_override("--no-confirm");
     }
-    if args.timeout.is_some() {
-        crate::cli::interaction_policy::require_borrow_timeout_support(&sock)?;
-    }
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = TabBorrowParams {
-        session_id: args.session,
+        session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
         confirmation_timeout_ms: args.timeout,
         confirm: None,
     };
-    let reply: TabBorrowResult = crate::cli::business_rpc::call(
+    let reply: TabBorrowResult = op_ctx.call(
         sock,
         "tab-borrow-1",
         Method::ToolTabBorrow,
@@ -232,12 +281,19 @@ fn run_borrow(sock: PathBuf, args: TabBorrowArgs, format: Format) -> Result<(), 
     })
 }
 
-fn run_return(sock: PathBuf, args: TabReturnArgs, format: Format) -> Result<(), CliError> {
+fn run_return(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    args: TabReturnArgs,
+    format: Format,
+) -> Result<(), CliError> {
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = TabReturnParams {
-        session_id: args.session,
+        session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
     };
-    let reply: TabReturnResult = ipc_call("tab-return-1", Method::ToolTabReturn, sock, params)?;
+    let reply: TabReturnResult =
+        ipc_call("tab-return-1", &op_ctx, Method::ToolTabReturn, sock, params)?;
     print_payload(&reply, format, || {
         let suffix = if reply.fallback {
             " (fallback window)"
@@ -253,6 +309,7 @@ fn run_return(sock: PathBuf, args: TabReturnArgs, format: Format) -> Result<(), 
 
 fn ipc_call<P, R>(
     rpc_id_prefix: &'static str,
+    ctx: &crate::cli::business_rpc::ClientContext,
     method: Method,
     sock: PathBuf,
     params: P,
@@ -261,21 +318,20 @@ where
     P: serde::Serialize + Send + 'static,
     R: serde::de::DeserializeOwned + Send + 'static,
 {
-    crate::cli::business_rpc::call::<P, R>(
-        sock,
-        rpc_id_prefix,
-        method,
-        Some(params),
-        TOOL_IPC_TIMEOUT,
-    )
+    ctx.call::<P, R>(sock, rpc_id_prefix, method, Some(params), TOOL_IPC_TIMEOUT)
 }
 
-fn run_list(sock: PathBuf, args: TabListArgs, format: Format) -> Result<(), CliError> {
+fn run_list(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    args: TabListArgs,
+    format: Format,
+) -> Result<(), CliError> {
     let params = TabListParams {
-        session_id: args.session.clone(),
+        session_id: args.session.unwrap_or_default(),
         scope: args.scope.into(),
     };
-    let reply: TabListResult = call(sock, params)?;
+    let reply: TabListResult = call(sock, ctx, params)?;
     match format {
         Format::Json => {
             let json = serde_json::to_string_pretty(&reply)
@@ -359,8 +415,12 @@ fn truncate(s: &str, max: usize) -> String {
     out
 }
 
-fn call(sock: PathBuf, params: TabListParams) -> Result<TabListResult, CliError> {
-    crate::cli::business_rpc::call::<TabListParams, TabListResult>(
+fn call(
+    sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    params: TabListParams,
+) -> Result<TabListResult, CliError> {
+    ctx.call::<TabListParams, TabListResult>(
         sock,
         "tab-list",
         Method::ToolTabList,

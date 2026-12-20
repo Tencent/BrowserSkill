@@ -2,14 +2,16 @@ import { afterEach, expect, it, vi } from "vitest";
 import { guardedRunner } from "@/cooperation/action-guard";
 import {
   COOPERATION_ARM,
+  COOPERATION_ARM_FRAME,
   COOPERATION_DISABLE,
   COOPERATION_READ,
-  COOPERATION_READY,
+  COOPERATION_SUBFRAME_READY,
   type FrameState,
   type InputExpectation,
 } from "@/cooperation/types";
-import type { CdpRunner } from "@/tools/shared";
+import { createStubCdpRunner } from "@/tools/shared";
 import { attachCooperationCapture } from "../cooperation-capture";
+import { withSyntheticAgentInput } from "../dom-primitives";
 
 let dispose: (() => void) | undefined;
 afterEach(() => {
@@ -37,11 +39,11 @@ function collector(shadowRoot?: (element: HTMLElement) => ShadowRoot | null) {
   dispose = attachCooperationCapture();
   return (
     kind = COOPERATION_READ,
-    lease = "first",
+    lease: string | undefined = kind === COOPERATION_ARM_FRAME ? undefined : "first",
     input?: InputExpectation,
   ): FrameState | undefined => {
     let result: unknown;
-    receive({ kind, lease, input }, {}, (value) => {
+    receive({ kind, ...(lease !== undefined ? { lease } : {}), input }, {}, (value) => {
       result = value;
     });
     return result as FrameState | undefined;
@@ -626,7 +628,7 @@ it("clears text attribution when preparation fails before native dispatch", asyn
   const target = document.querySelector("input")!;
   target.focus();
   const native = vi.fn();
-  const runner = guardedRunner({ send: native } as CdpRunner, {
+  const runner = guardedRunner(createStubCdpRunner({ send: native }), {
     prepare: async (input) => {
       read(COOPERATION_ARM, "first", input);
       throw new Error("target changed");
@@ -746,13 +748,13 @@ it("attributes a keyless caret command to the Agent while preserving subsequent 
     });
     completeInput(document.querySelector("input")!, event);
   };
-  const cdp = {
-    send: vi.fn(async (_tabId, _method, params) => {
+  const cdp = createStubCdpRunner({
+    send: vi.fn(async (_tabId, _method, params: any) => {
       // Chromium emits an empty key for native editor commands without a key descriptor.
-      press(params.key ?? "", params.timestamp * 1000);
-      return {};
+      press(params?.key ?? "", (params?.timestamp ?? 0) * 1000);
+      return {} as never;
     }),
-  } as CdpRunner;
+  });
   const runner = guardedRunner(cdp, {
     prepare: async (input) => {
       read(COOPERATION_ARM, "first", input);
@@ -767,6 +769,26 @@ it("attributes a keyless caret command to the Agent while preserving subsequent 
   expect(read()).toMatchObject({ human: 1, editing: true, busy: true });
 });
 
+it("samples text overflow locally without publishing full values or a value digest", () => {
+  document.body.innerHTML = "<input>".repeat(65) + "<textarea></textarea>";
+  const tail = document.querySelector("textarea")!;
+  tail.value = "a".repeat(500) + "private-tail";
+  const read = collector();
+  const first = read()!;
+  expect(first.fieldsComplete).toBe(false);
+  expect(first.overflowSample).toBeDefined();
+  expect(read()).toMatchObject({ overflowSample: first.overflowSample, revision: first.revision });
+  expect(JSON.stringify(first)).not.toContain("private-tail");
+  tail.value += "!";
+  const next = read()!;
+  expect(next.revision).toBeGreaterThan(first.revision);
+  expect(next.overflowSample).toBe(first.overflowSample);
+  tail.replaceWith(tail.cloneNode(true));
+  expect(read()!.overflowSample).not.toBe(first.overflowSample);
+  document.body.append(document.createElement("select"));
+  expect(read()!.overflowSample).toBeUndefined();
+});
+
 it("detects silent value changes beyond the bounded delta and excludes password values", () => {
   document.body.innerHTML =
     Array.from(
@@ -777,6 +799,7 @@ it("detects silent value changes beyond the bounded delta and excludes password 
   const first = read()!;
   expect(first.fieldsComplete).toBe(false);
   expect(first.fields).toHaveLength(64);
+  expect(first.overflowSample).toBeUndefined();
   document.querySelectorAll("input")[64].value = "new";
   const second = read()!;
   expect(second.revision).toBeGreaterThan(first.revision);
@@ -819,6 +842,27 @@ it("keeps a password field shown as text and newly marked secret fields out of f
   const state = read()!;
   expect(state.fields).toEqual([]);
   expect(JSON.stringify(state)).not.toMatch(/BSK_SYNTHETIC_PASSWORD|482913/);
+});
+
+it("keeps a password shown as text out of field state when its type never changed in view", () => {
+  // Shown before capture started, so no type change was ever observed.
+  document.body.innerHTML =
+    '<input name="password" type="text" aria-label="Password" value="BSK_SYNTHETIC_SHOWN">' +
+    '<span id="slot"><input type="password" name="confirm_password" aria-label="Confirm"></span>' +
+    '<input aria-label="City" value="Shanghai">';
+  const read = collector();
+  expect(read()?.fields).toEqual([expect.objectContaining({ label: "City", value: "Shanghai" })]);
+
+  // A framework toggle that swaps the node instead of changing its type.
+  document.querySelector("#slot")!.innerHTML =
+    '<input type="text" name="confirm_password" aria-label="Confirm">';
+  const swapped = document.querySelector<HTMLInputElement>('[name="confirm_password"]')!;
+  swapped.value = "BSK_SYNTHETIC_SWAPPED";
+  swapped.dispatchEvent(new Event("input", { bubbles: true }));
+
+  const state = read()!;
+  expect(state.fields).toEqual([expect.objectContaining({ label: "City", value: "Shanghai" })]);
+  expect(JSON.stringify(state)).not.toMatch(/BSK_SYNTHETIC/);
 });
 
 it("does not describe ambiguous or truncated field values as complete incremental evidence", () => {
@@ -918,10 +962,184 @@ it("preserves editing across a focus transition into a shadow field", async () =
   expect(read()).toMatchObject({ editing: false });
 });
 
-it("announces renderer readiness once after the collection listener exists", () => {
+it("loads silently with zero startup messages and zero DOM listeners until explicitly armed", async () => {
+  const closedRoots = new WeakMap<HTMLElement, ShadowRoot>();
+  document.body.innerHTML =
+    '<input aria-label="City" value="Shanghai"><div id="preexisting-closed"></div>';
+  const preHost = document.querySelector<HTMLElement>("#preexisting-closed")!;
+  const preClosed = preHost.attachShadow({ mode: "closed" });
+  closedRoots.set(preHost, preClosed);
+
+  const read = collector((el) => closedRoots.get(el) ?? null);
+  expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
+
+  // Unarmed mutations and human pointer events are ignored before COOPERATION_ARM_FRAME / COOPERATION_READ.
+  const field = document.querySelector<HTMLInputElement>("input")!;
+  const press = new MouseEvent("pointerdown", { bubbles: true, clientX: 5, clientY: 5 });
+  Object.defineProperty(press, "isTrusted", { value: true });
+  field.dispatchEvent(press);
+  document.body.appendChild(document.createElement("span")).textContent = "unarmed";
+
+  expect(read(COOPERATION_ARM_FRAME)).toEqual({ ok: true });
+
+  // Once armed (even before any `COOPERATION_READ` grants a lease or traverses `controls()`),
+  // dynamically inserted light-DOM and closed-ShadowRoot subframes emit `COOPERATION_SUBFRAME_READY`.
+  const firstFrame = document.createElement("iframe");
+  const secondFrame = document.createElement("iframe");
+  document.body.append(firstFrame, secondFrame);
+  await vi.waitFor(
+    () => {
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledExactlyOnceWith({
+        kind: COOPERATION_SUBFRAME_READY,
+      });
+    },
+    { interval: 5 },
+  );
+
+  // Pre-existing closed ShadowRoot observed solely by `COOPERATION_ARM_FRAME` reports dynamic iframes.
+  vi.mocked(chrome.runtime.sendMessage).mockClear();
+  preClosed.appendChild(document.createElement("iframe"));
+  await vi.waitFor(
+    () => {
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledExactlyOnceWith({
+        kind: COOPERATION_SUBFRAME_READY,
+      });
+    },
+    { interval: 5 },
+  );
+
+  // Dynamically inserted closed ShadowRoot host containing an iframe reports `COOPERATION_SUBFRAME_READY`
+  // AND continues observing subsequent iframe insertions inside that closed ShadowRoot.
+  vi.mocked(chrome.runtime.sendMessage).mockClear();
+  const dynamicHost = document.createElement("div");
+  const dynamicClosed = dynamicHost.attachShadow({ mode: "closed" });
+  closedRoots.set(dynamicHost, dynamicClosed);
+  dynamicClosed.appendChild(document.createElement("iframe"));
+  document.body.appendChild(dynamicHost);
+  await vi.waitFor(
+    () => {
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledExactlyOnceWith({
+        kind: COOPERATION_SUBFRAME_READY,
+      });
+    },
+    { interval: 5 },
+  );
+
+  vi.mocked(chrome.runtime.sendMessage).mockClear();
+  dynamicClosed.appendChild(document.createElement("iframe"));
+  await vi.waitFor(
+    () => {
+      expect(chrome.runtime.sendMessage).toHaveBeenCalledExactlyOnceWith({
+        kind: COOPERATION_SUBFRAME_READY,
+      });
+    },
+    { interval: 5 },
+  );
+
+  expect(read()).toMatchObject({
+    human: 0,
+    structure: 0,
+  });
+});
+
+it.each([
+  ["leased", "lease-arm"],
+  ["lease-less", undefined],
+] as const)("tears down all capture listeners and MutationObserver on COOPERATION_DISABLE after %s COOPERATION_ARM_FRAME", async (_mode, armLease) => {
+  const docAdd = vi.spyOn(document, "addEventListener");
+  const docRemove = vi.spyOn(document, "removeEventListener");
+  const winAdd = vi.spyOn(window, "addEventListener");
+  const winRemove = vi.spyOn(window, "removeEventListener");
+
   const read = collector();
-  expect(chrome.runtime.sendMessage).toHaveBeenCalledWith({ kind: COOPERATION_READY });
-  expect(read()).toHaveProperty("document");
+  expect(docAdd).not.toHaveBeenCalled();
+  expect(winAdd).not.toHaveBeenCalled();
+
+  expect(read(COOPERATION_ARM_FRAME, armLease)).toEqual({ ok: true });
+  const attachedDocEvents = docAdd.mock.calls.map(([type]) => type);
+  const attachedWinEvents = winAdd.mock.calls.map(([type]) => type);
+  expect(attachedDocEvents.length).toBeGreaterThanOrEqual(19);
+  expect(attachedWinEvents).toEqual(expect.arrayContaining(["blur", "wheel"]));
+
+  // Release tears down every attached listener and disconnects the MutationObserver.
+  expect(read(COOPERATION_DISABLE, armLease ?? "release-lease")).toMatchObject({ busy: false });
+  expect(docRemove.mock.calls.map(([type]) => type)).toEqual(attachedDocEvents);
+  expect(winRemove.mock.calls.map(([type]) => type)).toEqual(attachedWinEvents);
+
+  // After disable, dynamic iframes no longer trigger COOPERATION_SUBFRAME_READY.
+  vi.mocked(chrome.runtime.sendMessage).mockClear();
+  document.body.appendChild(document.createElement("iframe"));
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  expect(chrome.runtime.sendMessage).not.toHaveBeenCalled();
+
+  // A delayed COOPERATION_ARM_FRAME with a retired lease is ignored instead of re-arming.
+  if (armLease) {
+    docAdd.mockClear();
+    winAdd.mockClear();
+    expect(read(COOPERATION_ARM_FRAME, armLease)).toEqual({ ok: false });
+    expect(docAdd).not.toHaveBeenCalled();
+    expect(winAdd).not.toHaveBeenCalled();
+  }
+});
+
+it("ignores internal data-bsk-* attributes and browser-skill-overlay mutations and UI interactions", async () => {
+  document.body.innerHTML =
+    '<input id="search" aria-label="Search" value="ok"><input id="secret" aria-label="Secret" value="s3cr3t">';
+  const read = collector();
+  const initial = read()!;
+
+  // Recording / sensitive-field private markers and overlay host mount must not advance `structure` or `revision`.
+  document.documentElement.setAttribute("data-bsk-record-document", "doc-1");
+  const secret = document.querySelector<HTMLInputElement>("#secret")!;
+  secret.setAttribute("data-bsk-record-password", "");
+  const overlayHost = document.createElement("browser-skill-overlay");
+  overlayHost.setAttribute("data-bsk-overlay", "");
+  const shadow = overlayHost.attachShadow({ mode: "open" });
+  shadow.innerHTML =
+    '<div class="help-card"><input id="help-note" aria-label="Help note"><button id="help-send">Continue</button></div>';
+  document.documentElement.appendChild(overlayHost);
+
+  await Promise.resolve();
+  expect(read()).toMatchObject({
+    document: initial.document,
+    revision: initial.revision,
+    structure: 0,
+    human: 0,
+    editing: false,
+  });
+
+  // Clicking, focusing, and typing inside the extension's own ShadowRoot UI must not advance `human` or `editing`.
+  const helpNote = shadow.querySelector<HTMLInputElement>("#help-note")!;
+  const helpSend = shadow.querySelector<HTMLButtonElement>("#help-send")!;
+  for (const target of [helpNote, helpSend]) {
+    const down = new MouseEvent("pointerdown", {
+      bubbles: true,
+      composed: true,
+      clientX: 4,
+      clientY: 4,
+    });
+    Object.defineProperty(down, "isTrusted", { value: true });
+    target.dispatchEvent(down);
+  }
+  helpNote.focus();
+  helpNote.value = "User typed note inside HelpRequestOverlay";
+  const inputEvent = new InputEvent("input", { bubbles: true, composed: true });
+  Object.defineProperty(inputEvent, "isTrusted", { value: true });
+  helpNote.dispatchEvent(inputEvent);
+
+  const afterOverlay = read()!;
+  expect(afterOverlay).toMatchObject({
+    revision: initial.revision,
+    structure: 0,
+    human: 0,
+    editing: false,
+  });
+  expect(afterOverlay.fields).toEqual([expect.objectContaining({ label: "Search", value: "ok" })]);
+  // Removing the recording DOM attribute after cleanup must not re-expose the secret field to cooperation.
+  secret.removeAttribute("data-bsk-record-password");
+  expect(read()!.fields).toEqual([expect.objectContaining({ label: "Search", value: "ok" })]);
+  overlayHost.remove();
+  document.documentElement.removeAttribute("data-bsk-record-document");
 });
 
 it("classifies a non-submitted media timeline without masking business fields", () => {
@@ -1067,4 +1285,401 @@ it.each([
   submit();
   key("keyup", 10);
   expect(read()?.human).toBe(scenario === "matched" ? 1 : 2);
+});
+
+const page =
+  '<header><span id="cell" data-rev="0">Version: rev-0</span><p id="other">Other</p></header>';
+/** How far each counter moved across `change`, and what the frame logged for it. */
+function across(read: () => FrameState | undefined, change: () => void) {
+  const before = read()!;
+  change();
+  const after = read()!;
+  return {
+    structure: after.structure - before.structure,
+    textual: after.textual! - before.textual!,
+    texts: after.texts!.slice(before.texts!.length),
+    after,
+  };
+}
+
+it("logs a batch that only replaces visible text, whichever way the page writes it", () => {
+  document.body.innerHTML = page;
+  const read = collector();
+  const cell = document.querySelector<HTMLElement>("#cell")!;
+
+  // The arena's own update: page-private data and textContent in one task.
+  const first = across(read, () => {
+    cell.dataset.rev = "1";
+    cell.textContent = "Version: rev-1";
+  });
+  expect(first).toMatchObject({ structure: 1, textual: 1 });
+  expect(first.texts).toEqual([
+    {
+      sequence: first.after.textual,
+      id: expect.any(String),
+      label: "span#cell",
+      previous_value: "Version: rev-0",
+      value: "Version: rev-1",
+    },
+  ]);
+
+  const second = across(read, () => {
+    (cell.firstChild as Text).data = "  Version:\n rev-2 ";
+  });
+  expect(second).toMatchObject({ structure: 1, textual: 1 });
+  expect(second.texts).toMatchObject([
+    { previous_value: "Version: rev-1", value: "Version: rev-2" },
+  ]);
+
+  // Two writes before anyone reads are one replacement, first text to last.
+  const third = across(read, () => {
+    cell.textContent = "Version: rev-3";
+    cell.textContent = "Version: rev-4";
+  });
+  expect(third.texts).toMatchObject([
+    { previous_value: "Version: rev-2", value: "Version: rev-4" },
+  ]);
+});
+
+it.each<[string, () => unknown]>([
+  ["a node is added", () => document.querySelector("header")!.append(document.createElement("b"))],
+  ["text appears where there was none", () => document.querySelector("header")!.append("new")],
+  ["text is emptied", () => (document.querySelector("#cell")!.textContent = "")],
+  ["a class changes", () => document.querySelector("#cell")!.setAttribute("class", "hidden")],
+  ["the element is hidden", () => document.querySelector("#cell")!.setAttribute("hidden", "")],
+  // The observation reads data-state, and a style sheet reads data-shown.
+  ["observed data changes", () => document.querySelector("#cell")!.setAttribute("data-state", "x")],
+  ["styled data changes", () => document.querySelector("#cell")!.setAttribute("data-shown", "no")],
+  [
+    "punctuated data-* attribute changes",
+    () => document.querySelector("#cell")!.setAttribute("data-shown.now", "no"),
+  ],
+  ["a heading changes", () => (document.querySelector("h2")!.textContent = "Renamed")],
+  ["a label changes", () => (document.querySelector("label")!.textContent = "Renamed")],
+  // Refs inside a row or list item are identified by its text.
+  ["a list item changes", () => (document.querySelector("li")!.textContent = "Renamed")],
+  ["a table cell changes", () => (document.querySelector("td")!.textContent = "Renamed")],
+  ["a name source changes", () => (document.querySelector("#named")!.textContent = "Renamed")],
+  ["the old text is not unique", () => (document.querySelector("#twin")!.textContent = "Solo")],
+  [
+    "text changes along with structure",
+    () => {
+      document.querySelector("#cell")!.textContent = "Version: rev-1";
+      document.querySelector("#other")!.remove();
+    },
+  ],
+])("keeps requiring a fresh observation when %s", (_name, change) => {
+  document.body.innerHTML = `<style>[data-shown="no"] { display: none }</style>${page}
+    <h2>Title</h2><label>Name</label><span id="named">Describes</span>
+    <button aria-describedby="named">Go</button><i id="twin">Twin</i><i>Twin</i>
+    <ul><li>Item</li></ul><table><tbody><tr><td>Cell</td></tr></tbody></table>`;
+  const read = collector();
+  expect(across(read, change)).toMatchObject({ structure: 1, textual: 0, texts: [] });
+});
+
+it("marks the log incomplete once it drops a replacement", () => {
+  document.body.innerHTML = page;
+  const read = collector();
+  const cell = document.querySelector("#cell")!;
+  read();
+  for (let version = 1; version <= 70; version++) {
+    // Exercise multiple scan windows.
+    vi.setSystemTime(Date.now() + 200);
+    cell.textContent = `Version: rev-${version}`;
+    read();
+  }
+  const state = read()!;
+  expect(state.textual).toBe(70);
+  expect(state.texts).toHaveLength(64);
+  expect(state.texts![0]).toMatchObject({ sequence: 7, value: "Version: rev-7" });
+  expect(state.textFloor).toBe(6);
+});
+
+it("keeps a single fast ticker patchable and still detects a duplicate in another attribute", () => {
+  document.body.innerHTML = page;
+  const cell = document.querySelector("#cell")!;
+  document.querySelector("#other")!.setAttribute("title", "Tick 24");
+  const read = collector();
+  read();
+  for (let i = 1; i <= 24; i++) {
+    if (i % 2) cell.textContent = `Tick ${i}`;
+    else (cell.firstChild as Text).data = `Tick ${i}`;
+    read();
+  }
+  expect(read()).toMatchObject({ structure: 24, textual: 24 });
+  expect(
+    across(read, () => {
+      cell.textContent = "Tick 25";
+    }),
+  ).toMatchObject({ textual: 0, texts: [] });
+});
+
+it("drops ticker evidence after another mutation, including an edit in a shadow tree", () => {
+  document.body.innerHTML = page;
+  const shadow = document.querySelector("#other")!.attachShadow({ mode: "open" });
+  shadow.innerHTML = "<span>Other</span>";
+  const cell = document.querySelector("#cell")!;
+  const read = collector();
+  read();
+  for (let i = 1; i <= 3; i++) {
+    cell.textContent = `Tick ${i}`;
+    read();
+  }
+  shadow.querySelector("span")!.textContent = "Tick 3";
+  read();
+  expect(
+    across(read, () => {
+      cell.textContent = "Tick 4";
+    }),
+  ).toMatchObject({ textual: 0, texts: [] });
+});
+
+it("still limits document scans to ten per second when alternating text targets", () => {
+  document.body.innerHTML = page;
+  const read = collector();
+  const cells = document.querySelectorAll("#cell, #other");
+  read();
+  for (let version = 1; version <= 12; version++) {
+    cells[version % 2].textContent = `Version: rev-${version}`;
+    read();
+  }
+  expect(read()).toMatchObject({ structure: 12, textual: 10 });
+});
+
+it("reports whether a style tied to focus could show or hide content", () => {
+  document.body.innerHTML = `<style>
+      button:focus { outline: 2px solid; color: red }
+      #menu-button:focus + .panel { display: block }
+    </style>
+    <button id="plain">Plain</button>
+    <div class="menu"><button id="menu-button">Open</button><div class="panel">Panel</div></div>`;
+  const read = collector();
+  expect(read()).toMatchObject({ focusNeutral: true });
+  document.querySelector<HTMLElement>("#plain")!.focus();
+  expect(read()).toMatchObject({ focusNeutral: true });
+  document.querySelector<HTMLElement>("#menu-button")!.focus();
+  expect(read()).toMatchObject({ focusNeutral: false });
+});
+
+it("deduplicates shared shadow stylesheets, limits focus queries to active focus paths, and prunes detached shadow roots without dropping live ones", () => {
+  let cssRulesAccesses = 0;
+  const sharedRules = [
+    {
+      type: 1,
+      selectorText: "button:focus + .panel",
+      style: {
+        length: 1,
+        item: () => "display",
+        getPropertyValue: () => "",
+      },
+    },
+  ];
+  const sharedSheet = {
+    get cssRules() {
+      cssRulesAccesses += 1;
+      return sharedRules;
+    },
+  } as unknown as CSSStyleSheet;
+
+  const hosts: HTMLElement[] = [];
+  const rootsList: ShadowRoot[] = [];
+  for (let i = 0; i < 6; i++) {
+    const host = document.createElement("x-widget");
+    const sr = host.attachShadow({ mode: "open" });
+    sr.innerHTML = `<button>Open ${i}</button><div class="panel">Panel ${i}</div><input value="v${i}">`;
+    Object.defineProperty(sr, "adoptedStyleSheets", {
+      configurable: true,
+      get: () => [sharedSheet],
+    });
+    document.body.append(host);
+    hosts.push(host);
+    rootsList.push(sr);
+  }
+  const read = collector((el) => el.shadowRoot);
+  expect(read()).toMatchObject({ focusNeutral: true });
+  // Shared CSSStyleSheet must only have its rules walked once despite 6 ShadowRoots.
+  const initialRuleReads = cssRulesAccesses;
+  expect(initialRuleReads).toBeLessThanOrEqual(2);
+
+  // Focusing inside shadow root 2 should avoid querying unfocused shadow roots (0, 1, 3, 4, 5).
+  const querySpies = rootsList.map((sr) => vi.spyOn(sr, "querySelector"));
+  const btn2 = rootsList[2]!.querySelector("button")!;
+  btn2.focus();
+  for (const spy of querySpies) spy.mockClear();
+  read();
+  expect(querySpies[2]).toHaveBeenCalled();
+  expect(querySpies[0]).not.toHaveBeenCalled();
+  expect(querySpies[4]).not.toHaveBeenCalled();
+
+  // Removing one shadow host must prune only that detached root without breaking observation of live ones.
+  const detachedInput = rootsList[5]!.querySelector("input")!;
+  const liveInput = rootsList[0]!.querySelector("input")!;
+  hosts[5]!.remove();
+  read();
+  const baselineRev = read()!.revision;
+  // Mutations inside the already-detached ShadowRoot must be ignored.
+  detachedInput.setAttribute("data-after-detach", "1");
+  expect(read()!.revision).toBe(baselineRev);
+  // Mutations in remaining live ShadowRoots must still advance revision without re-disconnecting everything.
+  liveInput.setAttribute("data-live", "1");
+  expect(read()!.revision).toBeGreaterThan(baselineRev);
+});
+
+it("recovers after pending @import stylesheet finishes loading, invalidates constructed stylesheet replaceSync, and checks slotted :focus-within", () => {
+  let importLoaded = false;
+  const pendingSheet = {
+    ownerNode: document.body,
+    get cssRules() {
+      return [
+        {
+          type: 3,
+          get styleSheet() {
+            return importLoaded
+              ? {
+                  cssRules: [
+                    {
+                      type: 1,
+                      selectorText: "[data-late]",
+                      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+                    },
+                  ],
+                }
+              : null;
+          },
+        },
+      ];
+    },
+  } as unknown as CSSStyleSheet;
+
+  let constructedRules = [
+    {
+      type: 1,
+      selectorText: "[data-first]",
+      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+    },
+  ];
+  const constructedSheet = {
+    ownerNode: null,
+    get cssRules() {
+      return constructedRules;
+    },
+  } as unknown as CSSStyleSheet;
+
+  const slotHost = document.createElement("x-slotted");
+  const slotSr = slotHost.attachShadow({ mode: "open" });
+  const slotStyleRules = [
+    {
+      type: 1,
+      selectorText: ".wrap:focus-within .menu",
+      style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+    },
+  ];
+  Object.defineProperty(slotSr, "adoptedStyleSheets", {
+    configurable: true,
+    get: () => [
+      {
+        ownerNode: null,
+        get cssRules() {
+          return slotStyleRules;
+        },
+      } as unknown as CSSStyleSheet,
+      constructedSheet,
+    ],
+  });
+  slotSr.innerHTML = `<div class="wrap"><slot></slot><div class="menu">Menu</div></div>`;
+  const slottedInput = document.createElement("input");
+  slotHost.append(slottedInput);
+  document.body.append(slotHost);
+
+  const origStyleSheets = Object.getOwnPropertyDescriptor(Document.prototype, "styleSheets");
+  Object.defineProperty(document, "styleSheets", {
+    configurable: true,
+    get: () => [pendingSheet],
+  });
+  try {
+    const read = collector((el) => el.shadowRoot);
+    // While @import.styleSheet is null, styleFacts is unreadable -> focusNeutral false.
+    expect(read()).toMatchObject({ focusNeutral: false });
+
+    // Once @import loads (top-level cssRules.length stays 1), sheetFactsCache must NOT pin readable:false.
+    importLoaded = true;
+    const afterImport = read()!;
+    expect(afterImport.focusNeutral).toBe(true);
+
+    // Same rule-count constructed replaceSync (different selector length) must invalidate styles.key.
+    constructedRules = [
+      {
+        type: 1,
+        selectorText: "[data-second-longer-attr]",
+        style: { length: 1, item: () => "display", getPropertyValue: () => "" },
+      },
+    ];
+    const revBefore = read()!.revision;
+    slottedInput.setAttribute("data-second-longer-attr", "on");
+    expect(read()!.revision).toBeGreaterThan(revBefore);
+
+    // Focusing slotted light-DOM input must include host ShadowRoot so :focus-within is detected.
+    if (!slottedInput.assignedSlot) {
+      Object.defineProperty(slottedInput, "assignedSlot", {
+        configurable: true,
+        get: () => slotSr.querySelector("slot"),
+      });
+    }
+    const origQuerySelector = slotSr.querySelector.bind(slotSr);
+    const slotQuerySpy = vi.spyOn(slotSr, "querySelector").mockImplementation((sel: string) => {
+      if (sel === ".wrap:focus-within .menu" && document.activeElement === slottedInput) {
+        return origQuerySelector(".menu");
+      }
+      return origQuerySelector(sel);
+    });
+    slottedInput.focus();
+    const focused = read()!;
+    expect(slotQuerySpy).toHaveBeenCalledWith(".wrap:focus-within .menu");
+    expect(focused.focusNeutral).toBe(false);
+  } finally {
+    if (origStyleSheets) Object.defineProperty(document, "styleSheets", origStyleSheets);
+  }
+});
+
+it("attributes trusted side effects of Firefox synthetic agent input without masking real human input", async () => {
+  document.body.innerHTML = `
+    <label for="confirm">Confirm</label>
+    <input id="confirm" type="checkbox" name="confirm" />
+    <div id="editor" contenteditable="true" aria-label="Editor"></div>
+  `;
+  const read = collector();
+  read();
+  const checkbox = document.querySelector<HTMLInputElement>("#confirm")!;
+  const editor = document.querySelector<HTMLElement>("#editor")!;
+
+  // 1. Synthetic click on checkbox causes browser-native trusted input/change.
+  withSyntheticAgentInput(() => {
+    checkbox.checked = true;
+    const inputEvt = new Event("input", { bubbles: true, composed: true });
+    Object.defineProperty(inputEvt, "isTrusted", { value: true });
+    checkbox.dispatchEvent(inputEvt);
+    const changeEvt = new Event("change", { bubbles: true });
+    Object.defineProperty(changeEvt, "isTrusted", { value: true });
+    checkbox.dispatchEvent(changeEvt);
+  });
+  expect(read()).toMatchObject({ human: 0, editing: false });
+
+  // 2. Synthetic execCommand("insertText") on contenteditable emits trusted input without matching beforeinput.
+  Object.defineProperty(editor, "isContentEditable", { configurable: true, get: () => true });
+  editor.focus();
+  withSyntheticAgentInput(() => {
+    editor.textContent = "第一段";
+    const inputEvt = new Event("input", { bubbles: true, composed: true });
+    Object.defineProperty(inputEvt, "isTrusted", { value: true });
+    editor.dispatchEvent(inputEvt);
+  });
+  expect(read()).toMatchObject({ human: 0, editing: false });
+
+  // 3. After synthetic task ends, real human trusted input still revokes authority immediately.
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  editor.textContent = "真人修改";
+  const humanEvt = new Event("input", { bubbles: true, composed: true });
+  Object.defineProperty(humanEvt, "isTrusted", { value: true });
+  editor.dispatchEvent(humanEvt);
+  expect(read()).toMatchObject({ human: 1, editing: true });
 });

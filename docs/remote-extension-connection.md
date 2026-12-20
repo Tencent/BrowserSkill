@@ -137,8 +137,8 @@ Without native TLS, the listener must be on loopback. Plain `ws://` public URLs 
    BSK_AUTO_START=0 bsk session stop <id>
    ```
 
-   With DSH, perform the same start, navigate, observe and stop lifecycle through
-   its injected browser tools. Server setup and pairing remain operator steps.
+   With MCP, perform the same start, navigate, observe and stop lifecycle through
+   the registered `bsk_*` tools. Server setup and pairing remain operator steps.
 
 Report only the stage verified by evidence:
 
@@ -221,14 +221,20 @@ cargo test --workspace
 pnpm --filter @browser-skill/extension test
 cargo build -p bsk
 pnpm --filter @browser-skill/extension build
-BSK_REMOTE_CLI=/absolute/path/to/target/debug/bsk \
-BSK_REMOTE_CHROME=/absolute/path/to/chrome-for-testing \
-  pnpm --filter @browser-skill/extension test src/transport/__tests__/remote-connection.browser.test.ts
+BSK_TEST_CLI=/absolute/path/to/target/debug/bsk \
+BSK_TEST_CHROME=/absolute/path/to/chrome-for-testing \
+  pnpm --filter @browser-skill/extension test:browser src/transport/__tests__/remote-connection.browser.test.ts
 ```
 
 The remote server integration tests cover credential exchange, rotation retries, stable device routing, replacement connections, revocation, connection capacity, file-lock contention and native TLS. Unit tests additionally cover rate-limit saturation, unavailable extension storage, local recovery, renewal retry frequency and popup authorization states. TLS fixtures contain a test-only private key and must never be used for deployment.
 
 ### Popup observation lifetime
+
+For known in-page input, `tool.click` and `tool.press` accept the optional
+`no_popup_tracking: true` parameter. This skips popup observation and its
+wait for that action only. Any new tab follows normal unclaimed-tab routing.
+The task gains no control of that tab and does not restore focus for it.
+Omitting the option preserves the following behavior.
 
 Only `tool.click` and `tool.press` arm observation, immediately before sending native input rather than during target lookup, scrolling, navigation, evaluation or other RPC preparation. Each input phase opens 100 ms of observation. Operation completion waits for the remainder of the last input interval; cancellation closes the listener immediately. Events cannot extend the interval. There is no browser-global `tabs.onCreated` tail. This remains a best-effort source-and-time policy, not proof of causality. Targets delivered outside that interval require explicit borrowing.
 
