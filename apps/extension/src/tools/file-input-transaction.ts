@@ -5,13 +5,7 @@
 
 import { isStaleFrameHandleError } from "@/browser-driver/frame-handles";
 import type { ClickResult, RpcError, TransferEffectState } from "@/transport/types";
-import {
-  FILE_URL_ACCESS_MESSAGE,
-  FILE_URL_ACCESS_RECOVERY,
-  isCdpFileAccessDenied,
-  rpcError,
-  transferError,
-} from "./errors";
+import { CDP_FILE_ACCESS_RECOVERY, isCdpFileAccessDenied, rpcError, transferError } from "./errors";
 import type { ResolvedActionTarget } from "./interaction";
 import {
   type CdpDispatchGuard,
@@ -244,11 +238,16 @@ export async function uploadThroughActivatedFileInput(
           );
         }
         if (isCdpFileAccessDenied(err, -32000)) {
-          return transferError("cdp_failed", "set_file_input_failed", FILE_URL_ACCESS_MESSAGE, {
-            effectState: "none",
-            phase: "set_files",
-            recovery: FILE_URL_ACCESS_RECOVERY,
-          });
+          return transferError(
+            "cdp_failed",
+            "set_file_input_failed",
+            "The browser denied DOM.setFileInputFiles (Not allowed).",
+            {
+              effectState: "none",
+              phase: "set_files",
+              recovery: CDP_FILE_ACCESS_RECOVERY,
+            },
+          );
         }
         return transferFailure(
           err instanceof BoundedWaitError ? "timeout" : "cdp_failed",

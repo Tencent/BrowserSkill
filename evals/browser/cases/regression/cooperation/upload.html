@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en" translate="no">
+<meta charset="utf-8">
+<title>Local attachment</title>
+<label for="file">Choose image</label>
+<input id="file" type="file" accept="image/png">
+<img id="preview" alt="Preview">
+<div id="zone" role="region" aria-label="Drop image" style="padding: 48px">Drop image</div>
+<button id="human" type="button">Take over</button>
+<script>
+  const input = document.querySelector("#file");
+  const zone = document.querySelector("#zone");
+  window.receipts = [];
+  input.onchange = () => {
+    const file = input.files[0];
+    receipts.push(["input", file.name, file.size]);
+    document.querySelector("#preview").src = URL.createObjectURL(file);
+  };
+  zone.ondragover = event => event.preventDefault();
+  zone.ondrop = event => {
+    event.preventDefault();
+    const file = event.dataTransfer.files[0];
+    receipts.push(["drop", file.name, file.size]);
+  };
+</script>
+</html>

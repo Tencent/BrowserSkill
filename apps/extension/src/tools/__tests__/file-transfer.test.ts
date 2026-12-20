@@ -2194,12 +2194,12 @@ describe("file transfer tools", () => {
 
     expect(result).toMatchObject({
       code: "cdp_failed",
-      message: expect.stringContaining("Allow access to file URLs"),
+      message: expect.stringContaining("DOM.setFileInputFiles"),
       data: {
         reason: "set_file_input_failed",
         effect_state: "none",
         phase: "set_files",
-        recovery: expect.stringContaining("Allow access to file URLs"),
+        recovery: expect.stringContaining("already enabled"),
       },
     });
     expect(detach).not.toHaveBeenCalled();
@@ -2264,7 +2264,7 @@ describe("file transfer tools", () => {
 
     expect(result).toMatchObject({
       code: "cdp_failed",
-      message: expect.stringContaining("Allow access to file URLs"),
+      message: expect.stringContaining("DOM.setFileInputFiles"),
       data: {
         reason: "set_file_input_failed",
         effect_state: "none",
@@ -2292,13 +2292,13 @@ describe("file transfer tools", () => {
 
     expect(result).toMatchObject({
       code: "cdp_failed",
-      message: expect.stringContaining("Allow access to file URLs"),
+      message: expect.stringContaining("Input.dispatchDragEvent"),
       data: {
         reason: "file_drop_failed",
         mechanism: "drop",
         effect_state: "none",
         phase: "drag_enter",
-        recovery: expect.stringContaining("Allow access to file URLs"),
+        recovery: expect.stringContaining("already enabled"),
       },
     });
     expect(calls).not.toContainEqual({
