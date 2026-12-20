@@ -58,6 +58,19 @@
     },
     "UploadFile": {
       "properties": {
+        "bytes_base64": {
+          "description": "Inline base64 payload injected by the daemon only for Firefox extensions\n(which cannot read local filesystem paths directly via CDP).",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "mime_type": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "name": {
           "type": "string"
         },

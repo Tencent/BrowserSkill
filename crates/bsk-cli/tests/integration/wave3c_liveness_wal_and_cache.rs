@@ -1615,7 +1615,7 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
 
     let scope = [("BSK_SCOPE", "cache-agent")];
 
-    // 1. `bsk open` (Stage 0 baseline) + `bsk sync --json` (Stage 1 slim `unchanged`).
+    // 1. `bsk open` (Stage 0 baseline) + `bsk sync --full --json` (Stage 1 slim `unchanged`).
     let open_out = env
         .run_bsk(&["open", "https://shop.test/checkout", "--json"], &scope)
         .await;
@@ -1625,12 +1625,12 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
         .unwrap()
         .to_owned();
 
-    let sync_out = env.run_bsk(&["sync", "--json"], &scope).await;
+    let sync_out = env.run_bsk(&["sync", "--full", "--json"], &scope).await;
     assert!(sync_out.status.success());
     let sync_json: Value = serde_json::from_slice(&sync_out.stdout).unwrap();
     assert!(
         sync_json["vom"].as_str().unwrap().contains("Pay $10"),
-        "bsk sync --json must hydrate vom on unchanged: {sync_json}"
+        "bsk sync --full --json must hydrate vom on unchanged: {sync_json}"
     );
     assert_eq!(sync_json["observation_origin"]["kind"], "reused");
 
@@ -1653,7 +1653,7 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
         .await;
     assert!(
         view_out.status.success(),
-        "bsk view failed on bsk sync --json output: {}",
+        "bsk view failed on bsk sync --full --json output: {}",
         String::from_utf8_lossy(&view_out.stderr)
     );
     let view_json: Value = serde_json::from_slice(&view_out.stdout).unwrap();
@@ -1684,16 +1684,16 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
         .await;
     assert!(
         step_out.status.success(),
-        "step with sync --json baseline failed: {}",
+        "step with sync --full --json baseline failed: {}",
         String::from_utf8_lossy(&step_out.stderr)
     );
     let step_json: Value = serde_json::from_slice(&step_out.stdout).unwrap();
     assert_eq!(step_json["post"]["observation_origin"]["kind"], "reused");
 
-    // 2a. Stage 3: plain `bsk sync --json` (WITHOUT `--match-text` or `--wait-for`) on slim text-patched `delta`!
+    // 2a. Stage 3: expanded `bsk sync --full --json` (WITHOUT `--match-text` or `--wait-for`) on slim text-patched `delta`!
     //     Must hydrate `vom`, `observation`, and `observation_origin.kind == "merged"` so `bsk view` and
-    //     `bsk step --baseline` work directly on saved text-delta `bsk sync --json` files!
-    let delta_sync_out = env.run_bsk(&["sync", "--json"], &scope).await;
+    //     `bsk step --baseline` work directly on saved text-delta `bsk sync --full --json` files!
+    let delta_sync_out = env.run_bsk(&["sync", "--full", "--json"], &scope).await;
     assert!(delta_sync_out.status.success());
     let delta_sync_json: Value = serde_json::from_slice(&delta_sync_out.stdout).unwrap();
     assert!(
@@ -1701,7 +1701,7 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
             .as_str()
             .unwrap_or("")
             .contains("Pay $25"),
-        "bsk sync --json must hydrate vom on reusable text delta: {delta_sync_json}"
+        "bsk sync --full --json must hydrate vom on reusable text delta: {delta_sync_json}"
     );
     assert_eq!(delta_sync_json["observation_origin"]["kind"], "merged");
     let saved_delta_path = env.home.path().join("saved-delta-sync.json");
@@ -1722,7 +1722,7 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
         .await;
     assert!(
         view_delta_out.status.success(),
-        "bsk view failed on text-delta bsk sync --json output: {}",
+        "bsk view failed on text-delta bsk sync --full --json output: {}",
         String::from_utf8_lossy(&view_delta_out.stderr)
     );
     let view_delta_json: Value = serde_json::from_slice(&view_delta_out.stdout).unwrap();
@@ -1751,7 +1751,7 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
         .await;
     assert!(
         step_delta_out.status.success(),
-        "step with text-delta sync --json baseline failed: {}",
+        "step with text-delta sync --full --json baseline failed: {}",
         String::from_utf8_lossy(&step_delta_out.stderr)
     );
     let step_delta_json: Value = serde_json::from_slice(&step_delta_out.stdout).unwrap();
@@ -1786,7 +1786,12 @@ async fn wave3c_vom_cache_last_mile_run_log_and_plan_context_pinning() {
         "authoritative_full_vom must reuse patched delta without ToolSnapshot fallback!"
     );
     let wait_delta_json: Value = serde_json::from_slice(&wait_delta_out.stdout).unwrap();
-    assert!(wait_delta_json["vom"].as_str().unwrap().contains("Pay $30"));
+    assert!(
+        wait_delta_json["observation"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Pay $30")
+    );
 
     // Verify `RunLogs` hydrated the slim `delta` AND keeps multi-tab `sensitive` masking isolated:
     // - Sync Tab 22 (`@e1 textbox "Public Note"`, NOT sensitive),

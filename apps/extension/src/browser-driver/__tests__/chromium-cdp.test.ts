@@ -3617,6 +3617,57 @@ describe("idle soft-detach and immediate close/return detach", () => {
     }
   });
 
+  it("reads a fresh idle root immediately but drains again after navigation or a new child", async () => {
+    vi.useFakeTimers();
+    const { api, onEvent } = fakeApi();
+    let reads = 0;
+    let child = false;
+    let loaderId = "first";
+    vi.mocked(api.sendCommand).mockImplementation(async (_, method) => {
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 42 };
+      if (method !== "Page.getFrameTree") return {};
+      reads++;
+      return {
+        frameTree: {
+          frame: { id: "main", loaderId },
+          childFrames: child ? [{ frame: { id: "child", parentId: "main", loaderId: "sub" } }] : [],
+        },
+      };
+    });
+    const cdp = new ChromiumCdp(api);
+    const collect = () =>
+      cdp.getFrameDocuments(4, undefined, { skipQuietWaitWhenIdle: "single-frame" });
+    try {
+      await cdp.ensureAttached(4);
+      const first = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await first).frames[0].loaderId).toBe("first");
+      await collect();
+      expect(reads).toBe(2);
+      loaderId = "second";
+      onEvent.fire({ tabId: 4 }, "Page.frameNavigated", { frame: { id: "main", loaderId } });
+      const navigated = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await navigated).frames[0].loaderId).toBe("second");
+      child = true;
+      const expanded = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await expanded).frames[1]).toMatchObject({
+        frameId: "child",
+        ownerBackendNodeId: 42,
+      });
+      expect(reads).toBe(5);
+    } finally {
+      cdp.dispose();
+    }
+  });
+
   it("supports fast selector frame graphs: skips owners, skips idle quiet wait, and bounds child OOPIF tree timeouts", async () => {
     vi.useFakeTimers();
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -3923,6 +3974,69 @@ describe("idle soft-detach and immediate close/return detach", () => {
       expect(tabsMap.has(61)).toBe(false);
     } finally {
       await cdp.detachAll();
+      cdp.dispose();
+    }
+  });
+
+  it("applies childReadTimeoutMs only to hiddenGapUrls while preserving READ_TIMEOUT_MS for visible OOPIFs", async () => {
+    vi.useFakeTimers();
+    const { api: baseApi, onEvent } = fakeApi();
+    const api: CdpDebuggerApi = {
+      ...baseApi,
+      sendCommand: vi.fn(async (target, method) => {
+        if (method === "Target.setAutoAttach" || method === "Page.enable") return {};
+        if (method === "Page.getFrameTree") {
+          if (!target.sessionId) {
+            return { frameTree: { frame: { id: "main", loaderId: "main-l" } } };
+          }
+          if (target.sessionId === "hidden-s") {
+            return await new Promise(() => {});
+          }
+          if (target.sessionId === "visible-s") {
+            return await new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    frameTree: {
+                      frame: {
+                        id: "visible-f",
+                        parentId: "main",
+                        loaderId: "visible-l",
+                        url: "https://visible.test/widget",
+                      },
+                    },
+                  }),
+                2_500,
+              ),
+            );
+          }
+        }
+        return {};
+      }),
+    };
+    const cdp = new ChromiumCdp(api);
+    try {
+      await cdp.ensureAttached(4);
+      onEvent.fire({ tabId: 4 }, "Target.attachedToTarget", {
+        sessionId: "hidden-s",
+        targetInfo: { type: "iframe", targetId: "hidden-f", url: "https://ad.test/pixel?x=1" },
+      });
+      onEvent.fire({ tabId: 4 }, "Target.attachedToTarget", {
+        sessionId: "visible-s",
+        targetInfo: { type: "iframe", targetId: "visible-f", url: "https://visible.test/widget" },
+      });
+      const promise = cdp.getFrameDocuments(4, undefined, {
+        includeOwners: false,
+        childReadTimeoutMs: 1_500,
+        hiddenGapUrls: new Set(["https://ad.test/pixel"]),
+        skipQuietWaitWhenIdle: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_600);
+      const graph = await promise;
+      expect(graph.frames.map((f) => f.frameId)).toEqual(["main", "visible-f"]);
+      expect(graph.unavailableFrames?.map((f) => f.frameId)).toEqual(["hidden-f"]);
+    } finally {
+      vi.useRealTimers();
       cdp.dispose();
     }
   });

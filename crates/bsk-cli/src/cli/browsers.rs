@@ -45,13 +45,26 @@ fn run_list(sock: PathBuf, format: Format) -> Result<(), CliError> {
                 println!("(no browsers connected)");
                 return Ok(());
             }
-            let rows: Vec<[String; 5]> = reply
+            let rows: Vec<[String; 7]> = reply
                 .browsers
                 .iter()
                 .map(|b| {
+                    let engine = b
+                        .engine
+                        .map(|e| e.as_str().to_string())
+                        .unwrap_or_else(|| "chromium".into());
+                    let enhanced = if b.enhanced {
+                        "yes".into()
+                    } else if engine == "firefox" {
+                        "no".into()
+                    } else {
+                        "-".into()
+                    };
                     [
                         b.instance_id.clone(),
                         format!("{} {}", b.browser_name, b.browser_version),
+                        engine,
+                        enhanced,
                         b.extension_version.clone(),
                         if b.label.is_empty() {
                             "-".into()
@@ -62,8 +75,10 @@ fn run_list(sock: PathBuf, format: Format) -> Result<(), CliError> {
                     ]
                 })
                 .collect();
-            let headers = ["INSTANCE", "BROWSER", "EXT", "LABEL", "SESSIONS"];
-            let widths: [usize; 5] = std::array::from_fn(|i| {
+            let headers = [
+                "INSTANCE", "BROWSER", "ENGINE", "ENHANCED", "EXT", "LABEL", "SESSIONS",
+            ];
+            let widths: [usize; 7] = std::array::from_fn(|i| {
                 rows.iter()
                     .map(|r| r[i].len())
                     .max()
@@ -71,29 +86,37 @@ fn run_list(sock: PathBuf, format: Format) -> Result<(), CliError> {
                     .max(headers[i].len())
             });
             println!(
-                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}",
+                "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {}",
                 headers[0],
                 headers[1],
                 headers[2],
                 headers[3],
                 headers[4],
+                headers[5],
+                headers[6],
                 w0 = widths[0],
                 w1 = widths[1],
                 w2 = widths[2],
                 w3 = widths[3],
+                w4 = widths[4],
+                w5 = widths[5],
             );
             for r in &rows {
                 println!(
-                    "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {}",
+                    "{:<w0$}  {:<w1$}  {:<w2$}  {:<w3$}  {:<w4$}  {:<w5$}  {}",
                     r[0],
                     r[1],
                     r[2],
                     r[3],
                     r[4],
+                    r[5],
+                    r[6],
                     w0 = widths[0],
                     w1 = widths[1],
                     w2 = widths[2],
                     w3 = widths[3],
+                    w4 = widths[4],
+                    w5 = widths[5],
                 );
             }
             for browser in &reply.browsers {

@@ -11,6 +11,7 @@ use bsk_protocol::{
 use clap::{Args, ValueEnum};
 use std::{path::PathBuf, time::Duration};
 
+pub(crate) mod line_view;
 pub(crate) mod presentation;
 pub(crate) mod saved_reply;
 pub(crate) mod settle;
@@ -146,7 +147,7 @@ pub fn dispatch(
             Action::Wait => CooperateAction::Wait,
         },
         timeout_ms: args.timeout_ms,
-        max_tokens: args.max_tokens,
+        max_tokens: super::effective_max_tokens(args.max_tokens),
     };
     let need_scope_meta = session.trim().is_empty();
     let mut resolved_session: Option<String> = None;

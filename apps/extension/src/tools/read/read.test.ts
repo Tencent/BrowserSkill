@@ -92,6 +92,28 @@ describe("declarative DOM reads", () => {
     });
   });
 
+  it("redacts a password shown as text, but not other fields that mention a password", () => {
+    document.body.innerHTML =
+      '<form id="row"><input name="password" type="text" value="pw-shown"><input id="login-pwd" value="pw-shown">' +
+      '<input name="password_reset_email" type="email" value="a@b.c"><span>Sign in</span></form>';
+    const fields = [
+      { key: "val", read: "value" as const },
+      { key: "attr", read: "attribute" as const, attribute: "value" },
+    ];
+    for (const selector of ['input[name="password"]', "#login-pwd"]) {
+      expect(collect({ selector, fields }).items[0]).toMatchObject({
+        values: { val: null, attr: null },
+        redacted: ["val", "attr"],
+      });
+    }
+    expect(collect({ selector: 'input[type="email"]', fields }).items[0]).toMatchObject({
+      values: { val: "a@b.c", attr: "a@b.c" },
+      redacted: [],
+    });
+    // A void input adds no text, so the form's own text stays readable.
+    expect(collect().items[0]).toMatchObject({ values: { text: "Sign in" }, redacted: [] });
+  });
+
   it("reads ARIA checked state on custom switch, checkbox, and radio controls", () => {
     document.body.innerHTML =
       '<div id="row"><button id="sw" role="switch" aria-checked="true"></button><div id="cb" role="checkbox" aria-checked="false"></div><span id="mx" role="checkbox" aria-checked="mixed"></span></div>';

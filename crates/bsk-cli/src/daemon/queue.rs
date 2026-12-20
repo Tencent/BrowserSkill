@@ -256,6 +256,10 @@ impl QueueSlot {
         self.wal_ticket = Some(ticket);
     }
 
+    pub fn take_wal_ticket(&mut self) -> Option<IntentTicket> {
+        self.wal_ticket.take()
+    }
+
     fn disarm(&mut self) {
         self.armed = false;
     }
@@ -537,6 +541,76 @@ impl ToolQueueRegistry {
         outcome.map_err(|error| error.with_session_end_reason(inflight.as_deref()))
     }
 
+    /// Run an in-process daemon handler under the session's exclusive serial lock
+    /// (same `accepting` / `busy` / `active` / cancel semantics as [`Self::dispatch_with_context`])
+    /// so daemon-executed tools like Firefox BiDi screencast start cannot overlap
+    /// with queued extension tools (`click`, `fill`, etc.).
+    pub async fn run_exclusive<T, F, Fut>(
+        &self,
+        sid: &SessionId,
+        method: &Method,
+        inflight: Option<Arc<ToolInflightEntry>>,
+        work: F,
+    ) -> Result<T, DispatchError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<T, RpcError>>,
+    {
+        if let Some(ref entry) = inflight
+            && entry.is_cancelled()
+        {
+            return Err(DispatchError::Rpc(
+                entry.cancel_error("tool cancelled before dispatch"),
+            ));
+        }
+        let state = {
+            let guard = self.queues.lock().expect("tool queue registry poisoned");
+            let Some(entry) = guard.get(sid) else {
+                return Err(self.session_missing(sid));
+            };
+            if !entry.accepting {
+                return Err(DispatchError::SessionStopping);
+            }
+            let mut queue_state = entry.state.lock().expect("queue state poisoned");
+            if queue_state.busy {
+                return Err(DispatchError::SessionBusy);
+            }
+            queue_state.busy = true;
+            queue_state.active = Some(DebugActivity {
+                state: "running".into(),
+                command_id: inflight.as_ref().map(|entry| entry.cli_rpc_id.clone()),
+                method: Some(method.wire_name().to_owned()),
+                started_at: Some(epoch_ms()),
+                elapsed_ms: Some(0),
+                wait_complete: None,
+                wait_timed_out: None,
+            });
+            Arc::clone(&entry.state)
+        };
+        struct BusyResetGuard(Arc<Mutex<QueueState>>);
+        impl Drop for BusyResetGuard {
+            fn drop(&mut self) {
+                let mut qs = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                qs.busy = false;
+                qs.active = None;
+            }
+        }
+        let _busy_guard = BusyResetGuard(state);
+        let _activity_lease = self.sessions.begin_activity(sid);
+        self.sessions.touch(sid);
+        let result = if let Some(ref entry) = inflight {
+            let cancel_tok = entry.cancel_token();
+            tokio::select! {
+                res = work() => res.map_err(|err| DispatchError::Rpc(err).with_session_end_reason(Some(entry.as_ref()))),
+                _ = cancel_tok.cancelled() => Err(DispatchError::Rpc(entry.cancel_error("tool cancelled while running"))),
+            }
+        } else {
+            work().await.map_err(DispatchError::Rpc)
+        };
+        self.sessions.touch(sid);
+        result
+    }
+
     pub fn activity(&self, sid: &SessionId) -> Result<DebugActivity, DispatchError> {
         let queues = self.queues.lock().expect("tool queue registry poisoned");
         let entry = queues.get(sid).ok_or_else(|| self.session_missing(sid))?;
@@ -775,11 +849,13 @@ async fn dispatch_with_sender(
     } else {
         Duration::ZERO
     };
+    let mut outer_permit = None;
     let deadline = dialog_deadline(
         timeout
             .saturating_add(response_grace)
             .saturating_add(Duration::from_secs(1)),
         dialog_changes,
+        &mut outer_permit,
     );
     tokio::pin!(deadline);
     let waited = tokio::select! {
@@ -861,6 +937,8 @@ async fn run_worker(
     debug!(session = %sid, "tool queue worker exiting");
 }
 
+const MIN_HEAVY_DISPATCH_BUDGET: Duration = Duration::from_millis(50);
+
 /// Forward a single [`ToolJob`] over WS to the extension that owns the
 /// session and decode the structured response.
 async fn forward_one(
@@ -910,11 +988,126 @@ async fn forward_one(
             super::browsers::extension_unresponsive_error(),
         ));
     }
+    let (heavy_permit, wait_elapsed) = if is_heavy_browser_rpc(&job.method, &job.params) {
+        let pre_cancel = job
+            .inflight
+            .as_ref()
+            .map(|entry| entry.cancel_token())
+            .or_else(|| job.lifecycle_cancel.clone());
+        if pre_cancel.as_ref().is_some_and(AbortToken::is_cancelled) {
+            return Err(tag_not_dispatched(cancelled_error(
+                job.inflight.as_deref(),
+                "tool dispatch cancelled before acquiring browser concurrency slot",
+            )));
+        }
+        if let Ok(permit) = Arc::clone(&client.heavy_permits).try_acquire_owned() {
+            (Some(permit), Duration::ZERO)
+        } else {
+            let wait_start = tokio::time::Instant::now();
+            let browser_closed = client.closed_token();
+            let sleep = tokio::time::sleep(job.timeout);
+            tokio::pin!(sleep);
+            let acquire = Arc::clone(&client.heavy_permits).acquire_owned();
+            tokio::pin!(acquire);
+            let permit = tokio::select! {
+                biased;
+                _ = async {
+                    match pre_cancel.as_ref() {
+                        Some(tok) => tok.cancelled().await,
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    return Err(tag_not_dispatched(cancelled_error(
+                        job.inflight.as_deref(),
+                        "tool dispatch cancelled while waiting for browser concurrency slot",
+                    )));
+                }
+                _ = browser_closed.cancelled() => {
+                    return Err(tag_not_dispatched(RpcError {
+                        code: ErrorCode::NotFound,
+                        message: "owning browser is no longer connected".into(),
+                        data: None,
+                    }));
+                }
+                res = &mut acquire => match res {
+                    Ok(permit) => permit,
+                    Err(_) => {
+                        return Err(tag_not_dispatched(RpcError {
+                            code: ErrorCode::NotFound,
+                            message: "owning browser is no longer connected".into(),
+                            data: None,
+                        }));
+                    }
+                },
+                _ = &mut sleep => {
+                    return Err(tag_not_dispatched(RpcError {
+                        code: ErrorCode::Timeout,
+                        message: format!(
+                            "timed out waiting for browser concurrency slot after {}ms",
+                            job.timeout.as_millis()
+                        ),
+                        data: None,
+                    }));
+                }
+            };
+            if pre_cancel.as_ref().is_some_and(AbortToken::is_cancelled) {
+                return Err(tag_not_dispatched(cancelled_error(
+                    job.inflight.as_deref(),
+                    "tool dispatch cancelled while waiting for browser concurrency slot",
+                )));
+            }
+            if client.is_unresponsive() {
+                return Err(tag_not_dispatched(
+                    super::browsers::extension_unresponsive_error(),
+                ));
+            }
+            (Some(permit), wait_start.elapsed())
+        }
+    } else {
+        (None, Duration::ZERO)
+    };
+    let policy = execution_policy(&job.method, &job.params);
+    let required_reserve = if policy.response_grace {
+        super::tool_pipeline::EXTENSION_RESPONSE_GRACE.saturating_add(MIN_HEAVY_DISPATCH_BUDGET)
+    } else {
+        MIN_HEAVY_DISPATCH_BUDGET
+    };
+    let (effective_timeout, forwarded_params) = if heavy_permit.is_some()
+        && wait_elapsed > Duration::ZERO
+    {
+        if job.timeout <= wait_elapsed.saturating_add(required_reserve) {
+            return Err(tag_not_dispatched(RpcError {
+                code: ErrorCode::Timeout,
+                message: format!(
+                    "timed out waiting for browser concurrency slot after {}ms",
+                    wait_elapsed.as_millis()
+                ),
+                data: None,
+            }));
+        }
+        let remaining = job.timeout.saturating_sub(wait_elapsed);
+        let mut params = job.params.clone();
+        if let Some(obj) = params.as_object_mut() {
+            if policy.response_grace {
+                let adjusted_ms = remaining
+                    .saturating_sub(super::tool_pipeline::EXTENSION_RESPONSE_GRACE)
+                    .as_millis()
+                    .clamp(1, u128::from(u64::MAX)) as u64;
+                obj.insert("timeout_ms".into(), serde_json::json!(adjusted_ms));
+            } else if obj.get("timeout_ms").and_then(Value::as_u64).is_some() {
+                let adjusted_ms = remaining.as_millis().clamp(1, u128::from(u64::MAX)) as u64;
+                obj.insert("timeout_ms".into(), serde_json::json!(adjusted_ms));
+            }
+        }
+        (remaining, params)
+    } else {
+        (job.timeout, job.params.clone())
+    };
     let rpc_id = next_rpc_id("tool");
     let request = RequestFrame::for_extension_ws(
         rpc_id.clone(),
         job.method.clone(),
-        job.params.clone(),
+        forwarded_params,
         &job.correlation,
     );
     // Promote the inflight entry to "forwarded" AND hand the WS request
@@ -1010,7 +1203,7 @@ async fn forward_one(
     let deadline_cancel: Option<&(dyn Fn() -> bool + Sync)> =
         waits_for_deadline_cleanup(&job.method, &job.params).then_some(&send_deadline_cancel);
     let waited = await_with_dialog_cancel(
-        job.timeout,
+        effective_timeout,
         job.cancel_cleanup_timeout,
         waiter,
         cancel_token.as_ref(),
@@ -1019,6 +1212,7 @@ async fn forward_one(
         job.inflight
             .as_ref()
             .map(|entry| entry.dialog_pending.subscribe()),
+        heavy_permit,
     )
     .await;
     // Record what this call implies about the control plane before shaping
@@ -1028,7 +1222,6 @@ async fn forward_one(
         waited,
         WaitOutcome::Timeout | WaitOutcome::CleanupTimeout | WaitOutcome::TimeoutCleanupFailed
     ) && client.note_unresponsive_if_silent();
-    let policy = execution_policy(&job.method, &job.params);
     let response = match with_link_contract(&job.method, &job.params, waited) {
         WaitOutcome::Response(resp) => resp,
         WaitOutcome::CancelledAfterResponse(resp) => match policy.outcome {
@@ -1333,6 +1526,11 @@ async fn forward_one(
         }
         WaitOutcome::Timeout => {
             client.pending.lock().unwrap().cancel(&rpc_id);
+            // Best-effort cancel for ordinary tools that do not block the queue on
+            // cleanup: without notifying the extension, its in-flight handler stays
+            // registered in `activeDialogOperations` and causes subsequent commands
+            // on the same session to fail with "Previous operation is still settling".
+            let _ = send_deadline_cancel();
             match policy.outcome {
                 Outcome::TabBorrow => return Err(unknown_borrow_error(ErrorCode::Timeout)),
                 Outcome::FileTransfer => {
@@ -1608,22 +1806,47 @@ enum WaitOutcome {
     Timeout,
 }
 
-/// A dialog adds one bounded 60s decision budget to the original RPC deadline.
+fn is_heavy_browser_rpc(method: &Method, params: &Value) -> bool {
+    match method {
+        Method::ToolSnapshot
+        | Method::ToolGetHtml
+        | Method::ToolExtract
+        | Method::ToolScreenshot
+        | Method::ToolScreenshotFullPage
+        | Method::ToolNavigate
+        | Method::ToolReload
+        | Method::ToolNavigateBack
+        | Method::ToolNavigateForward => true,
+        Method::ToolObserve => params.get("cursor").and_then(Value::as_str).is_none(),
+        Method::ToolCooperate => params
+            .get("action")
+            .and_then(Value::as_str)
+            .is_some_and(|a| matches!(a, "sync" | "enable")),
+        _ => false,
+    }
+}
+
+/// A dialog adds one bounded 60s decision budget to the original RPC deadline
+/// and releases any held browser heavy-RPC slot while paused on user input.
 /// Ordinary requests retain their original timeout; repeated dialogs cannot reset it forever.
-async fn dialog_deadline(
+pub(super) async fn dialog_deadline(
     timeout: Duration,
     mut changes: Option<tokio::sync::watch::Receiver<bool>>,
+    heavy_permit: &mut Option<tokio::sync::OwnedSemaphorePermit>,
 ) {
     let start = tokio::time::Instant::now();
     let deadline = tokio::time::sleep_until(start + timeout);
     tokio::pin!(deadline);
     let mut extended = false;
     loop {
-        if !extended && changes.as_ref().is_some_and(|rx| *rx.borrow()) {
-            extended = true;
-            deadline
-                .as_mut()
-                .reset(start + timeout + Duration::from_secs(60));
+        if changes.as_ref().is_some_and(|rx| *rx.borrow()) {
+            let _ = heavy_permit.take();
+            if !extended {
+                extended = true;
+                deadline
+                    .as_mut()
+                    .reset(start + timeout + Duration::from_secs(60));
+            }
         }
         tokio::select! {
             _ = &mut deadline => return,
@@ -1654,6 +1877,7 @@ async fn await_with_optional_cancel(
         on_abort,
         on_deadline,
         None,
+        None,
     )
     .await
 }
@@ -1667,10 +1891,11 @@ async fn await_with_dialog_cancel(
     on_abort: Option<&(dyn Fn() + Sync)>,
     on_deadline: Option<&(dyn Fn() -> bool + Sync)>,
     dialog_changes: Option<tokio::sync::watch::Receiver<bool>>,
+    mut heavy_permit: Option<tokio::sync::OwnedSemaphorePermit>,
 ) -> WaitOutcome {
     match cancel {
         Some(token) => {
-            let deadline = dialog_deadline(timeout, dialog_changes);
+            let deadline = dialog_deadline(timeout, dialog_changes, &mut heavy_permit);
             tokio::pin!(deadline);
             tokio::select! {
                 // Cancel keeps same-tick priority, but it no longer drops the
@@ -2243,6 +2468,8 @@ mod action_timeout_tests {
         let (tx, mut rx) = mpsc::unbounded_channel();
         let client = Arc::new(BrowserClient {
             id: BrowserId("timeout-browser".into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "chrome".into(),
             browser_version: "1".into(),
             extension_version: "0.4.1".into(),
@@ -2254,6 +2481,8 @@ mod action_timeout_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: super::super::browsers::default_heavy_permits(),
+            enhance: Mutex::new(Default::default()),
         });
         browsers.insert(Arc::clone(&client));
         let sid = SessionId("timeout-session".into());
@@ -2369,5 +2598,12 @@ mod action_timeout_tests {
                 assert_eq!(data["phase"], phase);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn ordinary_read_timeout_sends_best_effort_cancel_to_release_extension_slot() {
+        let error = timeout_action(Method::ToolSnapshot, None).await;
+        assert_eq!(error.code, ErrorCode::Timeout);
+        assert!(error.message.contains("tool RPC timed out after"));
     }
 }
