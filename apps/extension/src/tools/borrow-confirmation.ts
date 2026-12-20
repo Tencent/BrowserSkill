@@ -5,6 +5,7 @@
 // even when the Agent Window has stolen focus.
 // ---------------------------------------------------------------------------
 
+import { supportsNotificationButtons } from "@/lib/browser-runtime";
 import { ensureOverlayInjected } from "@/lib/runtime-content-scripts";
 import type { RpcError } from "@/transport/types";
 import { rpcError } from "./errors";
@@ -411,7 +412,12 @@ export async function requestBorrowConfirmation(
   const candidates = await listConfirmationCandidates(windowsApi, isAgentWindowId);
   if (signal?.aborted) return { code: "cancelled", message: "tab_borrow aborted" };
   if (options.autoAllow?.get()) return true;
-  if (candidates.length === 0) {
+  const canUsePopupFallback =
+    !supportsNotificationButtons() &&
+    typeof chrome !== "undefined" &&
+    typeof chrome.windows?.create === "function" &&
+    typeof chrome.runtime?.getURL === "function";
+  if (candidates.length === 0 && !canUsePopupFallback) {
     console.warn("[bsk borrow] no injectable user window available — denying borrow", {
       tabId,
     });
@@ -429,7 +435,7 @@ export async function requestBorrowConfirmation(
   // notification's "click → focus that window" affordance lands them on the
   // overlay immediately.
   const notificationAnchor = candidates[0];
-  if (!notificationAnchor) {
+  if (!notificationAnchor && !canUsePopupFallback) {
     return rpcError(
       "unsupported",
       "confirmation_ui_unavailable",
@@ -469,12 +475,16 @@ export async function requestBorrowConfirmation(
       });
     };
 
+    let cleanupFallbackWindow: (() => void) | undefined;
+
     const settle = (allowed: boolean | RpcError) => {
       if (settled) return;
       settled = true;
       if (timeout) clearTimeout(timeout);
       signal?.removeEventListener("abort", onAbort);
       unsubscribe?.();
+      cleanupFallbackWindow?.();
+      cleanupFallbackWindow = undefined;
       dismissPendingOverlay();
       cleanupNotification();
       resolve(
@@ -538,20 +548,25 @@ export async function requestBorrowConfirmation(
     // Bring the user window to the front so the overlay is visible even
     // when the Agent Window has stolen focus. This is fire-and-forget: if
     // it fails the overlay / OS notification still give the user a path.
-    void windowsApi.update(notificationAnchor.windowId, { focused: true }).catch((err) => {
-      console.debug("[bsk borrow] proactive focus of user window failed", err);
-    });
+    if (notificationAnchor) {
+      void windowsApi.update(notificationAnchor.windowId, { focused: true }).catch((err) => {
+        console.debug("[bsk borrow] proactive focus of user window failed", err);
+      });
+    }
 
     // Surface the OS notification *before* messaging any candidate so the
     // user has a parallel signal even if every content script is missing.
     // The Allow / Deny buttons let the user authorize explicitly when the
     // in-page overlay never reached them.
-    if (notificationsApi) {
+    if (notificationsApi && notificationAnchor) {
       pendingBorrowNotifications.set(notificationId, {
         windowId: notificationAnchor.windowId,
         tabId: notificationAnchor.tabId,
       });
-      pendingBorrowDecisions.set(notificationId, settle);
+      const hasButtons = supportsNotificationButtons();
+      if (hasButtons) {
+        pendingBorrowDecisions.set(notificationId, settle);
+      }
       notificationsApi
         .create(notificationId, {
           type: "basic",
@@ -559,9 +574,13 @@ export async function requestBorrowConfirmation(
           title: copy.title,
           message: copy.body(tabTitle),
           priority: 2,
-          requireInteraction: true,
-          silent: false,
-          buttons: [{ title: copy.allowButton }, { title: copy.denyButton }],
+          ...(hasButtons
+            ? {
+                requireInteraction: true,
+                silent: false,
+                buttons: [{ title: copy.allowButton }, { title: copy.denyButton }],
+              }
+            : {}),
         })
         .then(() => {
           if (settled) cleanupNotification();
@@ -582,12 +601,88 @@ export async function requestBorrowConfirmation(
         });
     }
 
+    const openBorrowConfirmWindowFallback = (): boolean => {
+      if (
+        supportsNotificationButtons() ||
+        typeof chrome === "undefined" ||
+        typeof chrome.windows?.create !== "function" ||
+        typeof chrome.runtime?.getURL !== "function"
+      ) {
+        return false;
+      }
+      const query = new URLSearchParams({
+        requestId,
+        title: tabTitle,
+        heading: copy.title,
+        body: copy.body(tabTitle),
+        allow: copy.allowButton,
+        deny: copy.denyButton,
+      });
+      const url = chrome.runtime.getURL(`borrow-confirm.html?${query.toString()}`);
+      let popupWindowId: number | undefined;
+      const closedBeforeCreate = new Set<number>();
+      const detachListeners = () => {
+        chrome.runtime.onMessage.removeListener(onDecision);
+        chrome.windows.onRemoved.removeListener(onWindowRemoved);
+      };
+      const onDecision = (raw: unknown) => {
+        const msg = raw as { kind?: string; requestId?: string; allowed?: boolean } | null;
+        if (msg?.kind !== "bsk-borrow-window-decision" || msg.requestId !== requestId) return;
+        detachListeners();
+        settle(msg.allowed === true);
+      };
+      const onWindowRemoved = (closedId: number) => {
+        if (popupWindowId === undefined) {
+          closedBeforeCreate.add(closedId);
+          return;
+        }
+        if (closedId === popupWindowId) {
+          detachListeners();
+          if (!settled) settle(false);
+        }
+      };
+      cleanupFallbackWindow = () => {
+        detachListeners();
+        if (popupWindowId !== undefined) {
+          const idToClose = popupWindowId;
+          popupWindowId = undefined;
+          void chrome.windows.remove(idToClose).catch(() => {});
+        }
+      };
+      chrome.runtime.onMessage.addListener(onDecision);
+      chrome.windows.onRemoved.addListener(onWindowRemoved);
+      void chrome.windows
+        .create({ url, type: "popup", width: 460, height: 240, focused: true })
+        .then((win) => {
+          popupWindowId = win?.id;
+          if (settled && popupWindowId !== undefined) {
+            const idToClose = popupWindowId;
+            popupWindowId = undefined;
+            void chrome.windows.remove(idToClose).catch(() => {});
+          } else if (popupWindowId !== undefined && closedBeforeCreate.has(popupWindowId)) {
+            detachListeners();
+            settle(false);
+          }
+        })
+        .catch(() => {
+          detachListeners();
+          cleanupFallbackWindow = undefined;
+          notificationUnavailable = true;
+          overlaysUnavailable = true;
+          checkUiUnavailable();
+        });
+      return true;
+    };
+
     const tryCandidate = (
       index: number,
       errorTrail: Array<{ candidate: ConfirmationCandidate; error: string }>,
     ): void => {
       if (settled) return;
       if (index >= candidates.length) {
+        if (openBorrowConfirmWindowFallback()) {
+          return;
+        }
         // A notification can still provide approval when no page has a listener.
         console.warn(
           "[bsk borrow] every candidate user window failed sendMessage — awaiting notification button or timeout",
@@ -597,6 +692,7 @@ export async function requestBorrowConfirmation(
           },
         );
         overlaysUnavailable = true;
+        if (!supportsNotificationButtons()) notificationUnavailable = true;
         checkUiUnavailable();
         return;
       }

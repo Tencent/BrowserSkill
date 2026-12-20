@@ -76,6 +76,7 @@ async function fixture(frame: "top" | "same-target" | "oopif" = "top") {
     if (method === "Runtime.evaluate" && args.expression === "document.visibilityState")
       return { result: { value: "visible" } } as T;
     const replies: Record<string, unknown> = {
+      "Page.createIsolatedWorld": { executionContextId: 3 },
       "DOM.getDocument": { root: { nodeId: 1 } },
       "DOM.querySelector": { nodeId: 2 },
       "DOM.describeNode": { node: { backendNodeId: 1234 } },

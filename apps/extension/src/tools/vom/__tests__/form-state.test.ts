@@ -106,6 +106,102 @@ async function decodeControls(snap: ReturnType<typeof snapshot>) {
 }
 
 describe("form state identity", () => {
+  it("only verifies a single document's text fields even when sibling frames are present", async () => {
+    const fields = [
+      { id: 11, value: "one" },
+      { id: 12, value: "two" },
+    ];
+    const { cdp, nodes } = await fakeCdp([fields, []], (params) => {
+      expect(params.expression).toContain("const verifyCount = 2;");
+      return {
+        result: {
+          deepSerializedValue: {
+            type: "string",
+            value: JSON.stringify(
+              fields.map(({ value }) => ({
+                ...state(value),
+                placeholder: "snapshot placeholder",
+                inForm: false,
+              })),
+            ),
+          },
+        },
+      };
+    });
+    expect(await enrichFormControlStates(cdp, 7, nodes)).toBe(true);
+    expect(nodes[0].filter((n) => n.tag === "input").map((n) => n.inForm)).toEqual([false, false]);
+
+    const split = await fakeCdp([[fields[0]], [fields[1]]], (params) => {
+      expect(params.expression).toContain("const verifyCount = 0;");
+      return reply([
+        [12, { ...state("two"), inForm: false }],
+        [11, { ...state("one"), inForm: true }],
+      ]);
+    });
+    expect(await enrichFormControlStates(split.cdp, 7, split.nodes)).toBe(true);
+    expect(split.nodes.map((group) => group.find((n) => n.tag === "input")?.inForm)).toEqual([
+      true,
+      false,
+    ]);
+  });
+
+  it.each([
+    "match",
+    "reordered",
+    "mixed",
+    "malformed",
+    "sensitive",
+  ])("validates compact text input evidence (%s) before adding form ownership", async (mode) => {
+    const controls = [
+      { id: 11, value: "one" },
+      { id: 12, value: "two" },
+    ];
+    let reads = 0;
+    const { cdp, nodes } = await fakeCdp([controls], (params) => {
+      reads++;
+      if (reads === 2) {
+        expect(params.expression).toContain("const verifyCount = 0;");
+        return reply([
+          [12, { ...state("live two"), inForm: false }],
+          [11, { ...state("live one"), inForm: true }],
+        ]);
+      }
+      expect(params.expression).toContain("const verifyCount = 2;");
+      const live = controls.map((control) => ({
+        ...state(control.value),
+        placeholder: "snapshot placeholder",
+        inForm: true,
+      }));
+      if (mode === "reordered") live.reverse();
+      if (mode === "mixed") live[0].inForm = false;
+      if (mode === "sensitive") live[1].sensitive = true;
+      return {
+        result: {
+          deepSerializedValue: {
+            type: "string",
+            value: mode === "malformed" ? "[" : JSON.stringify(live),
+          },
+        },
+      };
+    });
+    expect(await enrichFormControlStates(cdp, 7, nodes)).toBe(true);
+    const data = nodes[0]
+      .filter((node) => node.tag === "input")
+      .map((node) => [node.formValue, node.inForm]);
+    expect(reads).toBe(mode === "match" ? 1 : 2);
+    expect(data).toEqual(
+      mode === "match"
+        ? [
+            ["one", true],
+            ["two", true],
+          ]
+        : [
+            ["live one", true],
+            ["live two", false],
+          ],
+    );
+  });
+
   it("keeps native checked state separate from explicit values and omits synthetic 'on' on unchecked checkboxes", async () => {
     const { cdp, nodes } = await fakeCdp(
       [
@@ -349,6 +445,9 @@ describe("form state identity", () => {
   it.each<Record<string, string>>([
     { autocomplete: "billing cc-number" },
     { "data-bsk-record-password": "" },
+    // A password shown as text: only its name or id still says what it is.
+    { name: "user_password" },
+    { id: "login-pwd" },
   ])("redacts %j controls in snapshot decoding and live form enrichment", async (extraAttrs) => {
     const { cdp, nodes } = await fakeCdp(
       [[{ id: 11, value: "secret", type: "text", attrs: { value: "secret", ...extraAttrs } }]],
@@ -397,6 +496,41 @@ describe("form state identity", () => {
     expect(send).not.toHaveBeenCalledWith(7, "DOM.resolveNode", expect.anything());
     expect(send).not.toHaveBeenCalledWith(7, "Runtime.callFunctionOn", expect.anything());
   });
+});
+
+it("marks a password shown as text sensitive in the page probe and returns no value for it", async () => {
+  const doc = document.implementation.createHTMLDocument("login");
+  doc.body.innerHTML =
+    '<input id="11" name="email" value="a@b.c">' +
+    '<input id="12" name="password" type="text" value="BSK_SYNTHETIC_SHOWN">' +
+    '<input id="login-pwd" data-node="13" value="BSK_SYNTHETIC_SHOWN">' +
+    '<input id="14" name="password_reset_email" type="email" value="c@d.e">';
+  const probed: Record<string, Record<string, unknown>> = {};
+  const { cdp, nodes } = await fakeCdp(
+    [[11, 12, 13, 14].map((id) => ({ id, value: "snapshot" }))],
+    (params) => {
+      const entries = new Function("document", `return ${params.expression}`)(doc) as [
+        HTMLInputElement,
+        string,
+      ][];
+      return reply(
+        entries.map(([element, json]) => {
+          const id = Number(element.dataset.node ?? element.id);
+          probed[id] = JSON.parse(json);
+          return [id, probed[id]];
+        }),
+      );
+    },
+  );
+  await enrichFormControlStates(cdp, 7, nodes);
+  expect(probed[11]).toMatchObject({ sensitive: false, value: "a@b.c" });
+  expect(probed[14]).toMatchObject({ sensitive: false, value: "c@d.e" });
+  for (const id of [12, 13]) {
+    expect(probed[id]).toMatchObject({ sensitive: true, state: "filled" });
+    expect(probed[id]).not.toHaveProperty("value");
+    expect(nodes[0].find((n) => n.backendNodeId === id)?.formValue).toBeUndefined();
+  }
+  expect(JSON.stringify(probed)).not.toContain("BSK_SYNTHETIC_SHOWN");
 });
 
 it("captures actual native form membership independently of the form's accessibility role", async () => {

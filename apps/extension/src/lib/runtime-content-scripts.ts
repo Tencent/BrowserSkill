@@ -454,14 +454,31 @@ function defaultScriptingRegistrationApi(): ScriptingRegistrationApi | null {
 export class RuntimeContentScriptCoordinator {
   readonly #counts: RuntimeContentScriptCounts;
   readonly #api: () => ScriptingRegistrationApi | null;
+  readonly #syncTimeoutMs: number;
   #queue: Promise<void> = Promise.resolve();
+  #lastSynced: { wantCooperation: boolean; wantRecordFrame: boolean } | null = null;
 
   constructor(
     counts: RuntimeContentScriptCounts,
     api: () => ScriptingRegistrationApi | null = defaultScriptingRegistrationApi,
+    syncTimeoutMs = ARM_INJECT_TIMEOUT_MS,
   ) {
     this.#counts = counts;
     this.#api = api;
+    this.#syncTimeoutMs = syncTimeoutMs;
+  }
+
+  #bounded<T>(op: Promise<T>, label: string): Promise<T> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    return Promise.race([
+      op,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(
+          () => reject(new Error(`${label} timed out after ${this.#syncTimeoutMs}ms`)),
+          this.#syncTimeoutMs,
+        );
+      }),
+    ]).finally(() => clearTimeout(timer));
   }
 
   sync(): Promise<void> {
@@ -470,11 +487,22 @@ export class RuntimeContentScriptCoordinator {
       if (!scripting) return;
       const wantCooperation = this.#counts.liveSessions() > 0;
       const wantRecordFrame = this.#counts.activeRecordings() > 0;
-      if (!wantCooperation && !wantRecordFrame) {
-        await scripting.unregisterContentScripts();
+      if (
+        this.#lastSynced &&
+        this.#lastSynced.wantCooperation === wantCooperation &&
+        this.#lastSynced.wantRecordFrame === wantRecordFrame
+      ) {
         return;
       }
-      const existing = await scripting.getRegisteredContentScripts();
+      if (!wantCooperation && !wantRecordFrame) {
+        await this.#bounded(scripting.unregisterContentScripts(), "unregisterContentScripts");
+        this.#lastSynced = { wantCooperation, wantRecordFrame };
+        return;
+      }
+      const existing = await this.#bounded(
+        scripting.getRegisteredContentScripts(),
+        "getRegisteredContentScripts",
+      );
       const existingIds = new Set(existing.map((script) => script.id));
       const toUnregister: string[] = [];
       for (const script of existing) {
@@ -484,7 +512,10 @@ export class RuntimeContentScriptCoordinator {
         if (!keep) toUnregister.push(script.id);
       }
       if (toUnregister.length > 0) {
-        await scripting.unregisterContentScripts({ ids: toUnregister });
+        await this.#bounded(
+          scripting.unregisterContentScripts({ ids: toUnregister }),
+          "unregisterContentScripts",
+        );
       }
       const toRegister: chrome.scripting.RegisteredContentScript[] = [];
       if (wantCooperation && !existingIds.has(COOPERATION_SCRIPT_ID)) {
@@ -494,10 +525,12 @@ export class RuntimeContentScriptCoordinator {
         toRegister.push(RECORD_FRAME_RUNTIME_SCRIPT);
       }
       if (toRegister.length > 0) {
-        await scripting.registerContentScripts(toRegister);
+        await this.#bounded(scripting.registerContentScripts(toRegister), "registerContentScripts");
       }
+      this.#lastSynced = { wantCooperation, wantRecordFrame };
     };
     const next = this.#queue.then(run, run).catch((error) => {
+      this.#lastSynced = null;
       console.warn("[bsk runtime-scripts] failed to reconcile dynamic content scripts", error);
     });
     this.#queue = next;

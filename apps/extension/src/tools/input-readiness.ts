@@ -46,6 +46,7 @@ function waitForInputReply<T>(
   signal?: AbortSignal,
   timeout = 5000,
   deadline = Infinity,
+  timeoutMessage = "Renderer did not become ready for input",
 ): Promise<T> {
   return new Promise((resolve, reject) => {
     const abort = () => {
@@ -55,7 +56,7 @@ function waitForInputReply<T>(
     const timer = setTimeout(
       () => {
         cleanup();
-        reject(new DOMException("Renderer did not become ready for input", "TimeoutError"));
+        reject(new DOMException(timeoutMessage, "TimeoutError"));
       },
       Math.max(0, Math.min(timeout, deadline - Date.now())),
     );
@@ -87,22 +88,43 @@ async function waitForRendererFrames(
   deadline?: number,
 ): Promise<void> {
   if (signal?.aborted) throw new DOMException("input aborted", "AbortError");
-  const reply = await waitForInputReply(
-    cdp.send<{ result?: { value?: boolean } }>(tabId, "Runtime.evaluate", {
-      expression: `new Promise(resolve => {
+  const probeDeadline = Math.min(deadline ?? Infinity, Date.now() + 5000);
+  const guard = {
+    signal,
+    onDispatch() {
+      if (Date.now() >= probeDeadline) throw new DOMException(failure, "TimeoutError");
+    },
+  };
+  const probe = async () => {
+    const frame = await cdp.getMainFrameHandle(tabId, signal);
+    // The browser's frame clock is independent of page wrappers around rAF
+    // and timers. Use it even if the page has paused its own callbacks.
+    const { executionContextId } = await cdp.sendToFrame<{ executionContextId: number }>(
+      frame,
+      "Page.createIsolatedWorld",
+      { frameId: frame.frameId, worldName: "bsk-input" },
+      guard,
+    );
+    if (!Number.isInteger(executionContextId)) throw new Error("Input probe has no isolated world");
+    return cdp.sendToFrame<{ result?: { value?: boolean } }>(
+      frame,
+      "Runtime.evaluate",
+      {
+        contextId: executionContextId,
+        expression: `new Promise(resolve => {
       let frame;
       const timer = setTimeout(() => { cancelAnimationFrame(frame); resolve(false); }, 4000);
       frame = requestAnimationFrame(() => { frame = requestAnimationFrame(() => {
         clearTimeout(timer); resolve(true);
       }); });
     })`,
-      awaitPromise: true,
-      returnByValue: true,
-    }),
-    signal,
-    5000,
-    deadline,
-  );
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      guard,
+    );
+  };
+  const reply = await waitForInputReply(probe(), signal, 5000, probeDeadline, failure);
   if (reply.result?.value !== true) throw new Error(failure);
 }
 
@@ -136,6 +158,7 @@ function sampleVisibility(tabId: number, deps: InputReadinessDeps): Promise<stri
     deps.signal,
     5000,
     deps.deadline,
+    "Timed out reading input target visibility",
   ).then((reply) => reply.result.value);
 }
 
@@ -157,7 +180,13 @@ async function restoreLeasedInput(
   if (!restore)
     return notReady("Input target is hidden despite an owned background-execution lease");
   try {
-    await waitForInputReply(restore(ctx.sessionId, tabId), deps.signal, 5000, deps.deadline);
+    await waitForInputReply(
+      restore(ctx.sessionId, tabId),
+      deps.signal,
+      5000,
+      deps.deadline,
+      "Timed out restoring background-execution lease",
+    );
     // Frames stay suspended while hidden, so check visibility before waiting on them.
     if ((await sampleVisibility(tabId, deps)) !== "visible")
       return notReady("Input target is not visible after restoring its background-execution lease");
@@ -357,7 +386,13 @@ export async function withInputReady<T extends object>(
   };
   const cleanupFocus = async () => {
     try {
-      await waitForInputReply(releaseFocus(), undefined, 1000);
+      await waitForInputReply(
+        releaseFocus(),
+        undefined,
+        1000,
+        Infinity,
+        "Timed out disabling focus emulation after input",
+      );
     } catch (error) {
       // A timed-out reply does not prove the override is gone. Fence the owned
       // attachment so a later operation cannot inherit or be disabled by it.
@@ -425,6 +460,7 @@ export async function withInputReady<T extends object>(
           deps.signal,
           5000,
           deps.deadline,
+          "Timed out enabling focus emulation for hidden input",
         );
         checkActive();
         if (unselect) {
@@ -493,7 +529,13 @@ export async function withInputReady<T extends object>(
   } finally {
     if (releaseTab) {
       try {
-        await waitForInputReply(releaseTab(), undefined, 1000);
+        await waitForInputReply(
+          releaseTab(),
+          undefined,
+          1000,
+          Infinity,
+          "Timed out restoring active tab after input",
+        );
       } catch (error) {
         cleanupError = error instanceof Error ? error.message : String(error);
       }

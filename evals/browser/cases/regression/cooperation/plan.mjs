@@ -34,8 +34,8 @@ export async function runPlanScenarios({ send, bsk, cli, env, base }) {
       assert(performance.now() < loaded, "plan fixture did not load");
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
-    const plan = async (context, steps) => {
-      const args = ["plan", ...scope, "--context", context, "--steps", JSON.stringify(steps)];
+    const planCli = async (context, actionArgs) => {
+      const args = ["plan", ...scope, "--context", context, ...actionArgs];
       try {
         return JSON.parse((await exec(cli, args, { env, timeout: 35000 })).stdout);
       } catch (error) {
@@ -43,6 +43,7 @@ export async function runPlanScenarios({ send, bsk, cli, env, base }) {
         return JSON.parse(error.stdout);
       }
     };
+    const plan = (context, steps) => planCli(context, ["--steps", JSON.stringify(steps)]);
     const first = await bsk(["cooperate", "sync", ...scope]);
     assert.equal(first.control_policy, "target");
     const apply = first.observation.text.match(/(@e\d+) button "Apply"/)?.[1];
@@ -51,16 +52,23 @@ export async function runPlanScenarios({ send, bsk, cli, env, base }) {
 
     // One context survives every step, while the page's own clock keeps changing.
     const started = performance.now();
-    const done = await plan(first.context_id, [
-      { action: "fill", ref: note, value: "planned" },
-      { action: "click", ref: apply },
-      { action: "click", ref: apply },
+    const done = await planCli(first.context_id, [
+      "--",
+      "fill",
+      note,
+      "planned note",
+      "click",
+      apply,
+      "wait-for-element",
+      "#count",
+      "click",
+      apply,
     ]);
     const elapsed = Math.round(performance.now() - started);
     assert.equal(done.ok, true, JSON.stringify(done));
-    assert.equal(done.completed, 3);
+    assert.equal(done.completed, 4);
     assert.equal(await read("applied"), 2);
-    assert.equal(await read("document.querySelector('#note').value"), "planned");
+    assert.equal(await read("document.querySelector('#note').value"), "planned note");
     assert.equal(done.post.control_policy, "target");
     assert(done.post.context_id, "a plan returns the context for the next decision");
 
@@ -80,7 +88,7 @@ export async function runPlanScenarios({ send, bsk, cli, env, base }) {
     assert.equal(guarded.stopped.effect_state, "none");
     assert.deepEqual(guarded.not_run, [2]);
     assert.equal(await read("applied"), 3, "a refused step must not click");
-    assert.equal(await read("document.querySelector('#note').value"), "planned");
+    assert.equal(await read("document.querySelector('#note').value"), "planned note");
     assert(guarded.post.context_id, "a refused step still returns state to replan from");
 
     // A wait that times out stops the plan instead of acting on an unready page.

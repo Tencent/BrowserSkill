@@ -239,6 +239,8 @@ async fn status_surfaces_version_skew_for_skewed_browser() {
     let (tx, _rx) = mpsc::unbounded_channel::<bsk_protocol::Frame>();
     let client = std::sync::Arc::new(bsk::daemon::browsers::BrowserClient {
         id: bsk::daemon::browsers::BrowserId("skew-only-test".into()),
+        origin: String::new(),
+        engine: bsk_protocol::BrowserEngine::Chromium,
         browser_name: "chrome".into(),
         browser_version: "131.0".into(),
         extension_version: "9.9.9".into(),
@@ -250,6 +252,8 @@ async fn status_surfaces_version_skew_for_skewed_browser() {
         connected_at_ms: 0,
         version_skew: true,
         liveness: bsk::daemon::browsers::Liveness::default(),
+        heavy_permits: bsk::daemon::browsers::default_heavy_permits(),
+        enhance: Mutex::new(Default::default()),
     });
     state.browsers.insert(client);
 
@@ -320,5 +324,69 @@ async fn handshake_rejects_1x_peers_at_protocol_2_0_floor() {
         assert_eq!(error.code, ErrorCode::VersionTooOld);
         assert!(handle.state().sessions.is_empty());
     }
+    handle.shutdown().await;
+}
+
+#[tokio::test]
+async fn status_records_protocol_mismatch_on_reject_and_clears_after_compatible_connect() {
+    let (handle, sock) = spawn_daemon().await;
+
+    // 1. Incompatible extension (protocol 3.0 vs daemon 2.x) is rejected and recorded.
+    let mut bad_ws = open_ws(handle.ws_addr()).await;
+    let rejected = send_handshake(&mut bad_ws, "3.0", "1.0.0").await;
+    let ResponseBody::Err(err) = rejected.body else {
+        panic!(
+            "expected protocol major mismatch reject, got {:?}",
+            rejected.body
+        );
+    };
+    assert_eq!(err.code, ErrorCode::VersionTooOld);
+
+    let mut ipc = IpcClient::connect(&sock).await.unwrap();
+    let status: StatusResult = ipc
+        .call::<(), _>(
+            "status-mismatch",
+            Method::SystemStatus,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(status.browsers.is_empty());
+    let mismatch = status
+        .last_protocol_mismatch
+        .expect("status must surface recent protocol mismatch reject");
+    assert_eq!(mismatch.peer_protocol_version, "3.0");
+    assert_eq!(mismatch.peer_version, "1.0.0");
+    assert_eq!(mismatch.daemon_protocol_version, PROTOCOL_VERSION);
+    assert_eq!(mismatch.daemon_version, env!("CARGO_PKG_VERSION"));
+    assert!(mismatch.reason.contains("protocol major mismatch"));
+
+    // 2. Once a compatible extension connects, the stale mismatch clears immediately.
+    let mut good_ws = open_ws(handle.ws_addr()).await;
+    let accepted = send_handshake(&mut good_ws, PROTOCOL_VERSION, env!("CARGO_PKG_VERSION")).await;
+    assert!(
+        matches!(accepted.body, ResponseBody::Ok(_)),
+        "compatible handshake should succeed, got {:?}",
+        accepted.body
+    );
+
+    let status_after: StatusResult = ipc
+        .call::<(), _>(
+            "status-cleared",
+            Method::SystemStatus,
+            None,
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(status_after.browsers.len(), 1);
+    assert!(
+        status_after.last_protocol_mismatch.is_none(),
+        "compatible reconnect must clear last_protocol_mismatch"
+    );
+
     handle.shutdown().await;
 }
