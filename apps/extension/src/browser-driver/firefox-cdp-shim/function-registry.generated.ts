@@ -1640,7 +1640,7 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
         }
         return false;
       }) as AnyPageFn],
-  // tools/file-input-transaction.ts:581
+  // tools/file-input-transaction.ts:580
   ["function:function(key) {\n                const owner = this.ownerDocument.defaultView;\n                const state = owner?.[key];\n                if (state?.timer != null) owner.clearTimeout(state.timer);\n                if (state?.listener) this.ownerDocument.removeEventListener(\"click\", state.listener, true);\n                if (owner) delete owner[key];\n              }", (function(key) {
                 const owner = this.ownerDocument.defaultView;
                 const state = owner?.[key];
@@ -1648,16 +1648,16 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
                 if (state?.listener) this.ownerDocument.removeEventListener("click", state.listener, true);
                 if (owner) delete owner[key];
               }) as AnyPageFn],
-  // tools/file-input-transaction.ts:448
+  // tools/file-input-transaction.ts:447
   ["function:function(key) {\n            const state = this.ownerDocument.defaultView?.[key];\n            return state\n              ? { count: state.inputs.length, multiple: state.inputs[0]?.multiple === true }\n              : { count: 0, multiple: false };\n          }", (function(key) {
             const state = this.ownerDocument.defaultView?.[key];
             return state
               ? { count: state.inputs.length, multiple: state.inputs[0]?.multiple === true }
               : { count: 0, multiple: false };
           }) as AnyPageFn],
-  // tools/file-input-transaction.ts:512
+  // tools/file-input-transaction.ts:511
   ["function:function(key) { return this.ownerDocument.defaultView?.[key]?.inputs[0]; }", (function(key) { return this.ownerDocument.defaultView?.[key]?.inputs[0]; }) as AnyPageFn],
-  // tools/file-input-transaction.ts:292
+  // tools/file-input-transaction.ts:291
   ["function:function(key, ttlMs) {\n            if (this.nodeType === 1 && this.localName === \"input\" && this.type === \"file\") {\n              if (!this.isConnected) return { direct: \"detached\" };\n              if (\n                this.matches(\":disabled\") ||\n                this.getAttribute(\"aria-disabled\") === \"true\" ||\n                Boolean(this.closest(\"[inert]\"))\n              ) {\n                return { direct: \"disabled\" };\n              }\n              return { direct: \"ready\", multiple: this.multiple === true };\n            }\n            const doc = this.ownerDocument;\n            const owner = doc.defaultView;\n            if (!owner) return false;\n            const state = { inputs: [], listener: null, timer: null, expiresAt: Date.now() + ttlMs };\n            const cleanup = () => {\n              if (state.timer !== null) {\n                owner.clearTimeout(state.timer);\n                state.timer = null;\n              }\n              if (state.listener) {\n                doc.removeEventListener(\"click\", state.listener, true);\n                state.listener = null;\n              }\n              if (owner[key] === state) delete owner[key];\n            };\n            Object.defineProperty(owner, key, { value: state, configurable: true });\n            state.listener = event => {\n              if (Date.now() > state.expiresAt) {\n                cleanup();\n                return;\n              }\n              const path = typeof event.composedPath === \"function\" ? event.composedPath() : [];\n              const candidate = path[0] || event.target;\n              if (candidate && candidate.nodeType === 1 &&\n                  candidate.localName === \"input\" && candidate.type === \"file\") {\n                if (!state.inputs.includes(candidate)) state.inputs.push(candidate);\n                event.preventDefault();\n              }\n            };\n            state.timer = owner.setTimeout(cleanup, ttlMs);\n            doc.addEventListener(\"click\", state.listener, true);\n            return true;\n          }", (function(key, ttlMs) {
             if (this.nodeType === 1 && this.localName === "input" && this.type === "file") {
               if (!this.isConnected) return { direct: "detached" };
