@@ -15,7 +15,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use anyhow::Error;
-use bsk_protocol::{ErrorCode, RpcError};
+use bsk_protocol::{ErrorCode, RpcError, RpcErrorReason};
 use clap::CommandFactory;
 use clap::error::{ContextKind, ContextValue, ErrorKind};
 use serde::Serialize;
@@ -391,24 +391,41 @@ fn hint_for<'a>(
 }
 
 /// Hint line tailored for MCP responses:
-///   1. Reason-specific `mcp_hint` overrides CLI-only `data.recovery` (such as
+///   1. For confirmed upload denials, use the extension's tool-neutral recovery.
+///      Otherwise reason-specific `mcp_hint` overrides CLI-only `data.recovery` (such as
 ///      `uncertain_prior_effect` or `local_file_error`).
 ///   2. Tool-neutral `data.recovery` from the extension/daemon wins before
 ///      generic [`ErrorCode`]-level fallbacks.
 ///   3. Reason-specific `hint`, then base `ErrorCode` `mcp_hint` / `hint`,
 ///      then the local daemon reachability hint.
 fn mcp_hint_for(err: &CliError) -> Option<&str> {
+    let data = err.data();
+    let recovery = data.and_then(|d| d["recovery"].as_str());
+    // The extension can distinguish a CDP refusal from a missing permission.
+    // Keep MCP's inspect-before-retry guidance for uncertain transfers.
+    if err.code() == Some(ErrorCode::CdpFailed)
+        && let Some(data) = data
+        && data["effect_state"] == "none"
+        && matches!(
+            (
+                data["reason"].as_str().and_then(RpcErrorReason::from_wire),
+                data["phase"].as_str(),
+            ),
+            (Some(RpcErrorReason::SetFileInputFailed), Some("set_files"))
+                | (Some(RpcErrorReason::FileDropFailed), Some("drag_enter"))
+        )
+        && let Some(hint) = recovery.filter(|hint| !hint.trim().is_empty())
+    {
+        return Some(hint);
+    }
+
     let reason_info = err
         .code()
-        .and_then(|code| render_error::reason_info_for_error(code, err.data()));
+        .and_then(|code| render_error::reason_info_for_error(code, data));
     let base_info = err.code().map(render_error::info_for);
     reason_info
         .and_then(|info| info.mcp_hint)
-        .or_else(|| {
-            err.data()
-                .and_then(|data| data.get("recovery"))
-                .and_then(serde_json::Value::as_str)
-        })
+        .or(recovery)
         .or_else(|| reason_info.and_then(|info| info.hint))
         .or_else(|| base_info.and_then(|info| info.mcp_hint))
         .or_else(|| base_info.and_then(|info| info.hint))
@@ -1048,6 +1065,48 @@ mod action_timeout_render_tests {
             assert!(mcp_hint.contains("bsk_session(action='sync')"));
             assert!(mcp_hint.contains("do not replay"));
             assert!(!mcp_hint.contains("retry the command"));
+        }
+    }
+
+    #[test]
+    fn mcp_upload_denials_surface_the_extensions_recovery() {
+        let recovery = "If file access is already enabled, request a manual upload.";
+        for (reason, phase) in [
+            ("set_file_input_failed", "set_files"),
+            ("file_drop_failed", "drag_enter"),
+        ] {
+            let err = CliError::from_rpc(RpcError {
+                code: ErrorCode::CdpFailed,
+                message: "Not allowed".into(),
+                data: Some(serde_json::json!({
+                    "reason": reason, "phase": phase, "effect_state": "none",
+                    "recovery": recovery,
+                })),
+            });
+            let payload = mcp_json_error_value(&err);
+            assert_eq!(payload["hint"], recovery, "{reason}");
+            assert_eq!(payload["data"]["recovery"], recovery);
+        }
+    }
+
+    #[test]
+    fn mcp_upload_keeps_native_hints_for_uncertain_or_undiagnosed_drops() {
+        for (phase, effect, recovery) in [
+            ("drop", "unknown", Some("Inspect the page before retrying.")),
+            ("drag_enter", "unknown", Some("Check the page.")),
+            ("drag_enter", "none", None),
+            ("drag_enter", "none", Some("  ")),
+        ] {
+            let err = CliError::from_rpc(RpcError {
+                code: ErrorCode::CdpFailed,
+                message: "File drop failed".into(),
+                data: Some(serde_json::json!({
+                    "reason": "file_drop_failed", "phase": phase, "effect_state": effect,
+                    "recovery": recovery,
+                })),
+            });
+            let payload = mcp_json_error_value(&err);
+            assert!(payload["hint"].as_str().unwrap().contains("bsk_inspect"));
         }
     }
 
