@@ -7,6 +7,56 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- 调试网络证据按原始 `Content-Type` 判断请求体和 mock 正文的类型。此前该值若被请求头证据预算截断，可能导致 multipart 正文被保留，或跳过表单字段脱敏（#567）。
+
+## [0.7.1] - 2026-12-18
+
+### 新增
+
+- 新增 `bsk sync --find <text>`（可重复传入，大小写不敏感字面检索，保留祖先路径与可配置的 `--context-lines`，默认 4 行、默认上限 8 KiB，传 `--full --json` 可取消上限），让 Agent 可直接从缓存或实时同步的 VOM 中精准定位被预览折叠的 `@eN` 引用，而无需反复倾倒整页。
+- 新增 `bsk sync --start-line N [--line-count K]` 从搜索命中行或页面索引分段读取实时内容，以及 `bsk sync --save-full FILE` 保存未过滤观察供 `bsk view` 离线读取（不覆盖已有文件）。
+- 新增 `--daemon-idle never` 与 `BSK_DAEMON_IDLE=never`，允许受托管的本地守护进程按需保持常驻，同时保留默认空闲回收与会话超时机制（#915）。
+
+### 变更
+
+- CLI 的 `open`、`sync`、`step` 和 `plan` 默认启用 `--compact`（脚本展开请用 `--full --json`；`--max-tokens 0` 关闭采集预算；MCP 默认行为不变）。默认 `open`、`sync` 的 JSON 只在 `observation.text` 保留正文，去掉重复的 `vom`；人类文本状态行在有观察短别名时显示 `obs=oN`；普通人类文本 `bsk sync` 跳过未变缓存正文（缓存缺失时自动重读并同步引用）；页面未变或仅有文本变更时校验通过即可复用上一份完整观察（含 `post`），兼容守护进程同步省去本地 IPC 的重复缓存传输。
+- 收紧 CLI 默认紧凑 VOM 预览（`presentation.rs`）至 4 KiB 软预算 / 6 KiB 硬上限，优先展示对话框、告警与 `<main>` 主内容并折叠 `<main>` 外的独立纯文本与超长 `navigation` / `footer` / `complementary` 侧边栏，适用于导航后新观察、`step`/`plan`（含等待后与保存完整回执时）、`snapshot` 与 `observe`。人类文本预览提示 `[presentation truncated=true complete=false ...]` 并优先推荐 `bsk sync --find`、`read` 和 `extract`；`step`/`plan` 部分结果标记 `post.presentation.filtered` 与 `post.observation.truncated`，并在同步完成后省略内部 `post.settle` 字段。
+- 为展开态人类文本输出提供体积保护：`open` 与 `sync` 在展开页面超过 8 KiB 时展示按行采样的索引（为列表和排名行补充主链接并标注省略数量），重复调用 `--full`、`--no-compact` 或 `--max-tokens 0` 同样受保护，整条文本回执上限 12 KiB；`observe` 与 `snapshot` 在 `--full` 或指定采集预算时应用同等约束，JSON 输出仍保留原始完整采集内容。
+- `target` 策略下，`bsk step`、`bsk plan` 和人类文本 `bsk sync` 的同文档 `baseline` 更新现默认输出紧凑增量 VOM 差异（`@vom-diff 1`，`strategy=incremental_diff`），附带祖先上下文并折叠大段删除，同时在守护进程标签页缓存中保留完整新 VOM（可用 `bsk sync --save-full FILE` 保存完整观察）。`step` 和 `plan` 的 `post` 回执同步暴露短别名 `obs` 与 `ctx`。
+- 从源头降低主流网页的 VOM Token 体积（`packages/vom`、`apps/extension`）：抑制无显式无障碍标签容器（含乱序子节点及 240 字符截断拼接，保留规范 `heading` 名称与 `[ctx: ...]` 以兼容配方匹配）的冗余派生名称，过滤装饰性 `ListMarker` 行，透传单控件纯包裹 `listitem` 与重复 `LabelText` 包装，裁剪空无名被动结构容器，并对无标签原生 `<select>` 下拉框折叠 `<option>` 子行且不再把选项文本拼进名称或误借前序复选框的 `<label>`。
+- 为数据读取与诊断类 CLI 命令增加默认标准输出体量保护及 `--out <file>` / `--full` 选项：`bsk read` 折叠多余 HTML 空白并将人类输出限制在 8 KiB；`bsk extract` 默认以紧凑表格/发现摘要输出（上限 12 KiB，人类默认省略 `row_sources`）；`bsk network` 与 `bsk console` 默认 `--limit` 降至 25，新增 `--failed`/`--url`（`network`）与 `--level`（`console`）过滤，并限制输出体积（人类 8 KiB / JSON 12 KiB）同时将 `next_since` 无损推进至最后输出条目；`bsk get-html` 人类默认上限调整为 16 KiB；`bsk evaluate` 人类标准输出安全上限为 24 KiB。
+- 支持通过 `bsk plan -- fill @e1 'Ada Lovelace' click @e2` 或多行 `bsk plan --stdin <<'EOF'` 批量执行常见动作（涵盖 `click`、`hover`、`scroll`/`scroll-to`、`wait`/`wait-for-element`、`fill`、`select`、`press`、`wheel`、`drag` 以及 `--steps -`），独立命令同步支持位置参数简写（`bsk fill @e1 'Ada'`、`bsk select @e2 'CN'`、`bsk press Enter @e3`、`bsk drag @e1 @e2`、`bsk screenshot out.png`、`bsk tab new "<url>"`）与常用别名（`goto`、`back`、`forward`、`scroll`、`eval`、`wait`、`tab switch|ls|rm`）。计划步骤与本地参数错误在派发前完成校验并直接提示预期格式。
+- 在 `target` 策略下的私有未共享 Agent Window 标签页中，显式导航（`open`、`navigate`、`reload`、`navigate-back`、`navigate-forward`，含 `bsk back && bsk forward && bsk reload` 连续导航链）、`bsk tab close` 与锚定 DOM 源元素的相对拖拽（`drag @e1 --dx ...`）现可直接凭有效控制上下文执行，无需手动传入单次消费的 `--observation`，且紧随其后的标签页操作（如 `bsk tab new`）会自动对齐已完成的导航文档，不再误报控制权变更；借用/人工介入标签页、`evaluate`、视觉坐标点击及显式传入 `--observation` 仍保持严格校验。
+- 将主 `SKILL.md` 入口字节上限提升至 3,500 字节，并同步更新 `SKILL.md` 与 `references/step-and-cache.md`，将零 JSON 的 `&&` 链式调用与 `bsk plan --` / `--stdin` 批处理设为首选路径，补齐 `bsk sync --find` / `--start-line` / `--save-full`、低 Token `bsk read`/`extract`（明确 `"attribute"` 字段）与诊断速查，并对齐未共享标签页导航规则与最新有界预览策略。
+
+### 修复
+
+- 缩短 VOM 的 `[ctx: ...]` 消歧标签，优先使用行主键或评论头部信息；合并可点击表格行中重复的单元格引用，即使行内有其他操作也保留打开该行的入口，并保留不可点击行中各个可独立点击的单元格。
+- 消除 VOM 结构噪声与图标字体乱码（`packages/vom`、`apps/extension`）：在原子链接/按钮内部将无显式 ARIA 角色且无显式标签/事件处理器的内联定位皮肤标签（`span`/`i`/`em`/`strong`/`small`/`b`）及 `<= 2px` 视觉隐藏包裹节点保持按控件皮肤裁剪，避免 `.sr-only` 与角标泄漏重复的嵌套 `@eN button` 引用，同时保留真实的定位弹窗、下拉菜单以及可见且带独立标签或事件处理器的定位控件；从 VOM 显示名称、`StaticText`、`[ctx: ...]` 与 `textDelta` 匹配中剥离私用区（PUA：`U+E000–U+F8FF`、`U+F0000–U+10FFFF`）图标字体字符而不改写表单 `value`/`placeholder` 用户数据（纯图标文本行自动丢弃，纯图标控件回退至 `title`/`alt` 且保留独立可点击纯图标自定义控件的 `@eN` 引用）；阻止无显式无障碍标签的地标容器（`main`、`navigation`、`banner`、`contentinfo`、`complementary`、`form`、`search`）拼接输出 240 字符后代文本杂烩；并裁剪无内容无状态的空 `alert` 占位容器（保留所有非空告警）。
+- 修复 `bsk sync`、`bsk open`、`bsk step` 与 `bsk plan` 丢失页面实时元数据及重复回放完整 VOM 基线的问题（`bsk-protocol`、`apps/extension`、`crates/bsk-cli`）：在 `tool.cooperate` 回执的 `CooperateView`（`state.url` / `state.title`）补齐实时页面 `url` 与 `title`，使状态行和守护进程 `tab_cache.last_url` 准确反映当前页面；修复普通人类文本 `bsk sync` 在未截断 `unchanged=true` 时误回放完整缓存 VOM 的问题，并在 `complete_cached_predecessor` 中忽略 Chrome 预渲染/bfcache 产生的无害 `inactive_document` `frame_gaps`；在本地 IPC 中引入显式声明的 `publish_baseline`（通过 `DaemonInfo.publish_baseline` 能力协商兼容旧版守护进程，对等待轮询、过滤视图、配方及旧客户端默认 fail-closed）与 `cached_vom_unseen` 未展示基线标记，使 `bsk sync --full`、`bsk open --full` 及失败的 `bsk plan` 回执不再污染后续同文档 `@vom-diff 1` 增量差异基线，同时避免未向调用方展示过的缓存基线被 `vom_omitted=true` 静默吞掉。
+- 后台输入就绪检查在隔离环境中使用浏览器的原生动画帧回调。页面暂停自身回调时，只要渲染器就绪便可接收原生输入，超时和取消仍会中止等待中的输入。
+- 修复页面的"显示密码"开关把输入框切换为 `type="text"` 后，`bsk observe`、`bsk sync`、`bsk read` 和 `bsk extract` 以明文返回密码的问题：此前快照会显示为 `textbox "Password" [filled] ="<密码>"`，#799 只修复了录制路径。现在 `name` 或 `id` 中包含 `password`、`passwd`、`passcode` 或 `pwd` 的文本输入框会继续隐藏其值（`="•••"`），与 `bsk fill` 已经保护的字段一致。这条规则同样用于 `bsk sync` 报告的字段变化和 `bsk record` 写入的填写步骤：这两处此前只在亲眼看到输入框类型变化时才隐藏密码，因此开始之前就已显示的密码，或开关用新的文本输入框替换原输入框的密码，都会以明文出现。email、search 等其他类型的输入框不受影响。
+- 修复 VOM 把只是提到 `document`、`window`、`function` 的普通文字从 `[ctx: …]` 和 `[field: …]` 里去掉的问题：`scan-document.pdf` 这样的文件名、`Job function (optional)` 这样的表单说明、`Delivery window. Mon–Fri` 这样的句子会被当成内联脚本，导致同名的 `Download` / `Edit` 按钮丢掉用来区分它们的行上下文。现在 `packages/vom` 的 `isNoisyText` 只匹配脚本语法（对 `document`/`window` 成员链的调用、赋值或比较，或函数声明）。
+- 修复调试网络证据在表单字段名为 `pass` 时（如 Drupal、Facebook 的登录表单）明文保留登录密码的问题：表单正文、JSON 正文和查询字符串中的 `pass=…` 现在与 `password`、`pwd` 一样被打码。现在，密码词位于组合字段名末尾（`current_pass`、`userPass`、`db-pass`）或带有确认字段的数字后缀（`pass1`、`password1`、`new_password2`）时也会被脱敏，例如 Drupal 的账号表单、WordPress 的重置密码表单以及 Django 的注册和修改密码表单。只是包含该词的字段名（如 `passport`、`bypass`、`pass_through`）保持不变。
+- 修复 `bsk record` 在上次观察之后页面发生变化、而中间没有录到步骤时（例如在实时筛选框中输入，或按整行高度滚动），把点击记到另一个元素上的问题：此前该步骤会使用点击位置上原有元素的引用、名称和行上下文（记成 `checkbox "Select Alice"` 而不是 `"Select Bob"`），回放时就会操作错误的行。现在如果该位置上的元素名称不同，而恰好有另一个元素具有被点击元素的角色和名称，步骤会改用那个元素。
+- 修复 `bsk record` 丢失从自动补全或组合框列表中所选选项的问题。此前点击选项时，录制器会在页面自己的点击处理程序把选项写入输入框之前就提交该输入框，因此轨迹只保留了已输入的前缀（`fill "new y"`），若未输入任何内容则不记录任何步骤；在高亮选项上按 Enter 或 Tab 也是如此。现在录制器会等页面处理完点击或 Enter 后，再记录输入框的新值；按 Tab 时则在输入框的 `change` 事件到达或失去焦点时重新读取它的值；如果页面在按 Tab 时清空了输入框，则保留已输入的文本，而不是丢掉这一步。如果输入框没有接收该选项（例如多选控件添加标签后清空输入框），则先记录已输入的文本，再记录对该选项的点击。
+- 修复 `click`、悬停和拖拽在没有任何遮挡时，以被遮挡为由拒绝部分 Web 组件控件的问题，例如 Shoelace 的 `sl-button`，以及中心显示图标组件（如 `sl-icon`）的普通按钮。此前指针检查不会从 shadow root 跨到其宿主元素，因此命中图标组件 shadow 树内部的点不算命中外层按钮；投射进组件的内容（标签文字、包裹它的 `<span>`、图标）也不算命中组件内部的按钮，每次重试都会同样失败。现在命中 shadow 树内部或投射内容的点会算作其所属控件，而真正遮挡控件的组件仍会阻止点击。
+- 修复对需要先滚动到视图内的虚拟列表行执行点击、`fill` 或 `select` 时，操作到另一条记录却仍报告成功的问题。在复用固定一批行元素的列表中，操作自身触发的滚动会让页面在行检查通过之后把该行重新绑定到另一条记录；在维护者的池化表格测试页上，点击 `ORD-0010` 选中的是 `ORD-0013`，对该行内控件执行 `fill` 或 `select` 改动的是 `ORD-0012`。现在会在指针输入前、`fill` 输入或写入值之前以及 `select` 更改选项之前再次检查该行，如果它已不再显示原来的记录，就以 `virtual_row_recycled` 拒绝这次操作。
+- 为扩展 manifest 补齐 `64px` 与 `96px` 图标项，适配 Firefox 高分屏显示（#913）。
+- 在 `.gitattributes` 中锁定协议与 Firefox 函数注册表生成文件的 LF 换行符，修复 Windows 下的检查误报（#914）。
+
+## [0.7.0] - 2026-12-14
+
+### 新增
+
+- Chrome 重复采集普通页面时减少 DOM 快照数据量，核对纯文本表单时省去重复传输控件节点，并在少量框架间并行读取完整无障碍树。遇到 Canvas 或需要判断滚动位置的屏外内容时，仍采集完整几何信息。
+- Chrome 在稳定的单框架页面上跳过重复的框架发现等待。同一处普通文本频繁更新时可复用唯一性检查。`sync --compact --json` 可返回已校验的行补丁和前一版标识。确认操作只在当前页生效时，`click` 和 `press` 可加 `--no-popup-tracking`，跳过等待并放弃自动接管新标签页。
+- 新增 `open --compact --json` 和 `sync --compact`，减少重复输出的页面正文。MCP 的 `bsk_session` 同步支持 `compact: true`。扩展在 target 模式下可复用未变化的大型文本表单观察结果，并合并简单表格行中的重复单元格，保留操作引用。在只有一个调试目标的 Chrome 页面上，主框架的全量 DOM 快照和无障碍树改为并行读取，单次采集内复用已解码的样式和节点索引。
+- **Firefox 支持（普通模式 + WebDriver BiDi 增强模式）**：新增 Firefox MV3 扩展构建目标（`pnpm ext:build:firefox`），内置零 `eval` 编译期预注册 CDP 适配层（`firefox-cdp-shim`，符合 AMO 4.2 审核规范）、仅注入受控标签页的按需脚本机制（`registration: "runtime"`，零静态全局内容脚本）、按标签页隔离的网络捕获/拦截、Firefox 下载改道、借用确认弹窗兜底及事件页视频录制宿主；同步在守护进程、CLI 与 MCP 中支持 Firefox 增强模式（`bsk browser enhance` / `restore-normal`、`bsk video start` 自动触发增强、MCP `bsk_session` 的 `browser_enhance` / `browser_enhance_status` / `browser_restore_normal` 以及基于 WebDriver BiDi 的可信输入、`evaluate`、模拟、弹窗、控制台与录屏支持），配套用户确认弹窗、跨重启会话与标签页 ID 恢复、崩溃回滚日志与隐私风险提示（#882），并接入 Firefox MV3 与可复现 AMO 源码包自动发版流程（#907）。
+
+### 修复
+
+- 用 `+`、`Ctrl+T` 或 `Cmd+T` 打开的标签页及其在同一窗口打开的子标签页，在导航或浏览器替换标签页后仍会留在代理窗口。你接管、协助或录制时新建或移入的标签页在交还控制权后也会保留。Agent 选择默认目标时会跳过这些标签页，待处理的外部链接会在恢复控制后移回普通窗口。结束会话时，如果浏览器无法列出标签页，BrowserSkill 会保留已知含有用户标签页的窗口。
 - 修复 `x86_64-unknown-linux-musl` CLI 官方发布包在不支持 AVX2/BMI2 的老款 x86-64 CPU（如 Intel Xeon E5-2609）上启动即 `SIGILL` 崩溃的问题：GitHub Actions 的 `ubuntu-latest` 升级至默认开启 `amd64v3` APT 变体的 `ubuntu-26.04` 后，GCC 15 默认以 `-march=x86-64-v3` 编译 C 依赖（`aws-lc-sys`、`ring`，含 `.init_array` 启动构造函数 `OPENSSL_cpuid_setup`）。现将 `.github/workflows/release-cli.yml` 中 Linux x86-64 构建固定为 `ubuntu-24.04`，在 `.cargo/config.toml` 与发版工作流中显式锁定 `-march=x86-64 -mtune=generic` 与 `-C target-cpu=x86-64`，并新增 `scripts/check-x86-64-baseline.py` 在构建前后分别校验 C 工具链与最终 ELF 二进制的基线指令集兼容性。
 - 修复页面存在已卡死的隐藏跨域 iframe 时 `bsk record start` 阻塞 15–30 秒的问题（同时根治 `settlement.browser.test.ts` 的 CI 偶发超时 #832）：将仅由顶层帧消费的录制覆盖层消息（`OVERLAY_AUTOMATION_BYPASS`、`RECORD_START`/`STOP`/`CANCEL`）限定发往 `frameId: 0`；将 `injectRecordFrameAllFrames` 改为按帧注入，并在 `injectRecordFrameAllFrames`、`RecordFrameCoordinator.armTab` 与 `injectCooperationAllFrames` 中对顶层帧就绪后 150ms 仍无响应且经 `provenHiddenFrames` 证隐的子帧及时退场（同时写入 `state.hiddenFrames` 使随后的 `observeTab` 直接跳过）；为录制首帧捕获透传有界子 OOPIF 超时 `childReadTimeoutMs = 1500ms`；并消除 `/record-wedged-child` 夹具的 `setTimeout` 竞态，确保用例每次稳定覆盖子帧先卡死的真实路径。
 - 修复 `bsk hover` 打开仅由 CSS `:hover` 规则显示、不产生任何 DOM 变化的菜单后，`bsk sync` 仍返回 `unchanged` 的问题：此前会回放悬停前的观察结果，菜单项不会出现，也拿不到 ref。现在悬停之后的那次 sync 会重新捕获页面。在目标控制策略下，不带目标的动作需要先完成这次新的 sync 才会被接受，与 `bsk emulate` 之后的现有规则一致；带目标的动作仍可继续使用原有上下文（#856）。
@@ -18,7 +68,22 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 Rust 侧 VOM 解析器（`recipe::vom` 与 `daemon::run_log`）无法解析 `[field: "..."]` 绑定标签以及无引号名称控件（因缺少前导空格导致 `[filled] ="•••"` 漏判）的问题，恢复无标签输入框的 Recipe 唯一匹配与密码掩码 `="•••"` 敏感标记记录；同步修复 `run_log` 在无正文补丁的 `delta` 回执下未更新 `tab.context` 的问题，并将 v0.5/v0.6 VOM 语法全量补入跨语言契约夹具 `vom_contract.json`。
 - 修复 `scripts/release.mjs` 仅更新并暂存 `CHANGELOG.md` 而遗漏 `CHANGELOG.zh-CN.md` 的问题，统一 `scripts/check-crate-skill.mjs` 的 `SKILL.md` 2,000 字节上限校验，新增根目录 `AGENTS.md` 工程护栏，并清理文档与 Rust 测试中过期的协议/CLI 说明及假 VOM 语法。
 - 修复 `bsk click`、`bsk hover` 以及以同样方式解析 `--selector` 的其他命令（`fill`、`press`、`select`、`scroll-to`、`wheel`、`wait-for-element`）在选择器无法被 Chrome 解析时（例如 Playwright 写法的 `button:has-text("Go")` 或 `text=Go`）报 `cdp_failed` 并附带原始内容 `{"code":-32000,"message":"DOM Error while querying"}` 的问题：现在返回 `invalid_params` 和 `Invalid CSS selector: …`，与 `bsk read`、`bsk extract` 原有的行为一致（#848）。
-- 调试网络证据按原始 `Content-Type` 判断请求体和 mock 正文的类型。此前该值若被请求头证据预算截断，可能导致 multipart 正文被保留，或跳过表单字段脱敏（#567）。
+- 修复 `bsk fill` 在自行维护文本模型的富文本编辑器（例如 Draft.js）上的问题：清空时直接移除了编辑器渲染的节点，编辑器并不知情，导致再次填写时页面显示新值、编辑器内部却仍是旧草稿后接新文本，首次填写则可能使编辑器显示为空（`actual_value: ""`、`formatted: true`）。现在 `fill` 先选中编辑器内容，再插入新值将其覆盖，与全选后输入一致；空值以同样方式删除，编辑器因此会收到 `beforeinput` 与 `input`（`insertText`、`deleteContentBackward`）；已经为空的编辑器不再清空。与在选区上输入一样，替换段落文本时会保留第一个段落。
+- 修复 `bsk debug` 的 mock 规则在跨域请求上失败、却仍报告 mock 已生效的问题。此前模拟响应不带 CORS 头，页面会收到 `TypeError: Failed to fetch`；浏览器的 CORS 预检请求要么在规则指定了方法时发到真实服务器，要么被规则当成唯一一次命中消耗掉。现在跨域请求的 mock 会允许页面的来源（除非规则自己设置了 `access-control-allow-origin`），mock 和 block 规则会自行应答预检请求，且不计为命中。
+- 修复 `bsk extract` 读错由 UI 组件库拆成两个原生表格（仅含表头的表格后紧跟仅含表体的表格）渲染的表格的问题（例如 Element Plus 的表格）：此前 `discover` 会列出两个目标，带列名的那个提取出来是空表且没有任何警告，另一个返回的行使用 `Column 1`、`Column 2` 等生成列名；不带选择器的 `extract table` 报 `extract_target_ambiguous`；`--selector '.el-table'` 报 `extract_structure_invalid`。现在这样的一对表格按一张表读取：`discover` 只列出一个带表头列名的目标，提取该目标、其中任一张表或组件根元素，都会以真实表头名称返回表体各行。选择器或 ref 指向非表格元素时，现在会提取其中唯一的表格。中间有可见内容或列数不同的表格仍各自独立，没有表体行的表头表格仍是有效的空表。
+- 修复 `fill` 处理以 `<body>` 作为编辑宿主的 iframe 富文本编辑器（例如默认 iframe 模式下的 TinyMCE）时的问题：此前它会删除编辑器原有内容，把文字输入到页面上其他获得焦点的字段中，却仍报告成功。原因是未获得焦点的文档仍会把 body 报告为活动元素，`fill` 因此从未让编辑器获得焦点。现在会先让这种 body 获得焦点，再清空和输入。
+- 修复 `bsk press` 在 `Shift` 加字符键时输入未上档字符的问题：此前 `Shift+a` 输入 `a`，`Shift+1` 输入 `1`，页面按键事件报告 `key: "a"` 且 `shiftKey: true`，而回复仍报告成功。原因是 Chromium 按给定的文本插入，不会自行应用修饰键。现在 `press` 会按美式键盘布局发送 Shift 产生的字符（`A`、`!`、`:`），物理键位不变，回复中的 `key` 也报告该字符。
+- 修复 `bsk observe` 及其他返回页面快照的命令把已打码字段的值输出到其所在表格单元格名称中的问题。Chrome 根据内容为单元格以及 ARIA 表格的行命名，其中包含单元格内文本输入框的值，因此在文本输入框（`autocomplete="cc-number"`、`one-time-code`、`new-password`）中输入的银行卡号、一次性验证码或新密码，会以 `cell "4111111111111111"` 的形式出现在它自己已打码的那一行 `textbox "Card" [filled] ="•••"` 上方。现在，重复了这类值的单元格或行名称会被丢弃，改为使用元素自身的标签或文本命名。`type="password"` 字段所在的单元格也不再显示一串与密码等长的圆点。不包含该值的名称、页面标题以及普通字段所在的单元格不受影响。
+- 修复富文本编辑器（未设置 `role="textbox"` 的 `contenteditable` 评论框或回复框）在某段落包含 `<strong>`、`<em>` 等格式化文字后从快照中消失的问题：Chrome 会把编辑器内的所有节点都报告为可点击，导致每个段落和格式化文字都变成 `button` 引用，编辑器本身失去 `textbox` 引用，对这些引用执行 `bsk fill` 会以 `target_not_fillable` 失败。现在编辑器内的文字不再被识别为按钮，编辑器保持为 `textbox`；其中 `contenteditable="false"` 部分里的控件（如附件的移除按钮）仍保留引用。
+- 本地参数校验失败不再被报告为守护进程故障，也不再触发守护进程启动或技能同步：交互命令缺少或重复指定目标、`bsk extract --json --format csv` 未提供 `--out`、`bsk session start` 只给出 `--width`/`--height` 其中之一时，现在统一以退出码 1 返回 `invalid_params` 与参数提示，不再输出误导性的 "is the daemon running?" 提示与退出码 2（[#794](https://github.com/Tencent/BrowserSkill/issues/794)）。
+- `@wxg-prc-cpg/browser-skill-dsh-plugin` 在 Windows 上现在自行托管 `bsk daemon start --foreground` 子进程：DSH Desktop 的 Job Object 禁止 `bsk` 分离式自启动所需的 breakaway（`os error 5`），因此首个浏览器命令无需手动启动守护进程即可工作。插件会复用已能响应 `BSK_AUTO_START=0 bsk status --json` 的守护进程，绝不停止非自己启动的进程，并由新增的 `manageDaemon` 设置控制（Windows 默认开启，其它平台默认关闭）（#816）。
+- 修复 `@wxg-prc-cpg/browser-skill-dsh-plugin` 中 `ensureBskInPath` 卸载时误删用户原有 `PATH` 内自定义 `bsk` 目录的问题：现仅移除插件启动时前置的那一项，并将原有条目按原始位置恢复（#865、#866）。
+- 修复 `bsk navigate`、`reload` 及历史前进/后退在导航 CDP 命令响应滞后（如 Windows 下明文 HTTP 页面加载）时挂死并触发 `cancel_cleanup_timeout` 的问题：导航命令现通过 `onDispatch` 与有界生命周期等待并行竞速，并将 `AbortSignal` 完整透传至前置探活与标签页 URL 读取（#842、#853）。
+- 修复 Chromium 扩展未开启「允许访问文件网址」权限时 `bsk upload` 返回晦涩 CDP `"Not allowed"` 错误的问题：`handleUpload` 现于 Chromium 端前置检测 `chrome.extension.isAllowedFileSchemeAccess()`（Firefox / 内联字节载荷上传自动跳过），并将 CDP `-32000`/`-32602` `"Not allowed"` 拒绝准确归类为 `effect_state: "none"` 并附带可执行的权限开启指引（#849、#851）。
+- 修复在启用了「关闭最后一个标签页时不关闭浏览器窗口」行为的浏览器（如 360 极速浏览器 X）上，执行 `bsk session stop`、`bsk close`、空闲超时回收或 `bsk tab close` 后 Agent 窗口残余为空白「新标签页」窗口的问题：`handleSessionStop` 与 `handleTabClose` 现对所有浏览器统一通过 `chrome.windows.remove` 关闭 Agent 窗口的最后一个标签页，而不再先调用 `chrome.tabs.remove`（将此前仅针对 Yandex 的策略泛化至全浏览器），同时继续完整保留用户自建或同窗观察的标签页（[#826](https://github.com/Tencent/BrowserSkill/issues/826)）。
+- 加固重型 SPA 下的协作状态采集、隐藏帧探测与浮层 IPC（`cooperation-capture.ts`、`hidden-frames.ts`、`browser-bridge.ts`、`controller.ts`、`chromium-cdp.ts`、`capture-coordinator.ts`、`background.ts`、`runtime-content-scripts.ts`、`input-passthrough-bridge.ts`、`dispatcher.ts`）：对共享 `CSSStyleSheet` 去重分析并完善 `<slot>` `:focus-within` 与断连 `ShadowRoot` 清理；改用 `TreeWalker` 遍历隐藏帧宿主；将同步帧默认等待预算调整为 `8s`、在 `1s` 窗口内提前退避已证实隐藏的无响应子帧并仅对已记录的隐藏 gap URL 收紧 `2s` OOPIF 读取超时（避免连坐慢加载可见子帧）；缓存未变化的动态脚本注册状态，合并同标签页并发浮层推送且不延迟 `state.revision` 同步，并将顶帧浮层/旁路/穿透消息收口至 `1s` 超时（同时保持 `input-passthrough-bridge.ts` 无外部导入）。
+- 为单个已连接浏览器的高开销 RPC 增加并发限流与预扣预算机制（`browsers.rs`、`queue.rs`，支持环境变量 `BSK_BROWSER_MAX_HEAVY_CONCURRENCY`，默认 `2`、最小 `2`）：排队等待并发槽位的耗时会从下游 `timeout_ms` 中扣除并在剩余预算不足时派发前失败退出，交互弹窗暂停期间自动释放槽位；同步在扩展工具链的 attach/滚动/等待/导航及 `detachSession` 清理流程全链路透传并响应 `AbortSignal`（#868）。
+- 修复 `@wxg-prc-cpg/browser-skill-dsh-plugin` 升级后仍静默复用旧版 `bsk` CLI 且不提示 CLI/扩展版本或协议偏差的问题：`bin/install-bsk.mjs` 现会比对已安装 `bsk --version` 与插件 `package.json` 版本（版本滞后时 `--check` 退出码为 1，默认模式优先执行原地 `bsk update -y` 并在失败时自动回退至内置平台安装脚本，同时检测并告警 `PATH` 遮蔽）；插件启动与 `/browser-skill` 渲染会在 CLI 或托管守护进程滞后、协议不兼容或发生偏移时输出明确告警与升级/重启指引；守护进程侧新增近期协议拒连记录（`StatusResult.last_protocol_mismatch`，兼容扩展重连后自动清除），使 `bsk status` 与 `bsk doctor` 直接指出协议不匹配及修复方向，不再误报泛化的「0 browsers connected」（[#899](https://github.com/Tencent/BrowserSkill/issues/899)）。
 
 ## [0.6.0] - 2026-11-30
 

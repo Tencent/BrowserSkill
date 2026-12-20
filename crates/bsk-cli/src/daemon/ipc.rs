@@ -128,6 +128,7 @@ impl DaemonStatus {
             browsers: Vec::new(),
             sessions: Vec::new(),
             version_skew_browsers: Vec::new(),
+            last_protocol_mismatch: None,
             ipc_envelope: true,
         }
     }
@@ -172,6 +173,7 @@ impl DaemonStatus {
             browsers,
             sessions,
             version_skew_browsers,
+            last_protocol_mismatch: state.recent_protocol_mismatch(),
             ipc_envelope: true,
         }
     }
@@ -254,15 +256,41 @@ pub fn full_envelope_handler(status: DaemonStatus, state: Arc<DaemonState>) -> E
         Box::pin(async move {
             let (req_meta, legacy_inband_scope_meta) =
                 IpcRequestMeta::extract_legacy_from_params(&mut params, req_meta);
+            let compact = req_meta.compact_vom && method == Method::ToolCooperate;
             let method_for_post = method.clone();
             let (mut body, mut resp_meta) =
                 dispatch_envelope_rpc(&status, state, rpc_id, method, params, req_meta).await;
+            if compact {
+                compact_scope_reply(&body, &mut resp_meta);
+            } else if let Some(meta) = resp_meta.scope_meta.as_mut() {
+                meta.incremental_diff = None;
+            }
             if legacy_inband_scope_meta {
                 attach_legacy_inband_scope_meta(&method_for_post, &mut body, &mut resp_meta);
             }
             (body, resp_meta)
         })
     })
+}
+
+/// Run after reconciliation and logging. This changes only the caller's
+/// serialized metadata, leaving the cached text available to a later --full.
+fn compact_scope_reply(body: &ResponseBody, response: &mut IpcResponseMeta) {
+    use crate::cli::orchestration::{can_omit_cached_vom, can_return_text_patch};
+    let (ResponseBody::Ok(reply), Some(meta)) = (body, response.scope_meta.as_mut()) else {
+        return;
+    };
+    if reply
+        .pointer("/observation/text")
+        .is_some_and(Value::is_string)
+    {
+        meta.cached_vom = None;
+    } else if reply["context_id"].is_string()
+        && (can_omit_cached_vom(reply, Some(meta)) || can_return_text_patch(reply, Some(meta)))
+    {
+        meta.cached_vom = None;
+        meta.cached_vom_omitted = true;
+    }
 }
 
 fn attach_legacy_inband_scope_meta(
@@ -408,6 +436,64 @@ async fn dispatch_envelope_rpc(
             Ok(v) => ResponseBody::Ok(v),
             Err(e) => ResponseBody::Err(e),
         },
+        Method::BrowserEnhance => match serde_json::from_value(params) {
+            Ok(parsed) => {
+                match super::enhance::EnhanceCoordinator::handle_enhance(Arc::clone(&state), parsed)
+                    .await
+                {
+                    Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                    Err(e) => ResponseBody::Err(e),
+                }
+            }
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance params: {err}"),
+                data: None,
+            }),
+        },
+        Method::BrowserEnhanceAwait => match serde_json::from_value(params) {
+            Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_enhance_await(
+                Arc::clone(&state),
+                parsed,
+            )
+            .await
+            {
+                Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => ResponseBody::Err(e),
+            },
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance_await params: {err}"),
+                data: None,
+            }),
+        },
+        Method::BrowserEnhanceStatus => match serde_json::from_value(params) {
+            Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_status(&state, parsed) {
+                Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => ResponseBody::Err(e),
+            },
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.enhance_status params: {err}"),
+                data: None,
+            }),
+        },
+        Method::BrowserRestoreNormal => match serde_json::from_value(params) {
+            Ok(parsed) => match super::enhance::EnhanceCoordinator::handle_restore_normal(
+                Arc::clone(&state),
+                parsed,
+            )
+            .await
+            {
+                Ok(v) => ResponseBody::Ok(serde_json::to_value(v).unwrap_or(Value::Null)),
+                Err(e) => ResponseBody::Err(e),
+            },
+            Err(err) => ResponseBody::Err(RpcError {
+                code: ErrorCode::InvalidParams,
+                message: format!("invalid browser.restore_normal params: {err}"),
+                data: None,
+            }),
+        },
         Method::TransferBegin => handle_transfer_begin(&state, params).await,
         Method::TransferChunk => handle_transfer_chunk(&state, params).await,
         Method::TransferFinish => handle_transfer_finish(&state, params).await,
@@ -439,6 +525,61 @@ mod tests {
     use tempfile::TempDir;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::UnixStream;
+
+    #[test]
+    fn compact_ipc_is_negotiated_and_keeps_recovery_data() {
+        use crate::daemon::info::DaemonInfo;
+        use crate::ipc_client::ScopeResultMeta;
+        use serde_json::json;
+        let mut info = DaemonInfo::now(1, "daemon.sock".into(), 0, "test").with_ipc_envelope(true);
+        let request = IpcRequestMeta {
+            compact_vom: true,
+            ..IpcRequestMeta::scope(true)
+        };
+        assert_eq!(
+            serde_json::to_value(request.clone().for_daemon(&info)).unwrap(),
+            json!({"return_scope_meta": true})
+        );
+        info.compact_vom = true;
+        assert!(request.for_daemon(&info).compact_vom);
+
+        let reply = json!({"kind":"unchanged","context_id":"ctx","previous_context_id":"ctx",
+            "previous_observation_id":"first","observation_id":"second","history_complete":true,"changes":[]});
+        let original = IpcResponseMeta {
+            scope_meta: Some(ScopeResultMeta {
+                cache_reusable: true,
+                cached_vom: Some("a".repeat(38_000)),
+                short_obs: Some("o2".into()),
+                ..Default::default()
+            }),
+        };
+        let mut slim = original.clone();
+        compact_scope_reply(&ResponseBody::Ok(reply.clone()), &mut slim);
+        let encoded = serde_json::to_vec(&slim).unwrap();
+        assert!(encoded.len() < 256);
+        let decoded: IpcResponseMeta = serde_json::from_slice(&encoded).unwrap();
+        assert!(crate::cli::orchestration::can_omit_cached_vom(
+            &reply,
+            decoded.scope_meta.as_ref()
+        ));
+        let meta = decoded.scope_meta.unwrap();
+        assert!(meta.cached_vom_omitted && meta.cached_vom.is_none());
+        assert_eq!(meta.short_obs.as_deref(), Some("o2"));
+
+        let mut truncated = original.clone();
+        truncated.scope_meta.as_mut().unwrap().cached_vom_truncated = true;
+        let mut response = truncated.clone();
+        compact_scope_reply(&ResponseBody::Ok(reply), &mut response);
+        assert_eq!(response, truncated);
+
+        let mut response = original.clone();
+        compact_scope_reply(
+            &ResponseBody::Ok(json!({"observation":{"text":"page"}})),
+            &mut response,
+        );
+        let meta = response.scope_meta.unwrap();
+        assert!(meta.cached_vom.is_none() && !meta.cached_vom_omitted);
+    }
 
     #[test]
     fn borrow_wait_budget_covers_the_confirmation_and_browser_move() {
@@ -836,6 +977,10 @@ mod selector_miss_payload_tests {
             version_skew: false,
             extension_protocol_version: String::new(),
             unresponsive: false,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         }
     }
 
@@ -869,6 +1014,8 @@ mod selector_miss_payload_tests {
         let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
         Arc::new(BrowserClient {
             id: BrowserId(instance_id.into()),
+            origin: String::new(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
             browser_name: "chrome".into(),
             browser_version: "131".into(),
             extension_version: "0.1.0-dev.0".into(),
@@ -880,6 +1027,8 @@ mod selector_miss_payload_tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
+            enhance: Mutex::new(Default::default()),
         })
     }
 

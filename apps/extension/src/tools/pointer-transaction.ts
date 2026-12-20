@@ -75,9 +75,10 @@ export function pointerTransactionDeps(
     send: <T>(tabId: number, method: string, params?: object, sig?: AbortSignal) =>
       sendFrame<T>(toRootFrameHandle(tabId), method, params, sig ? { signal: sig } : undefined),
     sendToFrame: sendFrame,
-    ensureAttachedToUrl: (tabId, expectedUrl) => {
+    ensureAttachedToUrl: (tabId, expectedUrl, sig) => {
       check();
-      return deps.cdp.ensureAttachedToUrl(tabId, expectedUrl);
+      const combined = sig && signal ? AbortSignal.any([sig, signal]) : (sig ?? signal);
+      return deps.cdp.ensureAttachedToUrl(tabId, expectedUrl, combined);
     },
     getMainFrameHandle: (tabId, sig) => {
       check();
