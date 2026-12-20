@@ -1,6 +1,12 @@
 # Historical test snapshots must retain their original bytes on Windows.
 /crates/bsk-cli/tests/fixtures/legacy-skills/*.md text eol=lf
 
+# protocol:check and firefox:registry:check compare generated output byte-for-byte.
+# Keep Git for Windows from converting the generators' LF endings to CRLF.
+/apps/extension/src/transport/generated/* text eol=lf
+/crates/bsk-protocol/schema/*.json text eol=lf
+/apps/extension/src/browser-driver/firefox-cdp-shim/function-registry.generated.ts text eol=lf
+
 # Release-test fixtures are hashed byte-for-byte by fixture-manifest.json, so a
 # CRLF checkout makes every manifest check fail. Keep text fixtures on LF and
 # media fixtures untouched.

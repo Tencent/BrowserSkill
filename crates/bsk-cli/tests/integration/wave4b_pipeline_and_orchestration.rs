@@ -595,7 +595,7 @@ async fn session_window_closed_and_user_interrupt_cancel_inflight_video_and_oper
                 bind_scope: true,
                 reuse_or_start_scope: false,
                 explicit_incognito: false,
-                return_scope_meta: false,
+                ..Default::default()
             },
             Duration::from_secs(5),
         )

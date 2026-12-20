@@ -11,18 +11,22 @@
 //! * RPC failure (`not_found / permission_denied / cdp_failed / …`) →
 //!   normal `CliError` path with the usual non-zero exit codes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use anyhow::Context;
 use bsk_protocol::Method;
 use bsk_protocol::tools::{EvaluateParams, EvaluateResult};
 use clap::Args;
+use serde_json::json;
 
+use crate::cli::atomic_output;
 use crate::cli::business_rpc::{self, ipc_timeout};
 use crate::cli::dialogs::print_dialog_summaries;
 use crate::cli::ensure_daemon::ensure_daemon_optimistic_with_protocol as ensure_daemon_with_protocol;
 use crate::cli::error::{CliError, Format};
 use crate::cli::navigate::parse_timeout_ms;
+
+const EVALUATE_HUMAN_BUDGET: usize = 24 * 1024;
 
 #[derive(Debug, Clone, Args)]
 pub struct EvaluateArgs {
@@ -67,6 +71,14 @@ pub struct EvaluateArgs {
     /// preconditions and throw; the result carries `verified: false`.
     #[arg(long)]
     pub unverified: bool,
+
+    /// Disable the 24 KiB human stdout safety cap.
+    #[arg(long)]
+    pub full: bool,
+
+    /// Write the evaluated result to this path instead of stdout.
+    #[arg(long)]
+    pub out: Option<PathBuf>,
 }
 
 pub fn dispatch(
@@ -74,6 +86,9 @@ pub fn dispatch(
     ctx: &business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
+    if let Some(out) = args.out.as_deref() {
+        atomic_output::preflight_new_destination(out)?;
+    }
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     // Asking for a page check and for none at once is a contradiction, not a
     // stricter request. Refuse before anything reaches the daemon.
@@ -84,6 +99,8 @@ pub fn dispatch(
     }
     let (info, protocol) = ensure_daemon_with_protocol().context("ensure daemon is running")?;
     business_rpc::check_daemon_protocol(&protocol)?;
+    let out = args.out;
+    let full = args.full;
     let params = EvaluateParams {
         session_id: args.session.unwrap_or_default(),
         expression: args.expression,
@@ -98,7 +115,7 @@ pub fn dispatch(
         expect: None,
     };
     let reply = call(info.sock_path, &op_ctx, params, args.timeout)?;
-    render(&reply, format)
+    render(&reply, out.as_deref(), full, format)
 }
 
 fn call(
@@ -116,7 +133,63 @@ fn call(
     )
 }
 
-fn render(reply: &EvaluateResult, format: Format) -> Result<(), CliError> {
+fn render_value_text(value: Option<&serde_json::Value>) -> String {
+    match value {
+        Some(serde_json::Value::String(s)) => s.clone(),
+        Some(other) => serde_json::to_string(other).unwrap_or_else(|_| "null".into()),
+        None => "null".into(),
+    }
+}
+
+fn render(
+    reply: &EvaluateResult,
+    out: Option<&Path>,
+    full: bool,
+    format: Format,
+) -> Result<(), CliError> {
+    if let Some(path) = out
+        && reply.ok
+    {
+        let payload = render_value_text(reply.value.as_ref());
+        atomic_output::write_new_bytes(path, payload.as_bytes())?;
+        match format {
+            Format::Json => {
+                let mut receipt = json!({
+                    "ok": true,
+                    "tab_id": reply.tab_id,
+                    "path": path.to_string_lossy(),
+                    "written_bytes": payload.len(),
+                });
+                if !reply.dialogs.is_empty() {
+                    receipt["dialogs"] = serde_json::to_value(&reply.dialogs).unwrap_or_default();
+                }
+                if let Some(v) = reply.verified {
+                    receipt["verified"] = v.into();
+                }
+                println!(
+                    "{}",
+                    serde_json::to_string(&receipt)
+                        .map_err(|e| CliError::Local(anyhow::anyhow!(e)))?
+                );
+            }
+            Format::Human => {
+                println!(
+                    "tab={} path={} written_bytes={}",
+                    reply.tab_id,
+                    path.display(),
+                    payload.len()
+                );
+                print_dialog_summaries(&reply.dialogs);
+                if reply.verified == Some(false) {
+                    eprintln!(
+                        "note: ran unverified; the page was not compared with any observation"
+                    );
+                }
+            }
+        }
+        return Ok(());
+    }
+
     match format {
         Format::Json => {
             let json = serde_json::to_string_pretty(reply)
@@ -125,21 +198,20 @@ fn render(reply: &EvaluateResult, format: Format) -> Result<(), CliError> {
         }
         Format::Human => {
             if reply.ok {
-                match &reply.value {
-                    Some(v) => {
-                        // `null` is meaningful (the expression
-                        // evaluated to undefined / null) — print it
-                        // verbatim instead of an empty line.
-                        match v {
-                            serde_json::Value::String(s) => println!("{s}"),
-                            other => {
-                                let s =
-                                    serde_json::to_string(other).unwrap_or_else(|_| "null".into());
-                                println!("{s}");
-                            }
-                        }
+                let text = render_value_text(reply.value.as_ref());
+                if !full && text.len() > EVALUATE_HUMAN_BUDGET {
+                    let mut end = EVALUATE_HUMAN_BUDGET;
+                    while end > 0 && !text.is_char_boundary(end) {
+                        end -= 1;
                     }
-                    None => println!("null"),
+                    println!("{}…", &text[..end]);
+                    eprintln!(
+                        "warning: evaluate output truncated at {} KiB (full size {} bytes); narrow the expression or use --out <file> / --full.",
+                        EVALUATE_HUMAN_BUDGET / 1024,
+                        text.len()
+                    );
+                } else {
+                    println!("{text}");
                 }
             } else if let Some(err) = &reply.error {
                 // Keep stdout reserved for the (missing) value; the

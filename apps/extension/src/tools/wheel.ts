@@ -132,9 +132,11 @@ export async function handleWheel(
     send: <T>(tabId: number, method: string, args?: object, sig?: AbortSignal) =>
       sendFrame<T>(toRootFrameHandle(tabId), method, args, sig ? { signal: sig } : undefined),
     sendToFrame: sendFrame,
-    ensureAttachedToUrl: async (tabId, expectedUrl) => {
+    ensureAttachedToUrl: async (tabId, expectedUrl, sig) => {
       checkActive();
-      await deps.cdp.ensureAttachedToUrl(tabId, expectedUrl);
+      const combined =
+        sig && deps.signal ? AbortSignal.any([sig, deps.signal]) : (sig ?? deps.signal);
+      await deps.cdp.ensureAttachedToUrl(tabId, expectedUrl, combined);
       checkActive();
     },
     getMainFrameHandle: async (tabId, sig) => {

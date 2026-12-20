@@ -22,8 +22,9 @@ export function watchPopupFocus(windowId: number) {
   const onBounds = (window: chrome.windows.Window) => {
     if (window.id === windowId) state = window.state;
   };
-  windows.onFocusChanged.addListener(onFocus);
-  windows.onBoundsChanged.addListener(onBounds);
+  windows.onFocusChanged?.addListener(onFocus);
+  // Firefox does not implement `windows.onBoundsChanged`.
+  windows.onBoundsChanged?.addListener(onBounds);
   void windows
     .getAll()
     .then((all) => {
@@ -66,8 +67,8 @@ export function watchPopupFocus(windowId: number) {
       } catch (error) {
         console.debug("[bsk] could not restore focus after task popup", error);
       } finally {
-        windows.onFocusChanged.removeListener(onFocus);
-        windows.onBoundsChanged.removeListener(onBounds);
+        windows.onFocusChanged?.removeListener(onFocus);
+        windows.onBoundsChanged?.removeListener(onBounds);
       }
     },
   };

@@ -670,7 +670,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
                 )
               ).exitCode,
             ).toBe(0);
-            const unchangedAfterNav = await runCli("sync", ...scope);
+            const unchangedAfterNav = await runCli("sync", "--full", ...scope);
             expect(unchangedAfterNav.exitCode).toBe(0);
             expect(unchangedAfterNav.body.vom).toContain("OTP Submitted");
 
@@ -859,7 +859,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
                 )
               ).exitCode,
             ).toBe(0);
-            const wideInitial = await runCli("sync", ...scope);
+            const wideInitial = await runCli("sync", "--full", ...scope);
             expect(wideInitial.exitCode).toBe(0);
             expect(wideInitial.body.vom).toContain("@layers 1 focus=L1");
             expect(wideInitial.body.vom).toContain('button "上传视频"');
@@ -879,14 +879,14 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
                 )
               ).exitCode,
             ).toBe(0);
-            const narrowSync = await runCli("sync", ...scope);
+            const narrowSync = await runCli("sync", "--full", ...scope);
             expect(narrowSync.exitCode).toBe(0);
             expect(narrowSync.body.vom).toContain("@view 390x844");
             expect(narrowSync.body.vom).toContain("@layers 2 focus=L1");
             expect(narrowSync.body.vom).toContain("occluded by L1");
             expect(narrowSync.body.vom).not.toContain('button "上传视频"');
             // Repeat sync at narrow viewport hits daemon cached_vom (`unchanged`).
-            const narrowCached = await runCli("sync", ...scope);
+            const narrowCached = await runCli("sync", "--full", ...scope);
             expect(narrowCached.exitCode).toBe(0);
             expect(narrowCached.body.unchanged).toBe(true);
             expect(narrowCached.body.observation_origin?.kind).toBe("reused");
@@ -907,7 +907,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
                 )
               ).exitCode,
             ).toBe(0);
-            const wideAfterEmulate = await runCli("sync", ...scope);
+            const wideAfterEmulate = await runCli("sync", "--full", ...scope);
             expect(wideAfterEmulate.exitCode).toBe(0);
             expect(wideAfterEmulate.body.observation_origin?.kind).toBe("capture");
             expect(wideAfterEmulate.body.vom).toContain("@layers 1 focus=L1");
@@ -958,7 +958,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
                 )
               ).exitCode,
             ).toBe(0);
-            const narrowWindowSync = await runCli("sync", ...scope);
+            const narrowWindowSync = await runCli("sync", "--full", ...scope);
             expect(narrowWindowSync.exitCode).toBe(0);
             expect(narrowWindowSync.body.vom).toContain("@layers 2 focus=L1");
             expect(narrowWindowSync.body.vom).toContain("occluded by L1");
@@ -983,7 +983,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
             await expect
               .poll(
                 async () => {
-                  const refreshed = await runCli("sync", ...scope);
+                  const refreshed = await runCli("sync", "--full", ...scope);
                   return refreshed.body.vom as string;
                 },
                 { timeout: 10000 },
@@ -1467,7 +1467,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
             expect(escaped.exitCode, JSON.stringify(escaped)).toBe(0);
             expect(escaped.body.reached).toBe("networkidle");
 
-            const afterEscapeSync = await runCli("sync", ...scope);
+            const afterEscapeSync = await runCli("sync", "--full", ...scope);
             expect(afterEscapeSync.exitCode, JSON.stringify(afterEscapeSync)).toBe(0);
             expect(afterEscapeSync.body.vom).toContain("Escaped Healthy Page");
 
@@ -1893,7 +1893,13 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
             const healthyTabId = created.body.tab_id as number;
             expect(healthyTabId).not.toBe(failedTabId);
 
-            const healthySync = await runCli("sync", "--tab-id", String(healthyTabId), ...scope);
+            const healthySync = await runCli(
+              "sync",
+              "--full",
+              "--tab-id",
+              String(healthyTabId),
+              ...scope,
+            );
             expect(healthySync.exitCode, JSON.stringify(healthySync)).toBe(0);
             expect(healthySync.body.vom).toContain("Healthy Recovery Tab");
 

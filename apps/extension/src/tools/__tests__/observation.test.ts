@@ -1498,6 +1498,165 @@ describe("buildFrameVomScene", () => {
     expect(rendered).toContain('      @e2 textbox "验证码"');
   });
 
+  // Chrome names a cell, and an ARIA grid row, from its content, and that
+  // includes the value of a text field inside it.
+  it.each<
+    [
+      string,
+      {
+        names: { page?: string; row: string; cell: string };
+        value: string;
+        autocomplete?: string;
+        fieldName?: string;
+        expected: { page?: string; row: string | undefined; cell: string | undefined };
+      },
+    ]
+  >([
+    [
+      "drops a cell and row name that repeat a masked field's value",
+      {
+        names: { row: "Card 4111111111111111", cell: "4111111111111111" },
+        value: "4111111111111111",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "drops the name when the value sits beside other text",
+      {
+        names: { row: "Card", cell: "4111111111111111 Show" },
+        value: "4111111111111111",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "keeps the page title even when it contains the value",
+      {
+        names: { page: "Order 482913", row: "Code", cell: "482913" },
+        value: "482913",
+        autocomplete: "one-time-code",
+        expected: { page: "Order 482913", row: "Code", cell: undefined },
+      },
+    ],
+    [
+      "falls back to the row's own text when a one-character value matches its name",
+      {
+        names: { row: "Card 4 of 5", cell: "4" },
+        value: "4",
+        autocomplete: "one-time-code",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "drops a cell name that repeats a password a toggle has shown",
+      {
+        names: { row: "Card hunter2", cell: "hunter2" },
+        value: "hunter2",
+        autocomplete: "off",
+        fieldName: "password",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "keeps names around an empty masked field",
+      {
+        names: { row: "Card details", cell: "Card number" },
+        value: "",
+        expected: { row: "Card details", cell: "Card number" },
+      },
+    ],
+    [
+      "keeps names that do not contain the value",
+      {
+        names: { row: "Card details", cell: "Card number" },
+        value: "4111111111111111",
+        expected: { row: "Card details", cell: "Card number" },
+      },
+    ],
+    [
+      "keeps names that repeat an ordinary field's value",
+      {
+        names: { row: "User alice", cell: "alice" },
+        value: "alice",
+        autocomplete: "username",
+        expected: { row: "User alice", cell: "alice" },
+      },
+    ],
+  ])("%s", (_title, { names, value, autocomplete = "cc-number", fieldName, expected }) => {
+    const name = (text: string) => ({ type: "computedString", value: text });
+    const role = (text: string) => ({ type: "role", value: text });
+    const axNodes: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: role("RootWebArea"),
+        name: name(names.page ?? "Checkout"),
+        backendDOMNodeId: 1,
+        childIds: ["2"],
+      },
+      {
+        nodeId: "2",
+        parentId: "1",
+        role: role("row"),
+        name: name(names.row),
+        backendDOMNodeId: 20,
+        childIds: ["3", "5"],
+      },
+      { nodeId: "3", parentId: "2", role: role("cell"), backendDOMNodeId: 30, childIds: ["4"] },
+      { nodeId: "4", parentId: "3", role: role("StaticText"), name: name("Card") },
+      {
+        nodeId: "5",
+        parentId: "2",
+        role: role("cell"),
+        name: name(names.cell),
+        backendDOMNodeId: 40,
+        childIds: ["6"],
+      },
+      // The field sits one level down, as it does inside a wrapper element.
+      { nodeId: "6", parentId: "5", role: role("generic"), backendDOMNodeId: 41, childIds: ["7"] },
+      {
+        nodeId: "7",
+        parentId: "6",
+        role: role("textbox"),
+        name: name("Card"),
+        value: { value },
+        backendDOMNodeId: 50,
+      },
+    ];
+    const box = (backendNodeId: number, parentBackendNodeId: number | null, tag: string) => ({
+      backendNodeId,
+      parentBackendNodeId,
+      tag,
+      attrs: {} as Record<string, string>,
+      rect: { x: 0, y: 0, w: 300, h: 30 },
+      paintOrder: backendNodeId,
+      position: "static",
+      pointerEvents: "auto",
+    });
+    const scene = buildTestScene(axNodes, {
+      viewport: { width: 1000, height: 800 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        box(1, null, "html"),
+        box(20, 1, "tr"),
+        box(30, 20, "td"),
+        box(40, 20, "td"),
+        box(41, 40, "div"),
+        {
+          ...box(50, 41, "input"),
+          attrs: { type: "text", autocomplete, ...(fieldName ? { name: fieldName } : {}) },
+        },
+      ],
+    });
+    const nameOf = (backendNodeId: number) =>
+      scene.nodes.find((node) => node.backendNodeId === backendNodeId)?.name;
+    expect({ page: nameOf(1), row: nameOf(20), cell: nameOf(40) }).toEqual({
+      page: names.page ?? "Checkout",
+      ...expected,
+    });
+    // Outside the page title, a masked value appears nowhere in the rendered text.
+    const rendered = renderVom(scene).text.replace(names.page ?? "", "");
+    if (value && autocomplete !== "username") expect(rendered).not.toContain(value);
+  });
+
   it.each([
     "current-password",
     "section-login current-password",
@@ -1541,6 +1700,51 @@ describe("buildFrameVomScene", () => {
         sensitive: true,
       }),
     );
+  });
+
+  it.each([
+    [{ type: "text", name: "password", id: "password" }, true],
+    [{ name: "user[pass_word]", id: "loginPwd" }, true],
+    [{ type: "TEXT", id: "signin-passwd" }, true],
+    [{ type: "email", name: "password_reset_email" }, false],
+    [{ type: "text", name: "username" }, false],
+  ])("hides the value of a password shown by a toggle: %j", (attrs, hidden) => {
+    const axNodes: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: { type: "role", value: "textbox" },
+        name: { type: "computedString", value: "Password" },
+        value: { value: "hunter2-S3cret" },
+        backendDOMNodeId: 10,
+      },
+    ];
+    const captured: SceneFixture = {
+      viewport: { width: 320, height: 240 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        {
+          backendNodeId: 10,
+          parentBackendNodeId: null,
+          tag: "input",
+          attrs,
+          formValue: "hunter2-S3cret",
+          rect: { x: 10, y: 10, w: 200, h: 30 },
+          paintOrder: 1,
+          position: "static",
+          pointerEvents: "auto",
+        },
+      ],
+    };
+
+    const scene = buildTestScene(axNodes, captured);
+    expect(scene.nodes[0]?.sensitive === true).toBe(hidden);
+    const rendered = renderVom(scene).text;
+    if (hidden) {
+      expect(rendered).toContain('textbox "Password" [filled] ="•••"');
+      expect(rendered).not.toContain("hunter2-S3cret");
+    } else {
+      expect(rendered).toContain('="hunter2-S3cret"');
+    }
   });
 
   it("keeps placeholder separate from the accessible name", () => {

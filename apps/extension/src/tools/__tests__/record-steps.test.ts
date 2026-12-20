@@ -1991,7 +1991,7 @@ describe("recorded user steps reach the exported trace", () => {
     const detachQuery = attachRecordQueryListener({ tabsApi, sendToTab, cdp });
 
     try {
-      const starting = handleRecordStart(manager, RECORD_START_V3, {
+      const starting = rawHandleRecordStart(manager, RECORD_START_V3, {
         tabsApi,
         sendToTab,
         cdp,
