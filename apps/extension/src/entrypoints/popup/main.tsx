@@ -6,7 +6,7 @@ import { App } from "./App";
 import "./style.css";
 import { bindDocumentLanguage } from "@/lib/document-language";
 
-bindDocumentLanguage();
+bindDocumentLanguage(document.documentElement);
 
 const container = document.getElementById("root");
 if (!container) {

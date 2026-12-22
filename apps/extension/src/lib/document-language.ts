@@ -9,7 +9,7 @@ import { i18n } from "@browser-skill/i18n";
  * shared i18n module, because content scripts load that module inside the
  * user's web pages, whose `<html>` element must stay untouched.
  */
-export function bindDocumentLanguage(element: HTMLElement = document.documentElement): () => void {
+export function bindDocumentLanguage(element: HTMLElement): () => void {
   const apply = () => {
     const language = i18n.resolvedLanguage ?? i18n.language;
     if (!language) return;

@@ -6,7 +6,7 @@ import { DebugApp } from "./App";
 import "./style.css";
 import { bindDocumentLanguage } from "@/lib/document-language";
 
-bindDocumentLanguage();
+bindDocumentLanguage(document.documentElement);
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Debug root is missing");

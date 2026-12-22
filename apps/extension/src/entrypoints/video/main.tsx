@@ -8,7 +8,7 @@ import { VideoArtifactStore } from "@/video/store";
 import "../long-screenshot/style.css";
 import { bindDocumentLanguage } from "@/lib/document-language";
 
-bindDocumentLanguage();
+bindDocumentLanguage(document.documentElement);
 
 function VideoLibrary() {
   const { t } = useTranslation("extension");

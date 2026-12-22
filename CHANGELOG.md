@@ -11,7 +11,7 @@ determines which versions can connect.
 
 ### Added
 
-- Added an Arabic (`ar-EG`) extension locale. Extension pages and the in-page overlay now set `lang` and `dir` from the active language, so right-to-left text lays out correctly.
+- Added an Arabic (`ar-EG`) extension locale. Extension pages and the in-page overlay now set `lang` and `dir` from the active language, so right-to-left text lays out correctly (#884).
 
 ## [0.7.1] - 2026-12-18
 
