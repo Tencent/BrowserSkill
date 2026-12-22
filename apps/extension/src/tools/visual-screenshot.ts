@@ -3,6 +3,7 @@ import { rpcError } from "./errors";
 import { screenshotPageRect } from "./geometry/coordinate-types";
 import { parsePngDimensions } from "./png";
 import type { CdpRunner } from "./shared";
+import { BoundedWaitError, waitBounded } from "./transfer-transaction";
 import {
   resolveVisualRegionNow,
   sameVisualMapping,
@@ -64,10 +65,15 @@ export async function captureVisualScreenshot(
       throwIfAborted(signal);
       if (cdp.getAttachmentId?.(candidate.document.tabId) !== candidate.document.attachmentId)
         return stale("visual attachment changed");
-      const shot = await cdp.send<{ data?: string }>(
-        candidate.document.tabId,
-        "Page.captureScreenshot",
-        { format: "png", captureBeyondViewport: false, clip: { ...clip.rect, scale } },
+      const shot = await waitBounded(
+        cdp.send<{ data?: string }>(candidate.document.tabId, "Page.captureScreenshot", {
+          format: "png",
+          captureBeyondViewport: false,
+          clip: { ...clip.rect, scale },
+        }),
+        Date.now() + 10_000,
+        signal,
+        "Visual screenshot capture timed out",
       );
       throwIfAborted(signal);
       if (cdp.getAttachmentId?.(candidate.document.tabId) !== candidate.document.attachmentId)
@@ -120,8 +126,15 @@ export async function captureVisualScreenshot(
       "visual screenshot exceeds the pixel budget",
     );
   } catch (error) {
-    if (isAbortError(error) || signal?.aborted)
+    if (
+      isAbortError(error) ||
+      signal?.aborted ||
+      (error instanceof BoundedWaitError && error.kind === "aborted")
+    )
       return { code: "cancelled", message: "visual screenshot aborted" };
+    if (error instanceof BoundedWaitError && error.kind === "timeout") {
+      return rpcError("timeout", "screenshot_capture_failed", error.message);
+    }
     return rpcError(
       "cdp_failed",
       "screenshot_capture_failed",

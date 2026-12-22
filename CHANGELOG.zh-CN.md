@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 为元素与视觉区域的 `screenshot --ref` 截图增加 10 秒超时上限与及时取消响应，并将 CLI 超时错误摘要从 `"viewport screenshot timed out"` 改为中性的 `"screenshot timed out"`（Refs #418）。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增
