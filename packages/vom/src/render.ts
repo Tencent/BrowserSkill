@@ -512,6 +512,26 @@ function hasRecoveryHandler(node: VomNode): boolean {
   return RECOVERY_HANDLER_ATTRS.some((key) => Object.prototype.hasOwnProperty.call(attrs, key));
 }
 
+function isPopupLayer(node: VomNode): boolean {
+  return (
+    node.attrs?.popover !== undefined ||
+    ((node.position === "absolute" || node.position === "fixed") && (node.zIndex ?? 0) > 0)
+  );
+}
+
+function hasPopupLayerAncestor(node: VomNode, byId: Map<number, VomNode>, maxHops = 3): boolean {
+  let current: VomNode | undefined = node;
+  for (let hop = 0; hop <= maxHops && current; hop++) {
+    if (isPopupLayer(current)) return true;
+    const tag = normalizedTag(current);
+    if (tag === "body" || tag === "html" || current.parentId === null) return false;
+    const parent = byId.get(current.parentId);
+    if (!parent || parent.frameId !== node.frameId) return false;
+    current = parent;
+  }
+  return false;
+}
+
 function isFocusable(node: VomNode): boolean {
   const tabindex = node.attrs?.tabindex;
   if (tabindex === undefined) return false;
@@ -1006,10 +1026,47 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
 
   if (recoveredIds.size === 0) return nodes;
 
+  const byId = new Map(nodes.map((node) => [node.id, node]));
+  // A popup can delegate clicks to a list. Its center can hit the wrong
+  // item. Only promote explicit keyboard targets, never arbitrary text rows.
+  for (const list of eligible) {
+    if (
+      !recoveredIds.has(list.id) ||
+      !hasRecoveryHandler(list) ||
+      !["ul", "ol"].includes(normalizedTag(list)) ||
+      list.attrs?.role
+    )
+      continue;
+    if (!hasPopupLayerAncestor(list, byId)) continue;
+    const items = (children.get(list.id) ?? []).filter(
+      (item) =>
+        normalizedTag(item) === "li" &&
+        item.frameId === list.frameId &&
+        item.attrs?.tabindex !== undefined &&
+        /^(?:-1|[0-9]+)$/.test(item.attrs.tabindex.trim()) &&
+        !item.attrs.role &&
+        item.referenceable !== false &&
+        rectArea(item) > 0 &&
+        !item.rowActionSuppressed &&
+        !editableContent.has(item.id) &&
+        passesStaticRecoveryGuards(item) &&
+        Boolean(cleaned(item.name) ?? cleaned(item.text)) &&
+        passesAreaRecoveryGuard(item, () => cleaned(item.name)),
+    );
+    if (!items.length) continue;
+    recoveredIds.delete(list.id);
+    for (const item of items) {
+      if (isSemanticReferenceNode(item)) continue;
+      recoveredIds.add(item.id);
+      recoveredRoleById.set(item.id, "button");
+      const name = cleaned(item.name) ?? cleaned(item.text);
+      if (name) recoveredNameById.set(item.id, name);
+    }
+  }
+
   pruneControlSkinRecoveries(children, recoveredIds);
   if (recoveredIds.size === 0) return nodes;
 
-  const byId = new Map(nodes.map((node) => [node.id, node]));
   const suppressedCells = prunePassiveTableCellRecoveries(byId, parentMap, recoveredIds);
 
   // Never let a nameless icon-only child recovery clobber a named clickable ancestor.
