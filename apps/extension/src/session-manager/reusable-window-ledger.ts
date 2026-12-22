@@ -150,4 +150,18 @@ export class ReusableAgentWindowLedger {
       console.debug("[bsk reusable-ledger] removeWindow failed", error);
     });
   }
+
+  removeWindowIfReleasedBefore(windowId: number, focusedAtMs: number): Promise<void> {
+    if (!isPositiveSafeInt(windowId) || !Number.isFinite(focusedAtMs)) return Promise.resolve();
+    return this.#enqueue(async () => {
+      const current = await this.#readUnlocked();
+      const next = current.filter(
+        (item) => !(item.windowId === windowId && item.releasedAtMs <= focusedAtMs),
+      );
+      if (next.length === current.length) return;
+      await this.#writeUnlocked(next);
+    }).catch((error) => {
+      console.debug("[bsk reusable-ledger] removeWindowIfReleasedBefore failed", error);
+    });
+  }
 }

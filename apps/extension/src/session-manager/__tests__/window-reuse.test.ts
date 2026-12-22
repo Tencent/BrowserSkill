@@ -4,9 +4,11 @@ import {
   InteractionPreferenceStore,
 } from "@/lib/interaction-preferences";
 import { ToolDispatcher } from "@/tools/dispatcher";
+import { handleScreenshot, handleSnapshot } from "@/tools/observation";
 import { handleSessionStart, handleSessionStop } from "@/tools/session";
 import { resolveCdpAccessibleTargetTab, resolveTargetTab } from "@/tools/shared";
 import { handleTabClose } from "@/tools/tabs";
+import { handleWindowResize } from "@/tools/window";
 import type { Transport } from "@/transport/transport";
 import { type AgentWindowApi, INCOGNITO_DISABLED_ERROR } from "../agent-window";
 import { attachSessionEventHandler } from "../event-handler";
@@ -438,10 +440,12 @@ describe("Agent Window reuse", () => {
         url: "about:blank",
         active: false,
       });
-      expect(b.agentWindow.activateTab).toHaveBeenCalledOnce();
+      expect(b.agentWindow.activateTab).not.toHaveBeenCalled();
 
       const ctx2 = b.manager.get("s2")!;
       const homeTabId = [...ctx2.agentCreatedTabs][0];
+      expect(b.tabs.get(userTab.id!)?.active).toBe(true);
+      expect(b.tabs.get(homeTabId)?.active).toBe(false);
       expect(ctx2.agentCreatedTabs.size).toBe(1);
       expect(ctx2.agentCreatedTabs.has(userTab.id!)).toBe(false);
       expect(ctx2.userAddedTabs?.has(userTab.id!)).toBe(true);
@@ -632,20 +636,36 @@ describe("Agent Window reuse", () => {
     expect([...b.tabs.values()].filter((t) => t.windowId === winId)).toHaveLength(1);
     expect((await b.reusableLedger.readAll()).map((e) => e.windowId)).toEqual([winId]);
 
-    // Case 3: activateTab failure closes only the new home tab.
+    // Case 3: non-abort activateTab failure (focused: true) cleans up home tab, drops bad window, and falls back.
     b.agentWindow.activateTab.mockRejectedValueOnce(new Error("cannot activate"));
-    await expect(b.manager.start("s-act-fail", { reuseAgentWindow: true })).rejects.toThrow(
-      /cannot activate/,
-    );
+    const actFallback = await b.manager.start("s-act-fail", {
+      focused: true,
+      reuseAgentWindow: true,
+    });
+    expect(actFallback.agentWindowId).not.toBe(winId);
     expect(b.agentWindow.remove).not.toHaveBeenCalled();
     expect([...b.tabs.values()].filter((t) => t.windowId === winId)).toHaveLength(1);
+    expect((await b.reusableLedger.readAll()).some((e) => e.windowId === winId)).toBe(false);
+    await b.manager.stop("s-act-fail");
+    b.agentWindow.remove.mockClear();
 
-    // Case 4: removeTab failure retains pending reused session and never removes window.
-    b.agentWindow.activateTab.mockRejectedValueOnce(new Error("boom"));
+    // Re-register winId to exercise abort-rollback edge cases.
+    await b.reusableLedger.rememberWindow(winId, false);
+
+    // Case 4: removeTab failure during abort rollback retains pending reused session and never removes window.
+    const abortCleanup = new AbortController();
+    b.agentWindow.activateTab.mockImplementationOnce(async () => {
+      abortCleanup.abort();
+      throw new Error("aborted during activate");
+    });
     b.agentWindow.removeTab.mockRejectedValueOnce(new Error("tab remove failed"));
-    await expect(b.manager.start("s-cleanup-fail", { reuseAgentWindow: true })).rejects.toThrow(
-      SessionStartCleanupError,
-    );
+    await expect(
+      b.manager.start("s-cleanup-fail", {
+        focused: true,
+        reuseAgentWindow: true,
+        signal: abortCleanup.signal,
+      }),
+    ).rejects.toThrow(SessionStartCleanupError);
     expect(b.agentWindow.remove).not.toHaveBeenCalled();
     expect(b.manager.get("s-cleanup-fail")?.userAddedTabs?.has(userTab.id!)).toBe(true);
     const retry = await handleSessionStop(
@@ -657,15 +677,21 @@ describe("Agent Window reuse", () => {
     expect(b.agentWindow.remove).not.toHaveBeenCalled();
     expect(b.tabs.has(userTab.id!)).toBe(true);
 
-    // Case 5: if user closes the last pre-existing tab before rollback removeTab finishes,
+    // Case 5: if user closes the last pre-existing tab before abort rollback removeTab finishes,
     // Chrome auto-closes the window and rollback must not re-register it as reusable.
+    const abortAutoClosed = new AbortController();
     b.agentWindow.activateTab.mockImplementationOnce(async () => {
       await b.tabsApi.remove(userTab.id!);
+      abortAutoClosed.abort();
       throw new Error("tab vanished");
     });
-    await expect(b.manager.start("s-auto-closed", { reuseAgentWindow: true })).rejects.toThrow(
-      /tab vanished/,
-    );
+    await expect(
+      b.manager.start("s-auto-closed", {
+        focused: true,
+        reuseAgentWindow: true,
+        signal: abortAutoClosed.signal,
+      }),
+    ).rejects.toMatchObject({ name: "AbortError" });
     expect(b.agentWindow.remove).not.toHaveBeenCalled();
     expect((await b.reusableLedger.readAll()).some((e) => e.windowId === winId)).toBe(false);
   });
@@ -748,6 +774,8 @@ describe("Agent Window reuse", () => {
       focused: true,
       state: "normal",
     });
+    // Unfocus before stop so the window is eligible for reuse by the sized start below.
+    b.windows.get(winId)!.focused = false;
     await b.manager.stop("fg", { dropOnly: true, reusable: true });
 
     // Explicit size restores maximized window to normal before applying dimensions.
@@ -944,5 +972,311 @@ describe("Agent Window reuse", () => {
     const fresh = await b.manager.start("fresh", { reuseAgentWindow: false });
     await b.manager.rollbackStart("fresh");
     expect(b.agentWindow.remove).toHaveBeenCalledWith(fresh.agentWindowId);
+  });
+
+  it("handles inactive background home tab safely across resize and screenshot", async () => {
+    const b = createFakeBrowser();
+    const s1 = await b.manager.start("s1", { reuseAgentWindow: true });
+    const winId = s1.agentWindowId;
+    const userTab = b.addUserTab(winId, "https://user.example/reading", true);
+    await b.manager.stop("s1", { dropOnly: true, reusable: true });
+
+    const s2 = await b.manager.start("s2", { reuseAgentWindow: true });
+    const homeTabId = [...s2.agentCreatedTabs][0];
+    expect(b.tabs.get(userTab.id!)?.active).toBe(true);
+    expect(b.tabs.get(homeTabId)?.active).toBe(false);
+
+    const resize = await handleWindowResize(
+      b.manager,
+      { session_id: "s2", width: 1000, height: 700 },
+      { windows: b.windowsApi, tabs: b.tabsApi },
+    );
+    expect(resize).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "window_resize_inactive_tab", tab_id: homeTabId },
+    });
+    expect(b.tabs.get(userTab.id!)?.active).toBe(true);
+
+    const captureVisibleTab = vi.fn(async () => "data:image/png;base64,");
+    const cdpSend = vi.fn(async () => ({
+      frameTree: { frame: { id: "root", loaderId: "L1" } },
+      executionContextId: 1,
+      result: { deepSerializedValue: { type: "node", value: { backendNodeId: 1 } } },
+    }));
+    const inactiveUser = b.addUserTab(winId, "https://user.example/bg", false);
+    const blockedShot = await handleScreenshot(
+      b.manager,
+      { session_id: "s2", tab_id: inactiveUser.id! },
+      {
+        tabsApi: b.tabsApi,
+        captureApi: { ...b.tabsApi, captureVisibleTab },
+        sendToTab: async () => undefined,
+      },
+    );
+    expect(blockedShot).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "tab_not_active" },
+    });
+    expect(captureVisibleTab).not.toHaveBeenCalled();
+
+    const controlledShot = await handleScreenshot(
+      b.manager,
+      { session_id: "s2" },
+      {
+        tabsApi: b.tabsApi,
+        captureApi: { ...b.tabsApi, captureVisibleTab },
+        cdp: {
+          send: cdpSend,
+          sendToFrame: vi.fn(async () => ({})),
+          getAttachmentId: () => "att-1",
+          trackSessionTab: vi.fn(),
+        } as never,
+        sendToTab: async () => undefined,
+      },
+    );
+    expect(captureVisibleTab).not.toHaveBeenCalled();
+    expect(cdpSend).toHaveBeenCalledWith(homeTabId, "Page.getFrameTree", undefined);
+    expect(controlledShot).toBeDefined();
+  });
+
+  it("skips currently focused windows, focused-at-release windows, and post-release focused windows", async () => {
+    let clock = 1000;
+    const b = createFakeBrowser({ now: () => clock });
+    const handler = attachSessionEventHandler({
+      manager: b.manager,
+      transport: { send: vi.fn() },
+      windowEvents: b.windowsApi.onRemoved,
+      windowFocusEvents: b.windowsApi.onFocusChanged,
+      tabEvents: b.tabsApi,
+    });
+    try {
+      // 1) Currently focused window is skipped without deleting its entry.
+      const s1 = await b.manager.start("s1", { reuseAgentWindow: true });
+      const win1 = s1.agentWindowId;
+      b.addUserTab(win1);
+      await b.manager.stop("s1", { dropOnly: true, reusable: true });
+      b.windows.get(win1)!.focused = true;
+      const s2 = await b.manager.start("s2", { reuseAgentWindow: true });
+      expect(s2.agentWindowId).not.toBe(win1);
+      expect((await b.reusableLedger.readAll()).map((e) => e.windowId)).toEqual([win1]);
+      b.windows.get(win1)!.focused = false;
+      await b.manager.stop("s2");
+
+      // 2) Window focused after release is evicted even after user switches focus away.
+      clock = 2000;
+      b.windowsApi.onFocusChanged.emit(win1);
+      await vi.waitFor(async () =>
+        expect((await b.reusableLedger.readAll()).some((e) => e.windowId === win1)).toBe(false),
+      );
+      b.windowsApi.onFocusChanged.emit(-1);
+      const s3 = await b.manager.start("s3", { reuseAgentWindow: true });
+      expect(s3.agentWindowId).not.toBe(win1);
+      await b.manager.stop("s3");
+
+      // 3) Window already focused at release time is NOT registered in reusableLedger.
+      const s4 = await b.manager.start("s4", { focused: true, reuseAgentWindow: false });
+      const win4 = s4.agentWindowId;
+      b.addUserTab(win4);
+      b.windows.get(win4)!.focused = true;
+      await b.manager.stop("s4", { dropOnly: true, reusable: true });
+      expect((await b.reusableLedger.readAll()).some((e) => e.windowId === win4)).toBe(false);
+      // Even after user alt-tabs to another app (focused becomes false), win4 is still excluded.
+      b.windows.get(win4)!.focused = false;
+      const s5 = await b.manager.start("s5", { reuseAgentWindow: true });
+      expect(s5.agentWindowId).not.toBe(win4);
+      await b.manager.stop("s5");
+
+      // 4) removeWindowIfReleasedBefore preserves a newer release after an older focus event.
+      await b.reusableLedger.rememberWindow(win1, false, 3000);
+      await b.reusableLedger.removeWindowIfReleasedBefore(win1, 2999);
+      expect((await b.reusableLedger.readAll()).map((e) => e.windowId)).toEqual([win1]);
+      await b.reusableLedger.removeWindowIfReleasedBefore(win1, 3000);
+      expect(await b.reusableLedger.readAll()).toEqual([]);
+
+      // 5) onWindowPreservedReusable skips a focused window during orphan reaping.
+      const sOrphan = await b.manager.start("s-orphan", { reuseAgentWindow: false });
+      const winOrphan = sOrphan.agentWindowId;
+      b.addUserTab(winOrphan);
+      b.windows.get(winOrphan)!.focused = true;
+      await b.orphanLedger.readAll();
+      const restarted = new SessionManager({
+        agentWindow: b.agentWindow,
+        orphanLedger: new OrphanAgentWindowLedger({ storage: () => b.mem.area }),
+        reusableLedger: new ReusableAgentWindowLedger({ storage: () => b.mem.area }),
+      });
+      await restarted.reapOrphanAgentWindows({
+        queryWindowTabs: (wid) => b.tabsApi.query({ windowId: wid }),
+        removeWindow: (wid) => b.windowsApi.remove(wid),
+      });
+      expect((await b.reusableLedger.readAll()).some((e) => e.windowId === winOrphan)).toBe(false);
+    } finally {
+      handler.dispose();
+    }
+  });
+
+  it("drops a candidate on persistent non-abort reuse errors and falls back cleanly on repeated starts", async () => {
+    const scenarios: Array<{
+      name: string;
+      startOpts: { focused?: boolean; size?: { width: number; height: number } };
+      fail: (b: ReturnType<typeof createFakeBrowser>, badWin: number) => void;
+    }> = [
+      {
+        name: "createTab",
+        startOpts: {},
+        fail: (b, badWin) => {
+          const orig = b.tabsApi.create;
+          b.agentWindow.createTab.mockImplementation(async (props) => {
+            if (props.windowId === badWin) throw new Error("persistent createTab error");
+            return orig(props);
+          });
+        },
+      },
+      {
+        name: "createTab missing id",
+        startOpts: {},
+        fail: (b, badWin) => {
+          const orig = b.tabsApi.create;
+          b.agentWindow.createTab.mockImplementation(async (props) => {
+            if (props.windowId === badWin) return {} as chrome.tabs.Tab;
+            return orig(props);
+          });
+        },
+      },
+      {
+        name: "activateTab",
+        startOpts: { focused: true },
+        fail: (b, badWin) => {
+          const orig = b.tabsApi.update;
+          b.agentWindow.activateTab.mockImplementation(async (tabId) => {
+            if (b.tabs.get(tabId)?.windowId === badWin) {
+              throw new Error("persistent activateTab error");
+            }
+            return orig(tabId, { active: true });
+          });
+        },
+      },
+      {
+        name: "updateWindow focused",
+        startOpts: { focused: true },
+        fail: (b, badWin) => {
+          const orig = b.windowsApi.update;
+          b.agentWindow.updateWindow.mockImplementation(async (winId, info) => {
+            if (winId === badWin) throw new Error("persistent updateWindow focus error");
+            return orig(winId, info);
+          });
+        },
+      },
+      {
+        name: "updateWindow size",
+        startOpts: { size: { width: 900, height: 700 } },
+        fail: (b, badWin) => {
+          const orig = b.windowsApi.update;
+          b.agentWindow.updateWindow.mockImplementation(async (winId, info) => {
+            if (winId === badWin) throw new Error("persistent updateWindow size error");
+            return orig(winId, info);
+          });
+        },
+      },
+      {
+        name: "queryTabs",
+        startOpts: {},
+        fail: (b, badWin) => {
+          const orig = b.tabsApi.query;
+          b.agentWindow.queryTabs.mockImplementation(async (q) => {
+            if (q.windowId === badWin) throw new Error("persistent queryTabs error");
+            return orig(q);
+          });
+        },
+      },
+    ];
+
+    for (const scenario of scenarios) {
+      const b = createFakeBrowser();
+      const s1 = await b.manager.start("s1", { reuseAgentWindow: true });
+      const badWin = s1.agentWindowId;
+      const userTab = b.addUserTab(badWin);
+      await handleSessionStop(
+        b.manager,
+        { session_id: "s1" },
+        { tabManagement: { tabs: b.tabsApi, windows: b.windowsApi }, tabsQuery: b.tabsApi },
+      );
+
+      scenario.fail(b, badWin);
+
+      const s2 = await b.manager.start("s2", { ...scenario.startOpts, reuseAgentWindow: true });
+      expect(s2.agentWindowId, scenario.name).not.toBe(badWin);
+      expect((await b.reusableLedger.readAll()).some((e) => e.windowId === badWin)).toBe(false);
+      expect(b.agentWindow.remove).not.toHaveBeenCalled();
+      expect([...b.tabs.values()].filter((t) => t.windowId === badWin).map((t) => t.id)).toEqual([
+        userTab.id,
+      ]);
+
+      // Subsequent start also succeeds cleanly without hitting the bad window again.
+      const s3 = await b.manager.start("s3", { ...scenario.startOpts, reuseAgentWindow: true });
+      expect(s3.agentWindowId, scenario.name).not.toBe(badWin);
+      await b.manager.stop("s2");
+      await b.manager.stop("s3");
+    }
+  });
+
+  it("skips candidate windows referenced as originalWindowId of live or staged borrows", async () => {
+    const b = createFakeBrowser();
+    const s1 = await b.manager.start("s1", { reuseAgentWindow: true });
+    const win1 = s1.agentWindowId;
+    const origTab = b.addUserTab(win1);
+    await handleSessionStop(
+      b.manager,
+      { session_id: "s1" },
+      { tabManagement: { tabs: b.tabsApi, windows: b.windowsApi }, tabsQuery: b.tabsApi },
+    );
+
+    // Session A holds a live borrow whose originalWindowId is win1.
+    const ctxA = await b.manager.start("a", { reuseAgentWindow: false });
+    ctxA.borrowedTabs.set(origTab.id!, {
+      tabId: origTab.id!,
+      originalWindowId: win1,
+      originalIndex: 0,
+    });
+    const sLiveSkip = await b.manager.start("b-live", { reuseAgentWindow: true });
+    expect(sLiveSkip.agentWindowId).not.toBe(win1);
+    expect((await b.reusableLedger.readAll()).map((e) => e.windowId)).toEqual([win1]);
+    await b.manager.stop("b-live");
+
+    // Convert live borrow into a staged borrow -> still skipped without evicting win1.
+    ctxA.borrowedTabs.delete(origTab.id!);
+    await b.manager.stageBorrowedTab("a", {
+      tabId: origTab.id!,
+      originalWindowId: win1,
+      originalIndex: 0,
+    });
+    const sStagedSkip = await b.manager.start("b-staged", { reuseAgentWindow: true });
+    expect(sStagedSkip.agentWindowId).not.toBe(win1);
+    expect((await b.reusableLedger.readAll()).map((e) => e.windowId)).toEqual([win1]);
+    await b.manager.stop("b-staged");
+
+    // Unstage -> win1 becomes eligible again.
+    await b.manager.unstageBorrowedTab("a", origTab.id!);
+
+    // Race: session A stages a borrow targeting win1 while session B is awaiting queryTabs.
+    const origQuery = b.tabsApi.query;
+    b.agentWindow.queryTabs.mockImplementationOnce(async (q) => {
+      await b.manager.stageBorrowedTab("a", {
+        tabId: origTab.id!,
+        originalWindowId: win1,
+        originalIndex: 0,
+      });
+      return origQuery(q);
+    });
+    const sRace = await b.manager.start("b-race", { reuseAgentWindow: true });
+    expect(sRace.agentWindowId).not.toBe(win1);
+    expect((await b.reusableLedger.readAll()).map((e) => e.windowId)).toEqual([win1]);
+    expect([...b.tabs.values()].filter((t) => t.windowId === win1).map((t) => t.id)).toEqual([
+      origTab.id,
+    ]);
+    await b.manager.stop("b-race");
+
+    await b.manager.unstageBorrowedTab("a", origTab.id!);
+    const sReused = await b.manager.start("b-ok", { reuseAgentWindow: true });
+    expect(sReused.agentWindowId).toBe(win1);
   });
 });

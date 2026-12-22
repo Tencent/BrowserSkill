@@ -118,7 +118,7 @@
       "openAgentWindowMinimizedScope": "自動儲存至目前瀏覽器設定檔，對新建的背景 Agent 視窗生效；明確以前景開啟的工作階段與操作錄製仍會正常顯示視窗。",
       "openAgentWindowMinimizedInfoLabel": "最小化開啟 Agent 視窗說明",
       "reuseAgentWindow": "重複使用閒置 Agent 視窗",
-      "reuseAgentWindowHint": "開啟時，新工作階段會優先重複使用相同模式（一般或無痕）的閒置 Agent 視窗，不再新建視窗；視窗內已有的分頁會保持原樣，不會被 Agent 控制。關閉時，每次工作階段都會新建視窗。",
+      "reuseAgentWindowHint": "開啟時，新工作階段會優先重複使用相同模式（一般或無痕）、閒置且未聚焦的 Agent 視窗，不再新建視窗；背景重複使用不會切換目前作用中分頁，釋放後曾被聚焦的視窗也會略過。視窗內已有分頁維持使用者作用域，除非明確就地借用。關閉時，每次工作階段都會新建視窗。",
       "reuseAgentWindowScope": "自動儲存至目前瀏覽器設定檔，對新工作階段生效；現有工作階段不受影響。工作階段結束時若視窗內沒有剩餘使用者分頁，Agent 視窗仍會自動關閉。",
       "reuseAgentWindowInfoLabel": "重複使用閒置 Agent 視窗說明"
     },

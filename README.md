@@ -296,7 +296,7 @@ The extension has independent **Automation settings** saved per browser profile:
 | **Confirm before borrowing tabs** | On | Ask before an agent takes control of one of your existing tabs. Turning it off permits borrowing without that prompt. |
 | **Allow requests for human help** | On | Let the agent ask you to handle login, verification, or another step that needs your participation. |
 | **Open Agent Windows minimized** | Off | Start new background Agent Windows directly minimized instead of appearing on screen. Foreground sessions (`--focus`) and recording stay visible. |
-| **Reuse idle Agent Windows** | On | Let new sessions reuse a released, mode-matched Agent Window while leaving its pre-existing tabs untouched and uncontrolled. Empty Agent Windows still close when a session ends. |
+| **Reuse idle Agent Windows** | On | Let new sessions reuse a released, unfocused, mode-matched Agent Window while skipping windows focused at or after release and leaving the active tab unchanged on background starts. Pre-existing tabs stay in user scope unless explicitly borrowed in place. Empty Agent Windows still close when a session ends. |
 
 The borrowing and human-help settings apply to existing and new sessions; legacy `--unattended`, `tab borrow --no-confirm`, and `BSK_REQUEST_HELP=off` inputs cannot override them. Disabling human help does not mean the requested step was completed. Window reuse and minimized startup apply to new sessions. Close the Agent Window to stop its tasks.
 

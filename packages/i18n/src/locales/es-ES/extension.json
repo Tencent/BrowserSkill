@@ -118,7 +118,7 @@
       "openAgentWindowMinimizedScope": "Se guarda automáticamente para este perfil del navegador. Se aplica a las nuevas ventanas del agente en segundo plano; las sesiones explícitas en primer plano y la grabación de acciones siguen abriéndose visiblemente.",
       "openAgentWindowMinimizedInfoLabel": "Acerca de abrir ventanas del agente minimizadas",
       "reuseAgentWindow": "Reutilizar ventanas inactivas del agente",
-      "reuseAgentWindowHint": "Si está activado, las nuevas sesiones reutilizan una ventana inactiva del agente del mismo modo (normal o incógnito) en lugar de abrir una nueva. Las pestañas existentes en esa ventana no se modifican ni las controla el agente. Si está desactivado, cada sesión abre una ventana nueva.",
+      "reuseAgentWindowHint": "Si está activado, las nuevas sesiones reutilizan una ventana inactiva y no enfocada del agente del mismo modo (normal o incógnito) en lugar de abrir una nueva. La reutilización en segundo plano no cambia la pestaña activa y omite las ventanas enfocadas tras su liberación. Las pestañas existentes permanecen en el ámbito del usuario salvo que se tomen prestadas explícitamente en su lugar. Si está desactivado, cada sesión abre una ventana nueva.",
       "reuseAgentWindowScope": "Se guarda automáticamente para este perfil del navegador. Se aplica a las nuevas sesiones; las sesiones existentes no se ven afectadas. Las ventanas del agente sin pestañas de usuario restantes siguen cerrándose al finalizar una sesión.",
       "reuseAgentWindowInfoLabel": "Acerca de reutilizar ventanas inactivas del agente"
     },

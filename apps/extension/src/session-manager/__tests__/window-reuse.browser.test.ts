@@ -23,7 +23,7 @@ import { ReusableAgentWindowLedger } from '@/session-manager/reusable-window-led
 import { AgentWindowRouting } from '@/session-manager/window-routing';
 import { handleSessionStart, handleSessionStop } from '@/tools/session';
 import { handleSnapshot } from '@/tools/observation';
-import { handleTabCreate } from '@/tools/tabs';
+import { handleTabBorrow, handleTabCreate, handleTabList, handleTabReturn } from '@/tools/tabs';
 const check = (ok, message) => { if (!ok) throw new Error(message); };
 const ok = (result) => { check(!result.code, JSON.stringify(result)); return result; };
 const wait = async (fn) => {
@@ -54,12 +54,21 @@ globalThis.run = async (url) => {
     expression, returnByValue: true, awaitPromise: true,
   })).result.value;
   try {
+    const openUserTab = async (windowId, targetUrl, makeActive) => {
+      const tab = await chrome.tabs.create({ windowId, url: 'chrome://newtab/', active: false });
+      await wait(async () => manager.findByWindowId(windowId)?.userAddedTabs?.has(tab.id) === true);
+      await chrome.tabs.update(tab.id, { url: targetUrl, ...(makeActive ? { active: true } : {}) });
+      await wait(async () => {
+        const live = await chrome.tabs.get(tab.id);
+        return Boolean(live.url && live.url.startsWith(targetUrl) && live.status === 'complete');
+      });
+      return tab;
+    };
     // 1. Happy path reuse + doc identity + no eviction + implicit targeting skips user tab.
     globalThis.phase = 'happy-path';
     const s1 = ok(await handleSessionStart(manager, { session_id: 's1' }, { preferences: prefsFor(true) }));
     const winId = s1.agent_window_id;
-    const userTab = await chrome.tabs.create({ windowId: winId, url, active: true });
-    await wait(async () => (await chrome.tabs.get(userTab.id)).status === 'complete');
+    const userTab = await openUserTab(winId, url, true);
     await chrome.scripting.executeScript({
       target: { tabId: userTab.id },
       func: () => { window.__bskReuseMarker = 'alive-user-doc'; },
@@ -73,11 +82,13 @@ globalThis.run = async (url) => {
     const s2Home = [...ctx2.agentCreatedTabs][0];
     check(!ctx2.agentCreatedTabs.has(userTab.id), 'pre-existing user tab became agent-owned');
     check(ctx2.userAddedTabs?.has(userTab.id) === true, 'pre-existing user tab missing from userAddedTabs');
+    // Background reuse must leave the user's active tab active and home tab inactive.
+    check((await chrome.tabs.get(userTab.id)).active === true, 'background reuse stole active tab');
+    check((await chrome.tabs.get(s2Home)).active === false, 'background reuse activated home tab');
     router.sync();
     await new Promise((r) => setTimeout(r, 400));
     check((await chrome.tabs.get(userTab.id)).windowId === winId, 'user tab was evicted');
 
-    await chrome.tabs.update(userTab.id, { active: true });
     const snap = ok(await handleSnapshot(manager, { session_id: 's2' }, { cdp, tabsApi: chrome.tabs }));
     check(snap.tab_id === s2Home, 'snapshot targeted pre-existing user tab instead of home tab');
     const [{ result: marker }] = await chrome.scripting.executeScript({
@@ -85,6 +96,28 @@ globalThis.run = async (url) => {
       func: () => window.__bskReuseMarker,
     });
     check(marker === 'alive-user-doc', 'user document was reloaded or lost');
+
+    // 1b. Pre-existing user tab keeps user scope, can be borrowed/returned in place, and re-borrowed.
+    globalThis.phase = 'in-place-borrow';
+    const userScope = ok(await handleTabList(manager, { session_id: 's2', scope: 'user' }, chrome.tabs));
+    check(userScope.tabs.some((t) => t.tab_id === userTab.id && t.scope === 'user'), 'user tab missing from scope=user');
+    const agentScope = ok(await handleTabList(manager, { session_id: 's2', scope: 'agent' }, chrome.tabs));
+    check(!agentScope.tabs.some((t) => t.tab_id === userTab.id), 'unborrowed user tab leaked into scope=agent');
+    const borrowed = ok(await handleTabBorrow(manager, { session_id: 's2', tab_id: userTab.id }, { cdp, approveBorrow: async () => true }));
+    check(borrowed.original_window_id === winId && borrowed.agent_window_id === winId, 'in-place borrow changed window');
+    check((await chrome.tabs.get(userTab.id)).windowId === winId, 'in-place borrow moved tab');
+    const returned = ok(await handleTabReturn(manager, { session_id: 's2', tab_id: userTab.id }, { cdp }));
+    check(returned.returned_to_window_id === winId, 'in-place return moved tab');
+    check(ctx2.userAddedTabs?.has(userTab.id) === true, 'in-place return did not restore userAddedTabs');
+    const userScopeAfter = ok(await handleTabList(manager, { session_id: 's2', scope: 'user' }, chrome.tabs));
+    check(userScopeAfter.tabs.some((t) => t.tab_id === userTab.id), 'returned tab missing from scope=user');
+    // Re-borrow in place before stopping so stopSession proves it returns in place & releases window.
+    ok(await handleTabBorrow(manager, { session_id: 's2', tab_id: userTab.id }, { cdp, approveBorrow: async () => true }));
+    const [{ result: markerAfterBorrow }] = await chrome.scripting.executeScript({
+      target: { tabId: userTab.id },
+      func: () => window.__bskReuseMarker,
+    });
+    check(markerAfterBorrow === 'alive-user-doc', 'in-place borrow reloaded user document');
 
     // 2. Toggle off opens a new window.
     globalThis.phase = 'toggle-off';
@@ -109,12 +142,13 @@ globalThis.run = async (url) => {
 
     // 4. Closing pre-existing user tab does not terminate the reused session.
     globalThis.phase = 'user-tab-close';
-    const extraUser = await chrome.tabs.create({ windowId: winId, url, active: false });
+    const extraUser = await openUserTab(winId, url, false);
     await chrome.tabs.remove(userTab.id);
     check(manager.has(reused), 'closing pre-existing user tab killed reused session');
 
-    // 5. Simulated SW restart orphan reaping preserves reused window.
+    // 5. Simulated SW restart orphan reaping preserves reused window and in-place borrowed tab.
     globalThis.phase = 'orphan-reap';
+    await manager.stageBorrowedTab(reused, { tabId: extraUser.id, originalWindowId: winId, originalIndex: 1, inPlace: true });
     await new OrphanAgentWindowLedger().readAll();
     const restarted = new SessionManager({
       orphanLedger: new OrphanAgentWindowLedger(),
@@ -123,14 +157,27 @@ globalThis.run = async (url) => {
     const report = await restarted.reapOrphanAgentWindows({
       queryWindowTabs: (w) => chrome.tabs.query({ windowId: w }),
       removeWindow: (w) => chrome.windows.remove(w),
+      returnBorrowedTab: async () => { throw new Error('in-place borrow must not invoke returnBorrowedTab'); },
     });
     check(!report.closedWindowIds.includes(winId), 'orphan reap closed reused window');
     check(report.preservedWindowIds.includes(winId), 'orphan reap did not preserve reused window');
     check((await chrome.tabs.get(extraUser.id)).windowId === winId, 'extra user tab missing after reap');
+    await manager.unstageBorrowedTab(reused, extraUser.id);
+
+    // 5b. Post-release focus skips the released window.
+    globalThis.phase = 'focus-skip';
+    ok(await handleSessionStop(manager, { session_id: reused }, stopDeps));
+    const focusedWin = await chrome.windows.get(winId);
+    if (!focusedWin.focused) {
+      manager.noteWindowFocused(winId);
+      await new Promise((r) => setTimeout(r, 100));
+    }
+    const afterFocus = ok(await handleSessionStart(manager, { session_id: 'after-focus' }, { preferences: prefsFor(true) }));
+    check(afterFocus.agent_window_id !== winId, 'focused or post-release-focused window was reused');
+    ok(await handleSessionStop(manager, { session_id: 'after-focus' }, stopDeps));
 
     // 6. Incognito isolation.
     globalThis.phase = 'incognito';
-    ok(await handleSessionStop(manager, { session_id: reused }, stopDeps));
     const priv = ok(await handleSessionStart(manager, { session_id: 'priv', incognito: true }, { preferences: prefsFor(true) }));
     check(priv.agent_window_id !== winId, 'incognito session reused normal window');
     const privTab = ok(await handleTabCreate(manager, { session_id: 'priv', url }, { cdp }));
@@ -147,10 +194,12 @@ globalThis.run = async (url) => {
 
     return {
       reused: true,
+      inPlaceBorrow: true,
       toggleOff: true,
       concurrent: true,
       userTabCloseSafe: true,
       orphanReapSafe: true,
+      focusSkipped: true,
       incognitoIsolated: true,
       closedFallback: true,
     };
@@ -328,10 +377,12 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("Agent Window reuse in real Chrome
           expect(done?.error).toBeUndefined();
           expect(done?.value).toEqual({
             reused: true,
+            inPlaceBorrow: true,
             toggleOff: true,
             concurrent: true,
             userTabCloseSafe: true,
             orphanReapSafe: true,
+            focusSkipped: true,
             incognitoIsolated: true,
             closedFallback: true,
           });

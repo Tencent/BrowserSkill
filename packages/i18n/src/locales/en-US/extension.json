@@ -118,7 +118,7 @@
       "openAgentWindowMinimizedScope": "Saved automatically for this browser profile. Applies to new background Agent Windows; explicit foreground sessions and action recording still open visibly.",
       "openAgentWindowMinimizedInfoLabel": "About opening Agent Windows minimized",
       "reuseAgentWindow": "Reuse idle Agent Windows",
-      "reuseAgentWindowHint": "When on, new sessions reuse an available idle Agent Window of the same mode (normal or incognito) instead of opening a new window. Existing tabs in that window stay untouched and are not controlled by the agent. When off, each session opens a new window.",
+      "reuseAgentWindowHint": "When on, new sessions reuse an available idle, unfocused Agent Window of the same mode (normal or incognito) instead of opening a new window. Background reuse leaves the active tab unchanged, and windows focused after release are skipped. Pre-existing tabs stay in user scope unless explicitly borrowed in place. When off, each session opens a new window.",
       "reuseAgentWindowScope": "Saved automatically for this browser profile. Applies to new sessions; existing sessions are unaffected. Agent Windows with no remaining user tabs still close when a session ends.",
       "reuseAgentWindowInfoLabel": "About reusing idle Agent Windows"
     },

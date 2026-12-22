@@ -777,6 +777,72 @@ describe("requestBorrowConfirmation", () => {
       vi.unstubAllGlobals();
     }
   });
+
+  it("falls back to the active injectable tab of inPlaceWindowId only when no other user window exists", async () => {
+    const hostWin = userWindowWithActiveTab({
+      windowId: 100,
+      tabId: 20,
+      url: "https://user.example/in-place",
+    });
+    windows.getLastFocused.mockResolvedValue(hostWin);
+    windows.getAll.mockResolvedValue([hostWin]);
+    tabs.get.mockResolvedValue({ id: 20, title: "In-place Tab" });
+    tabs.sendMessage.mockResolvedValue({ type: "borrow-response", allowed: true });
+
+    // Cross-window borrow (no inPlaceWindowId) still fails closed.
+    const noFallback = await requestBorrowConfirmation(20, {
+      deps: {
+        tabs,
+        windows,
+        notifications: null,
+        isAgentWindowId: (id) => id === 100,
+      },
+    });
+    expect(noFallback).toMatchObject({ data: { reason: "confirmation_ui_unavailable" } });
+
+    // In-place borrow with no other user window uses the active injectable tab in window 100.
+    const pendingInPlace = requestBorrowConfirmation(20, {
+      deps: {
+        tabs,
+        windows,
+        notifications: null,
+        isAgentWindowId: (id) => id === 100,
+        inPlaceWindowId: 100,
+      },
+    });
+    await vi.runAllTimersAsync();
+    await expect(pendingInPlace).resolves.toBe(true);
+    expect(tabs.sendMessage).toHaveBeenCalledWith(
+      20,
+      expect.objectContaining({ type: "borrow-request", tabId: 20, isActiveTab: true }),
+    );
+
+    // When another user window exists, it is always preferred over inPlaceWindowId.
+    const otherWin = userWindowWithActiveTab({
+      windowId: 200,
+      tabId: 99,
+      url: "https://other.example/",
+    });
+    windows.getLastFocused.mockResolvedValue(hostWin);
+    windows.getAll.mockResolvedValue([hostWin, otherWin]);
+    tabs.sendMessage.mockClear();
+    tabs.sendMessage.mockResolvedValue({ type: "borrow-response", allowed: true });
+    const pendingWithOther = requestBorrowConfirmation(20, {
+      deps: {
+        tabs,
+        windows,
+        notifications: null,
+        isAgentWindowId: (id) => id === 100,
+        inPlaceWindowId: 100,
+      },
+    });
+    await vi.runAllTimersAsync();
+    await expect(pendingWithOther).resolves.toBe(true);
+    expect(tabs.sendMessage).toHaveBeenCalledWith(
+      99,
+      expect.objectContaining({ type: "borrow-request", tabId: 20, isActiveTab: false }),
+    );
+  });
 });
 
 describe("isInjectableContentScriptUrl", () => {

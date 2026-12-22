@@ -3,9 +3,11 @@ import { type CdpDebuggerApi, ChromiumCdp } from "@/browser-driver/chromium-cdp"
 import type { AgentWindowCreateOptions } from "@/session-manager/agent-window";
 import { SessionManager } from "@/session-manager/manager";
 import { handleHover } from "../interaction";
+import { handleSessionStop } from "../session";
 import { resolveTargetTab } from "../shared";
 import {
   type AgentOverlayResetApi,
+  type ChromeTabsApi,
   type ChromeWindowsApi,
   handleTabBorrow,
   handleTabClose,
@@ -2241,5 +2243,254 @@ it("invalidates an uncommitted borrow reservation on replaceTab so the replaceme
     tab_id: 88,
     original_window_id: 200,
     agent_window_id: 100,
+  });
+});
+
+describe("in-place borrow of pre-existing user tabs in a reused Agent Window", () => {
+  it("lists unborrowed userAddedTabs under scope=user and keeps them excluded from scope=agent", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("in-place-list");
+    ctx.agentCreatedTabs.add(10);
+    ctx.userAddedTabs = new Set([20]);
+    const tabs = fakeChromeTabsApi([
+      { id: 10, windowId: 100, url: "about:blank", title: "Home", active: false },
+      { id: 20, windowId: 100, url: "https://user.example/keep", title: "Keep", active: true },
+      { id: 30, windowId: 200, url: "https://other.example/", title: "Other", active: true },
+    ]);
+
+    const userRes = await handleTabList(sm, { session_id: "in-place-list", scope: "user" }, tabs);
+    if ("code" in userRes) throw new Error(JSON.stringify(userRes));
+    expect(userRes.tabs.map((t) => t.tab_id)).toEqual([20, 30]);
+    expect(userRes.tabs.every((t) => t.scope === "user")).toBe(true);
+
+    const agentRes = await handleTabList(sm, { session_id: "in-place-list", scope: "agent" }, tabs);
+    if ("code" in agentRes) throw new Error(JSON.stringify(agentRes));
+    expect(agentRes.tabs.map((t) => t.tab_id)).toEqual([10]);
+
+    const allRes = await handleTabList(sm, { session_id: "in-place-list", scope: "all" }, tabs);
+    if ("code" in allRes) throw new Error(JSON.stringify(allRes));
+    expect(allRes.tabs.map((t) => [t.tab_id, t.scope])).toEqual([
+      [10, "agent"],
+      [20, "user"],
+      [30, "user"],
+    ]);
+  });
+
+  it("borrows and returns userAddedTabs in place, preserves them on denial/rollback, and releases the window on stop", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("in-place-borrow");
+    const homeTabId = [...ctx.agentCreatedTabs][0];
+    ctx.userAddedTabs = new Set([20]);
+    const state: FakeTabState = {
+      tabs: new Map([
+        [
+          homeTabId,
+          {
+            id: homeTabId,
+            windowId: 100,
+            index: 0,
+            active: false,
+            url: "about:blank",
+          } as chrome.tabs.Tab,
+        ],
+        [
+          20,
+          {
+            id: 20,
+            windowId: 100,
+            index: 1,
+            active: true,
+            url: "https://user.example/keep",
+          } as chrome.tabs.Tab,
+        ],
+      ]),
+      nextTabId: 50,
+      windowsClosed: new Set(),
+    };
+    const { api, spies } = makeTabMutationApi(state);
+    const { api: windowsApi, spies: winSpies } = makeWindowsApi(state, { createWindowId: 999 });
+    const resetAgentOverlays = vi.fn(async () => {});
+    const releaseSessionTab = vi.fn(async () => {});
+
+    // 1) Denial keeps tab in userAddedTabs.
+    const denied = await handleTabBorrow(
+      sm,
+      { session_id: "in-place-borrow", tab_id: 20 },
+      { tabs: api, approveBorrow: async () => false },
+    );
+    expect(denied).toMatchObject({ code: "cancelled", data: { reason: "user_denied" } });
+    expect(ctx.userAddedTabs.has(20)).toBe(true);
+    expect(ctx.borrowedTabs.has(20)).toBe(false);
+
+    // 2) pendingRoutingTabs (not userAddedTabs) stays rejected with borrow_agent_window_tab.
+    state.tabs.set(25, {
+      id: 25,
+      windowId: 100,
+      index: 2,
+      url: "https://ext.example/",
+    } as chrome.tabs.Tab);
+    ctx.pendingRoutingTabs = new Set([25]);
+    const rejectedPending = await handleTabBorrow(
+      sm,
+      { session_id: "in-place-borrow", tab_id: 25 },
+      { tabs: api, approveBorrow: async () => true },
+    );
+    expect(rejectedPending).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "borrow_agent_window_tab" },
+    });
+    state.tabs.delete(25);
+    ctx.pendingRoutingTabs.delete(25);
+
+    // 3) Post-commit activation failure rolls back in place without moving and restores userAddedTabs.
+    const origUpdate = api.update;
+    api.update = vi.fn(async () => {
+      throw new Error("activation failed");
+    });
+    const rollbackRes = await handleTabBorrow(
+      sm,
+      { session_id: "in-place-borrow", tab_id: 20 },
+      {
+        tabs: api,
+        windows: windowsApi,
+        agentOverlayReset: { resetAgentOverlays },
+        cdp: { releaseSessionTab },
+        approveBorrow: async () => true,
+      },
+    );
+    expect(rollbackRes).toMatchObject({ code: "cdp_failed" });
+    expect(spies.move).not.toHaveBeenCalled();
+    expect(winSpies.create).not.toHaveBeenCalled();
+    expect(ctx.borrowedTabs.has(20)).toBe(false);
+    expect(ctx.userAddedTabs.has(20)).toBe(true);
+
+    // Restore update mock.
+    api.update = origUpdate;
+
+    // 4) Approved in-place borrow passes inPlaceWindowId, skips tabs.move, and enters scope=agent.
+    const approveBorrow = vi.fn(async () => true);
+    const borrowed = await handleTabBorrow(
+      sm,
+      { session_id: "in-place-borrow", tab_id: 20 },
+      { tabs: api, windows: windowsApi, approveBorrow },
+    );
+    expect(approveBorrow).toHaveBeenCalledWith(
+      expect.objectContaining({ sessionId: "in-place-borrow", tabId: 20, inPlaceWindowId: 100 }),
+    );
+    expect(borrowed).toEqual({
+      tab_id: 20,
+      original_window_id: 100,
+      original_index: 1,
+      agent_window_id: 100,
+    });
+    expect(ctx.userAddedTabs.has(20)).toBe(false);
+    expect(ctx.borrowedTabs.get(20)).toMatchObject({
+      tabId: 20,
+      originalWindowId: 100,
+      originalIndex: 1,
+      inPlace: true,
+    });
+    expect(spies.move).not.toHaveBeenCalled();
+
+    const agentListAfterBorrow = await handleTabList(
+      sm,
+      { session_id: "in-place-borrow", scope: "agent" },
+      api as unknown as ChromeTabsApi,
+    );
+    if ("code" in agentListAfterBorrow) throw new Error(JSON.stringify(agentListAfterBorrow));
+    expect(agentListAfterBorrow.tabs.map((t) => t.tab_id).sort()).toEqual([homeTabId, 20].sort());
+
+    // 5) Explicit tab_return keeps the tab in window 100, resets overlays/CDP, and restores user scope.
+    resetAgentOverlays.mockClear();
+    releaseSessionTab.mockClear();
+    const returned = await handleTabReturn(
+      sm,
+      { session_id: "in-place-borrow", tab_id: 20 },
+      {
+        tabs: api,
+        windows: windowsApi,
+        agentOverlayReset: { resetAgentOverlays },
+        cdp: { releaseSessionTab },
+      },
+    );
+    expect(returned).toEqual({
+      tab_id: 20,
+      returned_to_window_id: 100,
+      returned_to_index: 1,
+    });
+    expect(spies.move).not.toHaveBeenCalled();
+    expect(winSpies.create).not.toHaveBeenCalled();
+    expect(resetAgentOverlays).toHaveBeenCalledWith(20, "in-place-borrow");
+    expect(releaseSessionTab).toHaveBeenCalledWith("in-place-borrow", 20);
+    expect(ctx.borrowedTabs.has(20)).toBe(false);
+    expect(ctx.userAddedTabs.has(20)).toBe(true);
+
+    const userListAfterReturn = await handleTabList(
+      sm,
+      { session_id: "in-place-borrow", scope: "user" },
+      api as unknown as ChromeTabsApi,
+    );
+    if ("code" in userListAfterReturn) throw new Error(JSON.stringify(userListAfterReturn));
+    expect(userListAfterReturn.tabs.map((t) => t.tab_id)).toEqual([20]);
+
+    // 6) Re-borrow in place and stop session -> returns in place and releases the window.
+    const reborrowed = await handleTabBorrow(
+      sm,
+      { session_id: "in-place-borrow", tab_id: 20 },
+      { tabs: api, windows: windowsApi, approveBorrow: async () => true },
+    );
+    expect(reborrowed).toMatchObject({ tab_id: 20, agent_window_id: 100 });
+    const stopped = await handleSessionStop(
+      sm,
+      { session_id: "in-place-borrow" },
+      {
+        tabsQuery: { get: api.get, query: (q) => api.query!(q) },
+        tabManagement: {
+          tabs: api,
+          windows: windowsApi,
+          agentOverlayReset: { resetAgentOverlays },
+        },
+        cdp: { detachSession: async () => {}, releaseSessionTab },
+      },
+    );
+    expect(stopped).toMatchObject({ returned_tab_ids: [20], window_released: true });
+    expect(spies.move).not.toHaveBeenCalled();
+    expect(state.tabs.has(20)).toBe(true);
+    expect(state.tabs.has(homeTabId)).toBe(false);
+  });
+
+  it("switches to normal cross-window borrow if the user moves the tab out during approval", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("in-place-race");
+    ctx.userAddedTabs = new Set([20]);
+    const state: FakeTabState = {
+      tabs: new Map([
+        [20, { id: 20, windowId: 100, index: 0, url: "https://user.example/" } as chrome.tabs.Tab],
+      ]),
+      nextTabId: 50,
+      windowsClosed: new Set(),
+    };
+    const { api, spies } = makeTabMutationApi(state);
+    const res = await handleTabBorrow(
+      sm,
+      { session_id: "in-place-race", tab_id: 20 },
+      {
+        tabs: api,
+        approveBorrow: async () => {
+          state.tabs.get(20)!.windowId = 200;
+          state.tabs.get(20)!.index = 3;
+          return true;
+        },
+      },
+    );
+    expect(res).toEqual({
+      tab_id: 20,
+      original_window_id: 200,
+      original_index: 3,
+      agent_window_id: 100,
+    });
+    expect(spies.move).toHaveBeenCalledWith(20, { windowId: 100, index: -1 });
+    expect(ctx.borrowedTabs.get(20)?.inPlace).toBeUndefined();
+    expect(ctx.userAddedTabs.has(20)).toBe(false);
   });
 });

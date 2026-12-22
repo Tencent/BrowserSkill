@@ -750,6 +750,7 @@ export default defineBackground(() => {
           // overlay — Agent Windows boot on about:blank, which has no
           // content script, so they cannot surface an authorization decision.
           isAgentWindowId: (windowId) => sessions.findByWindowId(windowId) !== null,
+          ...(ctx.inPlaceWindowId !== undefined ? { inPlaceWindowId: ctx.inPlaceWindowId } : {}),
           // Resolve i18n strings per-borrow so language switches take effect
           // without re-creating the dispatcher.
           notificationCopy: makeBorrowNotificationCopy(),

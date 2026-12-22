@@ -118,7 +118,7 @@
       "openAgentWindowMinimizedScope": "自动保存到当前浏览器配置，对新建的后台 Agent 窗口生效；显式前台打开的会话和操作录制仍会正常显示窗口。",
       "openAgentWindowMinimizedInfoLabel": "最小化打开 Agent 窗口说明",
       "reuseAgentWindow": "复用闲置 Agent 窗口",
-      "reuseAgentWindowHint": "开启时，新会话会优先复用同模式（普通或无痕）的闲置 Agent 窗口，不再新建窗口；窗口内已有的标签页会保持原样，不会被 Agent 控制。关闭时，每次会话都会新建窗口。",
+      "reuseAgentWindowHint": "开启时，新会话会优先复用同模式（普通或无痕）、闲置且未聚焦的 Agent 窗口，不再新建窗口；后台复用不会切换当前活动标签页，释放后曾被聚焦的窗口也会跳过。窗口内已有标签页保持用户作用域，除非显式就地借用。关闭时，每次会话都会新建窗口。",
       "reuseAgentWindowScope": "自动保存到当前浏览器配置，对新会话生效；已有会话不受影响。会话结束时若窗口内没有剩余用户标签页，Agent 窗口仍会自动关闭。",
       "reuseAgentWindowInfoLabel": "复用闲置 Agent 窗口说明"
     },
