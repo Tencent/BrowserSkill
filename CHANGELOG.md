@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Preserved browser WebSocket disconnect causes in `transport_reason` (with updated `data` fields and recovery hint) while keeping `input_outcome_unknown` as the primary `reason` / `effect_state` for uncertain input outcomes, and captured the browser ID before dispatch so disconnect cleanup cannot drop it (Refs #334).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
