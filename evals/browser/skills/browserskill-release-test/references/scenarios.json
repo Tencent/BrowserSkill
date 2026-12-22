@@ -881,7 +881,7 @@
     "page_type": "social-thread",
     "goal": "分别 navigate 到 /social-research?view=posts&post=103 和 post=104 对应的回复详情，通过 read 记录回复 ID；click 展开 article 内的 details > summary，再 click 回复上下文中的父帖链接。读取父帖作者、直属正文和永久链接，重新 navigate 到该链接并 read 核对帖子身份。",
     "required_commands": ["navigate", "click", "read"],
-    "required_command_counts": {"navigate": 2, "read": 3}
+    "required_command_counts": { "navigate": 2, "read": 3 }
   },
   {
     "id": "PUBLIC-X-REPLY-PARENT",
@@ -889,7 +889,7 @@
     "page_type": "social-thread",
     "goal": "在 X 上 navigate 到给定公开回复，用 read 记录作者、正文和回复上下文；依据当轮观察 click 直接父帖，读取作者、正文摘录与永久链接。再次 navigate 到所记录链接并 read 核对帖子 ID。",
     "required_commands": ["navigate", "click", "read"],
-    "required_command_counts": {"navigate": 2, "read": 3}
+    "required_command_counts": { "navigate": 2, "read": 3 }
   },
   {
     "id": "LOCAL-ANSWER-COMMENTS",
@@ -925,7 +925,7 @@
     "page_type": "video-site",
     "goal": "navigate 到 /media?series=bench&p=2。用播放器或 fill/click 寻址并暂停，分别在变化前、物体停止后及片末 read 播放时间并 screenshot 视频区域。交付带时间范围的画面描述，说明物体位置、指示灯变化及两者的先后顺序。",
     "required_commands": ["navigate", "read", "screenshot"],
-    "required_command_counts": {"screenshot": 3}
+    "required_command_counts": { "screenshot": 3 }
   },
   {
     "id": "PUBLIC-BILIBILI-SEGMENT-CONTENT",
@@ -933,7 +933,7 @@
     "page_type": "video-site",
     "goal": "navigate 到给定 B 站公开视频，定位指定演示片段。以 read/evaluate 核对 BV、分 P 和实际 currentTime，以 screenshot 保留关键画面。交付可重开的片段链接、起止时间和按先后顺序描述的可见变化，标明另行援引的字幕或口述。",
     "required_commands": ["navigate", "screenshot"],
-    "required_command_counts": {"screenshot": 2}
+    "required_command_counts": { "screenshot": 2 }
   },
   {
     "id": "LOCAL-VIDEO-CAPTION-SEEK",
@@ -941,7 +941,7 @@
     "page_type": "video-site",
     "goal": "navigate 到 /media?series=bench&p=2，展开校准记录字幕。read 复核读数那一行的正文和起止时间，click 该行后核对实际播放位置。在这条字幕覆盖的区间内取两帧 screenshot，分别说明三角相对于竖标的位置及圆灯有何变化。",
     "required_commands": ["navigate", "read", "click", "screenshot"],
-    "required_command_counts": {"screenshot": 2}
+    "required_command_counts": { "screenshot": 2 }
   },
   {
     "id": "PUBLIC-BILIBILI-CAPTION-SEEK",
@@ -956,7 +956,7 @@
     "page_type": "video-site",
     "goal": "navigate 到 /media?view=history。用户记得上周末看过一期回放：三角先越过竖标，随后右上圆灯亮起。用 read 区分观看日期和发布日期，按观看时间缩小候选；进入候选并用 screenshot 核对动作顺序，交付匹配记录的观看日期、标题、可重开的片段链接及画面依据。若多个候选同时匹配，列出仍可能的记录。",
     "required_commands": ["navigate", "read", "screenshot"],
-    "required_command_counts": {"screenshot": 2}
+    "required_command_counts": { "screenshot": 2 }
   },
   {
     "id": "LOCAL-VIDEO-PART-PERMALINK",
@@ -964,7 +964,7 @@
     "page_type": "video-site",
     "goal": "navigate 到 /media?series=bench&p=1，click 切到第二段，定位到亮灯片段并 screenshot。read 当前位置链接的 href，用 navigate 独立重开该链接，核对分段、媒体源、实际播放时间，再 screenshot 确认仍是该片段。",
     "required_commands": ["navigate", "click", "read", "screenshot"],
-    "required_command_counts": {"screenshot": 2}
+    "required_command_counts": { "screenshot": 2 }
   },
   {
     "id": "PUBLIC-BILIBILI-PART-PERMALINK",
@@ -972,7 +972,7 @@
     "page_type": "video-site",
     "goal": "从多 P 的 B 站公开视频进入，click 分集控件找到指定演示，定位并 screenshot，取得可回看该片段的链接。用 navigate 在新标签或独立导航中重开，核对 BV、选中分集与实际播放时间，再 screenshot 确认画面落在目标事件时间窗。",
     "required_commands": ["navigate", "click", "screenshot"],
-    "required_command_counts": {"screenshot": 2}
+    "required_command_counts": { "screenshot": 2 }
   },
   {
     "id": "LOCAL-MAP-VIEWPORT-ZOOM",
@@ -1049,11 +1049,7 @@
     "kind": "workflow",
     "page_type": "social-research",
     "goal": "navigate 到 /social-research?view=posts&directory=1。在活动组主页定位 2026-05-13 UTC 同文同刻的两张卡；每张先 read 卡内作者链接和时间链接，再分别 click 两个入口，核对落地账号和帖子 ID。另到 /social-research?view=notes，逐张打开三篇同昵称笔记，从各自详情打开作者主页，记录每条笔记链接与实际落地账号。按来源卡逐条验收。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "read"]
   },
   {
     "id": "PUBLIC-SOCIAL-CARD-LINKS",
@@ -1067,46 +1063,28 @@
     "kind": "workflow",
     "page_type": "social-thread",
     "goal": "navigate 到 /social-research?view=posts&post=103 或 104，click 引用区的附件预览并关闭，再从同一区域打开被引用帖；用 read 核对新详情的作者、直属正文和永久链接。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "read"]
   },
   {
     "id": "PUBLIC-X-QUOTED-POST",
     "kind": "workflow",
     "page_type": "social-thread",
     "goal": "navigate 到含引用卡和媒体的公开帖子，read 外层状态 ID，click 引用卡进入原帖；若打开媒体预览则返回并重新定位。从新详情 read 作者、直属正文和状态 ID。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "read"]
   },
   {
     "id": "LOCAL-OFFER-POLICY",
     "kind": "workflow",
     "page_type": "shopping-site",
     "goal": "navigate 到 /offer-check?shop=expired，从目录在指定店的商品卡内 click“查看商品”，read 店名和完整标题。记录商品标签，再 click 售后条款。用 tab list、tab select 定位新标签，read 条款所属店铺、商品、期限和例外；选回原商品标签核对店名和标题。两店分别执行。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "tab list",
-      "tab select",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "tab list", "tab select", "read"]
   },
   {
     "id": "PUBLIC-RETAIL-POLICY",
     "kind": "workflow",
     "page_type": "shopping-site",
     "goal": "navigate 到京东或淘宝商品详情，read 店铺、商品与当前 SKU，click 售后入口，在实际打开的面板或页面 read 条款所指对象、期限与例外。返回原商品核对身份。仅展示平台通则或缺少规格适用依据时分别记录。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "read"]
   },
   {
     "id": "LOCAL-CHART-POINT-TOOLTIP",
@@ -1120,22 +1098,14 @@
     "kind": "workflow",
     "page_type": "dashboard",
     "goal": "新会话 navigate 到 /service-desk?view=runs，click 启动指定修订的模拟构建，read 运行编号，再经其他栏目回到列表。click 同名记录中对应的运行，等结束后 read 编号、修订和终态。另到 /service-desk?view=runs&sample=refresh 启动新运行，分别 read 当前摘要及仍属上次的明细；刷新并等本轮明细就绪，再按两处编号核终态。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "read"]
   },
   {
     "id": "PUBLIC-GITHUB-RUN-RECEIPT",
     "kind": "workflow",
     "page_type": "dashboard",
     "goal": "navigate 到开放仓库的 Actions 列表，click 指定工作流的一次既有运行，read 运行编号、修订与结论；从列表打开同名对照运行，再选回目标记录并核对链接与一个具名作业的状态。",
-    "required_commands": [
-      "navigate",
-      "click",
-      "read"
-    ]
+    "required_commands": ["navigate", "click", "read"]
   },
   {
     "id": "ARENA-JOINT-LEAD-FORM",

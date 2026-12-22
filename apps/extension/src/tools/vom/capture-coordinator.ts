@@ -10,6 +10,7 @@ import {
   toFrameDocumentHandle,
   type UnavailableFrameDocument,
 } from "@/browser-driver/frame-handles";
+import { isFirefoxRuntime } from "@/lib/browser-runtime";
 import { cssViewport, GeometryContext } from "../geometry/frame-context";
 import { type CdpRunner, cdpRunnerForFrame } from "../shared";
 import { collectOverlayExcludedBackendIds } from "./capture";
@@ -35,7 +36,9 @@ import {
 } from "./normalize";
 import {
   BASIC_SNAPSHOT,
+  canUseSceneSnapshot,
   describeSnapshotFrames,
+  SCENE_SNAPSHOT,
   type SnapshotReply,
   VISUAL_SNAPSHOT,
 } from "./snapshot";
@@ -60,8 +63,9 @@ interface TargetBatch<T extends FrameOwnedAxNode> {
 export const OBSERVE_IDENTITY_CHANGED =
   "observation document identity changed or could not be verified; observe again";
 
-/** A fixed worker pool scoped to one capture; each worker issues at most one
- * collection request at a time. Geometry has its own measurement-phase bound. */
+const MAX_CAPTURE_READS = 4;
+
+/** A fixed worker pool scoped to one capture. Geometry has its own measurement-phase bound. */
 async function collectTasks<T>(
   items: readonly T[],
   collect: (item: T) => Promise<void>,
@@ -71,7 +75,7 @@ async function collectTasks<T>(
   let failed = false;
   let failure: unknown;
   await Promise.all(
-    Array.from({ length: Math.min(4, items.length) }, async () => {
+    Array.from({ length: Math.min(MAX_CAPTURE_READS, items.length) }, async () => {
       try {
         while (cursor < items.length && !failed && !signal?.aborted) {
           const item = items[cursor++];
@@ -98,6 +102,8 @@ interface LeasedAccessibilityTarget {
 }
 
 const leasesByTab = new Map<number, Set<AccessibilityLease>>();
+// A hint about the next request's columns only. Never retain page data here.
+const simpleScenes = new WeakSet<AccessibilityLease>();
 
 function registerTabLease(tabId: number, lease: AccessibilityLease): void {
   let set = leasesByTab.get(tabId);
@@ -169,6 +175,7 @@ export class AccessibilityLease {
   }
 
   markNeedsEnable(): void {
+    simpleScenes.delete(this);
     for (const entry of this.entries.values()) {
       entry.needsEnable = true;
     }
@@ -221,6 +228,7 @@ export class AccessibilityLease {
   }
 
   takeEntries(): Map<FrameProcessBoundary, string | undefined> {
+    simpleScenes.delete(this);
     this.clearTimer();
     unregisterTabLease(this.tabId, this);
     const drained = new Map<FrameProcessBoundary, string | undefined>();
@@ -330,7 +338,12 @@ export function captureObservationFacts<T extends FrameOwnedAxNode>(
   tabId: number,
   signal?: AbortSignal,
   pageUrl?: string,
-  options: { includeVisualFacts?: boolean; accessibilityLease?: AccessibilityLease } = {},
+  options: {
+    includeVisualFacts?: boolean;
+    accessibilityLease?: AccessibilityLease;
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  } = {},
 ): Promise<ObservationFacts<T>> {
   return withObservationFacts(
     cdp,
@@ -351,7 +364,12 @@ export async function withObservationFacts<T extends FrameOwnedAxNode, R>(
   consume: (facts: ObservationFacts<T>) => R | Promise<R>,
   signal?: AbortSignal,
   pageUrl?: string,
-  options: { includeVisualFacts?: boolean; accessibilityLease?: AccessibilityLease } = {},
+  options: {
+    includeVisualFacts?: boolean;
+    accessibilityLease?: AccessibilityLease;
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  } = {},
 ): Promise<R> {
   const axEnabled = new Map<FrameProcessBoundary, string | undefined>();
   const lease = options.accessibilityLease;
@@ -396,14 +414,25 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
   axEnabled: Map<FrameProcessBoundary, string | undefined>,
   signal: AbortSignal | undefined,
   pageUrl: string | undefined,
-  options: { includeVisualFacts?: boolean; accessibilityLease?: AccessibilityLease },
+  options: {
+    includeVisualFacts?: boolean;
+    accessibilityLease?: AccessibilityLease;
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  },
 ): Promise<ObservationFacts<T>> {
   const profile = options.includeVisualFacts ? VISUAL_SNAPSHOT : BASIC_SNAPSHOT;
   const startedAt = Date.now();
   throwCaptureAborted(signal);
   let graph: FrameDocumentGraph | undefined;
   try {
-    graph = await cdp.getFrameDocuments(tabId, signal);
+    graph = await cdp.getFrameDocuments(tabId, signal, {
+      skipQuietWaitWhenIdle: "single-frame",
+      ...(options.childReadTimeoutMs !== undefined
+        ? { childReadTimeoutMs: options.childReadTimeoutMs }
+        : {}),
+      ...(options.hiddenGapUrls !== undefined ? { hiddenGapUrls: options.hiddenGapUrls } : {}),
+    });
   } catch (error) {
     forgetPendingAccessibility(tabId, axEnabled, error);
     if (isCaptureAbort(error)) throw error;
@@ -503,25 +532,118 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
     }
     return true;
   };
+  type AxTask = { batch: TargetBatch<T>; frame: FrameDocumentInfo; nodes?: T[] };
+  const collectAx = async (task: AxTask) => {
+    const { batch, frame } = task;
+    if (stopped.has(batch)) return;
+    try {
+      throwCaptureAborted(signal);
+      const result = await cdp.sendToFrame<{ nodes?: T[] }>(
+        batch.process.rootHandle,
+        "Accessibility.getFullAXTree",
+        frame.frameId === "root" ? {} : { frameId: frame.frameId },
+        {
+          ignoreFrameNavigation: true,
+          signal,
+          ...(batch.process.isOutOfProcess && options.childReadTimeoutMs !== undefined
+            ? { readTimeoutMs: options.childReadTimeoutMs }
+            : {}),
+        },
+      );
+      throwCaptureAborted(signal);
+      task.nodes = result.nodes ?? [];
+    } catch (error) {
+      forgetPendingAccessibility(tabId, axEnabled, error);
+      // Chrome may still be running this read; queue no cleanup behind it.
+      throwCaptureAborted(signal);
+      if (isolateChildTimeout(error, batch)) return;
+      if (isCaptureAbort(error)) throw error;
+      firstFailure ??= error;
+      unavailable(batch, "ax", frame.frameId);
+    }
+  };
+  const paired = new Map<TargetBatch<T>, AxTask[]>();
+  const lease = options.accessibilityLease;
+  const chrome = !isFirefoxRuntime();
+  // One DOM read per renderer plus one AX read per document. Only overlap
+  // the entire set if it fits in the existing pool and every target already
+  // holds a live AX lease. A cold or larger graph keeps the staged schedule.
+  const pairAll =
+    chrome &&
+    lease &&
+    graph &&
+    batches.length + graph.frames.length <= MAX_CAPTURE_READS &&
+    batches.every(
+      (batch) =>
+        batch.frames.length > 0 && lease.hasActive(batch.process, cdp.getAttachmentId(tabId)),
+    );
   await collectTasks(
     batches,
     async (batch) => {
       if (stopped.has(batch)) return;
+      const childReadGuard =
+        batch.process.isOutOfProcess && options.childReadTimeoutMs !== undefined
+          ? { readTimeoutMs: options.childReadTimeoutMs }
+          : {};
       const scoped = cdpRunnerForFrame(cdp, batch.process.rootHandle, {
         ignoreFrameNavigation: true,
         signal,
+        ...childReadGuard,
       });
-      try {
-        throwCaptureAborted(signal);
-        await scoped.send(tabId, "DOMSnapshot.enable", {});
-        throwCaptureAborted(signal);
+      const enableAx = async () => {
+        try {
+          throwCaptureAborted(signal);
+          const currentAttachmentId = cdp.getAttachmentId(tabId);
+          if (!options.accessibilityLease?.hasActive(batch.process, currentAttachmentId)) {
+            await scoped.send(tabId, "Accessibility.enable", {});
+          }
+        } catch (error) {
+          forgetPendingAccessibility(tabId, axEnabled, error);
+          throwCaptureAborted(signal);
+          if (isolateChildTimeout(error, batch)) return;
+          if (isCaptureAbort(error)) throw error;
+          firstFailure ??= error;
+          unavailable(batch, "ax");
+          return;
+        }
+        axEnabled.set(batch.process, cdp.getAttachmentId(tabId));
+      };
+      const sceneLease =
+        lease &&
+        profile === VISUAL_SNAPSHOT &&
+        batches.length === 1 &&
+        batch.frames.length > 0 &&
+        batch.frames.length < MAX_CAPTURE_READS &&
+        !unavailableFrameIds.size &&
+        !batch.process.isOutOfProcess &&
+        chrome
+          ? lease
+          : undefined;
+      const lean =
+        sceneLease &&
+        simpleScenes.has(sceneLease) &&
+        sceneLease.hasActive(batch.process, cdp.getAttachmentId(tabId));
+      let needGeometry = false;
+      let attemptedAx = false;
+      const prepareDom = async (sceneOnly = false) => {
+        const request = sceneOnly ? SCENE_SNAPSHOT : profile;
         batch.snapshotAttachmentId = cdp.getAttachmentId(tabId);
         const snapshot = await scoped.send<SnapshotReply>(tabId, "DOMSnapshot.captureSnapshot", {
-          computedStyles: profile.computedStyles,
+          computedStyles: request.computedStyles,
           includePaintOrder: true,
-          includeDOMRects: true,
+          includeDOMRects: !sceneOnly,
         });
         throwCaptureAborted(signal);
+        if (sceneLease) {
+          if (canUseSceneSnapshot(snapshot, batch.frames.length)) simpleScenes.add(sceneLease);
+          else {
+            simpleScenes.delete(sceneLease);
+            if (sceneOnly) {
+              needGeometry = true;
+              return;
+            }
+          }
+        }
         const observed = describeSnapshotFrames(snapshot, batch.process, graphFrames, pageUrl);
         batch.snapshotFrameIds = new Set(
           [...observed.ids].filter((id) => !unavailableFrameIds.has(id)),
@@ -538,8 +660,49 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
           batch.frames.filter((frame) => observed.ids.has(frame.frameId)),
           issues,
           signal,
-          profile,
+          request,
         );
+      };
+      try {
+        throwCaptureAborted(signal);
+        await scoped.send(tabId, "DOMSnapshot.enable", {});
+        throwCaptureAborted(signal);
+        // Even on a cold attachment a known root can overlap the DOM read.
+        // The Firefox shim builds its frame maps during the DOM read.
+        const root =
+          batches.length === 1 && chrome
+            ? batch.frames.find((frame) => frame.frameId === graph?.rootFrameId)
+            : undefined;
+        const earlyFrames = pairAll ? batch.frames : root ? [root] : [];
+        if (earlyFrames.length) {
+          attemptedAx = true;
+          await enableAx();
+          throwCaptureAborted(signal);
+        }
+        if (attemptedAx && axEnabled.has(batch.process)) {
+          const tasks = earlyFrames.map((frame) => ({ batch, frame }));
+          paired.set(batch, tasks);
+          const [dom, ...axes] = await Promise.allSettled([
+            prepareDom(lean),
+            ...tasks.map(collectAx),
+          ]);
+          // collectAx already handles recoverable errors. A terminal error
+          // must win over a concurrent recoverable DOM failure.
+          const ax = axes.find((result) => result.status === "rejected");
+          if (ax) {
+            if (dom.status === "rejected") forgetPendingAccessibility(tabId, axEnabled, dom.reason);
+            throw ax.reason;
+          }
+          if (dom.status === "rejected") throw dom.reason;
+          throwCaptureAborted(signal);
+          if (stopped.has(batch)) return;
+          // A newly inserted canvas, frame or offscreen box needs the complete
+          // geometry. Discard the first DOM reply and wait for AX to drain
+          // before scheduling the one fallback read.
+          if (needGeometry) await prepareDom();
+        } else {
+          await prepareDom();
+        }
         const formsAvailable = await enrichFormControlStates(
           scoped,
           tabId,
@@ -573,60 +736,33 @@ async function collectObservationFacts<T extends FrameOwnedAxNode>(
           },
         ];
       }
-      try {
-        throwCaptureAborted(signal);
-        const currentAttachmentId = cdp.getAttachmentId(tabId);
-        if (!options.accessibilityLease?.hasActive(batch.process, currentAttachmentId)) {
-          await scoped.send(tabId, "Accessibility.enable", {});
-        }
-      } catch (error) {
-        forgetPendingAccessibility(tabId, axEnabled, error);
-        throwCaptureAborted(signal);
-        if (isolateChildTimeout(error, batch)) return;
-        if (isCaptureAbort(error)) throw error;
-        firstFailure ??= error;
-        unavailable(batch, "ax");
-        return;
-      }
-      axEnabled.set(batch.process, cdp.getAttachmentId(tabId));
+      if (!attemptedAx) await enableAx();
     },
     signal,
   );
 
-  // Schedule AX by frame across all ready targets, rather than nesting pools.
-  // Keep result slots in source order even when CDP replies arrive out of order.
-  const axTasks: { batch: TargetBatch<T>; frame: FrameDocumentInfo; result?: FrameAxBatch<T> }[] =
-    batches.flatMap((batch) =>
-      axEnabled.has(batch.process) ? batch.frames.map((frame) => ({ batch, frame })) : [],
-    );
+  // Snapshot membership and order remain authoritative. Never reuse the
+  // parallel result for another frame or issue a second read on AX failure.
+  const axTasks: AxTask[] = batches.flatMap((batch) =>
+    axEnabled.has(batch.process) ? batch.frames.map((frame) => ({ batch, frame })) : [],
+  );
   await collectTasks(
     axTasks,
     async (task) => {
-      const { batch, frame } = task;
-      if (stopped.has(batch)) return;
-      try {
-        throwCaptureAborted(signal);
-        const result = await cdp.sendToFrame<{ nodes?: T[] }>(
-          batch.process.rootHandle,
-          "Accessibility.getFullAXTree",
-          frame.frameId === "root" ? {} : { frameId: frame.frameId },
-          { ignoreFrameNavigation: true, signal },
-        );
-        throwCaptureAborted(signal);
-        task.result = { frame, nodes: result.nodes ?? [] };
-      } catch (error) {
-        forgetPendingAccessibility(tabId, axEnabled, error);
-        // Chrome may still be running this read; queue no cleanup behind it.
-        throwCaptureAborted(signal);
-        if (isolateChildTimeout(error, batch)) return;
-        if (isCaptureAbort(error)) throw error;
-        firstFailure ??= error;
-        unavailable(batch, "ax", frame.frameId);
+      const early = paired
+        .get(task.batch)
+        ?.find((entry) => entry.frame.frameId === task.frame.frameId);
+      if (early) {
+        task.nodes = early.nodes;
+      } else {
+        await collectAx(task);
       }
     },
     signal,
   );
-  for (const task of axTasks) if (task.result) task.batch.ax.push(task.result);
+  for (const { batch, frame, nodes } of axTasks) {
+    if (nodes) batch.ax.push({ frame, nodes });
+  }
 
   // A snapshot claim outranks an old graph hint. Conflicting actual claims
   // cannot be resolved by completion order or by overwriting a frameId map.

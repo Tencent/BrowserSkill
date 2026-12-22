@@ -233,3 +233,165 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
   },
   30_000,
 );
+
+const componentPage = `<!doctype html><style>body{margin:0;font:16px sans-serif}.b{display:block;margin:10px}
+  #shade{position:absolute;left:0;top:0;width:200px;height:700px}</style>
+<button class="b" id="icon" aria-label="Close" style="width:60px;height:40px;padding:0;border:0"><x-icon></x-icon></button>
+<button class="b" id="closed" aria-label="Dismiss" style="width:60px;height:40px;padding:0;border:0"><x-closed-icon></x-closed-icon></button>
+<x-button class="b" id="slotted">Save changes</x-button>
+<x-button class="b" id="label"><span>Save draft</span></x-button>
+<x-button class="b" id="glyph"><svg width="24" height="24" style="display:block"><rect width="24" height="24"/></svg></x-button>
+<x-button class="b" id="nested"><x-icon></x-icon></x-button>
+<x-tab class="b" id="tab" role="tab" tabindex="0" style="width:220px">Billing</x-tab>
+<button class="b" id="covered" style="width:60px;height:40px">Covered</button>
+<script>
+const svg = '<svg width="60" height="40" style="display:block"><rect width="60" height="40"/></svg>';
+customElements.define('x-icon', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = svg; } });
+customElements.define('x-closed-icon', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'closed'}).innerHTML = svg; } });
+customElements.define('x-button', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<button style="padding:8px 16px;font:16px sans-serif"><slot></slot></button>'; } });
+customElements.define('x-tab', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<div style="padding:10px"><slot></slot></div>'; } });
+customElements.define('x-shade', class extends HTMLElement { constructor() { super(); this.attachShadow({mode:'open'}).innerHTML = '<div style="width:200px;height:700px"></div>'; } });
+window.clicks = {};
+const count = (id) => () => { clicks[id] = (clicks[id] || 0) + 1; };
+for (const id of ['icon', 'closed', 'tab', 'covered']) document.getElementById(id).addEventListener('click', count(id));
+for (const id of ['slotted', 'label', 'glyph', 'nested']) document.getElementById(id).shadowRoot.querySelector('button').addEventListener('click', count(id));
+</script>`;
+
+it.skipIf(!process.env.BSK_TEST_CHROME)(
+  "clicks component controls whose pointer target is inside a shadow tree",
+  async () => {
+    const server = createServer((_request, response) => {
+      response.setHeader("Content-Type", "text/html");
+      response.end(componentPage);
+    });
+    await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+    try {
+      const { withChrome } = await import(
+        new URL(
+          "../../../../../evals/browser/cases/regression/snapshot-coordinates/chrome.mjs",
+          import.meta.url,
+        ).href
+      );
+      await withChrome(
+        { executable: process.env.BSK_TEST_CHROME, deviceScale: 1, zoom: 1 },
+        async (send: Send) => {
+          const { targetId } = await send<{ targetId: string }>("Target.createTarget", {
+            url: `http://127.0.0.1:${(server.address() as { port: number }).port}/`,
+          });
+          const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", {
+            targetId,
+            flatten: true,
+          });
+          const evaluate = async <T>(expression: string) =>
+            (
+              await send<{ result: { value: T } }>(
+                "Runtime.evaluate",
+                { expression, returnByValue: true },
+                sessionId,
+              )
+            ).result.value;
+          await expect.poll(() => evaluate("typeof clicks")).toBe("object");
+          const { frameTree } = await send<{ frameTree: { frame: { id: string } } }>(
+            "Page.getFrameTree",
+            {},
+            sessionId,
+          );
+          const graph: FrameDocumentGraph = {
+            rootFrameId: frameTree.frame.id,
+            frames: [
+              {
+                handle: toFrameDocumentHandle(4, { frameId: frameTree.frame.id, loaderId: "" }),
+                frameId: frameTree.frame.id,
+                loaderId: "",
+                processKey: "root",
+                isOutOfProcess: false,
+              },
+            ],
+          };
+          let presses = 0;
+          const dispatch: CdpRunner["sendToFrame"] = async (_handle, method, params) => {
+            if (
+              method === "Input.dispatchMouseEvent" &&
+              (params as { type?: string }).type === "mousePressed"
+            )
+              presses++;
+            return send(method, params, sessionId) as never;
+          };
+          const cdp: CdpRunner = createStubCdpRunner({
+            send: (tab, method, params) => dispatch(toRootFrameHandle(tab), method, params),
+            sendToFrame: dispatch,
+            getFrameDocuments: async () => graph,
+            getAttachmentId: () => sessionId,
+          });
+          cdp.verifyPointerTarget = pointerTargetValidator(cdp);
+          const manager = new SessionManager({
+            agentWindow: {
+              create: async () => ({ windowId: 100, initialTabIds: [] }),
+              remove: async () => {},
+              ensureActiveTab: async () => 4,
+            },
+          });
+          const ctx = await manager.start("component-hit");
+          const tab = { id: 4, windowId: 100, active: true } as chrome.tabs.Tab;
+          const click = async (ref: string, expression: string) => {
+            const { result } = await send<{ result: { objectId: string } }>(
+              "Runtime.evaluate",
+              { expression },
+              sessionId,
+            );
+            const { node } = await send<{ node: { backendNodeId: number } }>(
+              "DOM.describeNode",
+              { objectId: result.objectId },
+              sessionId,
+            );
+            ctx.refStore.set(ref, node.backendNodeId, { tabId: 4, frameId: frameTree.frame.id });
+            return handleClick(
+              manager,
+              { session_id: ctx.sessionId, ref },
+              { cdp, tabsApi: { get: async () => tab, query: async () => [tab] } },
+            );
+          };
+
+          const inner = (id: string) =>
+            `document.getElementById('${id}').shadowRoot.querySelector('button')`;
+          // Icon components, a closed root and a host role; then an inner button under
+          // slotted text, a slotted element, a slotted graphic and a slotted component.
+          for (const [ref, expression] of [
+            ["icon", "document.getElementById('icon')"],
+            ["closed", "document.getElementById('closed')"],
+            ["tab", "document.getElementById('tab')"],
+            ["slotted", inner("slotted")],
+            ["label", inner("label")],
+            ["glyph", inner("glyph")],
+            ["nested", inner("nested")],
+          ]) {
+            expect(await click(ref, expression)).toMatchObject({ used_ref: ref });
+          }
+          expect(await evaluate("clicks")).toEqual({
+            icon: 1,
+            closed: 1,
+            tab: 1,
+            slotted: 1,
+            label: 1,
+            glyph: 1,
+            nested: 1,
+          });
+
+          // A component that covers a control still blocks it.
+          await evaluate(
+            "document.body.append(Object.assign(document.createElement('x-shade'), {id: 'shade'}))",
+          );
+          const before = presses;
+          expect(await click("covered", "document.getElementById('covered')")).toMatchObject({
+            message: "The pointer target is covered or unavailable; synchronize before clicking",
+          });
+          expect(presses).toBe(before);
+          expect(await evaluate("clicks.covered")).toBeUndefined();
+        },
+      );
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  },
+  30_000,
+);

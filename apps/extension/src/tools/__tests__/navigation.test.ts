@@ -290,7 +290,12 @@ describe("handleNavigate", () => {
       return result;
     });
     await vi.waitFor(() =>
-      expect(fake.cdp.send).toHaveBeenCalledWith(4, "Page.navigate", expect.anything()),
+      expect(fake.cdp.send).toHaveBeenCalledWith(
+        4,
+        "Page.navigate",
+        expect.anything(),
+        expect.any(AbortSignal),
+      ),
     );
     expect(finished).toBe(false);
     for (const listener of [...fake.listeners])
@@ -1091,5 +1096,39 @@ describe("beforeunload dismissal handling across sibling navigation commands", (
       data: { reason: "user_cancelled", effect_state: "none" },
     });
     expect(fake.listeners).toHaveLength(0);
+  });
+
+  it("aborts handleNavigate immediately when AbortSignal fires during preflight", async () => {
+    const manager = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await manager.start("aa11");
+    const fake = makeFakeCdp();
+    const baseSend = fake.cdp.send.bind(fake.cdp);
+    let forwardedSignal: AbortSignal | undefined;
+    fake.cdp.send = (async (tabId, method, params, signal) => {
+      if (method === "Page.enable") {
+        forwardedSignal = signal;
+        return await new Promise<never>(() => {});
+      }
+      return baseSend(tabId, method, params, signal);
+    }) as CdpRunner["send"];
+
+    const abort = new AbortController();
+    const pending = handleNavigate(
+      manager,
+      {
+        session_id: "aa11",
+        url: "https://example.com/",
+        wait_until: "load",
+        timeout_ms: 5_000,
+      },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi, signal: abort.signal },
+    );
+
+    await vi.waitFor(() => expect(forwardedSignal).toBeDefined());
+    expect(forwardedSignal?.aborted).toBe(false);
+    abort.abort();
+    expect(forwardedSignal?.aborted).toBe(true);
+    const res = await pending;
+    expect(res).toMatchObject({ code: "cancelled" });
   });
 });

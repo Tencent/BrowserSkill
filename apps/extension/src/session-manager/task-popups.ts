@@ -11,11 +11,14 @@ const CANDIDATE_BUDGET_MS = 500;
  * Cross-window or late targets retain the explicit borrow flow. */
 export async function withTaskPopups<T>(
   manager: SessionManager,
-  params: { session_id?: string; tab_id?: number },
+  params: { session_id?: string; tab_id?: number; no_popup_tracking?: boolean },
   run: (inputSent: (tabId: number) => void) => Promise<T>,
   onClaimed?: (tabId: number, windowId: number) => void,
   signal?: AbortSignal,
 ): Promise<T> {
+  // An explicit opt-out shortens the action by giving up automatic popup
+  // control entirely. Never leave a listener granting access after the reply.
+  if (params.no_popup_tracking === true) return run(() => {});
   const task = params.session_id ? manager.get(params.session_id) : null;
   const targets = globalThis.chrome?.webNavigation?.onCreatedNavigationTarget;
   if (!task || !targets || signal?.aborted) return run(() => {});

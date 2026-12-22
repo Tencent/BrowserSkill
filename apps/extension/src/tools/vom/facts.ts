@@ -408,6 +408,21 @@ export function applyHiddenTextExclusions<T extends DecodedNode>(
         if (!isExplainedByInnerScroll(item, bounds, offX, offY)) {
           kind = "container";
         }
+      } else if (bounds[2] <= 0 || bounds[3] <= 0) {
+        const ox = styles?.["overflow-x"] || undefined;
+        const oy = styles?.["overflow-y"] || undefined;
+        const clipsZeroX = bounds[2] <= 0 && (ox === "hidden" || ox === "clip");
+        const clipsZeroY = bounds[3] <= 0 && (oy === "hidden" || oy === "clip");
+        if (
+          clipsZeroX ||
+          clipsZeroY ||
+          (ox === undefined &&
+            oy === undefined &&
+            inlineStyle &&
+            INLINE_CLIP_OVERFLOW_RE.test(inlineStyle))
+        ) {
+          kind = "container";
+        }
       } else if (bounds[2] > 0 && bounds[3] > 0) {
         const cssW = parseCssPx(styles?.width);
         const cssH = parseCssPx(styles?.height);
