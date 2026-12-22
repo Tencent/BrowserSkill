@@ -11,6 +11,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - MCP `bsk_page` 现已写明 `wait_for_element` 与 `wait_for_navigation` 不接受调用方传入的 `context`，与这两类等待在运行时拒绝 action metadata 的行为一致。
 - 共享指针目标检查的 `target_moved` recovery 不再把每一次被拒绝的指针动作都写成点击，`hover` 与 `drag` 会收到不区分动作类型的重试说明。
 - `target_focus_lost` 的 MCP 与 CLI hint 改为说明键盘焦点已经移走，不再要求调用方去掉遮挡层。
+- 在 `target` 策略下，输入尚未派发的 `target_moved`、`target_covered` 与 `target_focus_lost` 回执会标明控制上下文和观测是否仍可复用。上下文已经失效时，MCP 与 CLI hint 要求重新同步；上下文仍有效但原观测已被消耗时，要求先获取新观测。
 
 ## [0.7.1] - 2026-12-18
 

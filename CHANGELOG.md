@@ -15,6 +15,7 @@ determines which versions can connect.
 - MCP `bsk_page` now documents that `wait_for_element` and `wait_for_navigation` accept no caller `context`, matching the runtime rejection of action metadata on those waits.
 - Shared pointer-target `target_moved` recovery no longer describes every refused pointer action as a click, so `hover` and `drag` receive action-neutral retry guidance.
 - MCP and CLI hints for `target_focus_lost` now describe lost keyboard focus instead of asking the caller to dismiss a covering layer.
+- Under `target` policy, unsubmitted `target_moved`, `target_covered`, and `target_focus_lost` receipts now report whether the control context and observation are still reusable. MCP and CLI hints require a fresh sync when the context is gone, and require a fresh observation when the context remains but the previous observation was consumed.
 
 ## [0.7.1] - 2026-12-18
 

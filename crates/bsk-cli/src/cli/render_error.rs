@@ -348,6 +348,12 @@ pub fn reason_info_for_error(
         d.get("press_sent").and_then(serde_json::Value::as_bool) == Some(false)
             || d.get("dispatched").and_then(serde_json::Value::as_bool) == Some(false)
     });
+    let context_valid = data
+        .and_then(|d| d.get("context_valid"))
+        .and_then(serde_json::Value::as_bool);
+    let observation_valid = data
+        .and_then(|d| d.get("observation_valid"))
+        .and_then(serde_json::Value::as_bool);
     let effect_unknown = data
         .and_then(|d| d.get("effect_state"))
         .and_then(serde_json::Value::as_str)
@@ -727,7 +733,29 @@ pub fn reason_info_for_error(
             base.exit_code,
         ),
         (_, RpcErrorReason::TargetMoved) => {
-            if unsubmitted {
+            if unsubmitted && context_valid == Some(false) {
+                info(
+                    "the pointer target moved before the input was sent",
+                    Some(
+                        "no pointer input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the target before acting again",
+                    ),
+                    Some(
+                        "no pointer input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    base.exit_code,
+                )
+            } else if unsubmitted && observation_valid == Some(false) {
+                info(
+                    "the pointer target moved before the input was sent",
+                    Some(
+                        "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then retry",
+                    ),
+                    Some(
+                        "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then retry",
+                    ),
+                    base.exit_code,
+                )
+            } else if unsubmitted {
                 info(
                     "the pointer target moved before the input was sent",
                     Some(
@@ -761,7 +789,29 @@ pub fn reason_info_for_error(
             }
         }
         (_, RpcErrorReason::TargetCovered) => {
-            if unsubmitted {
+            if unsubmitted && context_valid == Some(false) {
+                info(
+                    "the selected target is not currently actionable",
+                    Some(
+                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the page before acting again",
+                    ),
+                    Some(
+                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    base.exit_code,
+                )
+            } else if unsubmitted && observation_valid == Some(false) {
+                info(
+                    "the selected target is not currently actionable",
+                    Some(
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then inspect or dismiss any covering layer and retry",
+                    ),
+                    Some(
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then inspect or dismiss any covering layer via bsk_inspect(action='observe') and retry",
+                    ),
+                    base.exit_code,
+                )
+            } else if unsubmitted {
                 info(
                     "the selected target is not currently actionable",
                     Some(
@@ -797,7 +847,29 @@ pub fn reason_info_for_error(
             }
         }
         (_, RpcErrorReason::TargetFocusLost) => {
-            if unsubmitted {
+            if unsubmitted && context_valid == Some(false) {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and restore keyboard focus before acting again",
+                    ),
+                    Some(
+                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and restore keyboard focus via bsk_interact(action='focus') before acting again",
+                    ),
+                    base.exit_code,
+                )
+            } else if unsubmitted && observation_valid == Some(false) {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then restore keyboard focus and retry",
+                    ),
+                    Some(
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then restore keyboard focus via bsk_interact(action='focus') and retry",
+                    ),
+                    base.exit_code,
+                )
+            } else if unsubmitted {
                 info(
                     "keyboard focus moved away from the requested target",
                     Some(
@@ -2412,6 +2484,39 @@ mod tests {
         assert!(focus_hint.contains("control context is still valid"));
         assert!(focus_hint.contains("bsk_interact(action='focus')"));
         assert!(!focus_hint.contains("covering layer"));
+
+        let moved_invalid_context = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false,
+                "context_valid": false
+            })),
+        );
+        let moved_invalid_hint = moved_invalid_context.mcp_hint.unwrap();
+        assert!(moved_invalid_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_invalid_hint.contains("control context is still valid"));
+        assert!(!moved_invalid_hint.contains("retry with the same context"));
+        let moved_invalid_cli = moved_invalid_context.hint.unwrap();
+        assert!(moved_invalid_cli.contains("bsk sync"));
+        assert!(!moved_invalid_cli.contains("control context is still valid"));
+
+        let covered_stale_observation = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_covered",
+                "effect_state": "unknown",
+                "dispatched": false,
+                "context_valid": true,
+                "observation_valid": false
+            })),
+        );
+        let covered_stale_hint = covered_stale_observation.mcp_hint.unwrap();
+        assert!(covered_stale_hint.contains("control context is still valid"));
+        assert!(covered_stale_hint.contains("fresh observation"));
+        assert!(covered_stale_hint.contains("bsk_session(action='sync')"));
+        assert!(!covered_stale_hint.contains("retry with the same context"));
 
         let detached = info_for_error(
             ErrorCode::PermissionDenied,

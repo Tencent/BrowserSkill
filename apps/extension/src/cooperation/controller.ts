@@ -2325,16 +2325,54 @@ export class CooperationController implements ControlAuthority {
       const flags = undispatched(effect);
       return flags.press_sent === false || flags.dispatched === false;
     };
+    const reuseState = () => {
+      const contextValid =
+        targetPolicy &&
+        !!state.context &&
+        context !== undefined &&
+        state.context.id === context.id &&
+        state.context.epoch === state.epoch &&
+        !state.unavailable;
+      const observationValid =
+        contextValid &&
+        !!state.baseline &&
+        !state.baseline.consumed &&
+        !!state.baseline.observationId;
+      return {
+        context_valid: !!contextValid,
+        observation_valid: !!observationValid,
+      };
+    };
+    const unsubmittedRecovery = (reuse: ReturnType<typeof reuseState>, moved: boolean) => {
+      if (!reuse.context_valid)
+        return "The action was not sent, but the control context is no longer valid. Synchronize and inspect the live page before acting again.";
+      if (!reuse.observation_valid)
+        return "No primary input was sent; the control context is still valid. Synchronize for a fresh observation before retrying.";
+      return moved
+        ? "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation."
+        : "No primary input was sent; the control context is still valid.";
+    };
     const describeFailure = (message: string, effect: "none" | "unknown"): RpcError => {
       if (
         checkFailure?.data?.reason === "input_clock_unavailable" &&
         !intervention.signal.aborted &&
         state.authorityRevision === authorityRevision
-      )
+      ) {
+        const reuse = reuseState();
+        const unsubmitted = unsubmittedInput(effect);
         return {
           ...checkFailure,
-          data: { ...checkFailure.data, effect_state: effect, ...undispatched(effect) },
+          data: {
+            ...checkFailure.data,
+            effect_state: effect,
+            ...undispatched(effect),
+            ...(targetPolicy && unsubmitted ? reuse : {}),
+            ...(unsubmitted && (!reuse.context_valid || !reuse.observation_valid)
+              ? { recovery: unsubmittedRecovery(reuse, false) }
+              : {}),
+          },
         };
+      }
       const diagnosis = observed
         ? {
             observed_change: observed,
@@ -2389,6 +2427,7 @@ export class CooperationController implements ControlAuthority {
       // reusable target-policy context so the next action is not refused as
       // control_context_invalid.
       if (effect === "unknown" && !(unsubmitted && !controlReason)) state.context = undefined;
+      const reuse = reuseState();
       const issue =
         !controlReason && checkFailure
           ? checkFailure
@@ -2407,13 +2446,16 @@ export class CooperationController implements ControlAuthority {
           effect_state: effect,
           ...undispatchedEffect,
           ...diagnosis,
+          ...(targetPolicy && unsubmitted ? reuse : {}),
           ...(effect === "unknown"
             ? {
                 recovery:
                   !controlReason && unsubmitted
-                    ? checkFailure?.data?.reason === "target_moved"
-                      ? "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation."
-                      : `${typeof checkFailure?.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}No primary input was sent; the control context is still valid.`
+                    ? reuse.observation_valid
+                      ? checkFailure?.data?.reason === "target_moved"
+                        ? unsubmittedRecovery(reuse, true)
+                        : `${typeof checkFailure?.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}${unsubmittedRecovery(reuse, false)}`
+                      : unsubmittedRecovery(reuse, false)
                     : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission.",
               }
             : {}),
@@ -3270,20 +3312,24 @@ export class CooperationController implements ControlAuthority {
         if (targetPolicy && (!controlStillValid || (effect !== "none" && !unsubmitted)))
           state.context = undefined;
         else maybeRestoreObservation(effect);
+        const reuse = reuseState();
         return {
           ...result,
           data: {
             ...result.data,
             effect_state: effect,
             ...undispatched(effect),
+            ...(targetPolicy && unsubmitted ? reuse : {}),
             phase: result.data?.phase ?? "execution",
             recovery:
-              result.data?.recovery ??
-              (effect === "unknown"
-                ? unsubmitted && controlStillValid
-                  ? "No primary input was sent; the control context is still valid. Inspect the page before choosing another action."
-                  : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission."
-                : "Inspect the reported target or parameter before choosing another action."),
+              unsubmitted && (!reuse.context_valid || !reuse.observation_valid)
+                ? unsubmittedRecovery(reuse, result.data?.reason === "target_moved")
+                : (result.data?.recovery ??
+                  (effect === "unknown"
+                    ? unsubmitted && controlStillValid
+                      ? "No primary input was sent; the control context is still valid. Inspect the page before choosing another action."
+                      : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission."
+                    : "Inspect the reported target or parameter before choosing another action.")),
           },
         };
       }

@@ -1481,6 +1481,51 @@ describe("whether a click was pressed", () => {
     }
   });
 
+  it("requires a fresh observation after an untargeted action fails before dispatch with an unknown effect", async () => {
+    for (const [method, params] of [
+      ["tool.press", { key: "PageDown" }],
+      ["tool.wheel", { delta_y: 400 }],
+    ] as const) {
+      const f = await fixture();
+      const failed = (await f.run(
+        { ...params, observation_id: f.first.observation_id },
+        method,
+        async (runner) => {
+          await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+          throw covered();
+        },
+      )) as { data: Record<string, unknown> };
+      expect(failed.data).toMatchObject({
+        reason: "target_covered",
+        effect_state: "unknown",
+        dispatched: false,
+        context_valid: true,
+        observation_valid: false,
+      });
+      expect(String(failed.data.recovery)).toContain("control context is still valid");
+      expect(String(failed.data.recovery)).toContain("fresh observation");
+      expect(
+        await f.run({ ...params, observation_id: f.first.observation_id }, method, async () => ({
+          tab_id: 7,
+        })),
+      ).toMatchObject({ data: { reason: "observation_required" } });
+      const next = await f.sync();
+      expect(next.context_id).toBe(f.first.context_id);
+      expect(next.observation_id).not.toBe(f.first.observation_id);
+      expect(
+        await f.run(
+          {
+            ...params,
+            context_id: next.context_id,
+            observation_id: next.observation_id,
+          },
+          method,
+          async () => ({ tab_id: 7 }),
+        ),
+      ).toEqual({ tab_id: 7 });
+    }
+  });
+
   it("omits dispatched: false once native input starts or DOM.focus runs on press", async () => {
     const fWheel = await fixture();
     const afterWheel = (await fWheel.run(
@@ -2821,6 +2866,35 @@ describe("same-document routes, concurrent background observation, and handler f
     expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
     expect(String(movedResult.data.recovery)).not.toContain("invalidated the control context");
     expect(await f.run()).toEqual({});
+  });
+
+  it("requires a fresh sync when target_moved happens before input and the control context is already invalid", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+      await runner.detach?.(7, "stub-attachment");
+      return {
+        code: "permission_denied",
+        message: "The pointer target moved or disappeared",
+        data: { reason: "target_moved", phase: "target", effect_state: "unknown" },
+      };
+    })) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        press_sent: false,
+        context_valid: false,
+      },
+    });
+    expect(String(movedResult.data.recovery)).toMatch(/synchronize/i);
+    expect(String(movedResult.data.recovery)).not.toContain("control context is still valid");
+    expect(String(movedResult.data.recovery)).not.toContain("same control context");
+    expect(await f.run()).toMatchObject({ data: { reason: "control_context_invalid" } });
+    const next = await f.sync();
+    expect(next.context_id).not.toBe(f.first.context_id);
+    expect(await f.run({ context_id: next.context_id })).toEqual({});
   });
 
   it("keeps action-neutral recovery when a drag is refused as target_moved before dispatch", async () => {
