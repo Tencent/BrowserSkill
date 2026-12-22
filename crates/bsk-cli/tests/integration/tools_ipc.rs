@@ -517,6 +517,9 @@ async fn snapshot_returns_text_and_ref_count() {
         let _: SnapshotParams = serde_json::from_value(req.params.clone().unwrap()).unwrap();
         ResponseBody::Ok(
             serde_json::to_value(SnapshotResult {
+                webmcp: None,
+                webmcp_truncated: None,
+                webmcp_error: None,
                 observation_id: None,
                 text: "@e1 link \"home\"\n@e2 button \"submit\"\n".into(),
                 ref_count: 2,
@@ -533,6 +536,7 @@ async fn snapshot_returns_text_and_ref_count() {
         &sock,
         Method::ToolSnapshot,
         SnapshotParams {
+            webmcp: None,
             session_id,
             tab_id: None,
             max_depth: None,
@@ -559,6 +563,9 @@ async fn observe_returns_semantic_text_and_ref_count() {
         let _: ObserveParams = serde_json::from_value(req.params.clone().unwrap()).unwrap();
         ResponseBody::Ok(
             serde_json::to_value(ObserveResult {
+                webmcp: None,
+                webmcp_truncated: None,
+                webmcp_error: None,
                 observation_id: None,
                 next_cursor: None,
                 text: "@vom 1\n  @e1 button \"Products\" [hover: Shoes]\n".into(),
@@ -578,6 +585,7 @@ async fn observe_returns_semantic_text_and_ref_count() {
         &sock,
         Method::ToolObserve,
         ObserveParams {
+            webmcp: None,
             cursor: None,
             session_id,
             tab_id: None,

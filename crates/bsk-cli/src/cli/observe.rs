@@ -14,6 +14,9 @@ use crate::cli::error::{CliError, Format};
 
 #[derive(Debug, Clone, Args)]
 pub struct ObserveArgs {
+    /// Include page-provided WebMCP tool descriptors (Chromium, current document).
+    #[arg(long, conflicts_with = "cursor")]
+    pub webmcp: bool,
     /// Continue the same observation. Use current refs before continuing.
     #[arg(long, conflicts_with_all = ["max_depth", "probe_hover", "debug_surfaces"])]
     pub cursor: Option<String>,
@@ -70,6 +73,7 @@ fn run(
 ) -> Result<(), CliError> {
     let has_cursor = args.cursor.is_some();
     let params = ObserveParams {
+        webmcp: args.webmcp.then_some(true),
         cursor: args.cursor,
         session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
@@ -109,6 +113,22 @@ fn run(
                     "warning: observation truncated (refs={}, tab={}). Increase --max-depth / --max-tokens if needed.",
                     reply.ref_count, reply.tab_id
                 );
+            }
+            if let Some(tools) = &reply.webmcp {
+                let label = if reply.webmcp_truncated == Some(true) {
+                    "WebMCP (untrusted page metadata, truncated)"
+                } else {
+                    "WebMCP (untrusted page metadata)"
+                };
+                println!(
+                    "{label}: {}",
+                    serde_json::to_string(tools).map_err(|e| CliError::Local(e.into()))?
+                );
+            } else if reply.webmcp_truncated == Some(true) {
+                println!("WebMCP: page tools omitted (exceeded 32 tools / 32 KiB limit)");
+            }
+            if let Some(err) = &reply.webmcp_error {
+                println!("WebMCP: {err}");
             }
             print_dialog_summaries(&reply.dialogs);
         }
@@ -159,7 +179,7 @@ mod tests {
 
     #[test]
     fn cursor_cannot_change_capture_options() {
-        for option in ["--probe-hover", "--debug-surfaces"] {
+        for option in ["--probe-hover", "--debug-surfaces", "--webmcp"] {
             assert!(
                 Command::try_parse_from([
                     "observe",

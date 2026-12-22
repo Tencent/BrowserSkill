@@ -113,6 +113,9 @@
       "writeFailed": "Não foi possível salvar. Suas configurações não foram alteradas. Tente novamente.",
       "confirmTabBorrowInfoLabel": "Sobre a confirmação de empréstimo de guia",
       "requestHelpEnabledInfoLabel": "Sobre as solicitações de ajuda humana",
+      "allowWebMcp": "Permitir chamadas WebMCP",
+      "allowWebMcpHint": "Os agentes podem executar ferramentas da página e alterar dados. Ative apenas em sites confiáveis.",
+      "allowWebMcpInfoLabel": "Sobre chamadas WebMCP",
       "openAgentWindowMinimized": "Abrir janelas do agente minimizadas",
       "openAgentWindowMinimizedHint": "Quando ativado, novas janelas do agente em segundo plano iniciam diretamente minimizadas em vez de aparecer na tela. Quando desativado, abrem como janelas normais sem foco.",
       "openAgentWindowMinimizedScope": "Salvo automaticamente para este perfil do navegador. Aplica-se a novas janelas do agente em segundo plano; sessões explícitas em primeiro plano e a gravação de ações continuam abrindo de forma visível.",
@@ -407,7 +410,8 @@
       "dialogDismiss": "Dispensar diálogo",
       "waitForElement": "Aguardar elemento",
       "operationAwait": "Aguardar operação",
-      "operationCancel": "Cancelar operação"
+      "operationCancel": "Cancelar operação",
+      "webmcpCall": "Chamar ferramenta WebMCP da página"
     }
   },
   "debug": {

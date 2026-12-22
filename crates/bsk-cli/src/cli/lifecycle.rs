@@ -891,6 +891,7 @@ fn read_snapshot(
 ) -> Result<(String, bool), CliError> {
     let (session_id, tab_id) = frame_target(state, explicit_session, tab_id);
     let request = serde_json::to_value(SnapshotParams {
+        webmcp: None,
         session_id,
         tab_id,
         max_depth: None,

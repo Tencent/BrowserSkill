@@ -113,6 +113,9 @@
       "writeFailed": "저장하지 못했습니다. 설정은 변경되지 않았습니다. 다시 시도하세요.",
       "confirmTabBorrowInfoLabel": "탭 빌리기 확인 안내",
       "requestHelpEnabledInfoLabel": "사용자 도움 요청 안내",
+      "allowWebMcp": "WebMCP 도구 호출 허용",
+      "allowWebMcpHint": "에이전트가 현재 페이지의 도구를 실행하고 데이터를 변경할 수 있습니다. 신뢰할 수 있는 사이트에서만 사용하세요.",
+      "allowWebMcpInfoLabel": "WebMCP 도구 호출 정보",
       "openAgentWindowMinimized": "Agent 창을 최소화하여 열기",
       "openAgentWindowMinimizedHint": "켜면 새 백그라운드 Agent 창이 화면에 나타나지 않고 처음부터 최소화된 상태로 열립니다. 끄면 포커스 없는 일반 창으로 열립니다.",
       "openAgentWindowMinimizedScope": "이 브라우저 프로필에 자동 저장되며 새 백그라운드 Agent 창에 적용됩니다. 명시적인 포그라운드 세션과 작업 기록은 계속 화면에 표시된 상태로 열립니다.",
@@ -407,7 +410,8 @@
       "dialogDismiss": "대화 상자 닫기",
       "waitForElement": "요소 대기",
       "operationAwait": "작업 대기",
-      "operationCancel": "작업 취소"
+      "operationCancel": "작업 취소",
+      "webmcpCall": "페이지 WebMCP 도구 호출"
     }
   },
   "debug": {

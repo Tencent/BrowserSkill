@@ -113,6 +113,9 @@
       "writeFailed": "保存できませんでした。設定は変更されていません。もう一度お試しください。",
       "confirmTabBorrowInfoLabel": "タブ借用の確認について",
       "requestHelpEnabledInfoLabel": "人によるサポート要求について",
+      "allowWebMcp": "WebMCP ツールの呼び出しを許可",
+      "allowWebMcpHint": "エージェントがページのツールを実行し、データを変更できるようになります。信頼できるサイトでのみ有効にしてください。",
+      "allowWebMcpInfoLabel": "WebMCP ツールの呼び出しについて",
       "openAgentWindowMinimized": "Agent ウィンドウを最小化して開く",
       "openAgentWindowMinimizedHint": "オンにすると、新しいバックグラウンドの Agent ウィンドウは画面に表示されず最初から最小化された状態で開きます。オフにすると、通常の非フォーカスウィンドウとして開きます。",
       "openAgentWindowMinimizedScope": "このブラウザプロファイルに自動的に保存され、新しいバックグラウンドの Agent ウィンドウに適用されます。明示的なフォアグラウンドセッションと操作の記録は引き続き表示された状態で開きます。",
@@ -407,7 +410,8 @@
       "dialogDismiss": "ダイアログを閉じる",
       "waitForElement": "要素を待機",
       "operationAwait": "操作完了を待機",
-      "operationCancel": "操作をキャンセル"
+      "operationCancel": "操作をキャンセル",
+      "webmcpCall": "ページの WebMCP ツールを呼び出す"
     }
   },
   "debug": {

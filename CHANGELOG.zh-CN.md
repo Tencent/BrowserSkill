@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 新增
+
+- 新增可选的 Chromium WebMCP 页面工具发现（`bsk observe --webmcp`、`bsk snapshot --webmcp`、MCP `bsk_inspect`）与受控单次调用（`bsk webmcp-call`、MCP `bsk_interact`），默认关闭扩展权限开关并限制为本地会话；校验器忽略非约束 JSON Schema 注解并明确报告不支持的关键字，调用失败时返回有界且标记为不可信的页面错误信息，发现结果支持 `webmcp_truncated` / `webmcp_error` 提示，同时补充审计脱敏（`args_json`）、多语言审计标签与内置技能参考文档（`references/webmcp.md`）（Refs #745）。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增

@@ -15,6 +15,9 @@ use super::{ActionExpectation, JavaScriptDialogInfo};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct SnapshotParams {
+    /// Opt in to same-document WebMCP tool discovery. Never invokes a tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp: Option<bool>,
     pub session_id: String,
     /// Optional target tab. Defaults to the Agent Window's currently
     /// active tab.
@@ -36,6 +39,15 @@ pub struct SnapshotParams {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct SnapshotResult {
+    /// Untrusted page-provided metadata, separate from VOM text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp: Option<Vec<PageTool>>,
+    /// True when WebMCP discovery omitted one or more page tools due to count or size limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_truncated: Option<bool>,
+    /// Short note when optional WebMCP discovery failed without failing page observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_error: Option<String>,
     /// Token identifying the current ref map; pass to drag to reject stale refs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
@@ -71,6 +83,9 @@ pub struct SnapshotResult {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ObserveParams {
+    /// Opt in to same-document WebMCP tool discovery. Never invokes a tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp: Option<bool>,
     /// Continue a retained observation; does not recapture the page.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cursor: Option<String>,
@@ -159,6 +174,15 @@ pub struct HoverProbeReport {
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 pub struct ObserveResult {
+    /// Untrusted page-provided metadata, separate from VOM text.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp: Option<Vec<PageTool>>,
+    /// True when WebMCP discovery omitted one or more page tools due to count or size limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_truncated: Option<bool>,
+    /// Short note when optional WebMCP discovery failed without failing page observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_error: Option<String>,
     /// Token identifying the current ref map; pass to drag to reject stale refs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
@@ -415,6 +439,9 @@ mod tests {
     #[test]
     fn snapshot_result_round_trips_with_ref_count() {
         let r = SnapshotResult {
+            webmcp: None,
+            webmcp_truncated: None,
+            webmcp_error: None,
             observation_id: None,
             text: "root\n  @e1 button \"submit\"\n".into(),
             ref_count: 1,
@@ -475,6 +502,9 @@ mod tests {
     #[test]
     fn observe_result_round_trips_with_ref_count() {
         let r = ObserveResult {
+            webmcp: None,
+            webmcp_truncated: None,
+            webmcp_error: None,
             observation_id: None,
             next_cursor: None,
             text: "@vom 1\n  @e1 button \"submit\"\n".into(),
@@ -520,6 +550,9 @@ mod tests {
     #[test]
     fn observe_result_round_trips_with_hover_probe_report() {
         let r = ObserveResult {
+            webmcp: None,
+            webmcp_truncated: None,
+            webmcp_error: None,
             observation_id: None,
             next_cursor: None,
             text: "@vom 1\n".into(),
@@ -537,4 +570,14 @@ mod tests {
         let round: ObserveResult = serde_json::from_value(v).unwrap();
         assert_eq!(round, r);
     }
+}
+
+/// A short-lived page tool reference. Schema is JSON data, never instructions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct PageTool {
+    pub tool_id: String,
+    pub origin: String,
+    pub name: String,
+    pub description: String,
+    pub input_schema_json: String,
 }

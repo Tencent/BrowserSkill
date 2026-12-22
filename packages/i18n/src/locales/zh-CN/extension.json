@@ -113,6 +113,9 @@
       "writeFailed": "保存失败，设置未更改，请重试。",
       "confirmTabBorrowInfoLabel": "借用标签页确认说明",
       "requestHelpEnabledInfoLabel": "人工协助说明",
+      "allowWebMcp": "允许调用网页 WebMCP 工具",
+      "allowWebMcpHint": "允许智能体执行当前页面提供的工具。工具可能更改数据或触发操作，请仅在可信网站上启用。",
+      "allowWebMcpInfoLabel": "WebMCP 工具调用说明",
       "openAgentWindowMinimized": "最小化打开 Agent 窗口",
       "openAgentWindowMinimizedHint": "开启时，新建的后台 Agent 窗口直接以最小化状态创建，不在屏幕上闪出窗口；关闭时，以普通后台窗口打开。",
       "openAgentWindowMinimizedScope": "自动保存到当前浏览器配置，对新建的后台 Agent 窗口生效；显式前台打开的会话和操作录制仍会正常显示窗口。",
@@ -407,7 +410,8 @@
       "dialogDismiss": "关闭弹窗",
       "waitForElement": "等待元素出现",
       "operationAwait": "等待操作完成",
-      "operationCancel": "取消操作"
+      "operationCancel": "取消操作",
+      "webmcpCall": "调用页面 WebMCP 工具"
     }
   },
   "debug": {

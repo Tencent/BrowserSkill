@@ -127,6 +127,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<(), CliError> {
         Command::Select(args) => cli::interaction::dispatch_select(args, &base_ctx, format),
         Command::Upload(args) => cli::upload::dispatch(args, &base_ctx, format),
         Command::Download(args) => cli::download::dispatch(args, &base_ctx, format),
+        Command::WebMcpCall(args) => cli::webmcp::dispatch(args, &base_ctx, format),
         Command::Evaluate(args) => cli::evaluate::dispatch(args, &base_ctx, format),
         Command::WaitForNavigation(args) => {
             cli::waits::dispatch_wait_for_navigation(args, &base_ctx, format)

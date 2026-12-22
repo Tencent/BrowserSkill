@@ -168,7 +168,7 @@ fn base_definitions() -> Vec<Value> {
              reported dialog_pending. For reading use bsk_inspect action=read or extract, not \
              evaluate/sync retries on dynamic pages. On Firefox, interactions return \
              input_fidelity (synthetic by default; pass params.trusted=true to require \
-             browser-level BiDi input in enhanced mode). evaluate {expression} executes \
+             browser-level BiDi input in enhanced mode). webmcp_call invokes a discovered page tool once (params.tool_id and params.args_json). evaluate {expression} executes \
              JavaScript in the page and may change it (requires Firefox enhanced mode). Under \
              shared target control it needs context plus expect, observation, or \
              params.unverified=true.",
@@ -1818,6 +1818,8 @@ struct InspectArgs {
     /// observe: move the real cursor over a few controls to reveal hover-only menus. Slow, and
     /// leaves hover state changed.
     probe_hover: Option<bool>,
+    /// observe, snapshot: include untrusted WebMCP tool descriptors in structured output.
+    webmcp: Option<bool>,
     /// html: scope to a ref; screenshot: crop; read: exact frame/shadow DOM node.
     #[serde(rename = "ref")]
     ref_: Option<String>,
@@ -2321,6 +2323,7 @@ enum InteractAction {
     Focus,
     Blur,
     Evaluate,
+    WebmcpCall,
     Upload,
     Download,
 }
@@ -2363,6 +2366,7 @@ struct InteractArgs {
     scope: Option<String>,
     /// Task tab; defaults to the session's current task tab.
     tab_id: Option<i64>,
+    /// webmcp_call: tool_id from observe/snapshot with webmcp=true and args_json (JSON object string).
     /// Action fields with protocol names. Targets: ref (observed @eN) or selector (CSS in the
     /// main document or accessible iframes). click: button, click_count, modifiers. fill: value,
     /// clear_before. select: values. press: key (Enter, a, Ctrl+A), modifiers, hold_ms. evaluate:
@@ -2560,6 +2564,30 @@ fn interact_prepare(args: InteractArgs, conn_scope: Option<&str>) -> Result<Prep
                 out: input.out,
                 overwrite: input.overwrite,
                 timeout_ms,
+            });
+        }
+        InteractAction::WebmcpCall => {
+            if stepped {
+                return Err(invalid(
+                    "webmcp_call requires an explicit sync before another action",
+                ));
+            }
+            let mut value = Value::Object(args.params);
+            value["session_id"] = args.session.unwrap_or_default().into();
+            if let Some(tab) = args.tab_id {
+                value["tab_id"] = tab.into();
+            }
+            let params = step::typed::<bsk_protocol::tools::WebMcpCallParams>(&value)
+                .map_err(|e| invalid(format!("{e:#}")))?;
+            crate::cli::webmcp::validate(
+                params["tool_id"].as_str().unwrap_or_default(),
+                params["args_json"].as_str().unwrap_or_default(),
+            )
+            .map_err(invalid)?;
+            return Ok(Prepared::Single {
+                ctx,
+                method: Method::ToolWebMcpCall,
+                params,
             });
         }
         InteractAction::Focus | InteractAction::Blur | InteractAction::Evaluate => {
@@ -4852,6 +4880,40 @@ pub(crate) mod tests {
         assert_eq!(params["context_id"], "ctx-1");
         assert_eq!(params["expect"][0]["equals"], "Save");
         assert_eq!(ctx.mcp_scope.as_deref(), Some("agent-a"));
+    }
+
+    #[test]
+    fn webmcp_is_one_guarded_call_with_no_script_escape() {
+        let request = json!({
+            "action": "webmcp_call", "session": "s", "tab_id": 7,
+            "context": "ctx", "observation":"obs",
+            "params":{"tool_id":"one-use-id","args_json":r#"{"key":"value"}"#}
+        });
+        let Prepared::Single {
+            ctx,
+            method,
+            params,
+        } = interact_prepare(args(request.clone()), None).unwrap()
+        else {
+            panic!("expected single WebMCP action");
+        };
+        assert_eq!(method, Method::ToolWebMcpCall);
+        assert!(method.is_mutating());
+        let params = ctx.prepare_params(&method, Some(params)).unwrap().unwrap();
+        assert_eq!(params["context_id"], "ctx");
+        assert_eq!(params["observation_id"], "obs");
+        assert_eq!(params["tab_id"], 7);
+        assert_eq!(params["tool_id"], "one-use-id");
+        assert_eq!(params["args_json"], r#"{"key":"value"}"#);
+        for (field, value) in [
+            ("expression", json!("alert(1)")),
+            ("unverified", json!(true)),
+            ("args_json", json!("[]")),
+        ] {
+            let mut bad = request.clone();
+            bad["params"][field] = value;
+            assert!(interact_prepare(args(bad), None).is_err());
+        }
     }
 
     #[test]

@@ -16,6 +16,9 @@ use crate::cli::error::{CliError, Format};
 
 #[derive(Debug, Clone, Args)]
 pub struct SnapshotArgs {
+    /// Include page-provided WebMCP tool descriptors (Chromium, current document).
+    #[arg(long)]
+    pub webmcp: bool,
     /// Session id (omit to resolve via caller scope).
     #[arg(long)]
     pub session: Option<String>,
@@ -58,6 +61,7 @@ fn run(
     format: Format,
 ) -> Result<(), CliError> {
     let params = SnapshotParams {
+        webmcp: args.webmcp.then_some(true),
         session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
         max_depth: args.max_depth,
@@ -83,6 +87,22 @@ fn run(
                     "warning: snapshot truncated (refs={}, tab={}). Increase --max-depth / --max-tokens if needed.",
                     reply.ref_count, reply.tab_id
                 );
+            }
+            if let Some(tools) = &reply.webmcp {
+                let label = if reply.webmcp_truncated == Some(true) {
+                    "WebMCP (untrusted page metadata, truncated)"
+                } else {
+                    "WebMCP (untrusted page metadata)"
+                };
+                println!(
+                    "{label}: {}",
+                    serde_json::to_string(tools).map_err(|e| CliError::Local(e.into()))?
+                );
+            } else if reply.webmcp_truncated == Some(true) {
+                println!("WebMCP: page tools omitted (exceeded 32 tools / 32 KiB limit)");
+            }
+            if let Some(err) = &reply.webmcp_error {
+                println!("WebMCP: {err}");
             }
             print_dialog_summaries(&reply.dialogs);
         }

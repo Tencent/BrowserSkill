@@ -245,6 +245,57 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
         clearTimeout(timer); resolve(true);
       }); });
     })); }],
+  // tools/webmcp.ts:131
+  ["function:async function () {\n  const api = document.modelContext;\n  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) {\n    return {tools:[], truncated:false};\n  }\n  const state = globalThis.bskWebMcp ??= { tools: new Map(), epoch: 0 };\n  if (!state.listening) {\n    const reset = () => { state.epoch++; state.tools.clear(); };\n    api.addEventListener(\"toolchange\", reset);\n    addEventListener(\"pagehide\", reset);\n    state.listening = true;\n  }\n  state.tools.clear();\n  const epoch = ++state.epoch;\n  const tools = await api.getTools();\n  if (state.epoch !== epoch) return {tools:[], truncated:false};\n  const result = [];\n  let remaining = 32768;\n  let truncated = false;\n  for (const tool of tools) {\n    if (tool.window !== window || tool.origin !== location.origin) continue;\n    if (result.length >= 32) {\n      truncated = true;\n      break;\n    }\n    const input_schema_json = JSON.stringify(tool.inputSchema ?? {type:\"object\"});\n    const entry = {tool_id:crypto.randomUUID(), name:tool.name, description:tool.description ?? \"\",\n      origin:tool.origin, input_schema_json};\n    const length = JSON.stringify(entry).length;\n    if (length > remaining) {\n      truncated = true;\n      continue;\n    }\n    remaining -= length;\n    result.push(entry);\n    state.tools.set(entry.tool_id, {tool, href:location.href});\n  }\n  return {tools:result, truncated};\n}", (async function () {
+  const api = document.modelContext;
+  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) {
+    return {tools:[], truncated:false};
+  }
+  const state = globalThis.bskWebMcp ??= { tools: new Map(), epoch: 0 };
+  if (!state.listening) {
+    const reset = () => { state.epoch++; state.tools.clear(); };
+    api.addEventListener("toolchange", reset);
+    addEventListener("pagehide", reset);
+    state.listening = true;
+  }
+  state.tools.clear();
+  const epoch = ++state.epoch;
+  const tools = await api.getTools();
+  if (state.epoch !== epoch) return {tools:[], truncated:false};
+  const result = [];
+  let remaining = 32768;
+  let truncated = false;
+  for (const tool of tools) {
+    if (tool.window !== window || tool.origin !== location.origin) continue;
+    if (result.length >= 32) {
+      truncated = true;
+      break;
+    }
+    const input_schema_json = JSON.stringify(tool.inputSchema ?? {type:"object"});
+    const entry = {tool_id:crypto.randomUUID(), name:tool.name, description:tool.description ?? "",
+      origin:tool.origin, input_schema_json};
+    const length = JSON.stringify(entry).length;
+    if (length > remaining) {
+      truncated = true;
+      continue;
+    }
+    remaining -= length;
+    result.push(entry);
+    state.tools.set(entry.tool_id, {tool, href:location.href});
+  }
+  return {tools:result, truncated};
+}) as AnyPageFn],
+  // tools/webmcp.ts:220
+  ["function:async function (id, json) {\n  const tools = globalThis.bskWebMcp?.tools;\n  const item = tools?.get(id);\n  if (!item || item.href !== location.href) return {stale:true};\n  tools.delete(id);\n  const value = await document.modelContext.executeTool(item.tool, JSON.parse(json));\n  if (value === null) return {navigated:true};\n  if (typeof value !== \"string\" || value.length > 65536) return {oversize:true};\n  return {navigated:false, output:value};\n}", (async function (id, json) {
+  const tools = globalThis.bskWebMcp?.tools;
+  const item = tools?.get(id);
+  if (!item || item.href !== location.href) return {stale:true};
+  tools.delete(id);
+  const value = await document.modelContext.executeTool(item.tool, JSON.parse(json));
+  if (value === null) return {navigated:true};
+  if (typeof value !== "string" || value.length > 65536) return {oversize:true};
+  return {navigated:false, output:value};
+}) as AnyPageFn],
   // tools/interaction.ts:1616
   ["function:async function(before) {\n            await Promise.resolve();\n            await Promise.resolve();\n            if (!(function() {\n  if (!this || this.nodeType !== 1) return false;\n  const tag = this.tagName.toLowerCase();\n  const supported = tag === 'input'\n    ? ['text', 'search', 'tel', 'url', 'email', 'password', 'number', ...['date', 'time', 'datetime-local', 'month', 'week']].includes(this.type)\n    : tag === 'textarea' || (this.isContentEditable && !this.parentElement?.isContentEditable);\n  return this.isConnected && supported && !this.readOnly && !this.matches(':disabled');\n}).call(this) || (function() {\n  if (this.matches('input,textarea')) return this.value;\n  if ((function() {\n  if (!this.matches('.ProseMirror') || this.childNodes.length !== 1 ||\n      this.firstChild.nodeType !== Node.ELEMENT_NODE || this.firstChild.nodeName !== 'P') return false;\n  let hasWidget = false;\n  let breaks = 0;\n  for (const node of this.firstChild.childNodes) {\n    if (node.nodeType === Node.TEXT_NODE) {\n      if (node.length !== 0) return false;\n      continue;\n    }\n    if (node.nodeType !== Node.ELEMENT_NODE) return false;\n    if (node.nodeName === 'BR') {\n      if (++breaks > 1) return false;\n    } else if (node.matches('.ProseMirror-widget[contenteditable=\"false\"]')) {\n      hasWidget = true;\n    } else if (!node.matches('img.ProseMirror-separator') || node.hasAttribute('src') || node.alt) {\n      return false;\n    }\n  }\n  return hasWidget;\n}).call(this)) return '';\n  const collapses = ['normal', 'nowrap'].includes(getComputedStyle(this).whiteSpace);\n  const isInline = node => node.nodeType === Node.TEXT_NODE || node.nodeName === 'BR';\n  const isLine = node => node.nodeName === 'DIV' && getComputedStyle(node).display === 'block' &&\n    [...node.childNodes].every(isInline);\n  const nodes = [...this.childNodes];\n  let value;\n  if (nodes.every(node => isInline(node) || isLine(node))) {\n    const lines = [];\n    let open;\n    for (const node of nodes) {\n      if (isLine(node)) {\n        lines.push([...node.childNodes]);\n        open = undefined;\n      } else {\n        if (!open) lines.push(open = []);\n        open.push(node);\n      }\n    }\n    value = lines.flatMap(line => {\n      let text = line.map((node, index) => node.nodeName !== 'BR' ? node.data :\n        index < line.length - 1 ? '\\n' : '').join('');\n      if (collapses) text = text.replace(/^[ \\t\\r\\n]+|[ \\t\\r\\n]+$/g, '');\n      // Without a <br>, an empty line has no height.\n      return text === '' && !line.some(node => node.nodeName === 'BR') ? [] : [text];\n    }).join('\\n');\n  } else {\n    // An editor holding only an empty line, such as <p><br></p>, is empty.\n    const rendered = this.innerText;\n    value = rendered === '\\n' && this.textContent === '' ? '' : rendered;\n  }\n  return collapses ? value.replace(/\\u00a0/g, ' ') : value;\n}).call(this) !== before) return 'fill_target_changed';\n            if (this.getRootNode().activeElement !== this) return 'fill_focus_lost';\n            return this.ownerDocument.hasFocus() ? 'ready' : 'background';\n          }", (async function(before) {
             await Promise.resolve();

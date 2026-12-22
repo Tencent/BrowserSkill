@@ -430,6 +430,9 @@ fn spawn_mock_extension(
                                 let tab_id = *st.session_tabs.get(&parsed.session_id).unwrap_or(&7);
                                 reply_now = Some(ResponseBody::Ok(
                                     serde_json::to_value(bsk_protocol::tools::SnapshotResult {
+                                        webmcp: None,
+                                        webmcp_truncated: None,
+                                        webmcp_error: None,
                                         observation_id: Some("obs-snap-1".into()),
                                         text: "@e1 button \"Save\"".into(),
                                         ref_count: 1,

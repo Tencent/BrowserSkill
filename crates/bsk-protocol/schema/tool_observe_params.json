@@ -131,6 +131,13 @@
         "integer",
         "null"
       ]
+    },
+    "webmcp": {
+      "description": "Opt in to same-document WebMCP tool discovery. Never invokes a tool.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [

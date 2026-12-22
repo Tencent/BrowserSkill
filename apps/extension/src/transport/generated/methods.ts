@@ -2477,6 +2477,38 @@ export const methods = [
   },
   {
     "action_metadata": "full",
+    "audit_key": "webmcpCall",
+    "auto_borrow_write": true,
+    "auto_inject_context": "always",
+    "background": "accessible",
+    "bootstrap_allowed": false,
+    "cancel_at_deadline": true,
+    "cooperation": "guarded_action",
+    "deadline": "standard",
+    "debug_evidence": "action",
+    "dialog_gate": "gated",
+    "dom_targeted": false,
+    "effect": "browser_mutation",
+    "implicit_session": "always",
+    "method": "tool.webmcp_call",
+    "opens_tabs": false,
+    "outcome": "effect_aware_page",
+    "owner": "extension",
+    "params": "WebMcpCallParams",
+    "queue_mode": "serial",
+    "recipe_step": {
+      "kind": "skip",
+      "reason": "document-scoped tool"
+    },
+    "remote_allowed": false,
+    "response_grace": false,
+    "result": "WebMcpCallResult",
+    "resume_control": "effect",
+    "tab_transition": false,
+    "wal_tracking": "always"
+  },
+  {
+    "action_metadata": "full",
     "audit_key": "evaluate",
     "auto_borrow_write": true,
     "auto_inject_context": "always",
@@ -3137,6 +3169,7 @@ export interface ToolMap {
   "tool.console": { params: Types.ConsoleParams; result: Types.ConsoleResult };
   "tool.debug": { params: Types.DebugParams; result: Types.DebugResult };
   "tool.network": { params: Types.NetworkParams; result: Types.NetworkResult };
+  "tool.webmcp_call": { params: Types.WebMcpCallParams; result: Types.WebMcpCallResult };
   "tool.evaluate": { params: Types.EvaluateParams; result: Types.EvaluateResult };
   "tool.dialog_status": { params: Types.DialogStatusParams; result: Types.DialogStatusResult };
   "tool.dialog_accept": { params: Types.DialogHandleParams; result: Types.DialogHandleResult };

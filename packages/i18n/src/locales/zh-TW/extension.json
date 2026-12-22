@@ -113,6 +113,9 @@
       "writeFailed": "儲存失敗，設定未變更，請再試一次。",
       "confirmTabBorrowInfoLabel": "借用分頁確認說明",
       "requestHelpEnabledInfoLabel": "人工協助說明",
+      "allowWebMcp": "允許呼叫網頁 WebMCP 工具",
+      "allowWebMcpHint": "允許代理執行目前頁面提供的工具。工具可能變更資料或觸發操作，請僅在可信網站上啟用。",
+      "allowWebMcpInfoLabel": "關於 WebMCP 工具呼叫",
       "openAgentWindowMinimized": "最小化開啟 Agent 視窗",
       "openAgentWindowMinimizedHint": "開啟時，新建的背景 Agent 視窗直接以最小化狀態建立，不在畫面上閃出視窗；關閉時，以一般背景視窗開啟。",
       "openAgentWindowMinimizedScope": "自動儲存至目前瀏覽器設定檔，對新建的背景 Agent 視窗生效；明確以前景開啟的工作階段與操作錄製仍會正常顯示視窗。",
@@ -407,7 +410,8 @@
       "dialogDismiss": "關閉對話框",
       "waitForElement": "等待元素出現",
       "operationAwait": "等待操作完成",
-      "operationCancel": "取消操作"
+      "operationCancel": "取消操作",
+      "webmcpCall": "呼叫頁面 WebMCP 工具"
     }
   },
   "debug": {

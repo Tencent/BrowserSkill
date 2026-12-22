@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "0910a09c5618d4ab7894e710b5797aa9423740a9230dcf4d1c153fed7506e360",
+  "fingerprint": "2fce5b4f0d8d841dee9dc60c2121f70fa8f6f6e726d161e53b9b04698ca7e5c3",
   "protocol_version": "2.1",
   "min_compatible_protocol": "2.0",
   "events": [
@@ -59,6 +59,7 @@
     "tool.console",
     "tool.debug",
     "tool.network",
+    "tool.webmcp_call",
     "tool.evaluate",
     "tool.dialog_status",
     "tool.dialog_accept",
@@ -297,6 +298,7 @@
     "ObserveResult",
     "OperationAwaitResult",
     "OperationParams",
+    "PageTool",
     "PairedDeviceStatus",
     "PairedDeviceSummary",
     "PendingJavaScriptDialog",
@@ -421,6 +423,8 @@
     "WaitMsParams",
     "WaitMsResult",
     "WaitUntil",
+    "WebMcpCallParams",
+    "WebMcpCallResult",
     "WheelParams",
     "WheelResult",
     "WindowResizeParams",

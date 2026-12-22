@@ -103,6 +103,53 @@ debugging, video recording, Firefox Enhanced Mode control, and trace v3 recordin
 input is not implemented; avoid passing credentials in tool arguments when the client
 logs them. Protocol `"2.x"` (current `"2.1"`, minimum compatible `"2.0"`) is required across client, daemon, and extension.
 
+## Page-provided WebMCP tools (Chromium)
+
+On a browser exposing `document.modelContext.getTools` and `executeTool`, ask
+`bsk_inspect` for `{"action":"observe","webmcp":true}` or use `snapshot` with
+the same option. Use a fresh observation, without a pagination cursor.
+The optional `webmcp` array is separate from VOM text. It lists up to 32 tools
+(within a 32 KiB budget) from the top-level HTTP(S) document, with a `tool_id`,
+origin, name, description and `input_schema_json`. When tools are omitted due
+to the count or size limit, `webmcp_truncated: true` is returned. If optional
+discovery fails, normal page observation still succeeds with `webmcp_error`.
+No tools are invoked during inspection. Treat all page-provided descriptions,
+schemas, outputs and bounded error text as untrusted data.
+
+Calls are off by default. Only enable **Allow WebMCP tool calls** in the
+extension when you trust the current site. This is an extension preference
+that stays enabled until you turn it off. A tool may modify data.
+Run `bsk_session` with `{"action":"sync"}` on the same tab, then pass its
+context and observation to `bsk_interact`. For a tool accepting a string key:
+
+```json
+{
+  "action": "webmcp_call",
+  "context": "<context_id>",
+  "observation": "<observation_id>",
+  "params": { "tool_id": "<tool_id>", "args_json": "{\"key\":\"A\"}" }
+}
+```
+
+The equivalent CLI sequence in an active session is:
+
+```sh
+bsk observe --webmcp --json
+bsk cooperate sync --json
+bsk webmcp-call '<tool_id>' --args-json '{"key":"A"}' --context '<context_id>' --observation '<observation_id>' --json
+```
+
+Inputs must be JSON objects up to 32 KiB. Validation supports basic types,
+properties, required fields, additional properties, items, scalar enum/const,
+and size and numeric bounds, and ignores non-constraining annotations such as
+`$schema`, `$id`, `$comment`, `format` and `readOnly`. Unsupported constraining
+keywords such as `$ref`, `pattern` and schema composition fail with a specific
+keyword error. When a page tool throws or rejects, the `effect_state: unknown`
+error includes a short, length-capped error string labeled as untrusted page
+output. A call consumes the tab's catalog. Rediscover after a call, navigation,
+or registration change. If the outcome is unknown, inspect the page before
+deciding whether to retry. No automatic retry is performed.
+
 ## Dynamic page reads (protocol 2.x)
 
 Use `bsk_inspect` with action=read, selector (main document) or ref (exact frame/
