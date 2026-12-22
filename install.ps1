@@ -122,10 +122,56 @@ function Add-ToBashProfile {
 
 # Stage on the destination volume before stopping the daemon. Never truncate
 # the installed executable: failed replacement must leave it usable.
+function Suspend-SupervisorForUpgrade {
+    # The opt-in logon task keeps `bsk.exe daemon supervisor run` alive from the
+    # installed path. End it before replacing the file, and make sure the child
+    # supervisor process has released the executable.
+    $taskName = "BrowserSkill Daemon"
+    & schtasks.exe /Query /TN $taskName 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) { return $false }
+
+    Write-Log "ending logon supervisor task '$taskName' before replacing bsk.exe"
+    & schtasks.exe /End /TN $taskName 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "warning: could not end logon supervisor task '$taskName'"
+    }
+
+    $deadline = [DateTime]::UtcNow.AddSeconds(5)
+    do {
+        $supervisors = @(Get-CimInstance Win32_Process -Filter "Name = 'bsk.exe'" -ErrorAction SilentlyContinue |
+            Where-Object { $_.CommandLine -match 'daemon\s+supervisor\s+run' })
+        foreach ($process in $supervisors) {
+            Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
+        }
+        if ($supervisors.Count -eq 0) { break }
+        Start-Sleep -Milliseconds 200
+    } while ([DateTime]::UtcNow -lt $deadline)
+
+    if ($supervisors.Count -gt 0) {
+        throw "could not stop the bsk logon supervisor; installation was not changed. Run 'bsk daemon supervisor uninstall', then retry the installer."
+    }
+    return $true
+}
+
+function Resume-SupervisorAfterUpgrade {
+    param([bool]$WasInstalled)
+
+    if (-not $WasInstalled) { return }
+    $taskName = "BrowserSkill Daemon"
+    & schtasks.exe /Run /TN $taskName 2>$null | Out-Null
+    if ($LASTEXITCODE -ne 0) {
+        Write-Log "warning: could not restart logon supervisor task '$taskName'; it will start at the next sign-in"
+    }
+    else {
+        Write-Log "restarted logon supervisor task '$taskName'"
+    }
+}
+
 function Install-Binary {
     param([string]$Source, [string]$Target)
 
     $staged = "$Target.install-$([Guid]::NewGuid().ToString('N'))"
+    $supervisorWasInstalled = Suspend-SupervisorForUpgrade
     try {
         [System.IO.File]::Copy($Source, $staged)
         # The running daemon may come from another installation directory.
@@ -148,6 +194,7 @@ function Install-Binary {
     }
     finally {
         if ([System.IO.File]::Exists($staged)) { [System.IO.File]::Delete($staged) }
+        Resume-SupervisorAfterUpgrade $supervisorWasInstalled
     }
 }
 

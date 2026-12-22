@@ -13,6 +13,7 @@ determines which versions can connect.
 
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
+- Added an opt-in Windows logon supervisor (`bsk daemon supervisor install|uninstall|status`): it registers a hidden per-user `wscript.exe` wrapper task that starts the daemon detached with `--daemon-idle never`, so no terminal window opens even when Windows Terminal is the default terminal; `bsk doctor` now reports the supervisor state and flags legacy `powershell.exe` / `--foreground` tasks that open a visible console. `bsk` never registers the task implicitly (#877).
 
 ### Fixed
 
@@ -40,9 +41,6 @@ determines which versions can connect.
 - On unshared Agent Window tabs under `target` policy, explicit navigation (`open`, `navigate`, `reload`, `navigate-back`, `navigate-forward`, including chained navigation sequences such as `bsk back && bsk forward && bsk reload`), `bsk tab close`, and DOM-anchored delta drags (`drag @e1 --dx ...`) now authorize with the active control context without requiring a single-use `--observation` token, and subsequent tab operations (such as `bsk tab new`) reconcile prior agent-driven document transitions cleanly; borrowed/intervened tabs, `evaluate`, visual clicks, and explicit `--observation` arguments remain strictly checked.
 - Raised the canonical `SKILL.md` entry budget to 3,500 bytes and updated `SKILL.md` and `references/step-and-cache.md` to lead with JSON-free `&&` shell chaining and `bsk plan --` / `--stdin` batching, document `bsk sync --find` / `--start-line` / `--save-full`, low-token `bsk read`/`extract` (`"attribute"` key) and diagnostic flags, and reflect unshared-tab navigation rules and bounded previews.
 
-### Added
-
-- Added an opt-in Windows logon supervisor (`bsk daemon supervisor install|uninstall|status`): it registers a hidden per-user `wscript.exe` wrapper task that starts the daemon detached with `--daemon-idle never`, so no terminal window opens even when Windows Terminal is the default terminal; `bsk doctor` now reports the supervisor state and flags legacy `powershell.exe` / `--foreground` tasks that open a visible console. `bsk` never registers the task implicitly (#877).
 
 ### Fixed
 
