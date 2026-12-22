@@ -641,7 +641,10 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert_eq!(trunc_unchanged_json["unchanged"], true);
     assert_eq!(trunc_unchanged_json["truncated"], true);
     assert_eq!(trunc_unchanged_json["next_cursor"], "cursor-after-e1");
-    assert_eq!(trunc_unchanged_json["vom"], "@e1 heading \"Top\"");
+    assert_eq!(
+        trunc_unchanged_json["observation"]["text"],
+        "@e1 heading \"Top\""
+    );
 
     // Step 4: `--max-tokens 150` unchanged (Human) -> header surfaces truncated=true and next_cursor!
     let trunc_human = env.run_bsk(&["sync", "--max-tokens", "150"], &[]).await;
@@ -655,12 +658,15 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     );
 
     // Step 5: Defense-in-depth: unbounded `bsk sync` when peer mistakenly sends `unchanged`
-    // referencing the 150-token truncated snapshot -> `vom` is empty/null, NEVER the truncated 150-token slice!
+    // referencing the 150-token truncated snapshot -> `observation.text` is empty/null, NEVER the truncated 150-token slice!
     let defense_sync = env.run_bsk(&["sync", "--json"], &[]).await;
     assert!(defense_sync.status.success());
     let defense_json: Value = serde_json::from_slice(&defense_sync.stdout).unwrap();
     assert!(
-        defense_json["vom"].as_str().unwrap_or("").is_empty(),
+        defense_json["observation"]["text"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty(),
         "truncated 150-token cache must never leak into unbounded sync: {defense_json}"
     );
     assert_ne!(defense_json["truncated"], true);
@@ -672,7 +678,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert_eq!(full_json["truncated"], false);
     assert!(full_json.get("next_cursor").is_none());
     assert!(
-        full_json["vom"]
+        full_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("@e3 textbox \"Owner\" [filled] =\"Alice\"")
@@ -715,7 +721,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     let match_json: Value = serde_json::from_slice(&match_json_out.stdout).unwrap();
     assert_eq!(match_json["unchanged"], true);
     assert!(
-        match_json["vom"]
+        match_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("@e2 button \"Count: 2\""),
@@ -749,7 +755,7 @@ async fn counterexample_a_max_tokens_budget_guard_text_delta_patch_and_field_del
     assert!(stale_match_out.status.success());
     let stale_match_json: Value = serde_json::from_slice(&stale_match_out.stdout).unwrap();
     assert!(
-        !stale_match_json["vom"]
+        !stale_match_json["observation"]["text"]
             .as_str()
             .unwrap_or("")
             .contains("Alice"),
@@ -1896,7 +1902,7 @@ async fn counterexample_e_truncated_delta_whitespace_delta_abrupt_mcp_rst_and_la
     assert!(trunc_delta_out.status.success());
     let trunc_delta_json: Value = serde_json::from_slice(&trunc_delta_out.stdout).unwrap();
     assert!(
-        trunc_delta_json["vom"]
+        trunc_delta_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("Count: 2"),
@@ -1937,7 +1943,7 @@ async fn counterexample_e_truncated_delta_whitespace_delta_abrupt_mcp_rst_and_la
     assert!(trunc_unchanged_out.status.success());
     let trunc_unchanged_json: Value = serde_json::from_slice(&trunc_unchanged_out.stdout).unwrap();
     assert_eq!(
-        trunc_unchanged_json["vom"],
+        trunc_unchanged_json["observation"]["text"],
         "@e1 heading \"Orders\"\n@e2 status \"Count: 2\""
     );
     assert_eq!(trunc_unchanged_json["truncated"], true);
@@ -1978,7 +1984,7 @@ async fn counterexample_e_truncated_delta_whitespace_delta_abrupt_mcp_rst_and_la
     assert!(ws_collapse_out.status.success());
     let ws_collapse_json: Value = serde_json::from_slice(&ws_collapse_out.stdout).unwrap();
     assert!(
-        ws_collapse_json["vom"]
+        ws_collapse_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("Count: 2"),
@@ -2783,7 +2789,7 @@ async fn counterexample_f_bidirectional_ipc_envelope_rolling_upgrade_compat() {
     assert_eq!(cli_json["session_id"], "sess-from-legacy-20");
     assert_eq!(cli_json["ctx"], "c1");
     assert_eq!(cli_json["obs"], "o1");
-    assert_eq!(cli_json["vom"], "@e1 button \"Legacy OK\"");
+    assert_eq!(cli_json["observation"]["text"], "@e1 button \"Legacy OK\"");
     assert_no_private_ipc_keys(&cli_json, "Scenario B optimistic CLI sync stdout");
 
     {
@@ -3136,7 +3142,10 @@ async fn counterexample_f_bidirectional_ipc_envelope_rolling_upgrade_compat() {
     .await;
     assert_eq!(b4_match["session_id"], b4_alpha_sid);
     assert!(
-        b4_match["vom"].as_str().unwrap().contains("Balance $25"),
+        b4_match["observation"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Balance $25"),
         "RpcHandler + ipc::serve must preserve out-of-band ScopeResultMeta on slim text delta: {b4_match}"
     );
 
@@ -3481,7 +3490,7 @@ async fn step_and_plan_forward_max_tokens_and_preserve_delta_budget() {
     assert_eq!(sync_150_json["unchanged"], true);
     assert_eq!(sync_150_json["truncated"], true);
     assert!(
-        sync_150_json["vom"]
+        sync_150_json["observation"]["text"]
             .as_str()
             .unwrap()
             .contains("@e2 button \"Count: 2\""),
@@ -3748,4 +3757,1179 @@ async fn stale_1x_daemon_json_falls_back_to_live_probe_instead_of_blocking_cli()
     let _ = stop19_tx.send(());
     let _ = srv19.await;
     live19_daemon.shutdown().await;
+}
+
+/// Top-level CLI -> Daemon -> Extension integration test for compact token budgets:
+/// - `bsk open` applies chrome-aware preview (`truncated=true`), `--max-tokens 0` / `--full` restore full VOM
+/// - `bsk step` emits `incremental_diff` + `post.obs`/`post.ctx` on same-doc baseline, while keeping
+///   full cache intact and falling back to full preview on `frame_replaced`
+/// - `bsk read`, `bsk network`, `bsk console`, `bsk extract`, and `bsk get-html` enforce default caps & `--out`
+#[tokio::test]
+async fn token_budget_preview_incremental_diff_and_diagnostic_caps_e2e() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let mut page_v1 = String::from(
+        "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Shop\"\n    banner\n      search\n        @e1 searchbox \"Search\" [empty]\n      navigation \"Categories\"\n        list\n",
+    );
+    for i in 1..=60 {
+        let _ = writeln!(page_v1, "          @e{} link \"Category {i}\"", 10 + i);
+    }
+    page_v1.push_str("    main\n      heading \"Results\"\n      @e2 checkbox \"12+ Pairs\" [unchecked]\n      paragraph \"Showing 1-24\"\n      list\n");
+    for i in 1..=35 {
+        let _ = writeln!(
+            page_v1,
+            "        listitem\n          @e{} link \"Heavy Duty Shoe Rack Model {i} (Holds 16 Pairs)\"\n          StaticText \"${}.99\"",
+            200 + i,
+            19 + i
+        );
+    }
+    page_v1.push_str("    contentinfo\n      navigation \"Footer\"\n        list\n");
+    for i in 1..=45 {
+        let _ = writeln!(
+            page_v1,
+            "          @e{} link \"Help Policy Topic {i}\"",
+            400 + i
+        );
+    }
+
+    let page_v2 = page_v1
+        .replace(
+            "@e2 checkbox \"12+ Pairs\" [unchecked]",
+            "@e2 checkbox \"12+ Pairs\" [checked]",
+        )
+        .replace("paragraph \"Showing 1-24\"", "paragraph \"Filtered 1-12\"");
+    let page_v3_nav = page_v1.replace("RootWebArea \"Shop\"", "RootWebArea \"Checkout\"");
+
+    let coop_calls = Arc::new(AtomicUsize::new(0));
+    let seen_max_tokens = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+    let seen_net_limits = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+    let seen_html_max_bytes = Arc::new(Mutex::new(Vec::<Option<u64>>::new()));
+
+    let coop_calls_h = Arc::clone(&coop_calls);
+    let seen_max_tokens_h = Arc::clone(&seen_max_tokens);
+    let seen_net_limits_h = Arc::clone(&seen_net_limits);
+    let seen_html_max_bytes_h = Arc::clone(&seen_html_max_bytes);
+    let p1 = page_v1.clone();
+    let p2 = page_v2.clone();
+    let p3 = page_v3_nav.clone();
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 11,
+            "url": "https://shop.test/search",
+            "final_url": "https://shop.test/search",
+            "reached": "load"
+        })),
+        Method::ToolClick => ResponseBody::Ok(json!({
+            "tab_id": 11,
+            "used_ref": "e2",
+            "x": 20.0,
+            "y": 40.0
+        })),
+        Method::ToolWaitForElement => {
+            let wait = req.params.as_ref().unwrap();
+            assert_eq!(wait["tab_id"], 11);
+            assert_eq!(wait["selector"], "#filtered-results");
+            ResponseBody::Ok(json!({"tab_id": 11, "satisfied": true}))
+        }
+        Method::ToolCooperate => {
+            let max_tok = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("max_tokens"))
+                .and_then(Value::as_u64);
+            seen_max_tokens_h.lock().unwrap().push(max_tok);
+            let call = coop_calls_h.fetch_add(1, Ordering::SeqCst);
+            match call {
+                0 => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "no_previous_observation",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-1",
+                    "changes": [],
+                    "observation": {
+                        "observation_id": "obs-shop-1",
+                        "tab_id": 11,
+                        "text": p1,
+                        "ref_count": 150,
+                        "truncated": false
+                    },
+                    "state": { "mode": "ready", "revision": 1 }
+                })),
+                1 => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "fields_changed",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-2",
+                    "previous_observation_id": "obs-shop-1",
+                    "changes": [],
+                    "observation": {
+                        "observation_id": "obs-shop-2",
+                        "tab_id": 11,
+                        "text": p2,
+                        "ref_count": 150,
+                        "truncated": false
+                    },
+                    "state": { "mode": "ready", "revision": 2 }
+                })),
+                2 => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "unchanged",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "previous_context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-2",
+                    "previous_observation_id": "obs-shop-2",
+                    "changes": [],
+                    "state": { "mode": "ready", "revision": 2 }
+                })),
+                _ => ResponseBody::Ok(json!({
+                    "tab_id": 11,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "frame_replaced",
+                    "history_complete": true,
+                    "context_id": "ctx-shop-1",
+                    "observation_id": "obs-shop-3",
+                    "previous_observation_id": "obs-shop-2",
+                    "changes": [],
+                    "observation": {
+                        "observation_id": "obs-shop-3",
+                        "tab_id": 11,
+                        "text": p3,
+                        "ref_count": 150,
+                        "truncated": false
+                    },
+                    "state": { "mode": "ready", "revision": 3 }
+                })),
+            }
+        }
+        Method::ToolRead => {
+            let items: Vec<Value> = (1..=35)
+                .map(|i| {
+                    json!({
+                        "ref": format!("@e{}", 200 + i),
+                        "values": {
+                            "text": format!("\n\n   Rack {i}   {}   \n", "durable metal shelf ".repeat(35))
+                        },
+                        "redacted": []
+                    })
+                })
+                .collect();
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "page_url": "https://shop.test/search",
+                "frame_url": "https://shop.test/search",
+                "frame_id": "root",
+                "title": "Shop",
+                "captured_at": "2026-12-17T00:00:00Z",
+                "items": items,
+                "truncated": false,
+                "scope": "current_dom"
+            }))
+        }
+        Method::ToolNetwork => {
+            let limit = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("limit"))
+                .and_then(Value::as_u64);
+            seen_net_limits_h.lock().unwrap().push(limit);
+            let entries: Vec<Value> = (1..=80)
+                .map(|i| {
+                    let status = if i == 5 { 500 } else { 200 };
+                    json!({
+                        "sequence": i,
+                        "kind": "response",
+                        "method": "GET",
+                        "url": format!("https://shop.test/api/items?page={i}&pad={}", "x".repeat(160)),
+                        "resource_type": "fetch",
+                        "status": status,
+                        "status_text": if status == 500 { "Internal Server Error" } else { "OK" },
+                        "mime_type": "application/json",
+                        "timestamp": 1_700_000_000_000.0 + (i as f64),
+                        "truncated": false
+                    })
+                })
+                .collect();
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "entries": entries,
+                "next_since": 80,
+                "truncated": false
+            }))
+        }
+        Method::ToolConsole => {
+            let entries: Vec<Value> = (1..=50)
+                .map(|i| {
+                    json!({
+                        "sequence": i,
+                        "kind": "console",
+                        "level": if i % 10 == 0 { "error" } else { "info" },
+                        "text": format!("console event {i} {}", "detail ".repeat(40)),
+                        "timestamp": 1_700_000_000_000.0 + (i as f64),
+                        "truncated": false
+                    })
+                })
+                .collect();
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "entries": entries,
+                "next_since": 50,
+                "truncated": false
+            }))
+        }
+        Method::ToolExtract => ResponseBody::Ok(json!({
+            "schema_version": 1,
+            "kind": "table",
+            "tab_id": 11,
+            "source": {
+                "page_url": "https://shop.test/search",
+                "frame_url": "https://shop.test/search",
+                "frame_id": "root",
+                "title": "Shop",
+                "captured_at": "2026-12-17T00:00:00Z",
+                "selector": "#results"
+            },
+            "columns": [
+                { "key": "name", "name": "Name", "header_path": ["Name"], "name_source": "header" },
+                { "key": "price", "name": "Price", "header_path": ["Price"], "name_source": "header" }
+            ],
+            "rows": [
+                { "name": "Rack A", "price": "$24.99" },
+                { "name": "Rack B", "price": "$29.99" }
+            ],
+            "row_sources": [
+                { "row": 0, "source_row": 1, "row_kind": "data", "locator": "tr:nth-of-type(1)" },
+                { "row": 1, "source_row": 2, "row_kind": "data", "locator": "tr:nth-of-type(2)" }
+            ],
+            "spans": [],
+            "coverage": {
+                "scope": "loaded_dom",
+                "rows_returned": 2,
+                "truncated": false,
+                "dataset_complete": "incomplete"
+            },
+            "warnings": ["partial_dom_dataset"]
+        })),
+        Method::ToolGetHtml => {
+            let max_bytes = req
+                .params
+                .as_ref()
+                .and_then(|p| p.get("max_bytes"))
+                .and_then(Value::as_u64);
+            seen_html_max_bytes_h.lock().unwrap().push(max_bytes);
+            ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "html": "<div>ok</div>",
+                "truncated": false,
+                "byte_size": 13
+            }))
+        }
+        _ => ResponseBody::Ok(json!({})),
+    })
+    .await;
+    // Production daemons advertise envelope + compact_vom capabilities in daemon.json.
+    {
+        let info_path = env.home.path().join("daemon.json");
+        let mut info: DaemonInfo =
+            serde_json::from_slice(&std::fs::read(&info_path).unwrap()).unwrap();
+        info.ipc_envelope = true;
+        info.compact_vom = true;
+        info.protocol_version = Some(bsk::daemon::state::PROTOCOL_VERSION.into());
+        std::fs::write(&info_path, serde_json::to_vec(&info).unwrap()).unwrap();
+    }
+
+    // 1. `bsk open` folds chrome/long page into compact preview with `truncated=true`.
+    let open_out = env
+        .run_bsk(&["open", "https://shop.test/search"], &[])
+        .await;
+    assert!(open_out.status.success());
+    let open_txt = String::from_utf8(open_out.stdout).unwrap();
+    assert!(open_txt.contains("[presentation truncated=true complete=false"));
+    assert!(open_txt.contains("@e1 searchbox \"Search\""));
+    assert!(open_txt.contains("@e2 checkbox \"12+ Pairs\" [unchecked]"));
+    assert!(!open_txt.contains("Help Policy Topic 25"));
+
+    // 2. A successful DOM wait still returns a compact diff and short IDs.
+    let step_out = env
+        .run_bsk(
+            &[
+                "step",
+                "--action",
+                "click",
+                "--params",
+                r#"{"ref":"e2"}"#,
+                "--until-visible",
+                "#filtered-results",
+            ],
+            &[],
+        )
+        .await;
+    assert!(step_out.status.success());
+    let step_json: Value = serde_json::from_slice(&step_out.stdout).unwrap();
+    assert_eq!(step_json["readiness"]["satisfied"], true);
+    assert_eq!(step_json["rpc_calls"], 3);
+    assert_eq!(step_json["post"]["obs"], "o2");
+    assert_eq!(step_json["post"]["ctx"], "c1");
+    assert_eq!(
+        step_json["post"]["presentation"]["strategy"],
+        "incremental_diff"
+    );
+    let diff_text = step_json["post"]["observation"]["text"].as_str().unwrap();
+    assert!(diff_text.starts_with("@vom-diff 1\n"));
+    assert!(diff_text.contains("+       @e2 checkbox \"12+ Pairs\" [checked]"));
+    assert!(diff_text.contains("+       paragraph \"Filtered 1-12\""));
+    assert!(!diff_text.contains("Help Policy Topic 25"));
+
+    // 3. Unbounded capture still limits stdout. Verify the full cached VOM separately.
+    let file = env.home.path().join("unbounded.json");
+    let full_out = env
+        .run_bsk(
+            &[
+                "sync",
+                "--max-tokens",
+                "0",
+                "--save-full",
+                file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
+    assert!(full_out.status.success());
+    let human = String::from_utf8(full_out.stdout).unwrap();
+    assert!(human.contains("strategy=line_index") && human.len() < 3000);
+    assert!(human.contains("list_links shown=35/35 omitted=0"));
+    assert_eq!(human.matches("Heavy Duty Shoe Rack Model").count(), 35);
+    let saved: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let full_txt = saved["observation"]["text"].as_str().unwrap();
+    assert!(full_txt.contains("Help Policy Topic 45"));
+    assert!(full_txt.contains("paragraph \"Filtered 1-12\""));
+    assert_eq!(seen_max_tokens.lock().unwrap().last().copied(), Some(None));
+
+    // 4. `frame_replaced` never uses `incremental_diff` — falls back to preview of the new page.
+    let nav_sync_out = env.run_bsk(&["sync"], &[]).await;
+    assert!(nav_sync_out.status.success());
+    let nav_sync_txt = String::from_utf8(nav_sync_out.stdout).unwrap();
+    assert!(nav_sync_txt.contains("RootWebArea \"Checkout\""));
+    assert!(!nav_sync_txt.contains("@vom-diff 1"));
+
+    // 5. `bsk read` compacts whitespace, caps human output, and supports `--out`.
+    let read_out = env.run_bsk(&["read", "--selector", "li"], &[]).await;
+    assert!(read_out.status.success());
+    let read_txt = String::from_utf8(read_out.stdout).unwrap();
+    assert!(read_txt.contains("truncated=true"));
+    assert!(read_txt.contains("items omitted (read cap)"));
+    let read_file = env.home.path().join("read-dump.json");
+    let read_out_file = env
+        .run_bsk(
+            &[
+                "read",
+                "--selector",
+                "li",
+                "--out",
+                read_file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
+    assert!(read_out_file.status.success());
+    assert!(read_file.exists());
+    // Reusing an existing `--out` path must fail before overwriting.
+    let read_clobber = env
+        .run_bsk(
+            &[
+                "read",
+                "--selector",
+                "li",
+                "--out",
+                read_file.to_str().unwrap(),
+            ],
+            &[],
+        )
+        .await;
+    assert!(!read_clobber.status.success());
+
+    // 6. `bsk network` caps `--limit 200 --json` with lossless `next_since`, defaults to 25, and supports `--failed` & `--out`.
+    let net_def = env.run_bsk(&["network"], &[]).await;
+    assert!(net_def.status.success());
+    assert_eq!(seen_net_limits.lock().unwrap()[0], Some(25));
+
+    let net_json_out = env
+        .run_bsk(&["network", "--limit", "200", "--json"], &[])
+        .await;
+    assert!(net_json_out.status.success());
+    assert!(net_json_out.stdout.len() <= 13 * 1024);
+    let net_json: Value = serde_json::from_slice(&net_json_out.stdout).unwrap();
+    assert_eq!(net_json["truncated"], true);
+    let emitted = net_json["entries"].as_array().unwrap();
+    assert!(emitted.len() < 80 && !emitted.is_empty());
+    assert_eq!(
+        net_json["next_since"].as_u64(),
+        emitted.last().unwrap()["sequence"].as_u64()
+    );
+
+    let net_failed = env.run_bsk(&["network", "--failed"], &[]).await;
+    assert!(net_failed.status.success());
+    let failed_txt = String::from_utf8(net_failed.stdout).unwrap();
+    assert!(failed_txt.contains("500") && failed_txt.contains("page=5"));
+    assert!(!failed_txt.contains("page=1&"));
+
+    // 7. `bsk console --level error` filters cleanly and caps stdout.
+    let console_err = env.run_bsk(&["console", "--level", "error"], &[]).await;
+    assert!(console_err.status.success());
+    let console_txt = String::from_utf8(console_err.stdout).unwrap();
+    assert!(console_txt.contains("console event 10"));
+    assert!(!console_txt.contains("console event 1 "));
+
+    // 8. `bsk extract table` emits compact tabular human view (surfacing completeness + warnings),
+    //    while explicit `--format json` still outputs valid JSON without global `--json`.
+    let extract_out = env.run_bsk(&["extract", "table"], &[]).await;
+    assert!(extract_out.status.success());
+    let extract_txt = String::from_utf8(extract_out.stdout).unwrap();
+    assert!(extract_txt.contains("complete=incomplete"));
+    assert!(extract_txt.contains("[warnings: partial_dom_dataset]"));
+    assert!(extract_txt.contains("Rack A") && extract_txt.contains("$24.99"));
+    assert!(!extract_txt.contains("row_sources"));
+
+    let extract_explicit_json = env
+        .run_bsk(&["extract", "table", "--format", "json"], &[])
+        .await;
+    assert!(extract_explicit_json.status.success());
+    let parsed_extract: Value = serde_json::from_slice(&extract_explicit_json.stdout).unwrap();
+    assert_eq!(parsed_extract["kind"], "table");
+    assert_eq!(parsed_extract["rows"].as_array().unwrap().len(), 2);
+
+    // 9. `bsk get-html` defaults to 16 KiB in human stdout and unbounded with `--full`.
+    let html_compact = env.run_bsk(&["get-html"], &[]).await;
+    assert!(html_compact.status.success());
+    let html_full = env.run_bsk(&["get-html", "--full"], &[]).await;
+    assert!(html_full.status.success());
+    assert_eq!(
+        *seen_html_max_bytes.lock().unwrap(),
+        vec![Some(16 * 1024), None]
+    );
+
+    env.shutdown().await;
+}
+
+/// Top-level end-to-end verification across CLI binary -> daemon IPC -> mock extension:
+/// 1) `bsk open` + `bsk sync` surface live `state.url`/`state.title` and keep `unchanged=true`
+///    1-line slim (`vom_omitted=true`) even with Chrome 159 `inactive_document` `frame_gaps`;
+/// 2) `bsk sync --full` reprints the full baseline WITHOUT poisoning `last_vom_diff_eligible`,
+///    so the next `bsk sync` emits `@vom-diff 1`;
+/// 3) `bsk sync --wait-for` timeout (fail-closed `publish_baseline = false`) keeps the unseen
+///    polled baseline out of `vom_omitted=true` (replaying it on the next `unchanged` sync)
+///    and prevents unseen bare/recipe syncs from becoming `@vom-diff 1` baselines;
+/// 4) Compact `bsk step` strips internal `settle` from `post` while keeping `post.state.url`/`title`.
+#[tokio::test]
+async fn end_to_end_live_url_title_inactive_frame_gaps_full_sync_diff_and_compact_step() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let mut page_a = String::from(
+        "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Catalog\"\n    main\n",
+    );
+    for i in 1..=60 {
+        let _ = writeln!(page_a, "      @e{i} link \"Shoe Model {i} Heavy Duty\"");
+    }
+    let page_b = page_a.replace("Shoe Model 1 Heavy", "Shoe Model 1 SELECTED");
+    let page_c = page_b.replace("Shoe Model 2 Heavy", "Shoe Model 2 SELECTED");
+    let page_d = page_c.replace("Shoe Model 3 Heavy", "Shoe Model 3 UNSEEN");
+    let page_d2 = page_d.replace("Shoe Model 5 Heavy", "Shoe Model 5 RECIPE_UNSEEN");
+    let page_e = page_d2.replace("Shoe Model 4 Heavy", "Shoe Model 4 AFTER_TIMEOUT");
+
+    let phase = Arc::new(AtomicU32::new(1));
+    let phase_ext = Arc::clone(&phase);
+    let p_a = page_a.clone();
+    let p_b = page_b.clone();
+    let p_c = page_c.clone();
+    let p_d = page_d.clone();
+    let p_d2 = page_d2.clone();
+    let p_e = page_e.clone();
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 11,
+            "url": "https://shop.test/shoes",
+            "final_url": "https://shop.test/shoes",
+            "reached": "load"
+        })),
+        Method::ToolClick => ResponseBody::Ok(json!({
+            "tab_id": 11,
+            "clicked": true
+        })),
+        Method::ToolCooperate => match phase_ext.load(Ordering::SeqCst) {
+            // 1. `bsk open` baseline with state.url & state.title.
+            1 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "no_previous_observation",
+                "history_complete": true,
+                "context_id": "ctx-1",
+                "observation_id": "obs-1",
+                "changes": [],
+                "observation": {
+                    "observation_id": "obs-1",
+                    "tab_id": 11,
+                    "text": p_a,
+                    "ref_count": 60,
+                    "truncated": false
+                },
+                "state": {
+                    "mode": "ready",
+                    "revision": 1,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 2. Plain `bsk sync`: unchanged + Chrome 159 `inactive_document` warmup frame_gap.
+            2 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "unchanged",
+                "history_complete": true,
+                "previous_context_id": "ctx-1",
+                "previous_observation_id": "obs-1",
+                "context_id": "ctx-1",
+                "observation_id": "obs-2",
+                "changes": [],
+                "frame_gaps": [{
+                    "frame_id": 99,
+                    "url": "https://www.google.com/search/warmup.html",
+                    "reason": "inactive_document"
+                }],
+                "state": {
+                    "mode": "ready",
+                    "revision": 2,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 3. `bsk sync --full`: fresh baseline B -> printed in full, stays diff-eligible.
+            3 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "history_complete": true,
+                "context_id": "ctx-1",
+                "observation_id": "obs-3",
+                "changes": [],
+                "observation": {
+                    "observation_id": "obs-3",
+                    "tab_id": 11,
+                    "text": p_b,
+                    "ref_count": 60,
+                    "truncated": false
+                },
+                "state": {
+                    "mode": "ready",
+                    "revision": 3,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 4. Plain `bsk sync`: same-document baseline C -> MUST emit `@vom-diff 1` against B!
+            4 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "history_complete": true,
+                "context_id": "ctx-1",
+                "observation_id": "obs-4",
+                "changes": [],
+                "observation": {
+                    "observation_id": "obs-4",
+                    "tab_id": 11,
+                    "text": p_c,
+                    "ref_count": 60,
+                    "truncated": false
+                },
+                "state": {
+                    "mode": "ready",
+                    "revision": 4,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 5. `bsk sync --wait-for "NEVER_PRESENT" --timeout-ms 50` unseen poll D (times out).
+            5 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "history_complete": true,
+                "context_id": "ctx-1",
+                "observation_id": "obs-5",
+                "changes": [],
+                "observation": {
+                    "observation_id": "obs-5",
+                    "tab_id": 11,
+                    "text": p_d,
+                    "ref_count": 60,
+                    "truncated": false
+                },
+                "state": {
+                    "mode": "ready",
+                    "revision": 5,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 5b. Unchanged reply right after unseen poll D -> must replay D (no vom_omitted).
+            6 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "unchanged",
+                "history_complete": true,
+                "previous_context_id": "ctx-1",
+                "previous_observation_id": "obs-5",
+                "context_id": "ctx-1",
+                "observation_id": "obs-5b",
+                "changes": [],
+                "state": {
+                    "mode": "ready",
+                    "revision": 6,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 5c. Subsequent unchanged reply after D was replayed -> may omit VOM.
+            7 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "unchanged",
+                "history_complete": true,
+                "previous_context_id": "ctx-1",
+                "previous_observation_id": "obs-5b",
+                "context_id": "ctx-1",
+                "observation_id": "obs-5c",
+                "changes": [],
+                "state": {
+                    "mode": "ready",
+                    "revision": 7,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 5d. Bare non-published sync (e.g. `bsk recipe run` / older client) captures unseen D2.
+            8 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "history_complete": true,
+                "context_id": "ctx-1",
+                "observation_id": "obs-6",
+                "changes": [],
+                "observation": {
+                    "observation_id": "obs-6",
+                    "tab_id": 11,
+                    "text": p_d2,
+                    "ref_count": 60,
+                    "truncated": false
+                },
+                "state": {
+                    "mode": "ready",
+                    "revision": 8,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 6. Plain `bsk sync`: baseline E after unseen bare sync D2 -> MUST NOT diff against D2!
+            9 => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "baseline",
+                "baseline_reason": "structure_changed",
+                "history_complete": true,
+                "context_id": "ctx-1",
+                "observation_id": "obs-7",
+                "changes": [],
+                "observation": {
+                    "observation_id": "obs-7",
+                    "tab_id": 11,
+                    "text": p_e,
+                    "ref_count": 60,
+                    "truncated": false
+                },
+                "state": {
+                    "mode": "ready",
+                    "revision": 9,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+            // 7. Compact `bsk step` post-sync -> unchanged, strips `settle`, keeps `state.url`/`title`.
+            _ => ResponseBody::Ok(json!({
+                "tab_id": 11,
+                "control_policy": "target",
+                "kind": "unchanged",
+                "history_complete": true,
+                "previous_context_id": "ctx-1",
+                "previous_observation_id": "obs-7",
+                "context_id": "ctx-1",
+                "observation_id": "obs-8",
+                "changes": [],
+                "state": {
+                    "mode": "ready",
+                    "revision": 10,
+                    "editing": false,
+                    "url": "https://shop.test/shoes",
+                    "title": "Shoes — Shop"
+                }
+            })),
+        },
+        other => panic!("unexpected RPC {other:?}"),
+    })
+    .await;
+
+    // Enable full envelope + compact_vom + publish_baseline capabilities in daemon.json (matching daemon::start).
+    let mut info = DaemonInfo::now(
+        std::process::id(),
+        env.sock.clone(),
+        env.handle.ws_addr().port(),
+        bsk::daemon::state::DAEMON_VERSION,
+    )
+    .with_protocol_version(bsk::daemon::state::PROTOCOL_VERSION)
+    .with_ipc_envelope(true);
+    info.compact_vom = true;
+    info.publish_baseline = true;
+    std::fs::write(
+        env.home.path().join("daemon.json"),
+        serde_json::to_vec(&info).unwrap(),
+    )
+    .unwrap();
+
+    // 1. `bsk open`
+    let open_out = env.run_bsk(&["open", "https://shop.test/shoes"], &[]).await;
+    assert!(open_out.status.success());
+    let open_txt = String::from_utf8(open_out.stdout).unwrap();
+    assert!(open_txt.contains("url=\"https://shop.test/shoes\" title=\"Shoes — Shop\""));
+
+    // 2. Plain `bsk sync` with `inactive_document` warmup frame_gap -> 1-line slim with live url/title.
+    phase.store(2, Ordering::SeqCst);
+    let sync_unchanged = env.run_bsk(&["sync"], &[]).await;
+    assert!(sync_unchanged.status.success());
+    let unchanged_txt = String::from_utf8(sync_unchanged.stdout).unwrap();
+    assert!(unchanged_txt.contains("unchanged=true vom_omitted=true"));
+    assert!(unchanged_txt.contains("url=\"https://shop.test/shoes\" title=\"Shoes — Shop\""));
+    assert!(
+        !unchanged_txt.contains("Shoe Model"),
+        "unchanged sync with inactive_document gap must stay 1-line slim: {unchanged_txt}"
+    );
+
+    // 3. `bsk sync --full` reprints full page B AND stays diff-eligible.
+    phase.store(3, Ordering::SeqCst);
+    let sync_full = env.run_bsk(&["sync", "--full"], &[]).await;
+    assert!(sync_full.status.success());
+    let full_txt = String::from_utf8(sync_full.stdout).unwrap();
+    assert!(full_txt.contains("Shoe Model 1 SELECTED"));
+    assert!(!full_txt.contains("@vom-diff 1"));
+
+    // 4. Next plain `bsk sync` emits `@vom-diff 1` against full-displayed B!
+    phase.store(4, Ordering::SeqCst);
+    let sync_diff = env.run_bsk(&["sync"], &[]).await;
+    assert!(sync_diff.status.success());
+    let diff_txt = String::from_utf8(sync_diff.stdout).unwrap();
+    assert!(
+        diff_txt.contains("strategy=incremental_diff")
+            && diff_txt.contains("recover=\"bsk sync --find")
+            && !diff_txt.contains("--match-text")
+            && diff_txt.contains("@vom-diff 1"),
+        "sync after `bsk sync --full` must emit incremental diff without recommending --match-text: {diff_txt}"
+    );
+    assert!(diff_txt.contains("Shoe Model 2 SELECTED"));
+
+    // 5. `bsk sync --wait-for` timeout captures unseen poll D (`publish_baseline = false`).
+    phase.store(5, Ordering::SeqCst);
+    let wait_timeout = env
+        .run_bsk(
+            &["sync", "--wait-for", "NEVER_PRESENT", "--timeout-ms", "50"],
+            &[],
+        )
+        .await;
+    assert!(!wait_timeout.status.success());
+
+    // 5b. If the page stays still right after timed-out `--wait-for`, plain `bsk sync`
+    //     MUST replay unseen D (not hide it behind `vom_omitted=true`), and only then
+    //     may a subsequent `unchanged` sync omit VOM.
+    phase.store(6, Ordering::SeqCst);
+    let replay_unseen = env.run_bsk(&["sync"], &[]).await;
+    assert!(replay_unseen.status.success());
+    let replay_txt = String::from_utf8(replay_unseen.stdout).unwrap();
+    assert!(
+        !replay_txt.contains("vom_omitted=true"),
+        "must not emit vom_omitted=true for unseen cached baseline D: {replay_txt}"
+    );
+    assert!(
+        replay_txt.contains("Shoe Model 3 UNSEEN"),
+        "must replay unseen cached baseline D on next unchanged sync: {replay_txt}"
+    );
+    phase.store(7, Ordering::SeqCst);
+    let after_replay = env.run_bsk(&["sync"], &[]).await;
+    assert!(after_replay.status.success());
+    let after_replay_txt = String::from_utf8(after_replay.stdout).unwrap();
+    assert!(
+        after_replay_txt.contains("unchanged=true vom_omitted=true"),
+        "once D was replayed, subsequent unchanged sync must omit VOM: {after_replay_txt}"
+    );
+
+    // 5c. Bare `bsk cooperate sync` without `publish_baseline` (matching `bsk recipe run`
+    //     or older non-publishing clients) fails closed and never poisons the diff baseline.
+    phase.store(8, Ordering::SeqCst);
+    let bare_sync = env.run_bsk(&["cooperate", "sync"], &[]).await;
+    assert!(bare_sync.status.success());
+
+    // 6. Next plain `bsk sync` MUST NOT diff against unseen bare sync D2!
+    phase.store(9, Ordering::SeqCst);
+    let sync_after_wait = env.run_bsk(&["sync"], &[]).await;
+    assert!(sync_after_wait.status.success());
+    let after_wait_txt = String::from_utf8(sync_after_wait.stdout).unwrap();
+    assert!(
+        !after_wait_txt.contains("@vom-diff 1"),
+        "must not diff against unseen non-published baseline D2: {after_wait_txt}"
+    );
+    assert!(after_wait_txt.contains("Shoe Model 4 AFTER_TIMEOUT"));
+
+    // 7. Compact `bsk step` strips internal `settle` from `post` and exposes `post.state.url`/`title`.
+    phase.store(10, Ordering::SeqCst);
+    let step_out = env
+        .run_bsk(
+            &["step", "--action", "click", "--params", r#"{"ref":"e1"}"#],
+            &[],
+        )
+        .await;
+    assert!(step_out.status.success());
+    let step_json: Value = serde_json::from_slice(&step_out.stdout).unwrap();
+    assert!(
+        step_json["post"].get("settle").is_none(),
+        "compact step post must strip internal settle: {step_json}"
+    );
+    assert_eq!(step_json["post"]["state"]["url"], "https://shop.test/shoes");
+    assert_eq!(step_json["post"]["state"]["title"], "Shoes — Shop");
+
+    env.shutdown().await;
+}
+
+/// Search the full cached page behind a compact preview, then replay it explicitly.
+#[tokio::test]
+async fn end_to_end_targeted_sync_find_main_first_preview_and_full_replay() {
+    use std::fmt::Write as _;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    let mut page_v1 = String::from(
+        "@vom 1\n@view 1280x800\n@layers 1 focus=L1\nL1 page\n  RootWebArea \"Orders Admin\"\n    complementary \"Admin Menu\"\n",
+    );
+    for i in 1..=80 {
+        let _ = writeln!(page_v1, "      @e{i} link \"Sidebar Item {i} Settings\"");
+    }
+    page_v1.push_str(
+        "    main\n      heading \"Orders\"\n      form \"Search\"\n        @e200 textbox \"Keyword\" [empty]\n        @e201 button \"Filter\"\n      table\n",
+    );
+    for i in 1..=120 {
+        let _ = writeln!(
+            page_v1,
+            "        row \"000000{i:03} Customer {i}\"\n          @e{} checkbox \"Select\" [ctx: 000000{i:03}]\n          @e{} link \"View\" [ctx: 000000{i:03}]\n          cell \"user{i}@shop.test\"",
+            300 + i * 2,
+            300 + i * 2 + 1
+        );
+    }
+    let page_v2 = page_v1.replace("user115@shop.test", "user115-updated@shop.test");
+
+    let phase = Arc::new(AtomicU32::new(1));
+    let phase_ext = Arc::clone(&phase);
+    let p1 = page_v1.clone();
+    let p2 = page_v2.clone();
+    let obs_seq = Arc::new(AtomicU32::new(1));
+    let obs_seq_ext = Arc::clone(&obs_seq);
+    let ctx_gen = Arc::new(AtomicU32::new(1));
+    let ctx_gen_ext = Arc::clone(&ctx_gen);
+
+    let env = IsolatedEnv::start(move |req| match &req.method {
+        Method::ToolNavigate => ResponseBody::Ok(json!({
+            "tab_id": 21,
+            "url": "https://admin.test/orders",
+            "final_url": "https://admin.test/orders",
+            "reached": "load"
+        })),
+        Method::ToolClick => ResponseBody::Ok(json!({
+            "tab_id": 21,
+            "clicked": true
+        })),
+        Method::ToolCooperate => {
+            let n = obs_seq_ext.fetch_add(1, Ordering::SeqCst);
+            let cg = ctx_gen_ext.load(Ordering::SeqCst);
+            match phase_ext.load(Ordering::SeqCst) {
+                1 => ResponseBody::Ok(json!({
+                    "tab_id": 21,
+                    "control_policy": "target",
+                    "kind": "baseline",
+                    "baseline_reason": "no_previous_observation",
+                    "history_complete": true,
+                    "context_id": format!("ctx-{cg}"),
+                    "observation_id": format!("obs-{n}"),
+                    "changes": [],
+                    "observation": {
+                        "observation_id": format!("obs-{n}"),
+                        "tab_id": 21,
+                        "text": p1,
+                        "ref_count": 320,
+                        "truncated": false
+                    },
+                    "state": {
+                        "mode": "ready",
+                        "revision": n,
+                        "editing": false,
+                        "url": "https://admin.test/orders",
+                        "title": "Orders Admin"
+                    }
+                })),
+                2 => ResponseBody::Ok(json!({
+                    "tab_id": 21,
+                    "control_policy": "target",
+                    "kind": "unchanged",
+                    "history_complete": true,
+                    "previous_context_id": format!("ctx-{cg}"),
+                    "previous_observation_id": format!("obs-{}", n.saturating_sub(1)),
+                    "context_id": format!("ctx-{cg}"),
+                    "observation_id": format!("obs-{n}"),
+                    "changes": [],
+                    "state": {
+                        "mode": "ready",
+                        "revision": n,
+                        "editing": false,
+                        "url": "https://admin.test/orders",
+                        "title": "Orders Admin"
+                    }
+                })),
+                _ => {
+                    let next_cg = ctx_gen_ext.fetch_add(1, Ordering::SeqCst) + 1;
+                    ResponseBody::Ok(json!({
+                        "tab_id": 21,
+                        "control_policy": "target",
+                        "kind": "baseline",
+                        "baseline_reason": "structure_changed",
+                        "history_complete": true,
+                        "context_id": format!("ctx-{next_cg}"),
+                        "observation_id": format!("obs-{n}"),
+                        "changes": [],
+                        "observation": {
+                            "observation_id": format!("obs-{n}"),
+                            "tab_id": 21,
+                            "text": p2,
+                            "ref_count": 320,
+                            "truncated": false
+                        },
+                        "state": {
+                            "mode": "ready",
+                            "revision": n,
+                            "editing": false,
+                            "url": "https://admin.test/orders",
+                            "title": "Orders Admin"
+                        }
+                    }))
+                }
+            }
+        }
+        other => panic!("unexpected RPC {other:?}"),
+    })
+    .await;
+
+    let mut info = DaemonInfo::now(
+        std::process::id(),
+        env.sock.clone(),
+        env.handle.ws_addr().port(),
+        bsk::daemon::state::DAEMON_VERSION,
+    )
+    .with_protocol_version(bsk::daemon::state::PROTOCOL_VERSION)
+    .with_ipc_envelope(true);
+    info.compact_vom = true;
+    info.publish_baseline = true;
+    std::fs::write(
+        env.home.path().join("daemon.json"),
+        serde_json::to_vec(&info).unwrap(),
+    )
+    .unwrap();
+
+    // 1. Compact `bsk open` prioritizes `<main>` over the 80-link sidebar and recommends `--find`.
+    let open_out = env
+        .run_bsk(&["open", "https://admin.test/orders"], &[])
+        .await;
+    assert!(open_out.status.success());
+    let open_txt = String::from_utf8(open_out.stdout).unwrap();
+    assert!(
+        open_txt
+            .contains("recover=\"bsk sync --find '<text>', --start-line N, or bsk read/extract\"")
+    );
+    assert!(open_txt.contains("textbox \"Keyword\""));
+    assert!(open_txt.contains("000000001"));
+    assert!(!open_txt.contains("Sidebar Item 70"));
+    assert!(!open_txt.contains("user115@shop.test"));
+
+    // 2. Targeted `bsk sync --find` locates an omitted deep row ref cleanly in < 1 KiB.
+    phase.store(2, Ordering::SeqCst);
+    let find_hit = env
+        .run_bsk(&["sync", "--find", "user115@shop.test"], &[])
+        .await;
+    assert!(find_hit.status.success());
+    let find_txt = String::from_utf8(find_hit.stdout).unwrap();
+    assert!(
+        find_txt.len() < 1200,
+        "find output must be tiny: {find_txt}"
+    );
+    assert!(find_txt.contains("link \"View\" [ctx: 000000115]"));
+    assert!(find_txt.contains("matched_lines=1"));
+
+    // 3. `bsk sync --find` miss never dumps the full page.
+    let find_miss = env.run_bsk(&["sync", "--find", "no-such-order"], &[]).await;
+    assert!(find_miss.status.success());
+    let miss_txt = String::from_utf8(find_miss.stdout).unwrap();
+    assert!(miss_txt.len() < 512);
+    assert!(miss_txt.contains("[no VOM lines matched --find \"no-such-order\""));
+
+    // Explicit full sync must stay bounded without depending on any previously shown page.
+    for args in [
+        &["sync", "--full"][..],
+        &["sync", "--full"][..],
+        &["sync", "--no-compact"][..],
+        &["sync", "--max-tokens", "0"][..],
+    ] {
+        let output = env.run_bsk(args, &[]).await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.len() < 3000 && text.contains("strategy=line_index"));
+        assert!(text.contains("--start-line") && text.contains("--save-full"));
+        assert!(!text.contains("vom_omitted=true"));
+    }
+    assert!(miss_txt.contains("bsk sync --start-line 1") && !miss_txt.contains("--full"));
+    let target = page_v1
+        .lines()
+        .position(|l| l.contains("user115@shop.test"))
+        .unwrap()
+        + 1;
+    assert!(find_txt.contains(&format!("first_match_line={target}")));
+
+    // Paging a cached result must keep the original live references. Save before
+    // presenting a window and verify that the file includes both ends of the page.
+    let path = env.home.path().join("orders.json");
+    let args = [
+        "sync",
+        "--start-line",
+        &target.to_string(),
+        "--line-count",
+        "2",
+        "--save-full",
+        path.to_str().unwrap(),
+    ];
+    let window = env.run_bsk(&args, &[]).await;
+    assert!(window.status.success(), "{window:?}");
+    let text = String::from_utf8(window.stdout).unwrap();
+    assert!(text.contains("user115@shop.test") && !text.contains("Sidebar Item 70"));
+    assert!(text.contains(&format!(
+        "next=\"bsk sync --start-line {} --line-count 2\"",
+        target + 2
+    )));
+    let data = std::fs::read(&path).unwrap();
+    let saved: Value = serde_json::from_slice(&data).unwrap();
+    assert_eq!(saved["observation"]["text"], page_v1);
+    assert_eq!(saved["observation_origin"]["kind"], "reused");
+    let before = obs_seq.load(Ordering::SeqCst);
+    assert!(!env.run_bsk(&args, &[]).await.status.success());
+    assert_eq!(obs_seq.load(Ordering::SeqCst), before);
+    assert_eq!(std::fs::read(&path).unwrap(), data);
+    let local = env
+        .run_bsk(
+            &[
+                "view",
+                path.to_str().unwrap(),
+                "--find",
+                "Sidebar Item 70",
+                "--line-count",
+                "3",
+            ],
+            &[],
+        )
+        .await;
+    assert!(local.status.success());
+    let local: Value = serde_json::from_slice(&local.stdout).unwrap();
+    assert_eq!(local["browser_calls"], 0);
+    assert!(local["text"].as_str().unwrap().contains("Sidebar Item 70"));
+
+    let ranged = env
+        .run_bsk(
+            &[
+                "sync",
+                "--start-line",
+                &target.to_string(),
+                "--line-count",
+                "1",
+                "--json",
+            ],
+            &[],
+        )
+        .await;
+    assert!(ranged.status.success());
+    let partial: Value = serde_json::from_slice(&ranged.stdout).unwrap();
+    assert_eq!(partial["presentation"]["next_line"], target + 1);
+    assert_eq!(partial["observation"]["truncated"], true);
+    assert_eq!(partial["capture_truncated"], false);
+    assert_eq!(
+        partial["observation"]["text"],
+        page_v1.lines().nth(target - 1).unwrap()
+    );
+
+    // `--full --json` still hydrates full VOM on unchanged pages for programmatic consumers.
+    let full_json = env.run_bsk(&["sync", "--full", "--json"], &[]).await;
+    assert!(full_json.status.success());
+    let parsed: Value = serde_json::from_slice(&full_json.stdout).unwrap();
+    assert!(
+        parsed["vom"]
+            .as_str()
+            .unwrap_or("")
+            .contains("user115@shop.test")
+    );
+
+    // Both re-sampled and cached observations keep the new value addressable.
+    for next_phase in [3, 3, 2] {
+        phase.store(next_phase, Ordering::SeqCst);
+        let output = env
+            .run_bsk(
+                &[
+                    "sync",
+                    "--start-line",
+                    &target.to_string(),
+                    "--line-count",
+                    "1",
+                ],
+                &[],
+            )
+            .await;
+        assert!(output.status.success());
+        let text = String::from_utf8(output.stdout).unwrap();
+        assert!(text.contains("user115-updated@shop.test"));
+        assert!(!text.contains("vom_omitted=true"));
+    }
+
+    env.shutdown().await;
 }

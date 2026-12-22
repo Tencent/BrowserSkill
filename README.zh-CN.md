@@ -28,7 +28,7 @@
   <a href="CHANGELOG.md">更新日志</a>
 </p>
 
-**BrowserSkill 把你的 AI Agent 连接到 Chrome 或 Microsoft Edge，直接使用你已有的登录状态。** 交给它读取、点击、填表或排查问题。任务在独立、可见的 **Agent Window（代理窗口）** 中运行，需要时由你接手；也可以显式借用已有标签页，任务结束后归还。
+**BrowserSkill 把你的 AI Agent 连接到 Chrome、Microsoft Edge 或 Firefox，直接使用你已有的登录状态。** 交给它读取、点击、填表或排查问题。任务在独立、可见的 **Agent Window（代理窗口）** 中运行，需要时由你接手；也可以显式借用已有标签页，任务结束后归还。
 
 ## 看看实际效果
 
@@ -87,7 +87,7 @@ Qoder、Qoder CN 与 DeepSeek Harness 同样作为 skill 安装目标支持（`b
 | 组件 | 支持环境 |
 | --- | --- |
 | CLI / daemon | macOS：Apple Silicon、Intel；Linux：x64、ARM64；Windows：x64 |
-| 浏览器扩展 | 基于 Chromium 125 或更新版本的 Chrome、Microsoft Edge。其他 Chromium 浏览器可能可用，但不保证兼容。 |
+| 浏览器扩展 | Chrome、Microsoft Edge（Chromium 125+）以及 Firefox 153+（[Firefox 指南](docs/firefox.md)）。其他 Chromium 浏览器可能可用，但不保证兼容。 |
 | Agent 接入 | 能调用 Shell 或支持 MCP 的 Agent 配合 BrowserSkill skill（[MCP 配置](docs/mcp.md)）。 |
 
 ### 让 Agent 帮你安装
@@ -100,7 +100,7 @@ Qoder、Qoder CN 与 DeepSeek Harness 同样作为 skill 安装目标支持（`b
 
 安装指南会引导 Agent 安装 CLI、安装对应的 skill、检查连接，并完成第一次浏览器任务。你仍需在想使用的浏览器中安装扩展：
 
-**[安装 Chrome 扩展](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)** · **[安装 Edge 扩展](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)**
+**[安装 Chrome 扩展](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)** · **[安装 Edge 扩展](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)** · **[Firefox 指南与构建](docs/firefox.md)**
 
 <details>
 <summary><b>手动安装步骤</b></summary>
@@ -130,7 +130,7 @@ bsk --version
 
 #### 2. 连接扩展
 
-从 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) 或 [Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 安装扩展，开启连接后即可使用。本机配对是可选的：未配对仍可正常使用，扩展会提示连接身份未经验证。如需配对，运行 `bsk daemon pair`，将链接粘贴到**连接设置 → 配对链接**并保存。重启和升级后无需重复配对；已配对后验证失败不会自动跳过验证。详见[本机配对指南](docs/local-pairing.zh-CN.md)。
+从 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)、[Edge 加载项商店](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg) 或 [GitHub Releases](https://github.com/Tencent/BrowserSkill/releases) 的 Firefox MV3 扩展包（详见[Firefox 指南](docs/firefox.md)）安装扩展，开启连接后即可使用。本机配对是可选的：未配对仍可正常使用，扩展会提示连接身份未经验证。如需配对，运行 `bsk daemon pair`，将链接粘贴到**连接设置 → 配对链接**并保存。重启和升级后无需重复配对；已配对后验证失败不会自动跳过验证。详见[本机配对指南](docs/local-pairing.zh-CN.md)。
 
 #### 3. 给 Agent 安装 skill
 
@@ -166,7 +166,9 @@ bsk doctor
 使用 browser-skill 打开 https://example.com，总结页面内容，完成后结束浏览器会话。
 ```
 
-Agent 默认在后台打开独立代理窗口、读取页面、返回总结，并结束任务。误入代理窗口的外部链接或手动新建标签会移回最近使用的普通用户窗口；没有用户窗口时会新建一个。分流发生在标签创建之后，可能短暂显示在代理窗口中。页面打开的子标签、人类协助和录制流程会保留。支持 skill 斜杠命令的 Agent，也可以通过 `/browser-skill` 调用。
+Agent 默认在后台打开独立代理窗口、读取页面、返回总结，并结束任务。支持 skill 斜杠命令的 Agent，也可以通过 `/browser-skill` 调用。
+
+从外部应用打开的链接可能短暂出现在代理窗口中，随后会移到最近使用的普通窗口。如果没有普通窗口，BrowserSkill 会新建一个。用 **+**、**Ctrl+T** 或 **Cmd+T** 新建的标签页在导航后仍会留在代理窗口。网页打开的子标签页，以及你接管、协助或录制时加入的标签页也会保留。标签页留在窗口内不会自动授予 Agent 控制权。
 
 将任一受控标签移出原代理窗口会结束整个浏览器会话，保留全部页面并清除控制标识；借用页也留在当前位置。拖回标签不会恢复任务，需要由用户决定是否重新开始。同窗口内调整标签顺序不受影响，正常结束会话仍按原规则归还借用页、清理任务页。
 
@@ -302,7 +304,7 @@ BrowserSkill 没有必须使用的云服务，也不收集产品遥测。自动�
 
 ## 升级
 
-**请保持 CLI、运行中的 daemon 与浏览器扩展使用配套的协议 2.0 版本。** 仅替换二进制不会更新通过前台或外部进程管理器运行的旧 daemon，仍需在所属宿主中重启。
+**请保持 CLI、运行中的 daemon 与浏览器扩展使用配套的协议 2.x 版本（当前 `2.1`，向下兼容 `2.0`）。** 仅替换二进制不会更新通过前台或外部进程管理器运行的旧 daemon，仍需在所属宿主中重启。
 
 脚本与 Agent 需遵循[共享控制流程](crates/bsk-cli/skill/references/cooperation.md)：首次导航后执行 `bsk cooperate sync`，将返回的 `context_id` 作为 `--context` 传入。target 策略下，DOM 操作和补充观察可以复用该控制上下文，决策依赖的业务事实用 `--expect` 显式校验。脚本、无目标按键和视觉操作还需将同步返回的 `observation_id` 作为 `--observation` 传入。人工介入或导航后重新同步；若要保留每个上下文只执行一次操作的流程，在首次同步时指定 `--policy strict`。继续任务前请加载新版 skill。
 
@@ -345,6 +347,7 @@ bsk update --yes
 | 一次执行多个已决定的动作 | [Plan 命令](docs/plan.md) |
 | 保存并回放已审阅的流程 | [Recipe 命令](docs/recipes.md) |
 | 使用指定账号或 Profile | [浏览器 Profile](docs/browser-profiles.md) |
+| 在 Firefox 中使用（普通与增强模式） | [Firefox 指南](docs/firefox.md) |
 | 连接服务器上的 Agent | [远程浏览器连接](docs/remote-extension-connection.md) |
 | 在沙盒中使用 | [沙盒环境配置](docs/sandboxed-agents.md) |
 | 回看任务操作元数据 | [操作审计](docs/operation-audit.md) |
@@ -362,7 +365,7 @@ cargo build --release --locked
 pnpm ext:build
 ```
 
-CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作为解压后的扩展加载。开发扩展时使用 `pnpm ext:dev`。
+CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作为解压后的 Chrome/Edge 扩展加载（Firefox 构建请运行 `pnpm ext:build:firefox`，产物位于 `apps/extension/dist/firefox-mv3/`）。开发扩展时使用 `pnpm ext:dev` 或 `pnpm ext:dev:firefox`。
 
 | 目录 | 内容 |
 | --- | --- |
@@ -429,6 +432,35 @@ CLI 产物位于 `target/release/`；将 `apps/extension/dist/chrome-mv3/` 作�
   <a href="https://github.com/KennyMcSimpson"><img src="https://avatars.githubusercontent.com/u/70093673?s=96&amp;v=4" width="48" height="48" alt="KennyMcSimpson" title="KennyMcSimpson" /></a>
   <a href="https://github.com/MakerFlyFly"><img src="https://avatars.githubusercontent.com/u/223868679?s=96&amp;v=4" width="48" height="48" alt="MakerFlyFly" title="MakerFlyFly" /></a>
   <a href="https://github.com/claude"><img src="https://avatars.githubusercontent.com/u/81847?s=96&amp;v=4" width="48" height="48" alt="claude" title="claude" /></a>
+  <br />
+  <a href="https://github.com/gadzan"><img src="https://avatars.githubusercontent.com/u/1629308?s=96&amp;v=4" width="48" height="48" alt="gadzan" title="gadzan" /></a>
+  <a href="https://github.com/guuguo"><img src="https://avatars.githubusercontent.com/u/12984352?s=96&amp;v=4" width="48" height="48" alt="guuguo" title="guuguo" /></a>
+  <a href="https://github.com/yaou-li"><img src="https://avatars.githubusercontent.com/u/15572298?s=96&amp;v=4" width="48" height="48" alt="yaou-li" title="yaou-li" /></a>
+  <a href="https://github.com/anhtahaylove"><img src="https://avatars.githubusercontent.com/u/37265396?s=96&amp;v=4" width="48" height="48" alt="anhtahaylove" title="anhtahaylove" /></a>
+  <a href="https://github.com/LilMGenius"><img src="https://avatars.githubusercontent.com/u/97161055?s=96&amp;v=4" width="48" height="48" alt="LilMGenius" title="LilMGenius" /></a>
+  <a href="https://github.com/shengzhaowei"><img src="https://avatars.githubusercontent.com/u/104672881?s=96&amp;v=4" width="48" height="48" alt="shengzhaowei" title="shengzhaowei" /></a>
+  <a href="https://github.com/kesmeey"><img src="https://avatars.githubusercontent.com/u/107767849?s=96&amp;v=4" width="48" height="48" alt="kesmeey" title="kesmeey" /></a>
+  <a href="https://github.com/Kidz0419"><img src="https://avatars.githubusercontent.com/u/112308498?s=96&amp;v=4" width="48" height="48" alt="Kidz0419" title="Kidz0419" /></a>
+  <a href="https://github.com/TheeCoderAhmed"><img src="https://avatars.githubusercontent.com/u/151373555?s=96&amp;v=4" width="48" height="48" alt="TheeCoderAhmed" title="TheeCoderAhmed" /></a>
+  <a href="https://github.com/Winoren"><img src="https://avatars.githubusercontent.com/u/158550716?s=96&amp;v=4" width="48" height="48" alt="Winoren" title="Winoren" /></a>
+  <br />
+  <a href="https://github.com/tlysanhuo"><img src="https://avatars.githubusercontent.com/u/166924864?s=96&amp;v=4" width="48" height="48" alt="tlysanhuo" title="tlysanhuo" /></a>
+  <a href="https://github.com/REI-330"><img src="https://avatars.githubusercontent.com/u/173389910?s=96&amp;v=4" width="48" height="48" alt="REI-330" title="REI-330" /></a>
+  <a href="https://github.com/CuSO41108"><img src="https://avatars.githubusercontent.com/u/177388097?s=96&amp;v=4" width="48" height="48" alt="CuSO41108" title="CuSO41108" /></a>
+  <a href="https://github.com/wzxsdf"><img src="https://avatars.githubusercontent.com/u/178989639?s=96&amp;v=4" width="48" height="48" alt="wzxsdf" title="wzxsdf" /></a>
+  <a href="https://github.com/wannT-1"><img src="https://avatars.githubusercontent.com/u/200890097?s=96&amp;v=4" width="48" height="48" alt="wannT-1" title="wannT-1" /></a>
+  <a href="https://github.com/AriaLEntropy"><img src="https://avatars.githubusercontent.com/u/222311930?s=96&amp;v=4" width="48" height="48" alt="AriaLEntropy" title="AriaLEntropy" /></a>
+  <a href="https://github.com/shunxinyi-ljs"><img src="https://avatars.githubusercontent.com/u/225855512?s=96&amp;v=4" width="48" height="48" alt="shunxinyi-ljs" title="shunxinyi-ljs" /></a>
+  <a href="https://github.com/ZombossHarry"><img src="https://avatars.githubusercontent.com/u/228429270?s=96&amp;v=4" width="48" height="48" alt="ZombossHarry" title="ZombossHarry" /></a>
+  <a href="https://github.com/Zhl0906"><img src="https://avatars.githubusercontent.com/u/247363795?s=96&amp;v=4" width="48" height="48" alt="Zhl0906" title="Zhl0906" /></a>
+  <a href="https://github.com/columbia11"><img src="https://avatars.githubusercontent.com/u/247627690?s=96&amp;v=4" width="48" height="48" alt="columbia11" title="columbia11" /></a>
+  <br />
+  <a href="https://github.com/yuanfengxixi"><img src="https://avatars.githubusercontent.com/u/273913168?s=96&amp;v=4" width="48" height="48" alt="yuanfengxixi" title="yuanfengxixi" /></a>
+  <a href="https://github.com/Yzzz88"><img src="https://avatars.githubusercontent.com/u/312846427?s=96&amp;v=4" width="48" height="48" alt="Yzzz88" title="Yzzz88" /></a>
+  <a href="https://github.com/cv9970"><img src="https://avatars.githubusercontent.com/u/350187221?s=96&amp;v=4" width="48" height="48" alt="cv9970" title="cv9970" /></a>
+  <a href="https://github.com/openviking-superagent"><img src="https://avatars.githubusercontent.com/u/353249164?s=96&amp;v=4" width="48" height="48" alt="openviking-superagent" title="openviking-superagent" /></a>
+  <a href="https://github.com/luo6667"><img src="https://avatars.githubusercontent.com/u/269608594?s=96&amp;v=4" width="48" height="48" alt="luo6667" title="luo6667" /></a>
+  <a href="https://github.com/yan-debuger"><img src="https://avatars.githubusercontent.com/u/365588777?s=96&amp;v=4" width="48" height="48" alt="yan-debuger" title="yan-debuger" /></a>
 </p>
 <!-- CONTRIBUTORS:END -->
 

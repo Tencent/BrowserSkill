@@ -32,9 +32,13 @@ pub struct SnapshotArgs {
     #[arg(long = "max-depth")]
     pub max_depth: Option<u32>,
 
-    /// Soft cap on rendered tokens (estimated; CJK-aware).
+    /// Soft cap on rendered tokens (estimated; CJK-aware; 0 = unbounded capture).
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+
+    /// Skip folding. Text over 8 KiB uses a line index. Use --json for the original capture.
+    #[arg(long)]
+    pub full: bool,
 }
 
 pub fn dispatch(
@@ -57,7 +61,7 @@ fn run(
         session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
         max_depth: args.max_depth,
-        max_tokens: args.max_tokens,
+        max_tokens: crate::cli::effective_max_tokens(args.max_tokens),
         context_id: None,
     };
     let reply: SnapshotResult = call(sock, ctx, params)?;
@@ -71,7 +75,8 @@ fn run(
             if reply.text.is_empty() {
                 println!("(empty snapshot — page may still be loading)");
             } else {
-                println!("{}", reply.text);
+                let compact = !args.full && args.max_tokens.is_none() && !reply.truncated;
+                crate::cli::cooperate::line_view::print_capture(&reply.text, compact);
             }
             if reply.truncated {
                 eprintln!(

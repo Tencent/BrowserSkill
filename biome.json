@@ -52,7 +52,8 @@
       "!**/pnpm-lock.yaml",
       "!**/Cargo.lock",
       "!crates/**/schema/**",
-      "!apps/extension/src/transport/generated/**"
+      "!apps/extension/src/transport/generated/**",
+      "!apps/extension/src/browser-driver/firefox-cdp-shim/function-registry.generated.ts"
     ]
   }
 }

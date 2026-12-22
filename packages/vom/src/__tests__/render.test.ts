@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { prepareObservationRender, renderVom } from "../render";
+import { applyVomInteractionRecovery, prepareObservationRender, renderVom } from "../render";
 import type { VomNode, VomScene } from "../types";
 
 function node(p: Partial<VomNode> & { id: number }): VomNode {
@@ -121,6 +121,66 @@ describe("renderVom single-layer page", () => {
     );
     expect(out.text).toContain('@e1 textbox "Message editor"');
     expect(coreRefs(out.refs)).toEqual([{ ref: "e1", backendNodeId: 42 }]);
+  });
+
+  it("keeps a rich-text editor as one textbox when its paragraphs hold formatted words", () => {
+    // Blink reports every node inside an editing host as clickable.
+    const editor = [
+      node({
+        id: 1,
+        backendNodeId: 40,
+        name: "Comment",
+        attrs: { contenteditable: "true" },
+        rect: { x: 0, y: 0, w: 400, h: 120 },
+      }),
+      node({
+        id: 2,
+        parentId: 1,
+        backendNodeId: 41,
+        tag: "p",
+        text: "Thanks for the review.",
+        clickable: true,
+        rect: { x: 0, y: 0, w: 400, h: 20 },
+      }),
+      node({
+        id: 3,
+        parentId: 1,
+        backendNodeId: 42,
+        tag: "p",
+        text: "I'll ",
+        clickable: true,
+        rect: { x: 0, y: 24, w: 400, h: 20 },
+      }),
+      node({
+        id: 5,
+        parentId: 3,
+        backendNodeId: 43,
+        tag: "strong",
+        text: "update",
+        clickable: true,
+        rect: { x: 30, y: 24, w: 50, h: 20 },
+      }),
+      node({
+        id: 6,
+        parentId: 1,
+        backendNodeId: 44,
+        tag: "span",
+        name: "Remove attachment",
+        attrs: { contenteditable: "false" },
+        clickable: true,
+        rect: { x: 0, y: 60, w: 120, h: 20 },
+      }),
+    ];
+    // Recovery runs once while the graph is built and again at render time.
+    const out = renderVom(scene(applyVomInteractionRecovery(editor)));
+    expect(out.text).toContain('@e1 textbox "Comment"');
+    expect(out.text).not.toContain('button "Thanks for the review."');
+    expect(out.text).not.toContain('button "update"');
+    expect(out.text).toContain('button "Remove attachment"');
+    expect(coreRefs(out.refs)).toEqual([
+      { ref: "e1", backendNodeId: 40 },
+      { ref: "e2", backendNodeId: 44 },
+    ]);
   });
   it.each([
     { checked: true, marker: " [checked]" },
@@ -769,6 +829,61 @@ describe("renderVom single-layer page", () => {
     expect(out.text).toContain('@e3 textbox [field: "登录"] [empty]');
     expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/a]');
     expect(out.text).toContain('button "Delete" [ctx: https://hooks.example.com/b]');
+  });
+
+  const rowsWithEditButtons = (first: string) =>
+    renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Files" }),
+        node({ id: 2, parentId: 1, role: "row", tag: "tr", name: first }),
+        node({ id: 3, parentId: 2, role: "button", tag: "button", name: "Edit" }),
+        node({ id: 4, parentId: 1, role: "row", tag: "tr", name: "Billing address" }),
+        node({ id: 5, parentId: 4, role: "button", tag: "button", name: "Edit" }),
+      ]),
+    ).text;
+
+  it.each([
+    "scan-document.pdf",
+    "scan-document.pdf(2MB)",
+    "Final document.docx (2 MB)",
+    "Upload your document.",
+    "Delivery window. Mon–Fri",
+    "Business function (e.g. Sales)",
+  ])("keeps the ordinary row context %s", (label) => {
+    expect(rowsWithEditButtons(label)).toContain(`@e1 button "Edit" [ctx: ${label}]`);
+  });
+
+  it.each([
+    "document.write('x')",
+    "window.location.href = '/'",
+    "document.title += ' - 首页'",
+    "window['dataLayer'] = []",
+    "if (window.top != window.self) top.location = self.location",
+    "function (e) { return e }",
+    "function setTab(n) { show(n) }",
+  ])("still drops leaked script %s from row context", (script) => {
+    const text = rowsWithEditButtons(script);
+    expect(text).toContain('@e1 button "Edit"\n');
+    expect(text).toContain('@e2 button "Edit" [ctx: Billing address]');
+  });
+
+  it("keeps a caption that mentions function as the field label", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "RootWebArea", name: "Apply" }),
+        node({ id: 2, parentId: 1, role: "group", tag: "div" }),
+        node({
+          id: 3,
+          parentId: 2,
+          role: "StaticText",
+          tag: "span",
+          name: "Job function (optional)",
+        }),
+        node({ id: 4, parentId: 2, role: "textbox", tag: "input", inputState: "empty" }),
+      ]),
+    );
+
+    expect(out.text).toContain('@e1 textbox [field: "Job function (optional)"] [empty]');
   });
 
   it("keeps active-region filtering disabled by default", () => {
@@ -1489,6 +1604,39 @@ describe("disabled form state", () => {
     expect(out.text).toContain('checkbox "Terms" [disabled] [unchecked] ="payload"');
     expect(out.text).not.toContain('button "Cancel" [disabled]');
   });
+
+  it("renders [readonly] on readonly textboxes without polluting custom combobox triggers", () => {
+    const out = renderVom(
+      scene([
+        node({ id: 1, role: "form", rect: { x: 0, y: 0, w: 400, h: 120 } }),
+        node({
+          id: 2,
+          parentId: 1,
+          backendNodeId: 201,
+          tag: "input",
+          role: "textbox",
+          name: "Code",
+          value: "LOCKED-01",
+          readonly: true,
+          rect: { x: 10, y: 10, w: 180, h: 28 },
+        }),
+        node({
+          id: 3,
+          parentId: 1,
+          backendNodeId: 202,
+          tag: "input",
+          role: "combobox",
+          name: "Currency",
+          readonly: true,
+          attrs: { type: "text", readonly: "" },
+          rect: { x: 10, y: 50, w: 180, h: 28 },
+        }),
+      ]),
+    );
+    expect(out.text).toContain('textbox "Code" [readonly] [filled] ="LOCKED-01"');
+    expect(out.text).toContain('combobox "Currency" [custom-dropdown: click to open]');
+    expect(out.text).not.toContain('combobox "Currency" [readonly]');
+  });
 });
 
 describe("drag affordances", () => {
@@ -2031,6 +2179,53 @@ describe("selection evidence", () => {
       expect(unitAndErrorForm.text).not.toContain('[field: "邮箱格式不正确"]');
       expect(unitAndErrorForm.text).toContain("邮箱格式不正确");
       expect(unitAndErrorForm.text).toContain(`[options: clause_1="${"甲".repeat(48)}…"*]`);
+    });
+
+    it("folds only exact cell echoes and keeps the real action, row anchor and continuation context", () => {
+      const input = scene([
+        node({ id: 1, role: "table" }),
+        node({ id: 2, parentId: 1, tag: "tr", role: "row", name: "ORD-1 处理中" }),
+        node({ id: 3, parentId: 2, tag: "td", role: "cell", name: "ORD-1" }),
+        node({ id: 4, parentId: 3, role: "StaticText", name: "ORD-1" }),
+        node({ id: 8, parentId: 4, role: "InlineTextBox", name: "ORD-1" }),
+        node({ id: 5, parentId: 2, tag: "td", role: "cell", name: "处理中" }),
+        node({ id: 6, parentId: 2, tag: "td", role: "cell", name: "查看" }),
+        node({
+          id: 7,
+          parentId: 6,
+          tag: "button",
+          role: "button",
+          name: "查看",
+          backendNodeId: 37,
+          rowAnchor: "ORD-1",
+          disabled: true,
+        }),
+      ]);
+      const full = renderVom(input);
+      expect(full.text).toContain('row "ORD-1 | 处理中"\n      @e1 button "查看" [disabled]');
+      expect(full.text).not.toContain('cell "');
+      const implicit = structuredClone(input);
+      Object.assign(implicit.nodes[0], { tag: "tbody", role: "none" });
+      expect(renderVom(implicit).text).toContain('row "ORD-1 | 处理中"');
+      expect(full.refs).toMatchObject([{ backendNodeId: 37, rowAnchor: "ORD-1" }]);
+      const prepared = prepareObservationRender(input);
+      const rows = Array.from({ [Symbol.iterator]: () => prepared.rows });
+      expect(rows.at(-1)).toMatchObject({
+        context: '@context row "ORD-1 处理中"',
+        ref: { backendNodeId: 37 },
+      });
+      expect(renderVom(input, { maxDepth: 3 }).text).toContain('cell "ORD-1"');
+      for (const [index, patch] of [
+        [1, { attrs: { "aria-label": "ORD-1 处理中" } }],
+        [2, { attrs: { colspan: "2" } }],
+        [3, { name: "extra detail" }],
+        [5, { readonly: true }],
+        [6, { name: "Actions" }],
+      ] as const) {
+        const custom = structuredClone(input);
+        Object.assign(custom.nodes[index], patch);
+        expect(renderVom(custom).text).toContain('cell "ORD-1"');
+      }
     });
 
     it("keeps 1-2 row tables and interactive rows expanded, and folds >= 3 consecutive pure read-only rows", () => {
@@ -2740,6 +2935,874 @@ describe("selection evidence", () => {
       expect(popupOut.text).not.toContain('"Filter [expanded]"');
       expect(popupOut.text).toContain('@e2 button "Products" [expanded]');
       expect(popupOut.text).toContain('@e3 menuitem "Export" [has-submenu]');
+    });
+
+    it("suppresses redundant derived container names, preserves canonical heading/[ctx:], collapses echoing LabelText, and prunes empty passive shells", () => {
+      const longTitle =
+        "SONGMICS 10-Tier Shoe Rack 40-50 Pairs Metal Storage Organizer Shelf Stand Black";
+      const out = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", name: "Shop" }),
+          node({
+            id: 2,
+            parentId: 1,
+            role: "main",
+            tag: "main",
+            name: `Search Results ${longTitle} $39.99 Email`,
+          }),
+          node({ id: 3, parentId: 2, role: "heading", tag: "h1", name: "Search Results" }),
+          node({
+            id: 4,
+            parentId: 2,
+            role: "list",
+            tag: "ul",
+            name: `${longTitle} $39.99 Compact Shoe Rack $19.99`,
+          }),
+          node({
+            id: 5,
+            parentId: 4,
+            role: "listitem",
+            tag: "li",
+            name: `${longTitle} $39.99`,
+          }),
+          node({
+            id: 50,
+            parentId: 5,
+            role: "article",
+            tag: "article",
+            name: `${longTitle} $39.99`,
+          }),
+          node({ id: 6, parentId: 50, role: "heading", tag: "h3", name: longTitle }),
+          node({ id: 60, parentId: 6, role: "link", tag: "a", name: longTitle }),
+          node({ id: 7, parentId: 50, role: "StaticText", tag: "#text", name: "$39.99" }),
+          node({ id: 8, parentId: 50, role: "button", tag: "button", name: "Add to Cart" }),
+          node({
+            id: 9,
+            parentId: 4,
+            role: "listitem",
+            tag: "li",
+            name: "Compact Shoe Rack $19.99",
+          }),
+          node({ id: 10, parentId: 9, role: "link", tag: "a", name: "Compact Shoe Rack" }),
+          node({ id: 11, parentId: 9, role: "StaticText", tag: "#text", name: "$19.99" }),
+          node({ id: 12, parentId: 9, role: "button", tag: "button", name: "Add to Cart" }),
+          // Explicit aria-label on a container must still be preserved.
+          node({
+            id: 13,
+            parentId: 2,
+            role: "navigation",
+            tag: "nav",
+            name: "Pagination",
+            attrs: { "aria-label": "Pagination" },
+          }),
+          node({ id: 14, parentId: 13, role: "link", tag: "a", name: "Next" }),
+          // Redundant LabelText wrapping an input with identical name collapses.
+          node({ id: 15, parentId: 2, role: "form", tag: "form", name: "Email" }),
+          node({ id: 16, parentId: 15, role: "LabelText", tag: "label", name: "Email" }),
+          node({ id: 17, parentId: 16, role: "textbox", tag: "input", name: "Email" }),
+          // Empty passive paragraph is pruned; empty status is preserved.
+          node({ id: 18, parentId: 2, role: "paragraph", tag: "p" }),
+          node({ id: 19, parentId: 2, role: "status", tag: "div" }),
+          // Single-echo listitem keeps 1-line compact form.
+          node({ id: 20, parentId: 4, role: "listitem", tag: "li", name: "Free shipping" }),
+          node({ id: 21, parentId: 20, role: "StaticText", tag: "#text", name: "Free shipping" }),
+        ]),
+      );
+
+      expect(out.text).toContain("    main\n");
+      expect(out.text).not.toContain(`main "Search Results`);
+      expect(out.text).toContain("      list\n");
+      expect(out.text).toContain("        listitem\n");
+      expect(out.text).toContain('        listitem "Free shipping"\n');
+      expect(out.text).toContain('      navigation "Pagination"\n');
+      expect(out.text).toContain("      form\n");
+      expect(out.text).not.toContain('LabelText "Email"');
+      expect(out.text).toContain('        @e6 textbox "Email" [empty]\n');
+      expect(out.text).not.toContain("\n      paragraph\n");
+      expect(out.text).toContain("\n      status");
+
+      expect(out.text).toContain(`          heading "${longTitle}"\n`);
+
+      const firstAdd = out.text
+        .split("\n")
+        .find((line) => line.includes('button "Add to Cart"') && line.includes("SONGMICS"));
+      expect(firstAdd).toBeDefined();
+      const ctxMatch = /\[ctx: ([^\]]+)\]/.exec(firstAdd!);
+      expect(ctxMatch).not.toBeNull();
+      expect(ctxMatch![1]).toBe("SONGMICS 10-Tier Shoe Rack 40-50 Pairs Metal…");
+      expect([...ctxMatch![1]].length).toBeLessThanOrEqual(49);
+    });
+
+    it("skips decorative ListMarker, collapses single-ref nav listitems, suppresses out-of-order/truncated derived names, and folds unnamed select options", () => {
+      const filler = Array.from({ length: 12 }, (_, i) => `Rating: ${70 + i}% $${19 + i}.99`).join(
+        " ",
+      );
+      const truncatedMainName = `Catalog ${filler}`.slice(0, 240);
+      const out = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", tag: "#document", name: "Catalog" }),
+          node({
+            id: 2,
+            parentId: 1,
+            role: "navigation",
+            tag: "nav",
+            name: "Categories",
+            attrs: { "aria-label": "Categories" },
+          }),
+          node({ id: 3, parentId: 2, role: "list", tag: "ul" }),
+          node({ id: 4, parentId: 3, role: "listitem", tag: "li" }),
+          node({ id: 5, parentId: 4, role: "ListMarker", tag: "::marker", name: "•" }),
+          node({ id: 6, parentId: 4, role: "link", tag: "a", name: "Home & Kitchen" }),
+          node({ id: 7, parentId: 1, role: "main", tag: "main", name: truncatedMainName }),
+          node({ id: 8, parentId: 7, role: "heading", tag: "h1", name: "Catalog" }),
+          node({ id: 9, parentId: 7, role: "list", tag: "ol", name: filler.slice(0, 240) }),
+          ...Array.from({ length: 12 }, (_, i) => {
+            const base = 100 + i * 10;
+            return [
+              node({
+                id: base,
+                parentId: 9,
+                role: "listitem",
+                tag: "li",
+                name: `Rating: ${70 + i}% $${19 + i}.99`,
+              }),
+              node({
+                id: base + 1,
+                parentId: base,
+                role: "ListMarker",
+                tag: "::marker",
+                name: `${i + 1}.`,
+              }),
+              // Emit percentage before "Rating:" to mimic Chrome's reordered children.
+              node({
+                id: base + 2,
+                parentId: base,
+                role: "StaticText",
+                tag: "#text",
+                name: `${70 + i}%`,
+              }),
+              node({
+                id: base + 3,
+                parentId: base,
+                role: "StaticText",
+                tag: "#text",
+                name: "Rating:",
+              }),
+              node({
+                id: base + 4,
+                parentId: base,
+                role: "StaticText",
+                tag: "#text",
+                name: `$${19 + i}.99`,
+              }),
+              node({
+                id: base + 5,
+                parentId: base,
+                role: "button",
+                tag: "button",
+                name: `Buy ${i}`,
+              }),
+            ];
+          }).flat(),
+          // Unnamed native <select> combobox folds <option> children into [options: ...],
+          // while a native multi-select listbox retains its option children.
+          node({ id: 500, parentId: 7, role: "combobox", tag: "select", value: "price" }),
+          node({
+            id: 501,
+            parentId: 500,
+            role: "option",
+            tag: "option",
+            name: "Relevance",
+            attrs: { value: "rel" },
+          }),
+          node({
+            id: 502,
+            parentId: 500,
+            role: "option",
+            tag: "option",
+            name: "Price",
+            attrs: { value: "price", selected: "" },
+          }),
+          node({ id: 510, parentId: 7, role: "listbox", tag: "select", name: "Tags" }),
+          node({
+            id: 511,
+            parentId: 510,
+            role: "option",
+            tag: "option",
+            name: "Metal",
+            attrs: { value: "metal" },
+          }),
+        ]),
+      );
+
+      expect(out.text).not.toContain("ListMarker");
+      expect(out.text).toContain('      list\n        @e1 link "Home & Kitchen"\n');
+      expect(out.text).toContain("    main\n");
+      expect(out.text).not.toContain('main "Catalog');
+      expect(out.text).toContain("      list\n        listitem\n");
+      expect(out.text).not.toContain('listitem "Rating:');
+      expect(out.text).toContain('combobox ="price" [options: rel="Relevance" | price="Price"*]');
+      expect(out.text).not.toContain('option "Relevance"');
+      expect(out.text).not.toContain('option "Price"');
+      expect(out.text).toContain('option "Metal"');
+    });
+
+    it("prunes positioned inline control skins, strips PUA icon glyphs without mutating form values, suppresses large landmark derived names, and prunes empty alerts", () => {
+      const filler = Array.from({ length: 14 }, (_, i) => `Product ${i + 1} $${20 + i}.99`).join(
+        " ",
+      );
+      const longMainName = `Shoes Sort By ${filler}`.slice(0, 240);
+      const out = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", tag: "#document", name: "Catalog" }),
+          // Empty live-region alert placeholder is pruned; non-empty alert is preserved.
+          node({ id: 2, parentId: 1, role: "alert", tag: "div" }),
+          node({ id: 3, parentId: 1, role: "alert", tag: "div", name: "Checkout notice" }),
+          // Large unlabeled <main> with bound field caption and 240-char derived name.
+          node({ id: 4, parentId: 1, role: "main", tag: "main", name: longMainName }),
+          node({ id: 5, parentId: 4, role: "heading", tag: "h1", name: "Shoes" }),
+          node({ id: 6, parentId: 4, role: "StaticText", tag: "#text", name: "Sort By" }),
+          node({
+            id: 7,
+            parentId: 4,
+            backendNodeId: 107,
+            role: "combobox",
+            tag: "select",
+            value: "price",
+          }),
+          // PUA icon-font noise: standalone StaticText dropped, display name stripped,
+          // LayoutTable stripped, [ctx:] ignores PUA-only sibling, form value/placeholder intact.
+          node({ id: 8, parentId: 4, role: "StaticText", tag: "#text", name: "\uE608" }),
+          node({
+            id: 9,
+            parentId: 4,
+            role: "LayoutTable",
+            tag: "div",
+            name: "\uE605\uE605\uE605 \u{F0001} 20%",
+          }),
+          node({
+            id: 10,
+            parentId: 4,
+            backendNodeId: 110,
+            role: "button",
+            tag: "button",
+            name: "\uE615 Search",
+          }),
+          node({
+            id: 11,
+            parentId: 4,
+            backendNodeId: 111,
+            role: "textbox",
+            tag: "input",
+            name: "\uE615 Filter",
+            placeholder: "Keep \uE615 placeholder",
+            value: "Keep \uE609 value",
+          }),
+          // Duplicate buttons with a PUA-only sibling before the real label.
+          node({ id: 12, parentId: 4, role: "article", tag: "article" }),
+          node({ id: 13, parentId: 12, role: "StaticText", tag: "#text", name: "\uE608" }),
+          node({ id: 14, parentId: 12, role: "StaticText", tag: "#text", name: "Trail Runner" }),
+          node({
+            id: 15,
+            parentId: 12,
+            backendNodeId: 115,
+            role: "button",
+            tag: "button",
+            name: "Compare",
+          }),
+          node({ id: 16, parentId: 4, role: "article", tag: "article" }),
+          node({ id: 17, parentId: 16, role: "StaticText", tag: "#text", name: "Road Runner" }),
+          node({
+            id: 18,
+            parentId: 16,
+            backendNodeId: 118,
+            role: "button",
+            tag: "button",
+            name: "Compare",
+          }),
+          // Link with position:absolute .sr-only span, nested inline spans, and 1x1 hidden div:
+          // none of them may leak duplicate @eN button refs inside the link.
+          node({
+            id: 20,
+            parentId: 4,
+            backendNodeId: 120,
+            role: "link",
+            tag: "a",
+            name: "Add to Wish List",
+            cursor: "pointer",
+            clickable: true,
+          }),
+          node({
+            id: 21,
+            parentId: 20,
+            backendNodeId: 121,
+            tag: "span",
+            role: "generic",
+            text: "Add to Wish List",
+            position: "absolute",
+            cursor: "pointer",
+            clickable: true,
+            rect: { x: 0, y: 0, w: 1, h: 1 },
+          }),
+          node({
+            id: 22,
+            parentId: 21,
+            backendNodeId: 122,
+            tag: "span",
+            role: "generic",
+            text: "item",
+            cursor: "pointer",
+            clickable: true,
+          }),
+          node({
+            id: 23,
+            parentId: 20,
+            backendNodeId: 123,
+            tag: "div",
+            role: "generic",
+            text: "SR hidden div",
+            position: "absolute",
+            cursor: "pointer",
+            clickable: true,
+            rect: { x: 0, y: 0, w: 1, h: 1 },
+          }),
+          // Visible positioned <span> with explicit title/handler inside a link stays independent.
+          node({
+            id: 24,
+            parentId: 20,
+            backendNodeId: 124,
+            tag: "span",
+            role: "generic",
+            attrs: { title: "Favorite" },
+            position: "absolute",
+            cursor: "pointer",
+            clickable: true,
+            rect: { x: 180, y: 8, w: 28, h: 28 },
+          }),
+          // Standalone icon-only clickable <i> preserves an unnamed button ref without PUA noise;
+          // an icon-only <i> inside a named clickable wrapper does not clobber its parent.
+          node({
+            id: 25,
+            parentId: 4,
+            backendNodeId: 125,
+            tag: "i",
+            role: "generic",
+            text: "\uE615",
+            clickable: true,
+            cursor: "pointer",
+            rect: { x: 220, y: 8, w: 24, h: 24 },
+          }),
+          node({
+            id: 26,
+            parentId: 4,
+            backendNodeId: 126,
+            tag: "div",
+            role: "generic",
+            name: "Quick Search",
+            clickable: true,
+            cursor: "pointer",
+            rect: { x: 250, y: 8, w: 100, h: 28 },
+          }),
+          node({
+            id: 27,
+            parentId: 26,
+            backendNodeId: 127,
+            tag: "i",
+            role: "generic",
+            text: "\uE615",
+            clickable: true,
+            cursor: "pointer",
+            rect: { x: 254, y: 12, w: 16, h: 16 },
+          }),
+          // Real positioned popup inside a button/combobox (non-skin div or explicit role menu) stays intact.
+          node({
+            id: 30,
+            parentId: 4,
+            backendNodeId: 130,
+            role: "button",
+            tag: "div",
+            name: "Actions",
+            cursor: "pointer",
+          }),
+          node({
+            id: 31,
+            parentId: 30,
+            tag: "span",
+            role: "menu",
+            attrs: { role: "menu" },
+            position: "absolute",
+            rect: { x: 10, y: 40, w: 160, h: 80 },
+          }),
+          node({
+            id: 32,
+            parentId: 31,
+            backendNodeId: 132,
+            tag: "div",
+            role: "generic",
+            text: "Export CSV",
+            cursor: "pointer",
+            rect: { x: 12, y: 44, w: 150, h: 28 },
+          }),
+        ]),
+      );
+
+      expect(out.text).toContain("    main\n");
+      expect(out.text).not.toContain('main "Shoes');
+      expect(out.text).not.toContain("\n    alert\n");
+      expect(out.text).toContain('    alert "Checkout notice"\n');
+      expect(out.text).not.toContain('StaticText "\\u');
+      expect(out.text).not.toContain("\uE608");
+      expect(out.text).not.toContain("\uE605");
+      expect(out.text).not.toContain("\u{F0001}");
+      expect(out.text).toContain('LayoutTable "20%"');
+      expect(out.text).toContain('button "Search"');
+      expect(out.text).toContain(
+        'textbox "Filter" [filled] placeholder="Keep \uE615 placeholder" ="Keep \uE609 value"',
+      );
+      expect(out.text).toContain('button "Compare" [ctx: Trail Runner]');
+      expect(out.text).toContain('button "Compare" [ctx: Road Runner]');
+      expect(out.text).toContain('link "Add to Wish List"');
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(121);
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(122);
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(123);
+      expect(out.text).toContain('button "Favorite"');
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(124);
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(125);
+      expect(out.text).toContain('button "Quick Search"');
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(126);
+      expect(out.refs.map((r) => r.backendNodeId)).not.toContain(127);
+      expect(out.text).toContain('button "Export CSV"');
+      expect(out.refs.map((r) => r.backendNodeId)).toContain(132);
+    });
+
+    it("prunes row-inherited fake button recoveries on passive table data cells and caps [ctx: ...] on Magento-style tables and Reddit comment threads", () => {
+      // 1. Magento Admin orders table: row has click handler / pointer cursor, so CDP marks
+      //    every passive <td> and inner <div> clickable. Keep one row-opening cell alongside
+      //    explicit controls. The other passive cells stay lightweight `cell`s, and
+      //    [ctx: ...] uses concise order IDs instead of copying the entire 180-char row.
+      const orderRows = [
+        {
+          id: "000000245",
+          customer: "Jane Doe",
+          total: "$37.50",
+          status: "Canceled",
+          email: "jane.doe@hotmail.com",
+        },
+        {
+          id: "000000246",
+          customer: "John Smith",
+          total: "$128.00",
+          status: "Complete",
+          email: "john.smith@example.com",
+        },
+      ];
+      const tableNodes: RawNode[] = [
+        node({ id: 1, role: "RootWebArea", tag: "#document", name: "Orders / Magento Admin" }),
+        node({ id: 2, parentId: 1, role: "main", tag: "main" }),
+        node({ id: 3, parentId: 2, role: "table", tag: "table" }),
+      ];
+      orderRows.forEach((order, idx) => {
+        const base = 100 + idx * 30;
+        const fullRow = `${order.id} Main Website Main Website Store Default Store View May 2, 2022 11:12:27 AM ${order.customer} ${order.customer} ${order.total} ${order.total} ${order.status} ${order.email}`;
+        tableNodes.push(
+          node({
+            id: base,
+            parentId: 3,
+            backendNodeId: base,
+            role: "row",
+            tag: "tr",
+            name: fullRow,
+            rowAnchor: order.id,
+            hasNativeDescendant: true,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          // Explicit checkbox cell (uses rowAnchor on control, matching Chrome semantic-graph resolve)
+          node({ id: base + 1, parentId: base, role: "cell", tag: "td" }),
+          node({
+            id: base + 2,
+            parentId: base + 1,
+            backendNodeId: base + 2,
+            role: "checkbox",
+            tag: "input",
+            name: "Select",
+            rowAnchor: order.id,
+            domAncestorIds: [base + 1, base, 3],
+            attrs: { type: "checkbox" },
+          }),
+          // Passive data cells with row-inherited clickable + pointer cursor
+          node({
+            id: base + 3,
+            parentId: base,
+            backendNodeId: base + 3,
+            role: "cell",
+            tag: "td",
+            name: order.id,
+            text: order.id,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 4,
+            parentId: base,
+            backendNodeId: base + 4,
+            role: "cell",
+            tag: "td",
+            name: "Main Website Main Website Store Default Store View",
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 5,
+            parentId: base + 4,
+            backendNodeId: base + 5,
+            role: "generic",
+            tag: "div",
+            text: "Main Website Main Website Store Default Store View",
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 6,
+            parentId: base,
+            backendNodeId: base + 6,
+            role: "cell",
+            tag: "td",
+            name: order.customer,
+            text: order.customer,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 7,
+            parentId: base,
+            backendNodeId: base + 7,
+            role: "cell",
+            tag: "td",
+            name: order.status,
+            text: order.status,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          node({
+            id: base + 8,
+            parentId: base,
+            backendNodeId: base + 8,
+            role: "cell",
+            tag: "td",
+            name: order.email,
+            text: order.email,
+            clickable: true,
+            cursor: "pointer",
+          }),
+          // Explicit interactive cell with onclick MUST remain a button
+          node({
+            id: base + 9,
+            parentId: base,
+            backendNodeId: base + 9,
+            role: "cell",
+            tag: "td",
+            name: "Quick Note",
+            text: "Quick Note",
+            clickable: true,
+            cursor: "pointer",
+            domAncestorIds: [base, 3],
+            attrs: { onclick: "openNote()" },
+          }),
+          // Explicit View action link (without rowAnchor, proving DOM-ancestor row summary extracts order ID)
+          node({ id: base + 10, parentId: base, role: "cell", tag: "td" }),
+          node({
+            id: base + 11,
+            parentId: base + 10,
+            backendNodeId: base + 11,
+            role: "link",
+            tag: "a",
+            name: "View",
+            domAncestorIds: [base + 10, base, 3],
+            attrs: { href: `/sales/order/view/order_id/${order.id}` },
+          }),
+        );
+      });
+
+      // Clickable-only row (no explicit links/buttons): collapses N cell buttons into 1 ref on the row
+      tableNodes.push(
+        node({
+          id: 300,
+          parentId: 3,
+          backendNodeId: 300,
+          role: "row",
+          tag: "tr",
+          name: "ORD-9001 Alice $50.00 Open",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 301,
+          parentId: 300,
+          backendNodeId: 301,
+          role: "cell",
+          tag: "td",
+          name: "ORD-9001",
+          text: "ORD-9001",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 302,
+          parentId: 300,
+          backendNodeId: 302,
+          role: "cell",
+          tag: "td",
+          name: "Alice",
+          text: "Alice",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 303,
+          parentId: 300,
+          backendNodeId: 303,
+          role: "cell",
+          tag: "td",
+          name: "$50.00",
+          text: "$50.00",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      // Non-clickable row with 1 standalone clickable cell MUST keep its button ref
+      tableNodes.push(
+        node({ id: 400, parentId: 3, role: "row", tag: "tr", name: "ORD-9002 Bob Expand" }),
+        node({
+          id: 401,
+          parentId: 400,
+          role: "cell",
+          tag: "td",
+          name: "ORD-9002",
+          text: "ORD-9002",
+        }),
+        node({
+          id: 402,
+          parentId: 400,
+          backendNodeId: 402,
+          role: "cell",
+          tag: "td",
+          name: "Expand",
+          text: "Expand",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      // Calendar-style row of 3 independently clickable cells with NO row click signal
+      // MUST preserve all 3 cell refs so individual days remain selectable.
+      tableNodes.push(
+        node({ id: 500, parentId: 3, role: "row", tag: "tr", name: "14 15 16" }),
+        node({
+          id: 501,
+          parentId: 500,
+          backendNodeId: 501,
+          role: "cell",
+          tag: "td",
+          name: "14",
+          text: "14",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 502,
+          parentId: 500,
+          backendNodeId: 502,
+          role: "cell",
+          tag: "td",
+          name: "15",
+          text: "15",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 503,
+          parentId: 500,
+          backendNodeId: 503,
+          role: "cell",
+          tag: "td",
+          name: "16",
+          text: "16",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      // Clickable row with a selection checkbox and NO link/button: native-descendant guard
+      // blocks row recovery, so pruning must keep the checkbox AND 1 representative data cell
+      // ref to open the record (while pruning the remaining duplicate data cells).
+      tableNodes.push(
+        node({
+          id: 600,
+          parentId: 3,
+          backendNodeId: 600,
+          role: "row",
+          tag: "tr",
+          name: "Select Subject Line Sender Yesterday",
+          clickable: true,
+          cursor: "pointer",
+          hasNativeDescendant: true,
+        }),
+        node({ id: 601, parentId: 600, role: "cell", tag: "td" }),
+        node({
+          id: 602,
+          parentId: 601,
+          backendNodeId: 602,
+          role: "checkbox",
+          tag: "input",
+          name: "Select",
+          attrs: { type: "checkbox" },
+        }),
+        node({
+          id: 603,
+          parentId: 600,
+          backendNodeId: 603,
+          role: "cell",
+          tag: "td",
+          name: "Subject Line",
+          text: "Subject Line",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 604,
+          parentId: 600,
+          backendNodeId: 604,
+          role: "cell",
+          tag: "td",
+          name: "Sender",
+          text: "Sender",
+          clickable: true,
+          cursor: "pointer",
+        }),
+        node({
+          id: 605,
+          parentId: 600,
+          backendNodeId: 605,
+          role: "cell",
+          tag: "td",
+          name: "Yesterday",
+          text: "Yesterday",
+          clickable: true,
+          cursor: "pointer",
+        }),
+      );
+
+      const tableOut = renderVom(scene(tableNodes));
+      // The extension recovers once before projecting the graph and again during rendering.
+      expect(renderVom(scene(applyVomInteractionRecovery(tableNodes))).text).toBe(tableOut.text);
+      // Keep one row-opening cell even when other actions are present.
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(103);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(104);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(105);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(106);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(107);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(108);
+      // Explicit controls (checkbox, View link, explicit onclick cell) stay interactive
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(102);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(109);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(111);
+      // Clickable-only row collapses to 1 ref on the row itself, not 3 cell buttons
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(300);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(301);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(302);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(303);
+      // Single clickable cell in non-clickable row stays clickable
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(402);
+      // Calendar-style row keeps all 3 independently clickable cells
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(501);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(502);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(503);
+      // Clickable row with checkbox + no link keeps checkbox + 1 representative data cell ref
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(602);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).toContain(603);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(604);
+      expect(tableOut.refs.map((r) => r.backendNodeId)).not.toContain(605);
+      // Disambiguation [ctx: ...] keeps concise numeric order IDs, never copying the 180-char row
+      expect(tableOut.text).toContain('link "View" [ctx: 000000245]');
+      expect(tableOut.text).toContain('link "View" [ctx: 000000246]');
+      expect(tableOut.text).not.toContain("[ctx: 000000245 Main Website");
+
+      // 2. Reddit-style long comment thread: duplicate "Hide −" checkboxes must extract a concise
+      //    author/meta header instead of duplicating the entire 250-char comment body in [ctx: ...].
+      const longBody1 =
+        "Yes! This is particularly problematic with audiobooks. My partner reads them exclusively and even with the library, has not been able to successfully avoid Audible. A ton of audiobooks are exclusive.";
+      const longBody2 =
+        "Totally agree, and Libby waitlists for popular sci-fi titles can stretch to four months unless your city library consortium purchases additional digital copies.";
+      const redditOut = renderVom(
+        scene([
+          node({ id: 1, role: "RootWebArea", tag: "#document", name: "Forum Thread" }),
+          node({ id: 2, parentId: 1, role: "main", tag: "main" }),
+          node({
+            id: 10,
+            parentId: 2,
+            role: "article",
+            tag: "article",
+            name: `alice_reader wrote 4 years ago Hide − ${longBody1}`,
+          }),
+          node({
+            id: 11,
+            parentId: 10,
+            role: "StaticText",
+            tag: "header",
+            name: "alice_reader wrote 4 years ago",
+          }),
+          node({
+            id: 12,
+            parentId: 10,
+            backendNodeId: 212,
+            role: "checkbox",
+            tag: "input",
+            name: "Hide −",
+            checked: true,
+            attrs: { type: "checkbox" },
+          }),
+          node({ id: 13, parentId: 10, role: "paragraph", tag: "p", name: longBody1 }),
+          node({
+            id: 20,
+            parentId: 2,
+            role: "article",
+            tag: "article",
+            name: `bob_listener wrote 3 years ago Hide − ${longBody2}`,
+          }),
+          node({
+            id: 21,
+            parentId: 20,
+            role: "StaticText",
+            tag: "header",
+            name: "bob_listener wrote 3 years ago",
+          }),
+          node({
+            id: 22,
+            parentId: 20,
+            backendNodeId: 222,
+            role: "checkbox",
+            tag: "input",
+            name: "Hide −",
+            checked: true,
+            attrs: { type: "checkbox" },
+          }),
+          node({ id: 23, parentId: 20, role: "paragraph", tag: "p", name: longBody2 }),
+        ]),
+      );
+      expect(redditOut.text).toContain(
+        'checkbox "Hide −" [ctx: alice_reader wrote 4 years ago] [checked]',
+      );
+      expect(redditOut.text).toContain(
+        'checkbox "Hide −" [ctx: bob_listener wrote 3 years ago] [checked]',
+      );
+      for (const line of redditOut.text.split("\n")) {
+        const m = /\[ctx: ([^\]]+)\]/.exec(line);
+        if (m) {
+          expect([...m[1]].length).toBeLessThanOrEqual(49);
+        }
+      }
     });
   });
 });

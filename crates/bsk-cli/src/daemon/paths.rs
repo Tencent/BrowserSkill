@@ -145,6 +145,11 @@ pub fn intent_ledger_path() -> Result<PathBuf> {
     Ok(bsk_home()?.join("intent_ledger.jsonl"))
 }
 
+/// Path to the Firefox enhanced-mode restart journal (`firefox-restart.json`, v0.5).
+pub fn firefox_restart_journal_path() -> Result<PathBuf> {
+    Ok(bsk_home()?.join("firefox-restart.json"))
+}
+
 /// Windows named-pipe name. Include the resolved `BSK_HOME` path in the
 /// token so test homes and custom installs do not share a predictable
 /// per-username pipe.

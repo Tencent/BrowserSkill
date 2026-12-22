@@ -49,16 +49,23 @@ pub struct ScreenshotArgs {
     #[arg(long, requires = "full_page", value_parser = crate::cli::navigate::parse_timeout_ms)]
     pub timeout: Option<u32>,
 
+    /// Output PNG path (positional shortcut for `--out`). Defaults to `$TMPDIR/bsk-screenshot-<unix-ms>.png`.
+    #[arg(value_name = "OUT", conflicts_with = "out")]
+    pub out_pos: Option<PathBuf>,
+
     /// Output PNG path. Defaults to `$TMPDIR/bsk-screenshot-<unix-ms>.png`.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
 
 pub fn dispatch(
-    args: ScreenshotArgs,
+    mut args: ScreenshotArgs,
     ctx: &crate::cli::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
+    if args.out.is_none() {
+        args.out = args.out_pos.take();
+    }
     // A viewport crop is one round trip, but a full-page capture can run for
     // minutes. Reject an unusable destination before either starts.
     if let Some(out) = args.out.as_deref() {

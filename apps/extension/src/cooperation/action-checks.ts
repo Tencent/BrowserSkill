@@ -190,6 +190,43 @@ async function sample(
   });
 }
 
+function recycledRow(target: ResolvedActionTarget, facts: Sample): RpcError | undefined {
+  if (
+    !facts.connected ||
+    !target.usedRef ||
+    !target.rowAnchor ||
+    facts.rowAnchor === target.rowAnchor
+  )
+    return undefined;
+  return actionError(
+    "virtual_row_recycled",
+    `Target @${target.usedRef} belonged to row "${target.rowAnchor}", but its DOM slot now renders "${facts.rowAnchor ?? "(empty)"}"`,
+    "target",
+    "Run cooperate sync (or observe) to refresh refs for the updated rows before retrying.",
+    {
+      target: `@${target.usedRef}`,
+      expected_row: target.rowAnchor,
+      actual_row: facts.rowAnchor ?? null,
+      backend_node_id: target.backendNodeId,
+      ...(target.frameId ? { frame_id: target.frameId } : {}),
+    },
+  );
+}
+
+/**
+ * Re-reads the row a recycled-slot target belongs to. Scrolling a target into view
+ * can make a virtual list re-bind its DOM slot to another record after the decision
+ * was checked.
+ */
+export async function checkTargetRow(
+  cdp: CdpRunner,
+  target: ResolvedActionTarget,
+): Promise<RpcError | undefined> {
+  if (!target.usedRef || !target.rowAnchor) return undefined;
+  const facts = await sample(cdp, target);
+  return isRpcError(facts) ? facts : recycledRow(target, facts);
+}
+
 export async function checkActionTarget(
   cdp: CdpRunner,
   target: ResolvedActionTarget,
@@ -198,26 +235,8 @@ export async function checkActionTarget(
 ): Promise<RpcError | undefined> {
   const facts = await sample(cdp, target);
   if (isRpcError(facts)) return facts;
-  if (
-    facts.connected &&
-    target.usedRef &&
-    target.rowAnchor &&
-    facts.rowAnchor !== target.rowAnchor
-  ) {
-    return actionError(
-      "virtual_row_recycled",
-      `Target @${target.usedRef} belonged to row "${target.rowAnchor}", but its DOM slot now renders "${facts.rowAnchor ?? "(empty)"}"`,
-      "target",
-      "Run cooperate sync (or observe) to refresh refs for the updated rows before retrying.",
-      {
-        target: `@${target.usedRef}`,
-        expected_row: target.rowAnchor,
-        actual_row: facts.rowAnchor ?? null,
-        backend_node_id: target.backendNodeId,
-        ...(target.frameId ? { frame_id: target.frameId } : {}),
-      },
-    );
-  }
+  const recycled = recycledRow(target, facts);
+  if (recycled) return recycled;
   const reason = !facts.connected
     ? "target_detached"
     : !facts.visible && !["tool.upload", "tool.blur"].includes(method)

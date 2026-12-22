@@ -137,6 +137,9 @@ export async function withChrome(
       await exited;
       clearTimeout(timeout);
     }
+    // Crashpad and updater helpers may inherit stderr and outlive Chrome.
+    // Close our end so a finished benchmark can exit without waiting on them.
+    chrome?.stderr?.destroy();
     // Chrome children may finish writing their profile just after the parent exits.
     await rm(profile, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }

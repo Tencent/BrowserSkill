@@ -414,20 +414,18 @@ function isInputCompletionClick(target: EventTarget | null, session: FillSession
   return false;
 }
 
-function scheduleInputCompletionCommit(
-  sessionElement: FillableElement,
-  syncFillSessionValue: (el: FillableElement) => void,
-  commitFillSession: () => void,
-  hasSessionFor: (el: FillableElement) => boolean,
-): void {
-  const syncAndCommit = () => {
-    if (!hasSessionFor(sessionElement)) return;
-    syncFillSessionValue(sessionElement);
-    commitFillSession();
-  };
-  syncFillSessionValue(sessionElement);
-  queueMicrotask(syncAndCommit);
-  setTimeout(syncAndCommit, 0);
+/** A field whose Enter can pick a highlighted option from a popup list. */
+function isComboboxField(el: Element): boolean {
+  return (
+    el.closest('[role="combobox"]') !== null ||
+    el.hasAttribute("aria-autocomplete") ||
+    el.hasAttribute("aria-activedescendant")
+  );
+}
+
+interface DeferredCommit {
+  run: () => void;
+  timer: ReturnType<typeof setTimeout>;
 }
 
 export function startRecordCapture(
@@ -435,7 +433,32 @@ export function startRecordCapture(
   sendStep: (step: RecordStepPayload) => void,
   options: { captureNavigation?: boolean } = {},
 ): RecordCaptureController {
+  // An autocomplete puts the picked option into its field from its own click or Enter
+  // handler, which runs after these capture-phase listeners. Such a commit waits until the
+  // event has been dispatched; a step recorded before then runs it first, keeping the order.
+  let deferredCommit: DeferredCommit | null = null;
+
+  const flushDeferredCommit = () => {
+    const pending = deferredCommit;
+    if (!pending) return;
+    deferredCommit = null;
+    clearTimeout(pending.timer);
+    pending.run();
+  };
+
+  const deferCommit = (run: () => void) => {
+    flushDeferredCommit();
+    const pending: DeferredCommit = {
+      run,
+      timer: setTimeout(() => {
+        if (deferredCommit === pending) flushDeferredCommit();
+      }, 0),
+    };
+    deferredCommit = pending;
+  };
+
   const emitStep = (step: RecordStepPayload) => {
+    flushDeferredCommit();
     sendStep({ page_url: location.href, ...step });
   };
   let fillSession: FillSession | null = null;
@@ -576,7 +599,26 @@ export function startRecordCapture(
     });
   };
 
+  /**
+   * Commits `session` with the option the page put into the field, or with what was typed
+   * when the field kept it or was cleared (a multi-select that adds a chip). Returns
+   * whether the field took a picked value.
+   */
+  const commitPickedValue = (
+    session: FillSession,
+    typed: string,
+    commit: "enter" | "suggestion",
+  ): boolean => {
+    if (fillSession !== session) return false;
+    const value = fillableValue(session.element);
+    const picked = value !== "" && value !== typed;
+    session.lastValue = picked ? value : typed;
+    commitFillSession(commit);
+    return picked;
+  };
+
   const commitFillSession = (commit: "enter" | "suggestion" | "blur" = "blur") => {
+    flushDeferredCommit();
     if (!fillSession || composing) return;
     const session = fillSession;
     session.pendingCommit = commit;
@@ -588,6 +630,17 @@ export function startRecordCapture(
   const syncFillSessionValue = (el: FillableElement) => {
     if (!fillSession || fillSession.element !== el) return;
     fillSession.lastValue = fillableValue(el);
+  };
+
+  /**
+   * Takes over a value the page wrote into the field since the last keystroke, such as
+   * the option an autocomplete picks on Tab. A field the page emptied (a multi-select
+   * that adds a chip) keeps what was typed, as in `commitPickedValue`.
+   */
+  const syncPageWrittenValue = (el: FillableElement) => {
+    if (!fillSession || fillSession.element !== el) return;
+    const value = fillableValue(el);
+    if (value !== "") fillSession.lastValue = value;
   };
 
   const ensureFillSession = (el: FillableElement) => {
@@ -829,18 +882,23 @@ export function startRecordCapture(
     return undefined;
   };
 
-  const emitClick = (event: MouseEvent) => {
+  const clickStep = (event: MouseEvent): RecordStepPayload | null => {
     // Only record clicks an LLM can re-identify (named interactive controls).
     const rawTarget = primaryEventTarget(event);
     const target = describeEventTarget(rawTarget);
-    if (!target) return false;
-    emitStep({
+    if (!target) return null;
+    return {
       op: "click",
       target,
       geometry: geometryForEventTarget(rawTarget),
       expects_navigation: true,
-    });
-    return true;
+    };
+  };
+
+  const emitClick = (event: MouseEvent) => {
+    const step = clickStep(event);
+    if (step) emitStep(step);
+    return step !== null;
   };
 
   const emitHoverCandidateBeforeAction = (actionTarget: EventTarget | null) => {
@@ -966,13 +1024,17 @@ export function startRecordCapture(
     }
 
     if (isInputCompletionClick(target, fillSession)) {
-      const sessionElement = fillSession!.element;
-      scheduleInputCompletionCommit(
-        sessionElement,
-        syncFillSessionValue,
-        () => commitFillSession("suggestion"),
-        (el) => fillSession?.element === el,
-      );
+      const session = fillSession!;
+      const typed = session.lastValue;
+      // Described now: the list usually closes once the option is picked.
+      const optionClick = clickStep(event);
+      deferCommit(() => {
+        // The fill carries a picked option. When the field did not take one, the option
+        // click itself is what selected it.
+        if (!commitPickedValue(session, typed, "suggestion") && optionClick) {
+          emitStep(optionClick);
+        }
+      });
       return;
     }
 
@@ -1002,7 +1064,7 @@ export function startRecordCapture(
         : null);
     if (!target) return;
     if (!fillSession || fillSession.element !== target) return;
-    syncFillSessionValue(target);
+    syncPageWrittenValue(target);
     commitFillSession();
   };
 
@@ -1062,6 +1124,9 @@ export function startRecordCapture(
     if (target instanceof HTMLSelectElement) {
       recordSelect(target);
     } else {
+      // Tab is not a recorded key, so a Tab pick arrives here, before the blur.
+      const changed = fillableFromTarget(target);
+      if (changed) syncPageWrittenValue(changed);
       commitFillSession();
     }
   };
@@ -1098,19 +1163,36 @@ export function startRecordCapture(
         recordedAt: Date.now(),
       };
     }
-    if (fillable) {
-      commitFillSession(event.key === "Enter" ? "enter" : "blur");
-    }
     const desc = describeEventTarget(target);
-    if (!desc && !event.key) return;
-    emitHoverCandidateBeforeAction(target);
-    emitStep({
+    const press: RecordStepPayload = {
       op: "press",
       key: event.key,
       ...(desc ? { target: desc, geometry: geometryForEventTarget(target) } : {}),
       ...(modifiers.length ? { modifiers } : {}),
       expects_navigation: event.key === "Enter",
-    });
+    };
+    if (
+      event.key === "Enter" &&
+      fillable &&
+      fillSession?.element === fillable &&
+      isComboboxField(fillable)
+    ) {
+      // Enter may pick the highlighted option, which the widget writes in its own handler.
+      const session = fillSession;
+      const typed = session.lastValue;
+      deferCommit(() => {
+        commitPickedValue(session, typed, "enter");
+        emitHoverCandidateBeforeAction(target);
+        emitStep(press);
+      });
+      return;
+    }
+    if (fillable) {
+      commitFillSession(event.key === "Enter" ? "enter" : "blur");
+    }
+    if (!desc && !event.key) return;
+    emitHoverCandidateBeforeAction(target);
+    emitStep(press);
   };
 
   document.addEventListener("click", onClick, true);

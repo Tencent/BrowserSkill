@@ -35,15 +35,21 @@ pub struct GetHtmlArgs {
     #[arg(long = "ref")]
     pub ref_: Option<String>,
 
-    /// Maximum HTML bytes to return before truncation.
+    /// Maximum HTML bytes to return before truncation (defaults to 16 KiB in human stdout mode; 512 KiB with --out/--json/--full).
     #[arg(long = "max-bytes")]
     pub max_bytes: Option<u32>,
+
+    /// Disable the 16 KiB human stdout default and request the protocol default budget.
+    #[arg(long)]
+    pub full: bool,
 
     /// Write HTML to this path instead of stdout. With `--json`, stdout reports the
     /// path and sizes without the HTML.
     #[arg(long)]
     pub out: Option<PathBuf>,
 }
+
+const DEFAULT_HUMAN_HTML_MAX_BYTES: u32 = 16 * 1024;
 
 pub fn dispatch(
     args: GetHtmlArgs,
@@ -66,11 +72,18 @@ fn run(
     args: GetHtmlArgs,
     format: Format,
 ) -> Result<(), CliError> {
+    let max_bytes = args.max_bytes.or_else(|| {
+        if matches!(format, Format::Human) && args.out.is_none() && !args.full {
+            Some(DEFAULT_HUMAN_HTML_MAX_BYTES)
+        } else {
+            None
+        }
+    });
     let params = GetHtmlParams {
         session_id: args.session.clone().unwrap_or_default(),
         tab_id: args.tab_id,
         ref_: args.ref_.clone(),
-        max_bytes: args.max_bytes,
+        max_bytes,
         context_id: None,
     };
     let reply: GetHtmlResult = call(sock, ctx, params)?;
@@ -95,7 +108,7 @@ fn run(
                 println!("{}", reply.html);
                 if reply.truncated {
                     eprintln!(
-                        "warning: HTML truncated (full size {} bytes). Pass `--max-bytes N` to widen.",
+                        "warning: HTML truncated (full size {} bytes). Pass `--out <file>`, `--max-bytes N`, or `--full` to widen.",
                         reply.byte_size
                     );
                 }

@@ -30,6 +30,8 @@ pub struct DaemonState {
     pub local_auth: Arc<super::local_auth::LocalAuth>,
     last_unpaired_attempt:
         std::sync::Mutex<Option<(std::time::Instant, bsk_protocol::system::UnpairedAttempt)>>,
+    last_protocol_mismatch:
+        std::sync::Mutex<Option<(std::time::Instant, bsk_protocol::system::RejectedHandshake)>>,
     pub browsers: Arc<BrowserRegistry>,
     pub sessions: Arc<SessionRegistry>,
     pub(super) record_session_stops: Mutex<HashMap<SessionId, RecordSessionStop>>,
@@ -66,6 +68,10 @@ pub struct DaemonState {
     pub scopes: super::scopes::ImplicitScopeRegistry,
     /// `<3ms` write-ahead intent ledger guarding against blind replay (`RM-03`).
     pub intent_wal: super::intent_wal::IntentWal,
+    /// Firefox enhanced-mode coordinator (state machine, BiDi client, restart grace).
+    pub enhance: Arc<super::enhance::EnhanceCoordinator>,
+    /// Daemon-owned Firefox Enhanced Mode native BiDi screencast recordings (D8).
+    pub bidi_videos: Arc<super::bidi_video::BidiVideoRegistry>,
 }
 
 impl DaemonState {
@@ -131,6 +137,8 @@ impl DaemonState {
         let transfer_dirs = self.transfers.drain_session_dirs(&session_id.0);
         self.run_logs.remove_session(&session_id.0);
         self.scopes.on_session_ended(session_id, reason);
+        self.bidi_videos.on_session_ended(session_id);
+        self.enhance.invalidate_session_window(session_id);
         let wal_seq = self.intent_wal.record_session_ended(session_id);
         (removed, transfer_dirs, wal_seq, audit_end)
     }
@@ -250,6 +258,40 @@ impl DaemonState {
             .filter(|(when, _)| when.elapsed() < std::time::Duration::from_secs(300))
             .map(|(_, attempt)| attempt.clone())
     }
+    pub fn record_protocol_mismatch(
+        &self,
+        peer_protocol_version: &str,
+        peer_version: &str,
+        daemon_protocol_version: &str,
+        daemon_version: &str,
+        reason: String,
+    ) {
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("current timestamp");
+        *self.last_protocol_mismatch.lock().unwrap() = Some((
+            std::time::Instant::now(),
+            bsk_protocol::system::RejectedHandshake {
+                at,
+                reason,
+                peer_protocol_version: peer_protocol_version.to_string(),
+                peer_version: peer_version.to_string(),
+                daemon_protocol_version: daemon_protocol_version.to_string(),
+                daemon_version: daemon_version.to_string(),
+            },
+        ));
+    }
+    pub fn clear_protocol_mismatch(&self) {
+        *self.last_protocol_mismatch.lock().unwrap() = None;
+    }
+    pub fn recent_protocol_mismatch(&self) -> Option<bsk_protocol::system::RejectedHandshake> {
+        self.last_protocol_mismatch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(when, _)| when.elapsed() < std::time::Duration::from_secs(300))
+            .map(|(_, mismatch)| mismatch.clone())
+    }
     pub fn local_auth_status(&self) -> Option<bsk_protocol::system::LocalAuthStatus> {
         if self.config.server.is_some() {
             return None;
@@ -317,6 +359,7 @@ impl DaemonState {
             audit,
             local_auth: Arc::new(super::local_auth::LocalAuth::memory(config.local_auth)),
             last_unpaired_attempt: Default::default(),
+            last_protocol_mismatch: Default::default(),
             config,
             browsers,
             sessions,
@@ -331,6 +374,8 @@ impl DaemonState {
             run_logs: Default::default(),
             scopes: Default::default(),
             intent_wal,
+            enhance: Arc::new(super::enhance::EnhanceCoordinator::default()),
+            bidi_videos: Arc::new(super::bidi_video::BidiVideoRegistry::default()),
         }
     }
 }
@@ -376,6 +421,13 @@ impl DaemonHandle {
     /// Stop the WS server (and IPC if running). Returns once both join
     /// handles complete.
     pub async fn shutdown(self) {
+        // Stop any active BiDi screencasts cleanly before ending BiDi sessions.
+        self.state
+            .bidi_videos
+            .stop_all_recordings("browser_restarted")
+            .await;
+        // 7.13: Cleanly send `session.end` on every active Firefox BiDi connection.
+        self.state.enhance.shutdown_all_bidi().await;
         self.session_idle_task.abort();
         let _ = await_join(self.session_idle_task).await;
         self.browser_liveness_task.abort();

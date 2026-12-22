@@ -159,6 +159,30 @@ impl DialogOperation {
 pub struct DialogOperations {
     entries: Mutex<HashMap<String, Arc<DialogOperation>>>,
     decision_locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
+    /// Active daemon-executed operations (e.g. Firefox BiDi `tool.evaluate`) keyed by
+    /// `(session_id, physical_tab_id)` -> `operation_id`, so extension-originated
+    /// `session.dialog_changed` events with `operation_id: None` can suspend them.
+    daemon_active_ops: Mutex<HashMap<(String, i64), String>>,
+}
+
+/// RAII registration binding a daemon-executed tab operation to `DialogOperations`.
+pub struct DaemonDialogOpGuard {
+    ops: Arc<DialogOperations>,
+    key: (String, i64),
+    operation_id: String,
+}
+
+impl Drop for DaemonDialogOpGuard {
+    fn drop(&mut self) {
+        let mut map = self
+            .ops
+            .daemon_active_ops
+            .lock()
+            .expect("daemon_active_ops poisoned");
+        if map.get(&self.key).map(String::as_str) == Some(self.operation_id.as_str()) {
+            map.remove(&self.key);
+        }
+    }
 }
 
 impl DialogOperations {
@@ -256,6 +280,24 @@ impl DialogOperations {
             .remove(id);
     }
 
+    pub fn bind_daemon_operation(
+        self: &Arc<Self>,
+        session_id: &str,
+        physical_tab_id: i64,
+        operation_id: &str,
+    ) -> DaemonDialogOpGuard {
+        let key = (session_id.to_owned(), physical_tab_id);
+        self.daemon_active_ops
+            .lock()
+            .expect("daemon_active_ops poisoned")
+            .insert(key.clone(), operation_id.to_owned());
+        DaemonDialogOpGuard {
+            ops: Arc::clone(self),
+            key,
+            operation_id: operation_id.to_owned(),
+        }
+    }
+
     pub fn remove_session(&self, session_id: &str) {
         self.entries
             .lock()
@@ -265,16 +307,31 @@ impl DialogOperations {
             .lock()
             .expect("dialog decision_locks poisoned")
             .remove(session_id);
+        self.daemon_active_ops
+            .lock()
+            .expect("daemon_active_ops poisoned")
+            .retain(|(sid, _), _| sid != session_id);
     }
 
     /// WS caller verifies that this browser still owns the payload's session.
-    pub fn dialog_changed(&self, ev: &DialogChangedEvent) {
-        let Some(id) = ev.operation_id.as_deref() else {
-            return;
+    /// Returns the matched `operation_id` (explicit or daemon-active) when an
+    /// active operation was updated so callers can sync `inflight.dialog_pending`.
+    pub fn dialog_changed(&self, ev: &DialogChangedEvent) -> Option<String> {
+        let op_id = match ev.operation_id.as_deref() {
+            Some(id) => Some(id.to_owned()),
+            None => {
+                let tab_id = ev.dialog.as_ref().map(|d| d.tab_id).or(ev.tab_id);
+                let map = self
+                    .daemon_active_ops
+                    .lock()
+                    .expect("daemon_active_ops poisoned");
+                tab_id
+                    .and_then(|tid| map.get(&(ev.session_id.clone(), tid)).cloned())
+                    .or_else(|| map.get(&(ev.session_id.clone(), 0)).cloned())
+            }
         };
-        let Some(entry) = self.get(&ev.session_id, id) else {
-            return;
-        };
+        let id = op_id?;
+        let entry = self.get(&ev.session_id, &id)?;
         entry.progress.send_if_modified(|progress| {
             if matches!(progress, Progress::Complete(..)) {
                 return false;
@@ -285,6 +342,7 @@ impl DialogOperations {
             };
             true
         });
+        Some(id)
     }
 }
 

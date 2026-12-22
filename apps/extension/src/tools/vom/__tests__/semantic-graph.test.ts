@@ -482,7 +482,7 @@ describe("semantic VOM graph", () => {
     );
   });
 
-  it("isolates equal backend node ids in sibling frames", () => {
+  it("isolates equal backend and AX node IDs in sibling frames", () => {
     const scene = buildSemanticVomScene({
       viewport: { width: 1000, height: 800 },
       rootFrameId: "main",
@@ -515,21 +515,21 @@ describe("semantic VOM graph", () => {
           "frame-a",
           [
             {
-              nodeId: "button-a",
+              nodeId: "button",
               backendDOMNodeId: 5,
               role: { type: "role", value: "button" },
-              childIds: ["text-a"],
+              childIds: ["text"],
             },
             {
-              nodeId: "text-a",
-              parentId: "button-a",
+              nodeId: "text",
+              parentId: "button",
               role: { type: "role", value: "StaticText" },
               name: { type: "computedString", value: "Accept" },
-              childIds: ["inline-a"],
+              childIds: ["inline"],
             },
             {
-              nodeId: "inline-a",
-              parentId: "text-a",
+              nodeId: "inline",
+              parentId: "text",
               role: { type: "role", value: "InlineTextBox" },
               name: { type: "computedString", value: "Accept" },
             },
@@ -541,21 +541,21 @@ describe("semantic VOM graph", () => {
           "frame-b",
           [
             {
-              nodeId: "button-b",
+              nodeId: "button",
               backendDOMNodeId: 5,
               role: { type: "role", value: "button" },
-              childIds: ["text-b"],
+              childIds: ["text"],
             },
             {
-              nodeId: "text-b",
-              parentId: "button-b",
+              nodeId: "text",
+              parentId: "button",
               role: { type: "role", value: "StaticText" },
               name: { type: "computedString", value: "Decline" },
-              childIds: ["inline-b"],
+              childIds: ["inline"],
             },
             {
-              nodeId: "inline-b",
-              parentId: "text-b",
+              nodeId: "inline",
+              parentId: "text",
               role: { type: "role", value: "InlineTextBox" },
               name: { type: "computedString", value: "Decline" },
             },
