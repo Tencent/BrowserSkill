@@ -20,12 +20,23 @@ export function isCdpExtensionAccessDenied(error: unknown): boolean {
   return message.includes("Cannot access a chrome-extension:// URL of different extension");
 }
 
+/** Chrome's debugger API may encode errors as JSON; extract `message` when present. */
+function unwrapCdpMessage(raw: string): string {
+  try {
+    const parsed = JSON.parse(raw);
+    if (typeof parsed?.message === "string") return parsed.message;
+  } catch {
+    // Plain debugger error message.
+  }
+  return raw;
+}
+
 /** Preserve more specific reasons, especially file-transfer outcome/cleanup details. */
 export function classifyCdpError(error: RpcError): RpcError {
   if (error.code !== "cdp_failed" || error.data?.reason) return error;
   if (
     !error.data?.recovery &&
-    /^host access is restricted by policy\.?$/i.test(error.message.trim())
+    /^host access is restricted by policy\.?$/i.test(unwrapCdpMessage(error.message).trim())
   ) {
     return {
       ...error,
@@ -133,13 +144,7 @@ export function isCdpFileAccessDenied(error: unknown, expectedCode: -32000 | -32
 /** Recognize only CDP's explicit missing-node errors. A stale selector lookup
  * must still be retried. Chrome's debugger API may encode the error as JSON. */
 export function isMissingNode(error: unknown): boolean {
-  let message = error instanceof Error ? error.message : String(error);
-  try {
-    const parsed = JSON.parse(message);
-    if (typeof parsed?.message === "string") message = parsed.message;
-  } catch {
-    // Plain debugger error message.
-  }
+  const message = unwrapCdpMessage(error instanceof Error ? error.message : String(error));
   return (
     message === "No node with given id found" || message === "Could not find node with given id"
   );

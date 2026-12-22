@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Added actionable recovery guidance for debugger host-policy denials (`Host access is restricted by policy`, in both plain-text and JSON-encoded CDP error responses) explaining extension host policies and unsupported browser builds (Refs #490).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

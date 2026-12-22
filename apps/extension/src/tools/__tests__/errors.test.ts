@@ -22,8 +22,30 @@ describe("CDP extension access errors", () => {
       { code: "cdp_failed", message, data: { reason: "transfer_outcome_unknown" } },
       { code: "permission_denied", message },
       { code: "cdp_failed", message: "Network access is restricted by policy." },
+      {
+        code: "cdp_failed",
+        message: JSON.stringify({
+          code: -32000,
+          message: "Network access is restricted by policy.",
+        }),
+      },
     ] satisfies RpcError[]) {
       expect(classifyCdpError(error)).toBe(error);
+    }
+  });
+
+  it("adds host policy recovery guidance for plain-text and JSON-encoded debugger errors", () => {
+    for (const message of [
+      "Host access is restricted by policy.",
+      "Host access is restricted by policy",
+      JSON.stringify({ code: -32000, message: "Host access is restricted by policy." }),
+      JSON.stringify({ code: -32000, message: "Host access is restricted by policy" }),
+    ]) {
+      expect(cdpError(new Error(message))).toMatchObject({
+        code: "cdp_failed",
+        message,
+        data: { recovery: expect.stringContaining("debugger access") },
+      });
     }
   });
 
