@@ -18,12 +18,20 @@ static HEADER_NAME: LazyLock<Regex> = LazyLock::new(|| {
 });
 static CAMEL_BOUNDARY: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"([a-z0-9])([A-Z])").unwrap());
+// Keep the password names in step with apps/extension/src/debug/redact.ts. A
+// digit marks a confirmation pair (password1, pass2). `pass` must end the name,
+// so pass_through stays readable. A secret or API key also counts in the middle
+// of a name, as in AWS_SECRET_ACCESS_KEY.
 static SECRET_NAME: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(concat!(
         r"(?ix)(?:^|[-_])(?:",
-        r"(?:(?:new|old|current|confirm|db)[-_]?)?(?:password|passwd|pwd)(?:confirmation)?(?:[-_]|$)|",
-        r"(?:(?:client[-_]?)?secret|credentials?|(?:(?:access|refresh|next|id|auth|csrf|xsrf)[-_]?)?token|api[-_]?key|session[-_]?(?:id|key))$)"
+        r"(?:(?:new|old|current|confirm|db)[-_]?)?(?:(?:password|passwd|pwd)(?:confirmation)?\d?(?:[-_]|$)|pass\d?$)|",
+        r"(?:pass[-_]?code|(?:client[-_]?)?secret|api[-_]?key)\d?(?:[-_]|$)|",
+        r"(?:credentials?|(?:(?:access|refresh|next|id|auth|csrf|xsrf)[-_]?)?token|session[-_]?(?:id|key))$)"
     )).unwrap()
+});
+static PHRASE_NAME: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)(?:^|[-_])(?:private[-_]?key|pass[-_]?phrase)\d?(?:[-_]|$)").unwrap()
 });
 // next_token is a BrowserSkill remote credential. Only explicit page cursor
 // names from the extension's redaction policy are exempt.
@@ -34,6 +42,8 @@ static PAGE_CURSOR: LazyLock<Regex> =
 enum Field {
     Header,
     Credential,
+    /// A private key or passphrase, whose unquoted value contains spaces.
+    Phrase,
     Session,
 }
 
@@ -53,6 +63,9 @@ fn field(name: &str, colon: bool) -> Option<Field> {
             });
         }
         let normalized = CAMEL_BOUNDARY.replace_all(part, "${1}_${2}");
+        if PHRASE_NAME.is_match(&normalized) {
+            return Some(Field::Phrase);
+        }
         if !PAGE_CURSOR.is_match(&normalized) && SECRET_NAME.is_match(&normalized) {
             return Some(Field::Credential);
         }
@@ -145,7 +158,7 @@ impl Redactor {
                     let end = if kind == Field::Header {
                         header_len(rest)
                     } else {
-                        value_len(rest)
+                        value_len(rest, kind == Field::Phrase)
                     };
                     if kind == Field::Session {
                         plain.push_str(&self.session(rest[..end].trim_matches(['"', '\''])));
@@ -223,7 +236,7 @@ fn header_len(value: &str) -> usize {
     value.len()
 }
 
-fn value_len(value: &str) -> usize {
+fn value_len(value: &str, phrase: bool) -> usize {
     // A credential assignment can include both an authentication scheme and
     // its token. Consume them together before looking for the next field.
     let prefix = AUTH_PREFIX.find(value).map_or(0, |m| m.end());
@@ -249,6 +262,16 @@ fn value_len(value: &str) -> usize {
             }
         }
         Some((_, '\\')) => header_len(body),
+        _ if phrase => {
+            // A PEM block spans lines. Without its end marker, nothing after
+            // the start is known to be safe.
+            let last = if body.starts_with("-----BEGIN ") {
+                body.find("-----END ").unwrap_or(body.len())
+            } else {
+                0
+            };
+            last + header_len(&body[last..])
+        }
         _ => body
             .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '&' | '}' | ']'))
             .unwrap_or(body.len()),
@@ -323,6 +346,90 @@ mod tests {
             (
                 "pair wss://remote.example/bsk#DEMO_REMOTE",
                 "pair wss://remote.example/bsk#[redacted]",
+            ),
+        ] {
+            assert_eq!(Redactor::default().text(input), expected, "{input}");
+        }
+    }
+
+    #[test]
+    fn field_names_match_the_extension_policy_and_cover_compound_secrets() {
+        let masked = |name: &str| {
+            let mut json = json!({ name: "DEMO" });
+            Redactor::default().json(&mut json);
+            let text = Redactor::default().text(&format!("{name}=DEMO"));
+            assert_eq!(
+                json[name] == MASK,
+                !text.contains("DEMO"),
+                "JSON and text disagree: {name}"
+            );
+            json[name] == MASK
+        };
+        for name in [
+            // apps/extension/src/debug/__tests__/redact.test.ts
+            "password",
+            "pass",
+            "user[pass]",
+            "current_pass",
+            "userPass",
+            "db-pass",
+            "pass1",
+            "password1",
+            "new_password2",
+            "credentials.password",
+            "password_confirmation",
+            "confirmPassword",
+            // Lowercase compounds and names that end in something else.
+            "newpass",
+            "dbpassword1",
+            "passcode",
+            "passCode",
+            "AWS_SECRET_ACCESS_KEY",
+            "secretAccessKey",
+            "SECRET_KEY_BASE",
+            "OPENAI_API_KEY_2",
+            "apiKeyValue",
+            "private_key",
+            "privateKeyPem",
+            "SSH_PASSPHRASE",
+            "passPhrase",
+        ] {
+            assert!(masked(name), "{name}");
+        }
+        for name in [
+            "passport",
+            "bypass",
+            "compass",
+            "pass_through",
+            "passes",
+            "secretary",
+            "public_key",
+            "key",
+            "pageToken",
+            "token_count",
+        ] {
+            assert!(!masked(name), "{name}");
+        }
+    }
+
+    #[test]
+    fn unquoted_private_keys_and_passphrases_are_masked_past_their_spaces() {
+        for (input, expected) in [
+            (
+                "passphrase: DEMO_A DEMO_B DEMO_C\nstatus=ok",
+                "passphrase: [redacted]\nstatus=ok",
+            ),
+            (
+                "passphrase=\"DEMO_A DEMO_B\" status=ok",
+                "passphrase=[redacted] status=ok",
+            ),
+            (
+                "SECRET_PRIVATE_KEY=-----BEGIN RSA PRIVATE KEY-----\nDEMO_A==\nDEMO_B\n-----END RSA PRIVATE KEY-----\nstatus=ok",
+                "SECRET_PRIVATE_KEY=[redacted]\nstatus=ok",
+            ),
+            (
+                "private_key=-----BEGIN PRIVATE KEY-----\nDEMO_A\nDEMO_B",
+                "private_key=[redacted]",
             ),
         ] {
             assert_eq!(Redactor::default().text(input), expected, "{input}");

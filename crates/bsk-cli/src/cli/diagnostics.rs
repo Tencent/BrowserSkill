@@ -87,14 +87,16 @@ fn export(output: &Path) -> Result<u64> {
     }
     bundle.write_entry("status.json", Entry::Json(serde_json::to_value(status)?))?;
 
-    match log_tail() {
-        Ok(Some((raw, truncated))) => {
-            let shortened = bundle.write_entry("daemon-log.txt", Entry::Log(&raw))?;
+    match log_tail(&mut notes) {
+        Ok((files, _)) if files.is_empty() => {
+            notes.push_str("daemon-log.txt unavailable: no daemon log file found.\n");
+        }
+        Ok((files, truncated)) => {
+            let shortened = bundle.write_entry("daemon-log.txt", Entry::Log(&files))?;
             if truncated || shortened {
                 notes.push_str("daemon-log.txt: truncated to the latest complete lines within 500 lines and 4 MiB.\n");
             }
         }
-        Ok(None) => notes.push_str("daemon-log.txt unavailable: no daemon log file found.\n"),
         Err(err) => notes.push_str(&format!("daemon-log.txt unavailable: {err:#}\n")),
     }
     bundle.write_entry("README.txt", Entry::Text(&notes))?;
@@ -110,7 +112,8 @@ fn export(output: &Path) -> Result<u64> {
 enum Entry<'a> {
     Json(Value),
     Text(&'a str),
-    Log(&'a str),
+    /// Trailing lines of consecutive log files, oldest first.
+    Log(&'a [String]),
 }
 
 struct Bundle {
@@ -129,8 +132,16 @@ impl Bundle {
                 serde_json::to_string_pretty(&value)?
             }
             Entry::Text(raw) => self.redactor.text(raw),
-            Entry::Log(raw) => {
-                let mut clean = self.redactor.text(raw);
+            Entry::Log(files) => {
+                let mut clean = String::new();
+                for raw in files {
+                    // Redact each file separately. A record cut short at the
+                    // end of one must not absorb the start of the next.
+                    if !clean.is_empty() && !clean.ends_with('\n') {
+                        clean.push('\n');
+                    }
+                    clean.push_str(&self.redactor.text(raw));
+                }
                 if clean.len() > LOG_BYTES {
                     let boundary = clean.len() - LOG_BYTES;
                     let start = after_newline(clean.as_bytes(), boundary - 1);
@@ -146,23 +157,54 @@ impl Bundle {
     }
 }
 
-/// Read one bounded snapshot of the newest regular daemon log. An appended
-/// record belongs to a later export. Inspect one byte before the window to
-/// distinguish an exact line boundary from a partial first line.
-fn log_tail() -> Result<Option<(String, bool)>> {
-    let Some(path) =
-        logs::latest_matching_log(|name| name == "daemon.log" || is_daily_daemon_log_name(name))?
-    else {
-        return Ok(None);
-    };
-    let mut file = File::open(&path).with_context(|| format!("open {}", path.display()))?;
+/// Collect the latest daemon log lines, oldest file first, and whether any were
+/// left out. The log rotates at midnight UTC, so the failure being reported can
+/// be in an earlier file than the newest one.
+fn log_tail(notes: &mut String) -> Result<(Vec<String>, bool)> {
+    let mut paths = logs::matching_logs(is_daily_daemon_log_name)?;
+    if paths.is_empty() {
+        // The age of an undated file is unknown, so never mix it with daily logs.
+        paths = logs::matching_logs(|name| name == "daemon.log")?;
+    }
+    let mut files = Vec::new();
+    let mut truncated = false;
+    let (mut lines, mut bytes) = (LOG_LINES, LOG_BYTES);
+    for path in paths.iter().rev() {
+        let (file, cut) = match read_tail(path, lines, bytes) {
+            Ok(tail) => tail,
+            Err(err) if files.is_empty() => return Err(err),
+            Err(err) => {
+                notes.push_str(&format!(
+                    "daemon-log.txt: earlier log unavailable: {err:#}\n"
+                ));
+                break;
+            }
+        };
+        lines -= file.split_inclusive('\n').count();
+        // Replacing invalid UTF-8 can make the text longer than its source.
+        bytes = bytes.saturating_sub(file.len());
+        files.push(file);
+        if cut {
+            truncated = true;
+            break;
+        }
+    }
+    files.reverse();
+    Ok((files, truncated))
+}
+
+/// Read one bounded snapshot of a log. An appended record belongs to a later
+/// export. Inspect one byte before the window to distinguish an exact line
+/// boundary from a partial first line.
+fn read_tail(path: &Path, max_lines: usize, max_bytes: usize) -> Result<(String, bool)> {
+    let mut file = File::open(path).with_context(|| format!("open {}", path.display()))?;
     let len = file.seek(SeekFrom::End(0))?;
-    let size = len.min(LOG_BYTES as u64 + 1);
+    let size = len.min(max_bytes as u64 + 1);
     file.seek(SeekFrom::Start(len - size))?;
     let mut bytes = vec![0; size as usize];
     file.read_exact(&mut bytes)
         .with_context(|| format!("read {}", path.display()))?;
-    let mut truncated = bytes.len() > LOG_BYTES;
+    let mut truncated = bytes.len() > max_bytes;
     let start = if truncated {
         after_newline(&bytes, 0)
     } else {
@@ -172,7 +214,7 @@ fn log_tail() -> Result<Option<(String, bool)>> {
     let keep: usize = text
         .split_inclusive('\n')
         .rev()
-        .take(LOG_LINES)
+        .take(max_lines)
         .map(str::len)
         .sum();
     truncated |= keep < text.len();
@@ -182,7 +224,7 @@ fn log_tail() -> Result<Option<(String, bool)>> {
     while truncated && tail.starts_with([' ', '\t']) {
         tail = &tail[after_newline(tail.as_bytes(), 0)..];
     }
-    Ok(Some((tail.to_owned(), truncated)))
+    Ok((tail.to_owned(), truncated))
 }
 
 fn after_newline(bytes: &[u8], from: usize) -> usize {

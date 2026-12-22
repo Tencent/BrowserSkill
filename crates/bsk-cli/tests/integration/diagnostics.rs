@@ -101,6 +101,8 @@ fn log_and_doctor_errors_are_sanitized_in_the_archive() {
         "Cookie: a=DEMO_A; b=DEMO_B\n",
         "credentials=Basic DEMO_BASIC status=offline\n",
         "GITHUB_TOKEN=DEMO_GH MYSQL_PASSWORD=DEMO_DB 请求头Cookie: pref=DEMO_COOKIE\n",
+        "AWS_SECRET_ACCESS_KEY=DEMO_AWS login: pass=DEMO_PASS&pass2=DEMO_PASS2 password1=DEMO_PASS1\n",
+        "{\"fields\":{\"private_key\":\"-----BEGIN PRIVATE KEY-----\\nDEMO_PEM\",\"message\":\"passphrase: DEMO_ONE DEMO_TWO\"}}\n",
         "{\"fields\":{\"smtpPassword\":\"DEMO_SMTP\",\"password_hash\":\"DEMO_HASH\",\"next_token\":\"DEMO_NEXT\",\"nextPageToken\":\"cursor-2\"}}\n",
         "{\"fields\":{\"message\":\"headers: {\\\"value\\\":\\\"k=DEMO_HEADER; b=DEMO_B\\\",\\\"name\\\":\\\"Set-Cookie\\\"} status=502\"}}\n",
         "refresh token: expired; retrying in 5s\n",
@@ -182,6 +184,68 @@ fn oversized_log_omits_the_leading_fragment_and_caps_the_sanitized_bytes() {
     let files = export(&home);
     assert_eq!(files["daemon-log.txt"], "last intact\n");
     assert!(files["README.txt"].contains("truncated"));
+}
+
+#[test]
+fn earlier_daily_logs_fill_a_short_latest_log() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("bsk");
+    fs::create_dir(&home).unwrap();
+    let latest = "{\"fields\":{\"message\":\"daemon ready\"}}\n";
+    fs::write(home.join("daemon.log"), "undated\n").unwrap();
+    fs::write(home.join("daemon.log.2026-01-01"), "first day\n").unwrap();
+    // The last record before rotation is incomplete. It must not absorb the
+    // records that follow it in the next file.
+    fs::write(
+        home.join("daemon.log.2026-01-02"),
+        "failed before rotation\n{\"credentials\":[\"DEMO_TORN\"",
+    )
+    .unwrap();
+    fs::write(home.join("daemon.log.2026-01-03"), latest).unwrap();
+    let files = export(&home);
+    assert_eq!(
+        files["daemon-log.txt"],
+        format!("first day\nfailed before rotation\n[redacted]\n{latest}")
+    );
+    assert!(!files["README.txt"].contains("daemon-log.txt"));
+
+    // The line limit covers all files together.
+    let lines = (0..600).map(|n| format!("line {n}\n")).collect::<String>();
+    fs::write(home.join("daemon.log.2026-01-02"), lines).unwrap();
+    fs::remove_file(root.path().join("report.zip")).unwrap();
+    let files = export(&home);
+    let log = &files["daemon-log.txt"];
+    assert_eq!(log.lines().count(), 500);
+    assert!(log.starts_with("line 101\n"));
+    assert!(log.ends_with(&format!("line 599\n{latest}")));
+    assert!(files["README.txt"].contains("truncated"));
+
+    // Older files still count as left out when the latest one is long enough.
+    let lines = (0..500).map(|n| format!("line {n}\n")).collect::<String>();
+    fs::write(home.join("daemon.log.2026-01-03"), &lines).unwrap();
+    fs::remove_file(root.path().join("report.zip")).unwrap();
+    let files = export(&home);
+    assert_eq!(files["daemon-log.txt"], lines);
+    assert!(files["README.txt"].contains("truncated"));
+}
+
+#[cfg(unix)]
+#[test]
+fn an_unreadable_earlier_log_is_reported_without_losing_the_latest_one() {
+    use std::os::unix::fs::PermissionsExt;
+    if unsafe { libc::geteuid() } == 0 {
+        return; // root can read every file
+    }
+    let root = tempdir().unwrap();
+    let home = root.path().join("bsk");
+    fs::create_dir(&home).unwrap();
+    let earlier = home.join("daemon.log.2026-01-01");
+    fs::write(&earlier, "earlier\n").unwrap();
+    fs::set_permissions(&earlier, fs::Permissions::from_mode(0o000)).unwrap();
+    fs::write(home.join("daemon.log.2026-01-02"), "latest\n").unwrap();
+    let files = export(&home);
+    assert_eq!(files["daemon-log.txt"], "latest\n");
+    assert!(files["README.txt"].contains("earlier log unavailable"));
 }
 
 #[test]

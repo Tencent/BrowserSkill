@@ -29,10 +29,11 @@ impl Default for LogsArgs {
 /// are named `daemon.log.YYYY-MM-DD`; we pick the lexicographically
 /// largest one matching the prefix.
 pub fn latest_log_file() -> Result<Option<PathBuf>> {
-    latest_matching_log(|name| name.starts_with("daemon.log"))
+    Ok(matching_logs(|name| name.starts_with("daemon.log"))?.pop())
 }
 
-pub(super) fn latest_matching_log(matches: impl Fn(&str) -> bool) -> Result<Option<PathBuf>> {
+/// Regular files in the log directory with a matching name, oldest first.
+pub(super) fn matching_logs(matches: impl Fn(&str) -> bool) -> Result<Vec<PathBuf>> {
     let dir = paths::log_dir()?;
     match dir.metadata() {
         Ok(metadata) => anyhow::ensure!(
@@ -40,26 +41,20 @@ pub(super) fn latest_matching_log(matches: impl Fn(&str) -> bool) -> Result<Opti
             "bsk home {} is not a directory",
             dir.display()
         ),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(err) => return Err(err).with_context(|| format!("inspect bsk home {}", dir.display())),
     }
-    let mut best: Option<(String, PathBuf)> = None;
+    let mut logs = Vec::new();
     for entry in
         std::fs::read_dir(&dir).with_context(|| format!("read bsk home {}", dir.display()))?
     {
         let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if !matches(&name) || !entry.file_type()?.is_file() {
-            continue;
+        if matches(&entry.file_name().to_string_lossy()) && entry.file_type()?.is_file() {
+            logs.push(entry.path());
         }
-        if let Some((cur, _)) = &best
-            && name <= *cur
-        {
-            continue;
-        }
-        best = Some((name, entry.path()));
     }
-    Ok(best.map(|(_, p)| p))
+    logs.sort();
+    Ok(logs)
 }
 
 pub fn run(args: LogsArgs) -> Result<()> {
