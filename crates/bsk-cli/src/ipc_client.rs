@@ -925,13 +925,15 @@ mod platform {
                             sleep(Duration::from_millis(50)).await;
                         }
                         Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED as i32) => {
-                            return Err(anyhow::Error::from(err).context(format!(
-                                "connect IPC named pipe {name}: access denied. The current account \
-                                 or access token lacks permission to open the daemon's pipe. This \
-                                 can happen when a sandbox uses a different account or a restricted \
-                                 token. See https://github.com/Tencent/BrowserSkill/blob/main/docs/\
-                                 sandboxed-agents.md#windows-sandbox-users-access-denied-on-the-pipe"
-                            )));
+                            return Err(anyhow::Error::from(err)
+                                .context(crate::daemon::start_error::DaemonStartFailure::ExistingIpcAccessDenied)
+                                .context(format!(
+                                    "connect IPC named pipe {name}: access denied. The current account \
+                                     or access token lacks permission to open the daemon's pipe. This \
+                                     can happen when a sandbox uses a different account or a restricted \
+                                     token. See https://github.com/Tencent/BrowserSkill/blob/main/docs/\
+                                     sandboxed-agents.md#windows-sandbox-users-access-denied-on-the-pipe"
+                                )));
                         }
                         Err(err) => {
                             return Err(anyhow::Error::from(err)
