@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 修复扩展 `WSTransport` 鉴权退避期间的重连处理（`apps/extension/src/transport/ws-transport.ts`）：改用单调时钟（`performance.now()`，不可用时回退至 `Date.now()`）计算 `authBackoffUntil`，避免系统时钟回调后持续以 `local_auth_backoff` 拒绝重连；在定时器提前唤醒时重新按剩余退避时间调度重连；调用 `resetAuthenticationBackoff()` 时取消并缩短未到期的长退避定时器，且在显式断开后不重新触发重连（#843）。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增
