@@ -550,9 +550,15 @@ fn skill_check_from_report(report: &crate::skill_install::sync::SyncReport) -> C
         {
             details.extend(conflicts.iter().cloned());
         }
-        hints.push(format!(
-            "{id}: keep your instructions with `bsk install-skill --harness {id} --source <existing-skill-directory> --force`, or restore the bundled skill with `bsk install-skill --harness {id} --force` (overwrites existing instructions)"
-        ));
+        let hint = match reason {
+            crate::skill_install::sync::PauseReason::ExternalSymlink => format!(
+                "{id}: update the skill in its symlink source (such as your dotfiles), or replace the symlink with a regular file or directory and reinstall with `bsk install-skill --harness {id} --force`"
+            ),
+            _ => format!(
+                "{id}: keep your instructions with `bsk install-skill --harness {id} --source <existing-skill-directory> --force`, or restore the bundled skill with `bsk install-skill --harness {id} --force` (overwrites existing instructions)"
+            ),
+        };
+        hints.push(hint);
     }
     for (harness, message) in &report.errors {
         details.push(format!("sync failed for {}: {message}", harness.cli_name()));
@@ -1256,11 +1262,24 @@ mod m2_tests {
                 assert_eq!(json["status"], "warn");
                 assert_eq!(json["ok"], true);
                 let hint = json["hint"].as_str().unwrap();
-                assert!(
-                    hint.contains("--harness cursor --source <existing-skill-directory> --force")
-                );
-                assert!(hint.contains("--harness cursor --force"));
-                assert!(hint.contains("overwrites existing instructions"));
+                if reason == PauseReason::ExternalSymlink {
+                    assert!(hint.contains("update the skill in its symlink source"));
+                    assert!(hint.contains("replace the symlink with a regular file or directory"));
+                    assert!(hint.contains("--harness cursor --force"));
+                    assert!(
+                        !hint.contains(
+                            "--harness cursor --source <existing-skill-directory> --force"
+                        )
+                    );
+                } else {
+                    assert!(
+                        hint.contains(
+                            "--harness cursor --source <existing-skill-directory> --force"
+                        )
+                    );
+                    assert!(hint.contains("--harness cursor --force"));
+                    assert!(hint.contains("overwrites existing instructions"));
+                }
                 // An I/O failure takes precedence without hiding paused installations.
                 report
                     .errors

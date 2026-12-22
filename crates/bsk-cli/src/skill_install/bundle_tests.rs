@@ -606,7 +606,23 @@ fn symlinked_resources_are_never_read_or_overwritten() {
     );
     symlink(outside.path(), dir.join("references")).unwrap();
     let source = bundle("new", &[("references/a.md", "new")]);
-    assert_eq!(sync_with_bundle(home.path(), &source).errors.len(), 1);
+    let report = sync_with_bundle(home.path(), &source);
+    assert!(report.errors.is_empty());
+    assert_eq!(
+        report.paused,
+        [(HarnessId::Cursor, PauseReason::ExternalSymlink)]
+    );
+    assert_eq!(
+        report.conflict_details,
+        [(
+            HarnessId::Cursor,
+            vec![format!(
+                "{}: {}",
+                dir.join("references").display(),
+                PauseReason::ExternalSymlink.description()
+            )]
+        )]
+    );
     assert!(
         install_one_at_home(
             home.path(),
@@ -622,6 +638,78 @@ fn symlinked_resources_are_never_read_or_overwritten() {
         fs::read_to_string(outside.path().join("a.md")).unwrap(),
         "private"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_reference_file_and_pending_update_pause_as_external_symlink() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Symlinked file inside a regular references/ directory.
+    let home = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    let outside_ref = outside.path().join("a.md");
+    fs::write(&outside_ref, "private").unwrap();
+    let before = bundle("old", &[("references/a.md", "a1")]);
+    let dir = install(home.path(), &before, SkillSource::Bundled, false);
+    fs::remove_file(dir.join("references/a.md")).unwrap();
+    symlink(&outside_ref, dir.join("references/a.md")).unwrap();
+
+    let after = bundle("new", &[("references/a.md", "a2")]);
+    let report = sync_with_bundle(home.path(), &after);
+    assert!(report.errors.is_empty());
+    assert_eq!(
+        report.paused,
+        [(HarnessId::Cursor, PauseReason::ExternalSymlink)]
+    );
+    assert_eq!(
+        report.conflict_details,
+        [(
+            HarnessId::Cursor,
+            vec![format!(
+                "{}: {}",
+                dir.join("references/a.md").display(),
+                PauseReason::ExternalSymlink.description()
+            )]
+        )]
+    );
+    assert_eq!(fs::read_to_string(&outside_ref).unwrap(), "private");
+
+    // 2. Symlink introduced while a pending update marker is present.
+    let home = tempfile::tempdir().unwrap();
+    let dir = install(home.path(), &before, SkillSource::Bundled, false);
+    let interrupted = with_replace_hook(
+        |path| {
+            if path.ends_with("SKILL.md") {
+                Err(std::io::Error::other("interrupted"))
+            } else {
+                Ok(())
+            }
+        },
+        || sync_with_bundle(home.path(), &after),
+    );
+    assert_eq!(interrupted.errors.len(), 1);
+    fs::remove_file(dir.join("references/a.md")).unwrap();
+    symlink(&outside_ref, dir.join("references/a.md")).unwrap();
+
+    let resumed = sync_with_bundle(home.path(), &after);
+    assert!(resumed.errors.is_empty());
+    assert_eq!(
+        resumed.paused,
+        [(HarnessId::Cursor, PauseReason::ExternalSymlink)]
+    );
+    assert_eq!(
+        resumed.conflict_details,
+        [(
+            HarnessId::Cursor,
+            vec![format!(
+                "{}: {}",
+                dir.join("references/a.md").display(),
+                PauseReason::ExternalSymlink.description()
+            )]
+        )]
+    );
+    assert_eq!(fs::read_to_string(&outside_ref).unwrap(), "private");
 }
 
 #[cfg(unix)]

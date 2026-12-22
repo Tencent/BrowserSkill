@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 
 use super::{
     SOURCE_MARKER_FILE, SkillBundle,
-    bundle::file_hash,
+    bundle::{SymlinkedResourceError, file_hash},
     conflicts,
     harness::HarnessId,
     provenance::{self, Provenance},
@@ -87,7 +87,21 @@ pub(super) fn sync_with_bundle(home: &Path, source: &SkillBundle) -> SyncReport 
                 }
             }
             Ok(SyncOne::Busy) => report.busy.push(harness),
-            Err(err) => report.errors.push((harness, format!("{err:#}"))),
+            Err(err) => {
+                if let Some(symlink_err) = err.downcast_ref::<SymlinkedResourceError>() {
+                    report.paused.push((harness, PauseReason::ExternalSymlink));
+                    report.conflict_details.push((
+                        harness,
+                        vec![format!(
+                            "{}: {}",
+                            symlink_err.path.display(),
+                            PauseReason::ExternalSymlink.description()
+                        )],
+                    ));
+                } else {
+                    report.errors.push((harness, format!("{err:#}")));
+                }
+            }
         }
     }
     report
@@ -152,30 +166,10 @@ fn sync_one(dest: &Path, source: &SkillBundle) -> Result<SyncOne> {
                 super::transaction::write_bundle(dir, source, &obsolete)?;
                 return Ok(SyncOne::Updated);
             }
-            if dest_is_symlink || super::bundle::is_symlinked_resource(dir, "SKILL.md")? {
-                return Ok(SyncOne::Paused(
-                    PauseReason::ExternalSymlink,
-                    vec![format!(
-                        "{}: {}",
-                        dest.display(),
-                        PauseReason::ExternalSymlink.description()
-                    )],
-                ));
-            }
             baseline = record.files.clone();
             conflicts = conflicts::managed(dir, &baseline)?;
         }
         legacy => {
-            if dest_is_symlink || super::bundle::is_symlinked_resource(dir, "SKILL.md")? {
-                return Ok(SyncOne::Paused(
-                    PauseReason::ExternalSymlink,
-                    vec![format!(
-                        "{}: {}",
-                        dest.display(),
-                        PauseReason::ExternalSymlink.description()
-                    )],
-                ));
-            }
             let Some(hash) = file_hash(dir, "SKILL.md")? else {
                 return Ok(SyncOne::Paused(
                     PauseReason::LocalChanges,
@@ -679,6 +673,38 @@ mod tests {
         assert_eq!(
             report_with_marker.paused,
             vec![(HarnessId::ClaudeCode, PauseReason::ExternalSymlink)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_symlinked_skill_entrypoint_is_paused_without_sync_error() {
+        use std::os::unix::fs::symlink;
+
+        let home = TempDir::new().unwrap();
+        let dir = HarnessId::ClaudeCode.skill_dest_dir_for_home(home.path());
+        std::fs::create_dir_all(&dir).unwrap();
+        let dest = dir.join("SKILL.md");
+        symlink(home.path().join("missing-dotfiles-skill.md"), &dest).unwrap();
+
+        let report = sync_with_source(home.path(), "new bundled content");
+
+        assert!(report.errors.is_empty());
+        assert!(report.updated.is_empty());
+        assert_eq!(
+            report.paused,
+            vec![(HarnessId::ClaudeCode, PauseReason::ExternalSymlink)]
+        );
+        assert_eq!(
+            report.conflict_details,
+            vec![(
+                HarnessId::ClaudeCode,
+                vec![format!(
+                    "{}: {}",
+                    dest.display(),
+                    PauseReason::ExternalSymlink.description()
+                )]
+            )]
         );
     }
 }
