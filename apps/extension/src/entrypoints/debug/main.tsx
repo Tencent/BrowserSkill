@@ -4,6 +4,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { DebugApp } from "./App";
 import "./style.css";
+import { bindDocumentLanguage } from "@/lib/document-language";
+
+bindDocumentLanguage();
 
 const root = document.getElementById("root");
 if (!root) throw new Error("Debug root is missing");

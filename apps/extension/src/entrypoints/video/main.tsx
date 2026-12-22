@@ -6,6 +6,9 @@ import { createRoot } from "react-dom/client";
 import { useVideos, videoTime } from "@/video/client";
 import { VideoArtifactStore } from "@/video/store";
 import "../long-screenshot/style.css";
+import { bindDocumentLanguage } from "@/lib/document-language";
+
+bindDocumentLanguage();
 
 function VideoLibrary() {
   const { t } = useTranslation("extension");
