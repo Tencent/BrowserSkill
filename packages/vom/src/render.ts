@@ -519,6 +519,19 @@ function isPopupLayer(node: VomNode): boolean {
   );
 }
 
+function hasPopupLayerAncestor(node: VomNode, byId: Map<number, VomNode>, maxHops = 3): boolean {
+  let current: VomNode | undefined = node;
+  for (let hop = 0; hop <= maxHops && current; hop++) {
+    if (isPopupLayer(current)) return true;
+    const tag = normalizedTag(current);
+    if (tag === "body" || tag === "html" || current.parentId === null) return false;
+    const parent = byId.get(current.parentId);
+    if (!parent || parent.frameId !== node.frameId) return false;
+    current = parent;
+  }
+  return false;
+}
+
 function isFocusable(node: VomNode): boolean {
   const tabindex = node.attrs?.tabindex;
   if (tabindex === undefined) return false;
@@ -1024,9 +1037,7 @@ export function applyVomInteractionRecovery(nodes: VomNode[]): VomNode[] {
       list.attrs?.role
     )
       continue;
-    const parent = list.parentId === null ? undefined : byId.get(list.parentId);
-    if (!isPopupLayer(list) && !(parent && parent.frameId === list.frameId && isPopupLayer(parent)))
-      continue;
+    if (!hasPopupLayerAncestor(list, byId)) continue;
     const items = (children.get(list.id) ?? []).filter(
       (item) =>
         normalizedTag(item) === "li" &&

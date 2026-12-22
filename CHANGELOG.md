@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Preserved individual action refs for keyboard-focusable (`tabindex`) `<li>` items inside delegated popup menus (popovers and stacked `absolute`/`fixed` floating layers, including menus with inner wrapper containers) while leaving plain lists and non-focusable rows collapsed (Refs #461).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

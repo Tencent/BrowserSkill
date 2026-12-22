@@ -3856,4 +3856,41 @@ describe("delegated popover actions", () => {
     expect(result.text).toMatch(/@e\d+ button "Price"/);
     expect(result.text).not.toMatch(/@e\d+ button "Stock"/);
   });
+  it("walks through inner wrapper containers inside a floating popup", () => {
+    const wrapped = (keyboard: boolean, layer: Partial<VomNode>) =>
+      renderVom(
+        scene([
+          node({ id: 1, tag: "div", ...layer }),
+          node({ id: 2, parentId: 1, tag: "div", attrs: { class: "menu-inner" } }),
+          node({
+            id: 3,
+            parentId: 2,
+            tag: "ul",
+            role: "list",
+            clickable: true,
+            name: "Price Stock",
+          }),
+          ...["Price", "Stock"].map((name, i) =>
+            node({
+              id: 4 + i,
+              rect: { x: 0, y: i * 32, w: 140, h: 30 },
+              parentId: 3,
+              tag: "li",
+              role: "listitem",
+              name,
+              attrs: keyboard ? { tabindex: "-1" } : {},
+            }),
+          ),
+        ]),
+      );
+    expect(wrapped(true, { position: "absolute", zIndex: 1000 }).text).toMatch(
+      /@e\d+ button "Price"/,
+    );
+    expect(wrapped(false, { position: "absolute", zIndex: 1000 }).text).not.toMatch(
+      /@e\d+ button "Price"/,
+    );
+    expect(wrapped(true, { position: "relative", zIndex: 1000 }).text).not.toMatch(
+      /@e\d+ button "Price"/,
+    );
+  });
 });

@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 为委托弹窗菜单（popover 及带正 `z-index` 的 `absolute`/`fixed` 浮层，兼容外层多包裹 `menu-inner` 等容器）中可键盘聚焦（带 `tabindex`）的 `<li>` 菜单项保留独立操作引用，同时保持普通列表与无 `tabindex` 行处于折叠状态（Refs #461）。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增
