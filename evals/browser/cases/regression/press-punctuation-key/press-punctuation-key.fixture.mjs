@@ -14,6 +14,7 @@ const script = `
       code: event.code,
       keyCode: event.keyCode,
       ctrlKey: event.ctrlKey,
+      shiftKey: event.shiftKey,
       metaKey: event.metaKey,
       altKey: event.altKey,
     });
@@ -25,6 +26,7 @@ const script = `
         slash.code === "Slash" &&
         slash.keyCode === 191 &&
         slash.ctrlKey === true &&
+        slash.shiftKey === false &&
         slash.metaKey === false &&
         slash.altKey === false,
     );
