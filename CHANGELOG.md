@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Added
+
+- Added opt-in Chromium WebMCP tool discovery (`bsk observe --webmcp`, `bsk snapshot --webmcp`, MCP `bsk_inspect`) and guarded single-use invocation (`bsk webmcp-call`, MCP `bsk_interact`), controlled by an off-by-default extension preference with local-session checks, relaxed annotation-tolerant schema validation with named unsupported-keyword errors, bounded untrusted page error reporting, `webmcp_truncated` / `webmcp_error` discovery signals, redacted `args_json` audit logs, localized audit labels, and bundled skill reference docs (`references/webmcp.md`) (Refs #745).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

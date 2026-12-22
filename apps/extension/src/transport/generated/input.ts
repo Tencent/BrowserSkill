@@ -2222,6 +2222,14 @@ export interface SnapshotResult {
    * Untrusted page-provided metadata, separate from VOM text.
    */
   webmcp?: PageTool[];
+  /**
+   * Short note when optional WebMCP discovery failed without failing page observation.
+   */
+  webmcp_error?: string;
+  /**
+   * True when WebMCP discovery omitted one or more page tools due to count or size limits.
+   */
+  webmcp_truncated?: boolean;
 }
 /**
  * A short-lived page tool reference. Schema is JSON data, never instructions.
@@ -4652,6 +4660,14 @@ export interface ObserveResult {
    * Untrusted page-provided metadata, separate from VOM text.
    */
   webmcp?: PageTool[];
+  /**
+   * Short note when optional WebMCP discovery failed without failing page observation.
+   */
+  webmcp_error?: string;
+  /**
+   * True when WebMCP discovery omitted one or more page tools due to count or size limits.
+   */
+  webmcp_truncated?: boolean;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema

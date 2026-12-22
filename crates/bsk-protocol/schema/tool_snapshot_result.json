@@ -141,6 +141,20 @@
         "array",
         "null"
       ]
+    },
+    "webmcp_error": {
+      "description": "Short note when optional WebMCP discovery failed without failing page observation.",
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "webmcp_truncated": {
+      "description": "True when WebMCP discovery omitted one or more page tools due to count or size limits.",
+      "type": [
+        "boolean",
+        "null"
+      ]
     }
   },
   "required": [

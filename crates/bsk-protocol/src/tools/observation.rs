@@ -42,6 +42,12 @@ pub struct SnapshotResult {
     /// Untrusted page-provided metadata, separate from VOM text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webmcp: Option<Vec<PageTool>>,
+    /// True when WebMCP discovery omitted one or more page tools due to count or size limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_truncated: Option<bool>,
+    /// Short note when optional WebMCP discovery failed without failing page observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_error: Option<String>,
     /// Token identifying the current ref map; pass to drag to reject stale refs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
@@ -171,6 +177,12 @@ pub struct ObserveResult {
     /// Untrusted page-provided metadata, separate from VOM text.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub webmcp: Option<Vec<PageTool>>,
+    /// True when WebMCP discovery omitted one or more page tools due to count or size limits.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_truncated: Option<bool>,
+    /// Short note when optional WebMCP discovery failed without failing page observation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webmcp_error: Option<String>,
     /// Token identifying the current ref map; pass to drag to reject stale refs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub observation_id: Option<String>,
@@ -428,6 +440,8 @@ mod tests {
     fn snapshot_result_round_trips_with_ref_count() {
         let r = SnapshotResult {
             webmcp: None,
+            webmcp_truncated: None,
+            webmcp_error: None,
             observation_id: None,
             text: "root\n  @e1 button \"submit\"\n".into(),
             ref_count: 1,
@@ -489,6 +503,8 @@ mod tests {
     fn observe_result_round_trips_with_ref_count() {
         let r = ObserveResult {
             webmcp: None,
+            webmcp_truncated: None,
+            webmcp_error: None,
             observation_id: None,
             next_cursor: None,
             text: "@vom 1\n  @e1 button \"submit\"\n".into(),
@@ -535,6 +551,8 @@ mod tests {
     fn observe_result_round_trips_with_hover_probe_report() {
         let r = ObserveResult {
             webmcp: None,
+            webmcp_truncated: None,
+            webmcp_error: None,
             observation_id: None,
             next_cursor: None,
             text: "@vom 1\n".into(),

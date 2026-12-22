@@ -410,7 +410,8 @@
       "dialogDismiss": "關閉對話框",
       "waitForElement": "等待元素出現",
       "operationAwait": "等待操作完成",
-      "operationCancel": "取消操作"
+      "operationCancel": "取消操作",
+      "webmcpCall": "呼叫頁面 WebMCP 工具"
     }
   },
   "debug": {

@@ -410,7 +410,8 @@
       "dialogDismiss": "ダイアログを閉じる",
       "waitForElement": "要素を待機",
       "operationAwait": "操作完了を待機",
-      "operationCancel": "操作をキャンセル"
+      "operationCancel": "操作をキャンセル",
+      "webmcpCall": "ページの WebMCP ツールを呼び出す"
     }
   },
   "debug": {

@@ -1648,7 +1648,9 @@ async function handleVomObservation(
     readSucceeded = true;
     return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
       ...page,
-      ...(webmcp ? { webmcp } : {}),
+      ...(webmcp?.tools ? { webmcp: webmcp.tools } : {}),
+      ...(webmcp?.truncated ? { webmcp_truncated: true } : {}),
+      ...(webmcp?.error ? { webmcp_error: webmcp.error } : {}),
       ...(toolName === "observe" && observation.hoverProbe?.performed
         ? {
             hover_probe: {

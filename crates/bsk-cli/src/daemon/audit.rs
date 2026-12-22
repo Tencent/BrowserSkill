@@ -995,6 +995,7 @@ fn safe_params(params: &Value) -> Value {
         "value",
         "text",
         "expression",
+        "args_json",
         "key",
         "values",
         "prompt",
@@ -1309,6 +1310,36 @@ mod tests {
             !fs::read_to_string(store.path(&id).unwrap())
                 .unwrap()
                 .contains("secret-")
+        );
+    }
+
+    #[test]
+    fn webmcp_call_redacts_args_json() {
+        let (_temp, store, session) = fixture();
+        store.configure("browser-a", true).unwrap();
+        store.session_started(&session);
+        let ticket = store
+            .begin(
+                "abcd",
+                &Method::ToolWebMcpCall,
+                &json!({"args_json": r#"{"token":"super-secret"}"#}),
+            )
+            .unwrap()
+            .unwrap();
+        store.finish(
+            ticket,
+            &ResponseBody::Ok(json!({"tab_id": 1, "navigated": false})),
+        );
+        let id = run_id(&store);
+        let raw = fs::read_to_string(store.path(&id).unwrap()).unwrap();
+        assert!(!raw.contains("super-secret"));
+        assert!(!raw.contains("args_json"));
+        let page = store.get("browser-a", &id, 0, 10).unwrap();
+        let events = page["events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .any(|e| e["data"]["input_redacted"] == json!(true))
         );
     }
 

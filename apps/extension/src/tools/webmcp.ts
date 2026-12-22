@@ -10,14 +10,16 @@ import {
   lookupSession,
   resolveTargetTab,
 } from "./shared";
-import { validToolInput } from "./webmcp-input";
+import { validateToolInput } from "./webmcp-input";
 
 // These fixed functions run in a named isolated world. Never interpolate a
 // page string, tool name, or caller argument into executable source. Keep the
 // native tool objects in the document that issued them, not in the worker.
 const DISCOVER = `async function () {
   const api = document.modelContext;
-  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) return [];
+  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) {
+    return {tools:[], truncated:false};
+  }
   const state = globalThis.bskWebMcp ??= { tools: new Map(), epoch: 0 };
   if (!state.listening) {
     const reset = () => { state.epoch++; state.tools.clear(); };
@@ -28,22 +30,29 @@ const DISCOVER = `async function () {
   state.tools.clear();
   const epoch = ++state.epoch;
   const tools = await api.getTools();
-  if (state.epoch !== epoch) return [];
+  if (state.epoch !== epoch) return {tools:[], truncated:false};
   const result = [];
   let remaining = 32768;
+  let truncated = false;
   for (const tool of tools) {
     if (tool.window !== window || tool.origin !== location.origin) continue;
+    if (result.length >= 32) {
+      truncated = true;
+      break;
+    }
     const input_schema_json = JSON.stringify(tool.inputSchema ?? {type:"object"});
     const entry = {tool_id:crypto.randomUUID(), name:tool.name, description:tool.description ?? "",
       origin:tool.origin, input_schema_json};
     const length = JSON.stringify(entry).length;
-    if (length > remaining) continue;
+    if (length > remaining) {
+      truncated = true;
+      continue;
+    }
     remaining -= length;
     result.push(entry);
     state.tools.set(entry.tool_id, {tool, href:location.href});
-    if (result.length === 32) break;
   }
-  return result;
+  return {tools:result, truncated};
 }`;
 
 const EXECUTE = `async function (id, json) {
@@ -58,17 +67,47 @@ const EXECUTE = `async function (id, json) {
 }`;
 
 type Catalog = { frame: FrameDocumentHandle; contextId: number; tools: PageTool[] };
-type Reply<T> = { result?: { value?: T }; exceptionDetails?: unknown };
+type CdpExceptionDetails = {
+  text?: string;
+  exception?: { description?: string; value?: unknown; objectId?: string };
+};
+type Reply<T> = { result?: { value?: T }; exceptionDetails?: CdpExceptionDetails };
+export type WebMcpDiscovery = {
+  tools?: PageTool[];
+  truncated?: boolean;
+  error?: string;
+};
 // Key by session, since the initial sync replaces its RefStore. Bound the
 // per-session cache too, even if a client keeps opening and closing tabs.
 const catalogs = new WeakMap<object, Map<number, Catalog>>();
+
+function isAbortError(error: unknown): boolean {
+  return (
+    typeof error === "object" &&
+    error !== null &&
+    (error as { name?: string }).name === "AbortError"
+  );
+}
+
+function formatUntrustedPageError(details: CdpExceptionDetails): string {
+  const desc = details.exception?.description?.trim();
+  const raw =
+    desc ||
+    (details.exception?.value !== undefined ? String(details.exception.value) : "") ||
+    (details.text?.trim() ?? "");
+  const normalized = raw
+    .replace(/[\u0000-\u001f\u007f]+/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return normalized.length > 240 ? `${normalized.slice(0, 237)}...` : normalized;
+}
 
 export async function discoverWebMcp(
   owner: object,
   cdp: CdpRunner,
   tabId: number,
   signal?: AbortSignal,
-): Promise<PageTool[] | undefined> {
+): Promise<WebMcpDiscovery | undefined> {
   let tabs = catalogs.get(owner);
   if (!tabs) {
     tabs = new Map();
@@ -76,31 +115,51 @@ export async function discoverWebMcp(
   }
   tabs.delete(tabId);
   if ("isEnhanced" in cdp && typeof cdp.isEnhanced === "function") return undefined;
-  const frame = await cdp.getMainFrameHandle(tabId, signal);
-  const { executionContextId: contextId } = await cdp.sendToFrame<{ executionContextId: number }>(
-    frame,
-    "Page.createIsolatedWorld",
-    { frameId: frame.frameId, worldName: "BrowserSkill.WebMCP" },
-    { signal },
-  );
-  if (!Number.isInteger(contextId)) throw new Error("Could not isolate WebMCP discovery");
-  const reply = await cdp.sendToFrame<Reply<PageTool[]>>(
-    frame,
-    "Runtime.callFunctionOn",
-    {
-      functionDeclaration: DISCOVER,
-      executionContextId: contextId,
-      awaitPromise: true,
-      returnByValue: true,
-    },
-    { signal },
-  );
-  const tools = reply.result?.value;
-  if (reply.exceptionDetails || !Array.isArray(tools)) throw new Error("WebMCP discovery failed");
-  if (!tools.length) return undefined;
-  if (tabs.size >= 16) tabs.delete(tabs.keys().next().value!);
-  tabs.set(tabId, { frame, contextId, tools });
-  return tools;
+  try {
+    const frame = await cdp.getMainFrameHandle(tabId, signal);
+    const { executionContextId: contextId } = await cdp.sendToFrame<{
+      executionContextId: number;
+    }>(
+      frame,
+      "Page.createIsolatedWorld",
+      { frameId: frame.frameId, worldName: "BrowserSkill.WebMCP" },
+      { signal },
+    );
+    if (!Number.isInteger(contextId)) {
+      return { error: "WebMCP discovery failed" };
+    }
+    const reply = await cdp.sendToFrame<Reply<{ tools?: PageTool[]; truncated?: boolean }>>(
+      frame,
+      "Runtime.callFunctionOn",
+      {
+        functionDeclaration: DISCOVER,
+        executionContextId: contextId,
+        awaitPromise: true,
+        returnByValue: true,
+      },
+      { signal },
+    );
+    if (reply.exceptionDetails?.exception?.objectId) {
+      await cdp
+        .sendToFrame(frame, "Runtime.releaseObject", {
+          objectId: reply.exceptionDetails.exception.objectId,
+        })
+        .catch(() => {});
+    }
+    const payload = reply.result?.value;
+    const tools = payload?.tools;
+    const truncated = payload?.truncated === true;
+    if (reply.exceptionDetails || !Array.isArray(tools)) {
+      return { error: "WebMCP discovery failed" };
+    }
+    if (!tools.length) return truncated ? { truncated: true } : undefined;
+    if (tabs.size >= 16) tabs.delete(tabs.keys().next().value!);
+    tabs.set(tabId, { frame, contextId, tools });
+    return { tools, ...(truncated ? { truncated: true } : {}) };
+  } catch (error) {
+    if (signal?.aborted || isAbortError(error)) throw error;
+    return { error: "WebMCP discovery failed" };
+  }
 }
 
 function stale(): RpcError {
@@ -137,12 +196,14 @@ export async function handleWebMcpCall(
   const catalog = tabs?.get(tabId);
   const tool = catalog?.tools.find((t) => t.tool_id === params.tool_id);
   if (!catalog || !tool) return stale();
-  if (!validToolInput(params.args_json, tool.input_schema_json))
+  const validation = validateToolInput(params.args_json, tool.input_schema_json);
+  if (!validation.ok) {
     return {
       code: "invalid_params",
-      message: "Invalid WebMCP arguments or unsupported input schema",
+      message: validation.message,
       data: { effect_state: "none" },
     };
+  }
   cdp.trackSessionTab(ctx.sessionId, tabId);
   const cursor = markDialogCursor(cdp, tabId);
   let sent = false;
@@ -184,8 +245,24 @@ export async function handleWebMcpCall(
         message: "WebMCP executed but the output exceeded its limit. Do not retry.",
         data: { effect_state: "committed" },
       };
-    if (reply.exceptionDetails || typeof result?.navigated !== "boolean")
-      throw new Error("Missing tool receipt");
+    if (reply.exceptionDetails) {
+      if (reply.exceptionDetails.exception?.objectId) {
+        await cdp
+          .sendToFrame(catalog.frame, "Runtime.releaseObject", {
+            objectId: reply.exceptionDetails.exception.objectId,
+          })
+          .catch(() => {});
+      }
+      const pageError = formatUntrustedPageError(reply.exceptionDetails);
+      return {
+        code: "cdp_failed",
+        message: pageError
+          ? `WebMCP outcome unknown. Check the page before retrying. Untrusted page error: ${pageError}`
+          : "WebMCP outcome unknown. Check the page before retrying.",
+        data: { effect_state: "unknown" },
+      };
+    }
+    if (typeof result?.navigated !== "boolean") throw new Error("Missing tool receipt");
     return attachDialogs(cdp, tabId, cursor, {
       tab_id: tabId,
       navigated: result.navigated,

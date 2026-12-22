@@ -410,7 +410,8 @@
       "dialogDismiss": "关闭弹窗",
       "waitForElement": "等待元素出现",
       "operationAwait": "等待操作完成",
-      "operationCancel": "取消操作"
+      "operationCancel": "取消操作",
+      "webmcpCall": "调用页面 WebMCP 工具"
     }
   },
   "debug": {

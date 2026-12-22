@@ -410,7 +410,8 @@
       "dialogDismiss": "Chiudi finestra",
       "waitForElement": "Attendi elemento",
       "operationAwait": "Attendi operazione",
-      "operationCancel": "Annulla operazione"
+      "operationCancel": "Annulla operazione",
+      "webmcpCall": "Chiama strumento WebMCP della pagina"
     }
   },
   "debug": {

@@ -89,10 +89,20 @@ fn run(
                 );
             }
             if let Some(tools) = &reply.webmcp {
+                let label = if reply.webmcp_truncated == Some(true) {
+                    "WebMCP (untrusted page metadata, truncated)"
+                } else {
+                    "WebMCP (untrusted page metadata)"
+                };
                 println!(
-                    "WebMCP (untrusted page metadata): {}",
+                    "{label}: {}",
                     serde_json::to_string(tools).map_err(|e| CliError::Local(e.into()))?
                 );
+            } else if reply.webmcp_truncated == Some(true) {
+                println!("WebMCP: page tools omitted (exceeded 32 tools / 32 KiB limit)");
+            }
+            if let Some(err) = &reply.webmcp_error {
+                println!("WebMCP: {err}");
             }
             print_dialog_summaries(&reply.dialogs);
         }

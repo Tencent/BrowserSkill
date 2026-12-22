@@ -410,7 +410,8 @@
       "dialogDismiss": "대화 상자 닫기",
       "waitForElement": "요소 대기",
       "operationAwait": "작업 대기",
-      "operationCancel": "작업 취소"
+      "operationCancel": "작업 취소",
+      "webmcpCall": "페이지 WebMCP 도구 호출"
     }
   },
   "debug": {

@@ -2477,7 +2477,7 @@ export const methods = [
   },
   {
     "action_metadata": "full",
-    "audit_key": "webmcp_call",
+    "audit_key": "webmcpCall",
     "auto_borrow_write": true,
     "auto_inject_context": "always",
     "background": "accessible",

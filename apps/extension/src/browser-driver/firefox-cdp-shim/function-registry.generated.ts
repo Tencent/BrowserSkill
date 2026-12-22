@@ -245,10 +245,12 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
         clearTimeout(timer); resolve(true);
       }); });
     })); }],
-  // tools/webmcp.ts:87
-  ["function:async function () {\n  const api = document.modelContext;\n  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) return [];\n  const state = globalThis.bskWebMcp ??= { tools: new Map(), epoch: 0 };\n  if (!state.listening) {\n    const reset = () => { state.epoch++; state.tools.clear(); };\n    api.addEventListener(\"toolchange\", reset);\n    addEventListener(\"pagehide\", reset);\n    state.listening = true;\n  }\n  state.tools.clear();\n  const epoch = ++state.epoch;\n  const tools = await api.getTools();\n  if (state.epoch !== epoch) return [];\n  const result = [];\n  let remaining = 32768;\n  for (const tool of tools) {\n    if (tool.window !== window || tool.origin !== location.origin) continue;\n    const input_schema_json = JSON.stringify(tool.inputSchema ?? {type:\"object\"});\n    const entry = {tool_id:crypto.randomUUID(), name:tool.name, description:tool.description ?? \"\",\n      origin:tool.origin, input_schema_json};\n    const length = JSON.stringify(entry).length;\n    if (length > remaining) continue;\n    remaining -= length;\n    result.push(entry);\n    state.tools.set(entry.tool_id, {tool, href:location.href});\n    if (result.length === 32) break;\n  }\n  return result;\n}", (async function () {
+  // tools/webmcp.ts:131
+  ["function:async function () {\n  const api = document.modelContext;\n  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) {\n    return {tools:[], truncated:false};\n  }\n  const state = globalThis.bskWebMcp ??= { tools: new Map(), epoch: 0 };\n  if (!state.listening) {\n    const reset = () => { state.epoch++; state.tools.clear(); };\n    api.addEventListener(\"toolchange\", reset);\n    addEventListener(\"pagehide\", reset);\n    state.listening = true;\n  }\n  state.tools.clear();\n  const epoch = ++state.epoch;\n  const tools = await api.getTools();\n  if (state.epoch !== epoch) return {tools:[], truncated:false};\n  const result = [];\n  let remaining = 32768;\n  let truncated = false;\n  for (const tool of tools) {\n    if (tool.window !== window || tool.origin !== location.origin) continue;\n    if (result.length >= 32) {\n      truncated = true;\n      break;\n    }\n    const input_schema_json = JSON.stringify(tool.inputSchema ?? {type:\"object\"});\n    const entry = {tool_id:crypto.randomUUID(), name:tool.name, description:tool.description ?? \"\",\n      origin:tool.origin, input_schema_json};\n    const length = JSON.stringify(entry).length;\n    if (length > remaining) {\n      truncated = true;\n      continue;\n    }\n    remaining -= length;\n    result.push(entry);\n    state.tools.set(entry.tool_id, {tool, href:location.href});\n  }\n  return {tools:result, truncated};\n}", (async function () {
   const api = document.modelContext;
-  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) return [];
+  if (!api?.getTools || !api.executeTool || !/^https?:$/.test(location.protocol)) {
+    return {tools:[], truncated:false};
+  }
   const state = globalThis.bskWebMcp ??= { tools: new Map(), epoch: 0 };
   if (!state.listening) {
     const reset = () => { state.epoch++; state.tools.clear(); };
@@ -259,24 +261,31 @@ export const GENERATED_PAGE_CODE_REGISTRY: PageCodeRegistry = new Map<string, An
   state.tools.clear();
   const epoch = ++state.epoch;
   const tools = await api.getTools();
-  if (state.epoch !== epoch) return [];
+  if (state.epoch !== epoch) return {tools:[], truncated:false};
   const result = [];
   let remaining = 32768;
+  let truncated = false;
   for (const tool of tools) {
     if (tool.window !== window || tool.origin !== location.origin) continue;
+    if (result.length >= 32) {
+      truncated = true;
+      break;
+    }
     const input_schema_json = JSON.stringify(tool.inputSchema ?? {type:"object"});
     const entry = {tool_id:crypto.randomUUID(), name:tool.name, description:tool.description ?? "",
       origin:tool.origin, input_schema_json};
     const length = JSON.stringify(entry).length;
-    if (length > remaining) continue;
+    if (length > remaining) {
+      truncated = true;
+      continue;
+    }
     remaining -= length;
     result.push(entry);
     state.tools.set(entry.tool_id, {tool, href:location.href});
-    if (result.length === 32) break;
   }
-  return result;
+  return {tools:result, truncated};
 }) as AnyPageFn],
-  // tools/webmcp.ts:159
+  // tools/webmcp.ts:220
   ["function:async function (id, json) {\n  const tools = globalThis.bskWebMcp?.tools;\n  const item = tools?.get(id);\n  if (!item || item.href !== location.href) return {stale:true};\n  tools.delete(id);\n  const value = await document.modelContext.executeTool(item.tool, JSON.parse(json));\n  if (value === null) return {navigated:true};\n  if (typeof value !== \"string\" || value.length > 65536) return {oversize:true};\n  return {navigated:false, output:value};\n}", (async function (id, json) {
   const tools = globalThis.bskWebMcp?.tools;
   const item = tools?.get(id);

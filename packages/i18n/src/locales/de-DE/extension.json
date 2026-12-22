@@ -410,7 +410,8 @@
       "dialogDismiss": "Dialog schließen",
       "waitForElement": "Auf Element warten",
       "operationAwait": "Auf Vorgang warten",
-      "operationCancel": "Vorgang abbrechen"
+      "operationCancel": "Vorgang abbrechen",
+      "webmcpCall": "WebMCP-Tool der Seite aufrufen"
     }
   },
   "debug": {
