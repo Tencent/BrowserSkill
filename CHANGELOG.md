@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Bounded stalled element and visual-region `screenshot --ref` captures with a 10-second deadline and prompt abort handling, and changed the CLI timeout summary from `"viewport screenshot timed out"` to the neutral `"screenshot timed out"` (Refs #418).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

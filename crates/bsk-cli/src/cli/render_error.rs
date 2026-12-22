@@ -1072,7 +1072,7 @@ pub fn reason_info_for_error(
             4,
         ),
         (ErrorCode::Timeout, RpcErrorReason::ScreenshotCaptureFailed) => info(
-            "viewport screenshot timed out",
+            "screenshot timed out",
             Some(
                 "check that the tab is responsive before capturing again; if capture keeps timing out, reload the tab or restart the browser",
             ),
@@ -1532,7 +1532,7 @@ mod tests {
         let data =
             serde_json::json!({ "reason": RpcErrorReason::ScreenshotCaptureFailed.as_str() });
         let info = info_for_error(ErrorCode::Timeout, Some(&data));
-        assert_eq!(info.summary, "viewport screenshot timed out");
+        assert_eq!(info.summary, "screenshot timed out");
         assert_eq!(
             info.hint,
             Some(

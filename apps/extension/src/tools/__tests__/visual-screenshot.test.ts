@@ -1035,3 +1035,49 @@ it.each([
     upper.remove();
   }
 });
+
+it.each([
+  "timeout",
+  "cancelled",
+])("handles %s during a pending visual screenshot capture", async (code) => {
+  const f = fixture();
+  let finish!: (value: { data: string }) => void;
+  const delayed = new Promise<{ data: string }>((resolve) => {
+    finish = resolve;
+  });
+  const original = f.send.getMockImplementation()!;
+  let captureCount = 0;
+  f.send.mockImplementation(async (target, method, params = {}) => {
+    if (method === "Page.captureScreenshot") {
+      captureCount += 1;
+      if (captureCount === 1) return delayed;
+      return { data: png(f.candidate.region.crop.width, f.candidate.region.crop.height) };
+    }
+    return original(target, method, params);
+  });
+  const abort = new AbortController();
+  vi.useFakeTimers();
+  try {
+    const pending = captureVisualScreenshot(f.cdp, f.candidate, abort.signal);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(captureCount).toBe(1);
+    if (code === "cancelled") abort.abort();
+    else await vi.advanceTimersByTimeAsync(10_000);
+    const result = await pending;
+    expect(result).toMatchObject({ code });
+    if (code === "timeout") {
+      expect(result).toMatchObject({
+        data: { reason: "screenshot_capture_failed" },
+        message: expect.stringContaining("Visual screenshot"),
+      });
+    }
+    // A subsequent request can succeed even while Chrome still owes the stalled reply.
+    expect(await captureVisualScreenshot(f.cdp, f.candidate)).toMatchObject({
+      image_base64: png(f.candidate.region.crop.width, f.candidate.region.crop.height),
+    });
+    finish({ data: png(f.candidate.region.crop.width, f.candidate.region.crop.height) });
+    expect(captureCount).toBe(2);
+  } finally {
+    vi.useRealTimers();
+  }
+});
