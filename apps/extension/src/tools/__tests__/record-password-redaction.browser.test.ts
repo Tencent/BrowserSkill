@@ -130,7 +130,7 @@ if (process.env.BSK_TEST_CHROME) {
 }
 
 interface RecordingHarness {
-  evaluate<T = unknown>(expression: string): Promise<T>;
+  evaluate<T = unknown>(expression: string, awaitPromise?: boolean): Promise<T>;
   clickPoint(point: { x: number; y: number }): Promise<void>;
   clickSelector(selector: string): Promise<void>;
   insertText(text: string): Promise<void>;
@@ -145,6 +145,7 @@ async function withRecordingHarness(
   route: string,
   html: string,
   run: (h: RecordingHarness) => Promise<void>,
+  captureNetwork?: boolean,
 ): Promise<void> {
   pages.set(route, html);
   const url = `${baseUrl}${route}`;
@@ -494,6 +495,9 @@ async function withRecordingHarness(
           loaderId: frameTree.frame.loaderId ?? "",
         });
       },
+      ensureNetworkCapture: async () => {
+        await send("Network.enable", {}, sessionId);
+      },
       onEvent: (_tabId, listener) => {
         tabCdpListeners.add(listener);
         return {
@@ -547,7 +551,12 @@ async function withRecordingHarness(
 
     const started = await handleRecordStart(
       manager,
-      { session_id: SESSION_ID, url, purpose: "password redaction e2e" },
+      {
+        session_id: SESSION_ID,
+        url,
+        purpose: "password redaction e2e",
+        capture_network: captureNetwork,
+      },
       deps,
     );
     expect(started).toEqual({ tab_id: TAB_ID, recording: true });
@@ -613,8 +622,37 @@ async function withRecordingHarness(
 }
 
 describe.skipIf(!process.env.BSK_TEST_CHROME)(
-  "record password redaction lifecycle (real Chrome)",
+  "record network capture and password redaction lifecycle (real Chrome)",
   () => {
+    it("associates a redacted HTTP request after a same-document route change", async () => {
+      const html = `<!doctype html>
+        <button id="show">Show results</button>
+        <script>
+          document.querySelector("#show").addEventListener("click", () => {
+            history.pushState(null, "", "/network-results");
+            window.requestDone = fetch("/network-api?token=recording-secret").then(r => r.text());
+          });
+        </script>`;
+      await withRecordingHarness(
+        "/network-start",
+        html,
+        async (h) => {
+          await h.clickSelector("#show");
+          await h.evaluate("window.requestDone", true);
+
+          const trace = await h.stop();
+          const click = trace.steps.find((step) => step.op === "click");
+          const request = trace.requests?.find(
+            (entry) => new URL(entry.url).pathname === "/network-api",
+          );
+          expect(click).toBeDefined();
+          expect(request).toMatchObject({ method: "GET", status: 200, step_id: click?.id });
+          expect(request?.url).not.toContain("recording-secret");
+        },
+        true,
+      );
+    }, 20_000);
+
     it("redacts revealed light-DOM password (including unlabelled input) in trailing VOM and cleans up DOM markers after stop", async () => {
       const secret = "SECRET_PASS_123";
       const unlabelledSecret = "SECRET_UNLABELLED_456";
