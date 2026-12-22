@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Under `target` policy, a click refused as `target_moved` or `target_covered` before `mousePressed` (`press_sent: false`) keeps the reusable control context, so the next action is no longer rejected as `control_context_invalid`. Recovery text and MCP hints tell the caller the input was not sent and the same context can be reused after inspecting the target. Human intervention, document changes, and clicks whose press was actually sent still revoke the context.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

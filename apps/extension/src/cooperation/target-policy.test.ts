@@ -1416,6 +1416,10 @@ describe("whether a click was pressed", () => {
     expect(result).toMatchObject({
       data: { reason: "target_covered", effect_state: "unknown", press_sent: false },
     });
+    expect(String((result as { data: { recovery?: string } }).data.recovery)).toContain(
+      "control context is still valid",
+    );
+    expect(await f.run()).toEqual({});
   });
 
   it("makes no such claim once the press was sent", async () => {
@@ -2792,7 +2796,7 @@ describe("same-document routes, concurrent background observation, and handler f
     ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
   });
 
-  it("reports target_moved with press_sent: false and recovery without uncertain-submission warning", async () => {
+  it("keeps the control context when target_moved happens before the click is sent", async () => {
     const f = await fixture();
     const movedResult = (await f.run({}, "tool.click", async (runner) => {
       await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
@@ -2811,9 +2815,10 @@ describe("same-document routes, concurrent background observation, and handler f
       },
     });
     expect(String(movedResult.data.recovery)).toContain("not sent");
-    expect(String(movedResult.data.recovery)).toContain("Synchronize");
+    expect(String(movedResult.data.recovery)).toContain("same control context");
     expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
-    expect(await f.run()).toMatchObject({ data: { reason: "control_context_invalid" } });
+    expect(String(movedResult.data.recovery)).not.toContain("invalidated the control context");
+    expect(await f.run()).toEqual({});
   });
 
   it("marks observation_changed and media changes on unshared Agent Window navigation when observation_id is passed", async () => {

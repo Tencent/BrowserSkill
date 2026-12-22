@@ -2321,6 +2321,10 @@ export class CooperationController implements ControlAuthority {
         return { dispatched: false };
       return {};
     };
+    const unsubmittedInput = (effect: unknown) => {
+      const flags = undispatched(effect);
+      return flags.press_sent === false || flags.dispatched === false;
+    };
     const describeFailure = (message: string, effect: "none" | "unknown"): RpcError => {
       if (
         checkFailure?.data?.reason === "input_clock_unavailable" &&
@@ -2362,7 +2366,6 @@ export class CooperationController implements ControlAuthority {
           },
         };
       }
-      if (effect === "unknown") state.context = undefined;
       const controlReason =
         state.held && !idleResumable
           ? "control_held"
@@ -2380,8 +2383,12 @@ export class CooperationController implements ControlAuthority {
                 ? "control_context_invalid"
                 : undefined;
       const undispatchedEffect = undispatched(effect);
-      const unsubmitted =
-        undispatchedEffect.press_sent === false || undispatchedEffect.dispatched === false;
+      const unsubmitted = unsubmittedInput(effect);
+      // Preparation can mark the receipt unknown before native input. When the
+      // press or dispatch never happened and control is still valid, keep the
+      // reusable target-policy context so the next action is not refused as
+      // control_context_invalid.
+      if (effect === "unknown" && !(unsubmitted && !controlReason)) state.context = undefined;
       const issue =
         !controlReason && checkFailure
           ? checkFailure
@@ -2403,10 +2410,10 @@ export class CooperationController implements ControlAuthority {
           ...(effect === "unknown"
             ? {
                 recovery:
-                  !controlReason && checkFailure && unsubmitted
-                    ? checkFailure.data?.reason === "target_moved"
-                      ? "The click was not sent, but page preparation invalidated the control context. Synchronize to get the target's current position before choosing another action."
-                      : `${typeof checkFailure.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}No primary input was sent, but page preparation invalidated the control context. Synchronize before choosing another action.`
+                  !controlReason && unsubmitted
+                    ? checkFailure?.data?.reason === "target_moved"
+                      ? "The click was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation. To open a link, read its href and navigate."
+                      : `${typeof checkFailure?.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}No primary input was sent; the control context is still valid.`
                     : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission.",
               }
             : {}),
@@ -3251,14 +3258,16 @@ export class CooperationController implements ControlAuthority {
       }
       if (isRpcError(result)) {
         const effect = result.data?.effect_state ?? (sent ? "unknown" : "none");
-        if (
-          targetPolicy &&
-          (effect !== "none" ||
-            detachedByHandler ||
-            postRefreshFailed ||
-            state.unavailable ||
-            state.epoch !== epoch)
-        )
+        const unsubmitted = unsubmittedInput(effect);
+        const controlStillValid =
+          !detachedByHandler &&
+          !postRefreshFailed &&
+          !state.unavailable &&
+          state.epoch === epoch &&
+          !state.held &&
+          !this.humanActive(state) &&
+          state.authorityRevision === authorityRevision;
+        if (targetPolicy && (!controlStillValid || (effect !== "none" && !unsubmitted)))
           state.context = undefined;
         else maybeRestoreObservation(effect);
         return {
@@ -3271,7 +3280,9 @@ export class CooperationController implements ControlAuthority {
             recovery:
               result.data?.recovery ??
               (effect === "unknown"
-                ? "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission."
+                ? unsubmitted && controlStillValid
+                  ? "No primary input was sent; the control context is still valid. Inspect the page before choosing another action."
+                  : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission."
                 : "Inspect the reported target or parameter before choosing another action."),
           },
         };

@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 在 `target` 策略下，点击在 `mousePressed` 之前因 `target_moved` 或 `target_covered` 被拒绝（`press_sent: false`）时保留可复用的控制上下文，后续动作不再被误报为 `control_context_invalid`。recovery 与 MCP hint 会说明输入尚未发出，检查目标后仍可沿用同一上下文。人工介入、文档变化，以及已经发出按下事件的点击，仍会撤销该上下文。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增

@@ -731,10 +731,10 @@ pub fn reason_info_for_error(
                 info(
                     "the pointer target moved before the input was sent",
                     Some(
-                        "no click or input was sent, but page preparation invalidated the control context; run `bsk sync` to get the target's new position before acting again",
+                        "no click or input was sent; the control context is still valid. Inspect the target's current position and retry, or run `bsk sync` for a fresh observation",
                     ),
                     Some(
-                        "no click or input was sent, but page preparation invalidated the control context; call bsk_session(action='sync') to refresh the target position and context before acting again (or call bsk_inspect(action='read', selector=..., read_fields=[...]) to read href and navigate with the new context)",
+                        "no click or input was sent; the control context is still valid. Inspect the target via bsk_inspect(action='observe') and retry with the same context, or call bsk_session(action='sync') to refresh its position (or call bsk_inspect(action='read', selector=..., read_fields=[...]) to read href and navigate with the same context)",
                     ),
                     base.exit_code,
                 )
@@ -765,10 +765,10 @@ pub fn reason_info_for_error(
                 info(
                     "the selected target is not currently actionable",
                     Some(
-                        "no primary input was sent, but page preparation invalidated the control context; run `bsk sync` and inspect or dismiss any covering layer before acting again",
+                        "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer, then retry",
                     ),
                     Some(
-                        "no primary input was sent, but page preparation invalidated the control context; call bsk_session(action='sync') and inspect or dismiss any covering layer before acting again",
+                        "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer via bsk_inspect(action='observe'), then retry with the same context",
                     ),
                     base.exit_code,
                 )
@@ -2356,8 +2356,9 @@ mod tests {
         );
         let moved_hint = moved_unsubmitted.mcp_hint.unwrap();
         assert!(moved_hint.contains("no click or input was sent"));
-        assert!(moved_hint.contains("invalidated the control context"));
+        assert!(moved_hint.contains("control context is still valid"));
         assert!(moved_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_hint.contains("invalidated the control context"));
         assert!(!moved_hint.contains("do not require a new control context"));
 
         let detached = info_for_error(

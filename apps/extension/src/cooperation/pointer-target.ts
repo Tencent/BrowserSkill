@@ -34,7 +34,7 @@ export function pointerTargetValidator(
           "target_moved",
           "The pointer target moved or disappeared; synchronize before clicking",
           "target",
-          "Inspect the target's current position before choosing another action.",
+          "The click was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
           {
             backend_node_id: handle.backendNodeId,
             expected: point,
@@ -60,7 +60,7 @@ export function pointerTargetValidator(
           "target_moved",
           "The pointer target moved or disappeared; synchronize before clicking",
           "target",
-          "Inspect the target's current position before choosing another action.",
+          "The click was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
           {
             backend_node_id: handle.backendNodeId,
             expected: point,
