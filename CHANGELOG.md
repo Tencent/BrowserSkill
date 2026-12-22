@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Isolated extension WebSocket retries from stale events emitted by replaced sockets: ownership is now checked before clearing the connect timer, the current attempt is settled before notifying listeners, and connection generation is checked before scheduling reconnect retries (Refs #246).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
