@@ -450,6 +450,37 @@ async fn transfer_staging_preserves_explicit_action_conditions() {
         "upload did not warn about session-scoped staging: {stderr}"
     );
 
+    // The note is informational, so the global --quiet flag suppresses it.
+    let quiet_upload = command(
+        temp.path(),
+        &[
+            "upload",
+            "#picker",
+            "--session",
+            session,
+            "--file",
+            file.to_str().unwrap(),
+            "--quiet",
+            "--json",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let request = next_request(&mut ws, Method::ToolUpload).await;
+    reply(
+        &mut ws,
+        request,
+        ResponseBody::Ok(json!({"tab_id":7,"used_selector":"#picker","file_names":["input.txt"]})),
+    )
+    .await;
+    let quiet_upload = output(quiet_upload).await;
+    successful_json(&quiet_upload);
+    let quiet_stderr = String::from_utf8_lossy(&quiet_upload.stderr);
+    assert!(
+        !quiet_stderr.contains("staged until the session ends"),
+        "upload warned despite --quiet: {quiet_stderr}"
+    );
+
     let path = temp.path().join("download.txt");
     let download = command(
         temp.path(),

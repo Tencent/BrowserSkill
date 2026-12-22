@@ -21,6 +21,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复 `bsk view` 与 MCP `bsk_inspect(action="view")` 在保存的观察文件缺失、不可读或格式错误时误报为守护进程故障（提示 `is the daemon running?`，退出码 2）的问题——即便 `bsk view` 从不连接守护进程。文件与格式错误现在使用调用方侧的 `local_file_error` 契约（退出码 1；文件缺失为 `not_found`，其余为 `invalid_params`）并给出指向保存文件的提示；空的 `--find` 按 `invalid_params` 拒绝。
 - 将 `bsk navigate` 缺少 URL 的情况报告为参数错误（#684）。
 - 修复 Agent Window 处于后台、且链接目标页超过 1 秒才响应时，点击该链接或在其上按 Enter 明明已打开页面，却被误报为 `input_cleanup_failed`（退出码 3，`effect_state: unknown`）的问题。后续动作不再因 `uncertain_prior_effect` 被拒绝，`bsk plan` 与 `click && sync` 链式命令可继续执行（#949）。
+- CLI `bsk upload` 现会向 stderr 提示上传文件仅暂存到会话结束、关闭会话会删除暂存字节（表单仍显示文件名但提交时报 `net::ERR_FILE_NOT_FOUND`）；该提示会被 `--quiet` 抑制，`skill/references/files.md` 的上传章节也为 MCP 用户补充了同样的说明（#873）。
 
 ## [0.7.1] - 2026-12-18
 
