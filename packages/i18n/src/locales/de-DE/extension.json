@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Agent-Fenster minimiert öffnen",
       "openAgentWindowMinimizedHint": "Wenn aktiviert, starten neue Agent-Fenster im Hintergrund direkt minimiert, statt auf dem Bildschirm zu erscheinen. Wenn deaktiviert, werden sie als normale Fenster ohne Fokus geöffnet.",
       "openAgentWindowMinimizedScope": "Wird automatisch für dieses Browserprofil gespeichert. Gilt für neue Agent-Fenster im Hintergrund; explizite Vordergrundsitzungen und Aktionsaufzeichnungen werden weiterhin sichtbar geöffnet.",
-      "openAgentWindowMinimizedInfoLabel": "Über das minimierte Öffnen von Agent-Fenstern"
+      "openAgentWindowMinimizedInfoLabel": "Über das minimierte Öffnen von Agent-Fenstern",
+      "reuseAgentWindow": "Inaktive Agent-Fenster wiederverwenden",
+      "reuseAgentWindowHint": "Wenn aktiviert, verwenden neue Sitzungen ein verfügbares inaktives Agent-Fenster desselben Modus (normal oder Inkognito) wieder, statt ein neues Fenster zu öffnen. Vorhandene Tabs in diesem Fenster bleiben unberührt und werden nicht vom Agenten gesteuert. Wenn deaktiviert, öffnet jede Sitzung ein neues Fenster.",
+      "reuseAgentWindowScope": "Wird automatisch für dieses Browserprofil gespeichert. Gilt für neue Sitzungen; bestehende Sitzungen sind nicht betroffen. Agent-Fenster ohne verbleibende Benutzer-Tabs werden beim Beenden einer Sitzung weiterhin geschlossen.",
+      "reuseAgentWindowInfoLabel": "Über die Wiederverwendung inaktiver Agent-Fenster"
     },
     "remoteLocal": "Zu lokal wechseln",
     "remotePairing": "Kopplungslink",

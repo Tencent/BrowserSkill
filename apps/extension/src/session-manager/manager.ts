@@ -1,5 +1,10 @@
 import { type ControllerInfo, controllerColor } from "@/lib/controller-info";
-import { AGENT_WINDOW_HOME, type AgentWindowApi, chromeAgentWindowApi } from "./agent-window";
+import {
+  AGENT_WINDOW_HOME,
+  type AgentWindowApi,
+  chromeAgentWindowApi,
+  INCOGNITO_DISABLED_ERROR,
+} from "./agent-window";
 import {
   defaultOrphanAgentWindowLedger,
   type OrphanAgentWindowLedger,
@@ -7,6 +12,7 @@ import {
   type OrphanWindowReapReport,
 } from "./orphan-window-ledger";
 import { RefStore } from "./ref-store";
+import { type ReusableAgentWindowEntry, ReusableAgentWindowLedger } from "./reusable-window-ledger";
 
 export interface SessionContext {
   controller?: ControllerInfo;
@@ -81,6 +87,7 @@ export interface SessionManagerOptions {
   remote?: () => boolean;
   agentWindow?: AgentWindowApi;
   orphanLedger?: OrphanAgentWindowLedger;
+  reusableLedger?: ReusableAgentWindowLedger;
   now?: () => number;
 }
 
@@ -95,6 +102,8 @@ export interface SessionStartOptions {
   focused?: boolean;
   /** Start background Agent Windows minimized when unfocused. */
   minimized?: boolean;
+  /** Reuse an idle released Agent Window matching the requested incognito mode. */
+  reuseAgentWindow?: boolean;
   /** Cancellation for the transactional Agent Window startup sequence. */
   signal?: AbortSignal;
 }
@@ -224,9 +233,11 @@ export class SessionManager {
   private readonly borrowReservations = new Map<number, string>();
   private readonly stagedBorrowedTabs = new Map<string, Map<number, BorrowedTab>>();
   private readonly expectedWindowClosures = new WeakSet<SessionContext>();
+  private readonly reusedWindows = new WeakSet<SessionContext>();
   private readonly detachLedgerWatchers = new WeakMap<SessionContext, () => void>();
   private readonly agentWindow: AgentWindowApi;
   private readonly orphanLedger: OrphanAgentWindowLedger;
+  private readonly reusableLedger: ReusableAgentWindowLedger;
   private readonly now: () => number;
 
   constructor(options: SessionManagerOptions = {}) {
@@ -234,10 +245,17 @@ export class SessionManager {
     this.agentWindow = options.agentWindow ?? chromeAgentWindowApi;
     this.orphanLedger = options.orphanLedger ?? defaultOrphanAgentWindowLedger;
     this.now = options.now ?? Date.now;
+    this.reusableLedger =
+      options.reusableLedger ?? new ReusableAgentWindowLedger({ now: this.now });
   }
 
   isTrackedAgentWindow(windowId: number): boolean {
     return this.windowIndex.has(windowId) || this.activeAgentWindowIds.has(windowId);
+  }
+
+  /** Drop any idle reusable-window entry when Chrome reports a window was closed. */
+  forgetClosedWindow(windowId: number): void {
+    void this.reusableLedger.removeWindow(windowId);
   }
 
   reapOrphanAgentWindows(
@@ -246,6 +264,18 @@ export class SessionManager {
     return this.orphanLedger.reapOrphans({
       ...deps,
       isActiveAgentWindow: (windowId) => this.isTrackedAgentWindow(windowId),
+      onWindowPreservedReusable: async (windowId) => {
+        await deps.onWindowPreservedReusable?.(windowId);
+        if (this.isTrackedAgentWindow(windowId)) return;
+        if (typeof this.agentWindow.getWindow !== "function") return;
+        try {
+          const win = await this.agentWindow.getWindow(windowId);
+          if (win.type !== "normal" || this.isTrackedAgentWindow(windowId)) return;
+          await this.reusableLedger.rememberWindow(windowId, win.incognito === true);
+        } catch {
+          // Window closed concurrently or windows API unavailable in unit tests.
+        }
+      },
     });
   }
 
@@ -528,6 +558,10 @@ export class SessionManager {
     throwIfSessionStartAborted(opts.signal);
 
     let windowId: number | null = null;
+    let createdHomeTabId: number | null = null;
+    let reusedWindow = false;
+    let reusedIncognito = false;
+    let preExistingUserTabIds: Set<number> | undefined;
     let ledgerSyncEnabled = false;
     const syncLedger = () => {
       if (!ledgerSyncEnabled || windowId === null) return;
@@ -545,54 +579,222 @@ export class SessionManager {
     const agentCreatedTabs = createLedgerBackedTabSet(syncLedger);
     const borrowedTabs = createLedgerBackedBorrowedMap(syncLedger);
     try {
-      const { signal: _signal, controller: _controller, ...createOptions } = opts;
-      const created = await this.agentWindow.create(AGENT_WINDOW_HOME, {
-        ...createOptions,
-        excludeWindowIds: this.activeAgentWindowIds,
-      });
-      windowId = created.windowId;
-      this.activeAgentWindowIds.add(windowId);
-      for (const tabId of created.initialTabIds) agentCreatedTabs.add(tabId);
-      ledgerSyncEnabled = true;
-      void this.orphanLedger.upsertWindow(windowId, agentCreatedTabs, {
-        borrowedTabs: borrowedTabs.values(),
-        sessionId,
-      });
-      if (opts.incognito && !created.incognito) {
-        throw new Error(
-          "The browser did not create an incognito Agent Window; session start refused.",
-        );
-      }
-      throwIfSessionStartAborted(opts.signal);
-      const homeTabId = await this.agentWindow.ensureActiveTab(
-        windowId,
-        AGENT_WINDOW_HOME,
-        agentCreatedTabs,
-      );
-      agentCreatedTabs.add(homeTabId);
-      throwIfSessionStartAborted(opts.signal);
+      const { signal: _signal, controller: _controller, reuseAgentWindow, ...createOptions } = opts;
+      const wantIncognito = Boolean(opts.incognito);
+      let actualIncognito = wantIncognito;
 
+      if (
+        reuseAgentWindow === true &&
+        typeof this.agentWindow.getWindow === "function" &&
+        typeof this.agentWindow.createTab === "function" &&
+        typeof this.agentWindow.queryTabs === "function"
+      ) {
+        if (
+          wantIncognito &&
+          typeof this.agentWindow.isAllowedIncognitoAccess === "function" &&
+          !(await this.agentWindow.isAllowedIncognitoAccess())
+        ) {
+          throw new Error(INCOGNITO_DISABLED_ERROR);
+        }
+        const tried = new Set<number>();
+        while (true) {
+          throwIfSessionStartAborted(opts.signal);
+          const candidates = await this.reusableLedger.readAll();
+          throwIfSessionStartAborted(opts.signal);
+          const candidate = this.pickReusableCandidate(candidates, wantIncognito, tried);
+          if (!candidate) break;
+          tried.add(candidate.windowId);
+          this.activeAgentWindowIds.add(candidate.windowId);
+
+          let win: chrome.windows.Window;
+          try {
+            win = await this.agentWindow.getWindow(candidate.windowId);
+          } catch {
+            await this.reusableLedger.removeWindow(candidate.windowId);
+            this.activeAgentWindowIds.delete(candidate.windowId);
+            continue;
+          }
+          if (win.type !== "normal" || Boolean(win.incognito) !== wantIncognito) {
+            await this.reusableLedger.removeWindow(candidate.windowId);
+            this.activeAgentWindowIds.delete(candidate.windowId);
+            continue;
+          }
+          if (opts.signal?.aborted) {
+            this.activeAgentWindowIds.delete(candidate.windowId);
+            throw sessionStartAbortError();
+          }
+
+          let createdTab: chrome.tabs.Tab;
+          try {
+            createdTab = await this.agentWindow.createTab({
+              windowId: candidate.windowId,
+              url: AGENT_WINDOW_HOME,
+              active: false,
+            });
+          } catch (err) {
+            if (opts.signal?.aborted) {
+              this.activeAgentWindowIds.delete(candidate.windowId);
+              throw sessionStartAbortError();
+            }
+            const stillUsable = await this.agentWindow
+              .getWindow(candidate.windowId)
+              .then((w) => w.type === "normal" && Boolean(w.incognito) === wantIncognito)
+              .catch(() => false);
+            if (!stillUsable) {
+              await this.reusableLedger.removeWindow(candidate.windowId);
+              this.activeAgentWindowIds.delete(candidate.windowId);
+              continue;
+            }
+            this.activeAgentWindowIds.delete(candidate.windowId);
+            throw err;
+          }
+          if (typeof createdTab?.id !== "number") {
+            this.activeAgentWindowIds.delete(candidate.windowId);
+            throw new Error("[bh] chrome.tabs.create returned no tab id");
+          }
+
+          windowId = candidate.windowId;
+          createdHomeTabId = createdTab.id;
+          reusedWindow = true;
+          reusedIncognito = wantIncognito;
+          actualIncognito = Boolean(win.incognito);
+          agentCreatedTabs.add(createdHomeTabId);
+          ledgerSyncEnabled = true;
+          void this.orphanLedger.upsertWindow(windowId, agentCreatedTabs, {
+            borrowedTabs: borrowedTabs.values(),
+            sessionId,
+          });
+          await this.reusableLedger.removeWindow(windowId);
+          throwIfSessionStartAborted(opts.signal);
+
+          if (typeof this.agentWindow.activateTab === "function") {
+            await this.agentWindow.activateTab(createdHomeTabId);
+          }
+          throwIfSessionStartAborted(opts.signal);
+
+          if (typeof this.agentWindow.updateWindow === "function") {
+            if (opts.size) {
+              if (win.state === "minimized" || win.state === "maximized") {
+                await this.agentWindow.updateWindow(windowId, { state: "normal" });
+              }
+              await this.agentWindow.updateWindow(windowId, {
+                width: opts.size.width,
+                height: opts.size.height,
+                ...(opts.focused === true ? { focused: true } : {}),
+              });
+            } else if (opts.focused === true) {
+              await this.agentWindow.updateWindow(windowId, {
+                focused: true,
+                ...(win.state === "minimized" ? { state: "normal" } : {}),
+              });
+            }
+          }
+          throwIfSessionStartAborted(opts.signal);
+
+          let liveTabs: chrome.tabs.Tab[];
+          try {
+            liveTabs = await this.agentWindow.queryTabs({ windowId });
+          } catch {
+            if (typeof this.agentWindow.removeTab === "function") {
+              await this.agentWindow.removeTab(createdHomeTabId).catch(() => {});
+            }
+            ledgerSyncEnabled = false;
+            agentCreatedTabs.delete(createdHomeTabId);
+            if (this.orphanLedger.isAvailable()) {
+              await this.orphanLedger.removeWindow(windowId);
+            }
+            await this.reusableLedger.removeWindow(windowId);
+            this.activeAgentWindowIds.delete(windowId);
+            windowId = null;
+            createdHomeTabId = null;
+            reusedWindow = false;
+            continue;
+          }
+          if (!liveTabs.some((tab) => tab.id === createdHomeTabId)) {
+            ledgerSyncEnabled = false;
+            agentCreatedTabs.delete(createdHomeTabId);
+            if (this.orphanLedger.isAvailable()) {
+              await this.orphanLedger.removeWindow(windowId);
+            }
+            if (liveTabs.length > 0) {
+              await this.reusableLedger.rememberWindow(windowId, reusedIncognito);
+            } else {
+              await this.reusableLedger.removeWindow(windowId);
+            }
+            this.activeAgentWindowIds.delete(windowId);
+            windowId = null;
+            createdHomeTabId = null;
+            reusedWindow = false;
+            continue;
+          }
+          throwIfSessionStartAborted(opts.signal);
+
+          // Synchronously capture pre-existing tabs before exposing the session
+          // to windowIndex so AgentWindowRouting never evicts or targets them.
+          const userAddedTabs = new Set<number>();
+          for (const tab of liveTabs) {
+            if (typeof tab.id === "number" && tab.id !== createdHomeTabId) {
+              userAddedTabs.add(tab.id);
+            }
+          }
+          preExistingUserTabIds = userAddedTabs;
+          break;
+        }
+      }
+
+      if (!reusedWindow) {
+        const created = await this.agentWindow.create(AGENT_WINDOW_HOME, {
+          ...createOptions,
+          excludeWindowIds: this.activeAgentWindowIds,
+        });
+        windowId = created.windowId;
+        actualIncognito = created.incognito ?? false;
+        this.activeAgentWindowIds.add(windowId);
+        for (const tabId of created.initialTabIds) agentCreatedTabs.add(tabId);
+        ledgerSyncEnabled = true;
+        void this.orphanLedger.upsertWindow(windowId, agentCreatedTabs, {
+          borrowedTabs: borrowedTabs.values(),
+          sessionId,
+        });
+        if (opts.incognito && !created.incognito) {
+          throw new Error(
+            "The browser did not create an incognito Agent Window; session start refused.",
+          );
+        }
+        throwIfSessionStartAborted(opts.signal);
+        const homeTabId = await this.agentWindow.ensureActiveTab(
+          windowId,
+          AGENT_WINDOW_HOME,
+          agentCreatedTabs,
+        );
+        agentCreatedTabs.add(homeTabId);
+        throwIfSessionStartAborted(opts.signal);
+      }
+
+      const committedWindowId = windowId!;
       const ctx: SessionContext = {
         controller: this.controllerFor(sessionId, opts.controller),
-        incognito: created.incognito ?? false,
+        incognito: actualIncognito,
         ...(this.remote() ? { remote: true } : {}),
         sessionId,
-        agentWindowId: windowId,
+        agentWindowId: committedWindowId,
         refStore: new RefStore(),
         borrowedTabs,
         // Capture ownership at creation, before initialization can fail.
         // Later tabs remain free until `tab_create` or `tab_borrow` identifies
         // them by their concrete Chrome tab id.
         agentCreatedTabs,
+        ...(reusedWindow && preExistingUserTabIds ? { userAddedTabs: preExistingUserTabIds } : {}),
         createdAtMs: this.now(),
       };
+      if (reusedWindow) this.reusedWindows.add(ctx);
       this.detachLedgerWatchers.set(ctx, () => {
         ledgerSyncEnabled = false;
       });
       this.sessions.set(sessionId, ctx);
-      this.windowIndex.set(windowId, sessionId);
+      this.windowIndex.set(committedWindowId, sessionId);
       if (this.orphanLedger.isAvailable()) {
-        await this.orphanLedger.upsertWindow(windowId, agentCreatedTabs, {
+        await this.orphanLedger.upsertWindow(committedWindowId, agentCreatedTabs, {
           borrowedTabs: borrowedTabs.values(),
           sessionId,
         });
@@ -600,33 +802,113 @@ export class SessionManager {
       return ctx;
     } catch (startupError) {
       if (windowId !== null) {
-        try {
-          await this.agentWindow.remove(windowId);
-          ledgerSyncEnabled = false;
-          this.activeAgentWindowIds.delete(windowId);
-          if (this.orphanLedger.isAvailable()) {
-            await this.orphanLedger.removeWindow(windowId);
-          }
-        } catch (cleanupError) {
-          // The daemon may retry stop after a failed startup rollback. Retain
-          // the exact window handle until closure is confirmed.
-          const pending: SessionContext = {
-            controller: this.controllerFor(sessionId, opts.controller),
-            incognito: opts.incognito ?? false,
-            ...(this.remote() ? { remote: true } : {}),
-            sessionId,
-            agentWindowId: windowId,
-            refStore: new RefStore(),
-            borrowedTabs,
-            agentCreatedTabs,
-            createdAtMs: this.now(),
-          };
-          this.detachLedgerWatchers.set(pending, () => {
+        if (reusedWindow) {
+          let windowStillOpen = true;
+          let checkedRemainingTabs = false;
+          try {
+            if (createdHomeTabId !== null) {
+              if (typeof this.agentWindow.removeTab !== "function") {
+                throw new Error("removeTab unavailable for reused Agent Window rollback");
+              }
+              try {
+                await this.agentWindow.removeTab(createdHomeTabId);
+              } catch (removeErr) {
+                if (typeof this.agentWindow.queryTabs === "function") {
+                  checkedRemainingTabs = true;
+                  let remainingTabs: chrome.tabs.Tab[] | null = null;
+                  try {
+                    remainingTabs = await this.agentWindow.queryTabs({ windowId });
+                  } catch {
+                    windowStillOpen = false;
+                  }
+                  if (remainingTabs) {
+                    if (remainingTabs.length === 0) {
+                      windowStillOpen = false;
+                    } else if (remainingTabs.some((tab) => tab.id === createdHomeTabId)) {
+                      preExistingUserTabIds = new Set(
+                        remainingTabs
+                          .map((tab) => tab.id)
+                          .filter(
+                            (id): id is number => typeof id === "number" && id !== createdHomeTabId,
+                          ),
+                      );
+                      throw removeErr;
+                    }
+                  }
+                } else {
+                  throw removeErr;
+                }
+              }
+              agentCreatedTabs.delete(createdHomeTabId);
+              if (!checkedRemainingTabs && typeof this.agentWindow.queryTabs === "function") {
+                try {
+                  const remainingTabs = await this.agentWindow.queryTabs({ windowId });
+                  windowStillOpen = remainingTabs.length > 0;
+                } catch {
+                  windowStillOpen = false;
+                }
+              }
+            }
             ledgerSyncEnabled = false;
-          });
-          this.sessions.set(sessionId, pending);
-          this.windowIndex.set(windowId, sessionId);
-          throw new SessionStartCleanupError(windowId, startupError, cleanupError);
+            this.activeAgentWindowIds.delete(windowId);
+            if (this.orphanLedger.isAvailable()) {
+              await this.orphanLedger.removeWindow(windowId);
+            }
+            if (windowStillOpen) {
+              await this.reusableLedger.rememberWindow(windowId, reusedIncognito);
+            } else {
+              await this.reusableLedger.removeWindow(windowId);
+            }
+          } catch (cleanupError) {
+            const pending: SessionContext = {
+              controller: this.controllerFor(sessionId, opts.controller),
+              incognito: reusedIncognito,
+              ...(this.remote() ? { remote: true } : {}),
+              sessionId,
+              agentWindowId: windowId,
+              refStore: new RefStore(),
+              borrowedTabs,
+              agentCreatedTabs,
+              ...(preExistingUserTabIds ? { userAddedTabs: preExistingUserTabIds } : {}),
+              createdAtMs: this.now(),
+            };
+            this.reusedWindows.add(pending);
+            this.detachLedgerWatchers.set(pending, () => {
+              ledgerSyncEnabled = false;
+            });
+            this.sessions.set(sessionId, pending);
+            this.windowIndex.set(windowId, sessionId);
+            throw new SessionStartCleanupError(windowId, startupError, cleanupError);
+          }
+        } else {
+          try {
+            await this.agentWindow.remove(windowId);
+            ledgerSyncEnabled = false;
+            this.activeAgentWindowIds.delete(windowId);
+            if (this.orphanLedger.isAvailable()) {
+              await this.orphanLedger.removeWindow(windowId);
+            }
+          } catch (cleanupError) {
+            // The daemon may retry stop after a failed startup rollback. Retain
+            // the exact window handle until closure is confirmed.
+            const pending: SessionContext = {
+              controller: this.controllerFor(sessionId, opts.controller),
+              incognito: opts.incognito ?? false,
+              ...(this.remote() ? { remote: true } : {}),
+              sessionId,
+              agentWindowId: windowId,
+              refStore: new RefStore(),
+              borrowedTabs,
+              agentCreatedTabs,
+              createdAtMs: this.now(),
+            };
+            this.detachLedgerWatchers.set(pending, () => {
+              ledgerSyncEnabled = false;
+            });
+            this.sessions.set(sessionId, pending);
+            this.windowIndex.set(windowId, sessionId);
+            throw new SessionStartCleanupError(windowId, startupError, cleanupError);
+          }
         }
       }
       throw startupError;
@@ -687,6 +969,7 @@ export class SessionManager {
       ledgerSyncEnabled = false;
     });
     this.activeAgentWindowIds.add(spec.agentWindowId);
+    void this.reusableLedger.removeWindow(spec.agentWindowId);
     this.sessions.set(spec.sessionId, ctx);
     this.windowIndex.set(spec.agentWindowId, spec.sessionId);
     if (this.orphanLedger.isAvailable()) {
@@ -696,6 +979,66 @@ export class SessionManager {
       });
     }
     return ctx;
+  }
+
+  private pickReusableCandidate(
+    candidates: readonly ReusableAgentWindowEntry[],
+    incognito: boolean,
+    tried: ReadonlySet<number>,
+  ): ReusableAgentWindowEntry | null {
+    for (const entry of candidates) {
+      if (entry.incognito !== incognito) continue;
+      if (tried.has(entry.windowId)) continue;
+      if (this.windowIndex.has(entry.windowId)) continue;
+      if (this.activeAgentWindowIds.has(entry.windowId)) continue;
+      return entry;
+    }
+    return null;
+  }
+
+  /**
+   * Roll back a just-started session whose reply failed validation or send.
+   * Fresh windows are closed outright; reused windows only close agent-created
+   * tabs and return to the reusable pool when still open.
+   */
+  async rollbackStart(sessionId: string): Promise<SessionContext | null> {
+    const ctx = this.sessions.get(sessionId);
+    if (!ctx) return null;
+    if (!this.reusedWindows.has(ctx)) {
+      return this.stop(sessionId);
+    }
+    for (const tabId of Array.from(ctx.agentCreatedTabs)) {
+      if (typeof this.agentWindow.removeTab !== "function") {
+        throw new Error(
+          `removeTab unavailable to roll back reused Agent Window ${ctx.agentWindowId}`,
+        );
+      }
+      try {
+        await this.agentWindow.removeTab(tabId);
+      } catch (err) {
+        const stillPresent =
+          typeof this.agentWindow.queryTabs === "function"
+            ? await this.agentWindow
+                .queryTabs({ windowId: ctx.agentWindowId })
+                .then((tabs) => tabs.some((tab) => tab.id === tabId))
+                .catch(() => false)
+            : true;
+        if (stillPresent) throw err;
+      }
+      ctx.agentCreatedTabs.delete(tabId);
+    }
+    let stillHasTabs = false;
+    if (typeof this.agentWindow.queryTabs === "function") {
+      try {
+        const tabs = await this.agentWindow.queryTabs({ windowId: ctx.agentWindowId });
+        stillHasTabs = tabs.length > 0;
+      } catch {
+        stillHasTabs = false;
+      }
+    } else {
+      stillHasTabs = Boolean(ctx.userAddedTabs?.size);
+    }
+    return this.stop(sessionId, { dropOnly: true, reusable: stillHasTabs });
   }
 
   private controllerFor(
@@ -722,14 +1065,21 @@ export class SessionManager {
    */
   async stop(
     sessionId: string,
-    options: { dropOnly?: boolean } = {},
+    options: { dropOnly?: boolean; reusable?: boolean } = {},
   ): Promise<SessionContext | null> {
     const ctx = this.sessions.get(sessionId);
     if (!ctx) return null;
     if (!options.dropOnly) {
       await this.agentWindow.remove(ctx.agentWindowId);
     }
-    if (this.sessions.get(sessionId) === ctx) this.release(sessionId);
+    if (this.sessions.get(sessionId) === ctx) {
+      this.release(sessionId);
+      if (options.dropOnly && options.reusable) {
+        await this.reusableLedger.rememberWindow(ctx.agentWindowId, ctx.incognito === true);
+      } else if (this.reusableLedger.needsRemove(ctx.agentWindowId)) {
+        await this.reusableLedger.removeWindow(ctx.agentWindowId);
+      }
+    }
     if (this.orphanLedger.isAvailable()) {
       await this.orphanLedger.removeWindow(ctx.agentWindowId);
     }

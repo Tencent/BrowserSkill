@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Abrir janelas do agente minimizadas",
       "openAgentWindowMinimizedHint": "Quando ativado, novas janelas do agente em segundo plano iniciam diretamente minimizadas em vez de aparecer na tela. Quando desativado, abrem como janelas normais sem foco.",
       "openAgentWindowMinimizedScope": "Salvo automaticamente para este perfil do navegador. Aplica-se a novas janelas do agente em segundo plano; sessões explícitas em primeiro plano e a gravação de ações continuam abrindo de forma visível.",
-      "openAgentWindowMinimizedInfoLabel": "Sobre abrir janelas do agente minimizadas"
+      "openAgentWindowMinimizedInfoLabel": "Sobre abrir janelas do agente minimizadas",
+      "reuseAgentWindow": "Reutilizar janelas ociosas do agente",
+      "reuseAgentWindowHint": "Quando ativado, novas sessões reutilizam uma janela ociosa do agente do mesmo modo (normal ou anônima) em vez de abrir uma nova janela. As guias existentes nessa janela permanecem intactas e não são controladas pelo agente. Quando desativado, cada sessão abre uma nova janela.",
+      "reuseAgentWindowScope": "Salvo automaticamente para este perfil do navegador. Aplica-se a novas sessões; sessões existentes não são afetadas. Janelas do agente sem guias do usuário restantes continuam sendo fechadas quando uma sessão termina.",
+      "reuseAgentWindowInfoLabel": "Sobre reutilizar janelas ociosas do agente"
     },
     "remoteLocal": "Mudar para local",
     "remotePairing": "Link de pareamento",

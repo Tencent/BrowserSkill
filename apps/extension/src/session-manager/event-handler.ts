@@ -129,6 +129,7 @@ export function attachSessionEventHandler(options: SessionEventHandlerOptions): 
     expectedTabMoves.forget(removedTabId);
 
   const onRemoved = (windowId: number): void => {
+    manager.forgetClosedWindow(windowId);
     const ctx = manager.findByWindowId(windowId);
     if (!ctx) return;
     // Chrome also emits onRemoved when session.stop removes the last tab or

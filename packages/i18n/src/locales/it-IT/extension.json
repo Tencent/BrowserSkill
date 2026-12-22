@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Apri le finestre dell'agente ridotte a icona",
       "openAgentWindowMinimizedHint": "Se attivo, le nuove finestre dell'agente in secondo piano vengono create direttamente ridotte a icona invece di apparire sullo schermo. Se disattivo, si aprono come normali finestre senza fuoco.",
       "openAgentWindowMinimizedScope": "Salvato automaticamente per questo profilo del browser. Si applica alle nuove finestre dell'agente in secondo piano; le sessioni esplicite in primo piano e la registrazione delle azioni continuano ad aprirsi visibilmente.",
-      "openAgentWindowMinimizedInfoLabel": "Informazioni sull'apertura ridotta a icona delle finestre dell'agente"
+      "openAgentWindowMinimizedInfoLabel": "Informazioni sull'apertura ridotta a icona delle finestre dell'agente",
+      "reuseAgentWindow": "Riutilizza le finestre inattive dell'agente",
+      "reuseAgentWindowHint": "Se attivo, le nuove sessioni riutilizzano una finestra inattiva dell'agente della stessa modalità (normale o in incognito) invece di aprirne una nuova. Le schede già presenti in quella finestra restano invariate e non vengono controllate dall'agente. Se disattivo, ogni sessione apre una nuova finestra.",
+      "reuseAgentWindowScope": "Salvato automaticamente per questo profilo del browser. Si applica alle nuove sessioni; le sessioni esistenti non sono interessate. Le finestre dell'agente senza schede utente residue continuano a chiudersi al termine di una sessione.",
+      "reuseAgentWindowInfoLabel": "Informazioni sul riutilizzo delle finestre inattive dell'agente"
     },
     "remoteLocal": "Passa a locale",
     "remotePairing": "Link di associazione",

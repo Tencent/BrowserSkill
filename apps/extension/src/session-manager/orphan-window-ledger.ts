@@ -26,6 +26,11 @@ export interface OrphanWindowReapDeps {
     entry: OrphanAgentWindowEntry,
     orphanWindowIds: ReadonlySet<number>,
   ) => Promise<boolean>;
+  /**
+   * Called for orphan windows preserved because they contain non-agent tabs
+   * and have zero remaining unreturned borrowed tabs.
+   */
+  onWindowPreservedReusable?: (windowId: number) => void | Promise<void>;
 }
 
 export interface OrphanWindowReapReport {
@@ -364,6 +369,16 @@ export class OrphanAgentWindowLedger {
           retainedEntries.set(windowId, stillUnreturned);
         } else {
           retiredWindowIds.push(windowId);
+          if (deps.onWindowPreservedReusable) {
+            try {
+              await deps.onWindowPreservedReusable(windowId);
+            } catch (error) {
+              console.debug("[bsk orphan-ledger] onWindowPreservedReusable failed", {
+                windowId,
+                error,
+              });
+            }
+          }
         }
         continue;
       }

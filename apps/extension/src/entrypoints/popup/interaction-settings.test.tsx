@@ -11,6 +11,7 @@ describe("automation settings", () => {
       confirmTabBorrow: true,
       requestHelpEnabled: true,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
     vi.spyOn(interactionPreferences, "subscribe").mockReturnValue(() => {});
     vi.spyOn(interactionPreferences, "set").mockResolvedValue();
@@ -26,6 +27,7 @@ describe("automation settings", () => {
       ["借用标签页确认说明", "popup.interaction.scope"],
       ["人工协助说明", "popup.interaction.scope"],
       ["最小化打开 Agent 窗口说明", "popup.interaction.openAgentWindowMinimizedScope"],
+      ["复用闲置 Agent 窗口说明", "popup.interaction.reuseAgentWindowScope"],
     ] as const) {
       const info = screen.getByRole("button", { name });
       const tooltip = document.getElementById(info.getAttribute("aria-describedby")!);
@@ -34,11 +36,11 @@ describe("automation settings", () => {
       fireEvent.click(info);
     }
     expect(interactionPreferences.set).not.toHaveBeenCalled();
-    expect(screen.getAllByRole("tooltip")).toHaveLength(3);
+    expect(screen.getAllByRole("tooltip")).toHaveLength(4);
     expect(document.querySelector('[data-slot="popup-interaction-settings"] > p')).toBeNull();
   });
 
-  it("saves borrowing, help, and minimized window preferences independently without another confirmation", async () => {
+  it("saves borrowing, help, minimized window, and reuse preferences independently without another confirmation", async () => {
     render(<InteractionSettings />);
     const borrow = screen.getByRole("switch", { name: "借用标签页前确认" });
     await waitFor(() => expect((borrow as HTMLButtonElement).disabled).toBe(false));
@@ -48,6 +50,7 @@ describe("automation settings", () => {
         confirmTabBorrow: false,
         requestHelpEnabled: true,
         openAgentWindowMinimized: false,
+        reuseAgentWindow: true,
       }),
     );
     const help = screen.getByRole("switch", { name: "允许请求人工协助" });
@@ -58,6 +61,7 @@ describe("automation settings", () => {
         confirmTabBorrow: true,
         requestHelpEnabled: false,
         openAgentWindowMinimized: false,
+        reuseAgentWindow: true,
       }),
     );
     const minimized = screen.getByRole("switch", { name: "最小化打开 Agent 窗口" });
@@ -68,6 +72,18 @@ describe("automation settings", () => {
         confirmTabBorrow: true,
         requestHelpEnabled: true,
         openAgentWindowMinimized: true,
+        reuseAgentWindow: true,
+      }),
+    );
+    const reuse = screen.getByRole("switch", { name: "复用闲置 Agent 窗口" });
+    await waitFor(() => expect((reuse as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.click(reuse);
+    await waitFor(() =>
+      expect(interactionPreferences.set).toHaveBeenCalledWith({
+        confirmTabBorrow: true,
+        requestHelpEnabled: true,
+        openAgentWindowMinimized: false,
+        reuseAgentWindow: false,
       }),
     );
   });

@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Added
+
+- Added a **Reuse idle Agent Windows** preference under popup Automation settings (`bsk_interaction_preferences.reuseAgentWindow`, on by default) so new sessions reuse a live, unoccupied, mode-matched (`normal` or `incognito`) Agent Window previously released with user/observed tabs instead of opening a new window. Pre-existing tabs stay untouched and uncontrolled (excluded from agent ownership, orphan reaping, and implicit targeting), reused windows are not automatically minimized or resized unless requested, empty Agent Windows still close on session stop, and failed/aborted starts on a reused window remove only the newly created agent tab without closing the window.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added

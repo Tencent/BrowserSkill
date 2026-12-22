@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Open Agent Windows minimized",
       "openAgentWindowMinimizedHint": "When on, new background Agent Windows start minimized instead of appearing on screen. When off, they open as normal unfocused windows.",
       "openAgentWindowMinimizedScope": "Saved automatically for this browser profile. Applies to new background Agent Windows; explicit foreground sessions and action recording still open visibly.",
-      "openAgentWindowMinimizedInfoLabel": "About opening Agent Windows minimized"
+      "openAgentWindowMinimizedInfoLabel": "About opening Agent Windows minimized",
+      "reuseAgentWindow": "Reuse idle Agent Windows",
+      "reuseAgentWindowHint": "When on, new sessions reuse an available idle Agent Window of the same mode (normal or incognito) instead of opening a new window. Existing tabs in that window stay untouched and are not controlled by the agent. When off, each session opens a new window.",
+      "reuseAgentWindowScope": "Saved automatically for this browser profile. Applies to new sessions; existing sessions are unaffected. Agent Windows with no remaining user tabs still close when a session ends.",
+      "reuseAgentWindowInfoLabel": "About reusing idle Agent Windows"
     },
     "remoteLocal": "Switch to local",
     "remotePairing": "Pairing link",
