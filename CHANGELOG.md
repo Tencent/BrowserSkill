@@ -11,6 +11,8 @@ determines which versions can connect.
 
 ### Fixed
 
+- Recording keeps a click on a plain button whose name comes only from a child image's alt text.
+  An empty alt is still ignored ([#676](https://github.com/Tencent/BrowserSkill/issues/676)).
 - Fixed `bsk sync` answering `unchanged` after `bsk hover` opened a menu that a CSS `:hover` rule shows without any DOM change: the observation from before the hover was replayed, so the menu's items never appeared and had no refs. The sync that follows a hover now captures the page. Under target control, an untargeted action needs that new sync before it is accepted, as it already does after `bsk emulate`; targeted actions keep working on the same context (#856).
 - Fixed VOM false-occlusion, collapsed-drawer ref leakage, and accessible-name stripping heuristics on mainstream web pages (`packages/vom`, `apps/extension/src/tools/vom/`), and avoided `--wait-for` / `--wait-not` framing-line collisions (`crates/bsk-cli`): non-`<main>` fixed SPA workspace shells wrapping primary landmarks stay in `L1 page` when no base-page foreground content sits behind them (without disabling invisible click-away backdrops or custom modals over `div`-soup / `sticky`-header pages), `1px` `overflow: hidden`/`clip` collapsed drawers/accordions no longer leak hidden `@eN` refs, `font-size: 0` `<svg>` icon badges and `<= 256`-char `.sr-only` / `<label for>` / `aria-labelledby` labels are preserved while recovering untainted `<img alt>` button labels and keeping container AX taint stripping intact, and `bsk open` / `bsk sync` / MCP `bsk_session(open|sync)` retain full rendered-VOM substring semantics (roles, badges, hrefs, and explicit `@layers` / `Lx` queries) while skipping `@vom`/`@view`/`@layers`/`Lx` framing lines for ordinary substrings.
 - Completed follow-up AI guardrail, documentation, and release-script alignment: added root `CLAUDE.md` pointing to `AGENTS.md` and expanded `AGENTS.md` with full Rust/frontend CI gates and browser CI job prerequisites; removed remaining stale protocol `1.4`/`1.5`/`1.8`, `0.4.2`, and pre-parity MCP claims across `docs/browser-profiles.md`, `docs/video-recording.md`, `docs/website-debugging.md`, `docs/shared-browser-control.zh-CN.md`, `docs/structured-extraction.md`, `docs/dynamic-reading.md`, and `evals/browser/cases/regression/js-dialog-control/README.md`; unified `CANONICAL_SKILL_MAX_ENTRY_BYTES` in `scripts/check-dsh-package.mjs`; and hardened `scripts/release.mjs` to enforce `scripts/check-changelog-sync.py` and fail loudly on `cargo check` or `git` errors instead of swallowing them with `|| true`.
@@ -434,8 +436,6 @@ determines which versions can connect.
   ([#701](https://github.com/Tencent/BrowserSkill/issues/701)).
 - Daemon shutdown retains its WebSocket stop notification when the accept loop is
   between waits, avoiding a lost notification that can leave `daemon stop` waiting.
-- Recording keeps a click on a plain button whose name comes only from a child image's alt text.
-  An empty alt is still ignored ([#676](https://github.com/Tencent/BrowserSkill/issues/676)).
 - Website debugging attributes agent uploads and downloads to their transfer
   operations instead of recording the resulting file changes and clicks as human input.
 - The Intent WAL no longer freezes a tab after actions that provably never took

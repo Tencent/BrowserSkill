@@ -7,6 +7,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- 录制保留仅由子图片 alt 命名的普通按钮点击。空的 alt 仍然忽略（[#676](https://github.com/Tencent/BrowserSkill/issues/676)）。
 - 修复 `bsk hover` 打开仅由 CSS `:hover` 规则显示、不产生任何 DOM 变化的菜单后，`bsk sync` 仍返回 `unchanged` 的问题：此前会回放悬停前的观察结果，菜单项不会出现，也拿不到 ref。现在悬停之后的那次 sync 会重新捕获页面。在目标控制策略下，不带目标的动作需要先完成这次新的 sync 才会被接受，与 `bsk emulate` 之后的现有规则一致；带目标的动作仍可继续使用原有上下文（#856）。
 - 修复 VOM 在主流网页上的非 `<main>` 工作台误折、`1px` 折叠抽屉幽灵引用与无障碍图标/标签误剥离启发式（`packages/vom`、`apps/extension/src/tools/vom/`），并消除 `--wait-for` / `--wait-not` 与 VOM 头部行误撞（`crates/bsk-cli`）：未声明 `<main>` 但包裹主地标且后方无底层页面前景内容的固定工作台壳层保持 `L1 page`（同时保留透明点击拦截层及 `div` 堆砌/`sticky` 顶栏页面上自定义模态框的 `L1` 折叠）；`1px` `overflow: hidden`/`clip` 折叠抽屉与手风琴不再漏出不可点击的隐藏 `@eN` 引用；保留 `font-size: 0` + `<svg>` 图标组件及 `<= 256` 字符的 `.sr-only` / `<label for>` / `aria-labelledby` 合法无障碍标签，在保持容器角色 AX 污染拦截的前提下恢复受污染按钮内非排除的 `<img alt>` 名称；`bsk open` / `bsk sync` 与 MCP `bsk_session(open|sync)` 保持完整的渲染 VOM 子串匹配约定（支持角色名、状态徽章、链接 `href` 及显式 `@layers`/`Lx` 查询），仅对普通子串跳过 `@vom`/`@view`/`@layers`/`Lx` 头部框线并同步更新 CLI/MCP 参数说明。
 - 补齐仓库级 AI 护栏、剩余矛盾文档与发版脚本加固：新增指向 `AGENTS.md` 的根目录 `CLAUDE.md`，并在 `AGENTS.md` 补充 Rust/前端完整 CI 门禁与浏览器测试 Job 前置条件说明；清理 `docs/browser-profiles.md`、`docs/video-recording.md`、`docs/website-debugging.md`、`docs/shared-browser-control.zh-CN.md`、`docs/structured-extraction.md`、`docs/dynamic-reading.md` 及 `evals/browser/cases/regression/js-dialog-control/README.md` 中残留的协议 `1.4`/`1.5`/`1.8`、`0.4.2` 与旧版 MCP 能力缺口矛盾描述；统一 `scripts/check-dsh-package.mjs` 复用 `CANONICAL_SKILL_MAX_ENTRY_BYTES`；加固 `scripts/release.mjs`，在提交前自动执行 `scripts/check-changelog-sync.py` 校验，并移除 `cargo check` 与 `git add` 末尾静默吞错的 `|| true`。
@@ -219,7 +220,6 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - `tool.record_start` 执行共享标签页归属、任务终止与人工持有检查，并在启动录制时使旧控制凭证失效；`tool.tab_return` 对本地会话和远程会话同样清理进行中的录制。
 - `navigate back` 和 `navigate forward` 在 Chrome 从往返缓存恢复历史记录时不再等待超时。恢复的文档已经加载完成，不会再发出新的加载生命周期事件，因此恢复提交即视为达到 `domcontentloaded` 和 `load`，并在恢复的文档上重新启用生命周期事件重放，使此前已空闲页面的 `networkidle` 等待也能正常完成（[#701](https://github.com/Tencent/BrowserSkill/issues/701)）。
 - daemon 关闭时保留 WebSocket 停止通知，避免接收循环尚未等待时丢失通知，导致 `daemon stop` 等待不结束。
-- 录制保留仅由子图片 alt 命名的普通按钮点击。空的 alt 仍然忽略（[#676](https://github.com/Tencent/BrowserSkill/issues/676)）。
 - 网站调试将 Agent 发起的上传和下载归入对应传输操作，不再把产生的文件变更和点击误记为人工输入。
 - 预写意图账本不再在动作确定未生效时冻结标签页。仅滚动后即被拒绝的点击（`effect_state: "unknown"` 且 `press_sent: false`）以及报告 `dispatched: false` 的失败现在都判为已结算。`select` 在滚动或聚焦元素之前校验所选选项，`fill` 在清空之前校验输入值；在这些位置发现的拒绝（`option_not_found`、`option_ambiguous`、`<select>` 被禁用、`fill_value_invalid`、`target_not_fillable`）报告 `effect_state: "none"` 与 `phase: "precondition"`，修正参数后重试既不需要 `bsk ledger resolve`，也不会丢失共享控制凭证。若同类原因在 `select` 移动焦点之后或 `fill` 清空字段之后才报告，仍保持效果未知。本已禁用的 `<select>` 现在报告 `invalid_params`，而不是聚焦失败的 `cdp_failed`（[#702](https://github.com/Tencent/BrowserSkill/issues/702)）。
 - upload、download、plan 和 step 的本地校验失败返回稳定的参数或文件错误码，并提供对应修复提示。上传源文件在连接 daemon 或暂存任何文件前完成检查。
