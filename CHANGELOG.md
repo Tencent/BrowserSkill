@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Fixed debug evidence keeping text typed into private key and passphrase fields in clear. A page field whose name or label contains `private_key` or `passphrase` (`sshPrivateKey`, "Private key") now has its value redacted, like password, secret and API key fields. Names such as `public_key`, `passport` and `private_message` are kept.
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
