@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use bsk_protocol::StatusResult;
 use tracing::{debug, error, info, warn};
 
-use crate::cli::daemon::StartArgs;
+use crate::cli::daemon::{DISABLED_DAEMON_IDLE, StartArgs};
 use crate::cli::ensure_daemon::SPAWN_DEADLINE;
 use crate::cli::update::state::UpdateRecord;
 use crate::daemon::{
@@ -639,7 +639,7 @@ fn serve(
             Arc::clone(&stopping),
         );
 
-        let info = daemon_info::DaemonInfo::now(
+        let mut info = daemon_info::DaemonInfo::now(
             std::process::id(),
             sock_path.clone(),
             ws_port,
@@ -648,6 +648,8 @@ fn serve(
         .with_host_managed(!cfg.detached)
         .with_protocol_version(crate::daemon::state::PROTOCOL_VERSION)
         .with_ipc_envelope(true);
+        info.compact_vom = true;
+        info.publish_baseline = true;
         daemon_info::write(&info).context("write daemon.json")?;
         info!(
             pid = info.pid,
@@ -750,7 +752,7 @@ fn serve(
             let state = Arc::clone(&state);
             let daemon_idle = cfg.daemon_idle;
             tokio::spawn(async move {
-                if state.config.server.is_some() {
+                if state.config.server.is_some() || daemon_idle == DISABLED_DAEMON_IDLE {
                     return std::future::pending::<Option<()>>().await;
                 }
                 let tick = (daemon_idle / 4).max(Duration::from_millis(250));
@@ -1712,7 +1714,12 @@ fn apply_start_args(cmd: &mut std::process::Command, args: &StartArgs) {
         cmd.arg("--session-idle").arg(format_duration(d));
     }
     if let Some(d) = args.daemon_idle {
-        cmd.arg("--daemon-idle").arg(format_duration(d));
+        let value = if d == DISABLED_DAEMON_IDLE {
+            "never".to_string()
+        } else {
+            format_duration(d)
+        };
+        cmd.arg("--daemon-idle").arg(value);
     }
 }
 

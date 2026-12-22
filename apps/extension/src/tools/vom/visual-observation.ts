@@ -352,7 +352,8 @@ export async function publishObservationPage(
       return failure("observation cursor expired; observe again");
     state = saved;
   }
-  const budget = input.maxTokens ?? state.output.maxTokens;
+  const budget =
+    input.maxTokens === 0 ? Number.POSITIVE_INFINITY : (input.maxTokens ?? state.output.maxTokens);
   if (input.cursor && state.last?.input === input.cursor && state.last.budget !== budget)
     return failure("retry this cursor with the same budget, or use next_cursor");
   // Retry retains exactly the latest output; it cannot advance the iterator twice.

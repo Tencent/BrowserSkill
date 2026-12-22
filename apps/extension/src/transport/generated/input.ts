@@ -1370,6 +1370,7 @@ export interface ProtocolTypes {
   RecordStopParams: RecordStopParams;
   RecordStopResult: RecordStopResult;
   RecorderInfo: RecorderInfo;
+  RejectedHandshake: RejectedHandshake;
   ReloadParams: ReloadParams;
   ReloadResult: ReloadResult;
   RequestHelpParams: RequestHelpParams;
@@ -1949,6 +1950,10 @@ export interface ClickParams {
   image_y?: number;
   modifiers?: KeyModifier[];
   /**
+   * Skip popup observation for this input. New tabs will not gain task control.
+   */
+  no_popup_tracking?: boolean;
+  /**
    * Sync's single-use baseline for untargeted/visual actions under target policy,
    * including untargeted keys and displacement-only drags. Drags with a
    * target ref/selector need only context_id. A script needs it only when it
@@ -2220,6 +2225,8 @@ export interface CooperateView {
   mode: CooperateMode;
   revision: number;
   target?: CooperateTargetPoint;
+  title?: string;
+  url?: string;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -4680,6 +4687,10 @@ export interface PressParams {
   key: string;
   modifiers?: KeyModifier[];
   /**
+   * Skip popup observation for this input. New tabs will not gain task control.
+   */
+  no_popup_tracking?: boolean;
+  /**
    * Sync's single-use baseline for untargeted/visual actions under target policy,
    * including untargeted keys and displacement-only drags. Drags with a
    * target ref/selector need only context_id. A script needs it only when it
@@ -4910,6 +4921,20 @@ export interface RecordStopParams {
  */
 export interface RecordStopResult {
   trace: TraceV3;
+}
+/**
+ * Extension handshake rejected by the daemon for protocol incompatibility.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "RejectedHandshake".
+ */
+export interface RejectedHandshake {
+  at: string;
+  daemon_protocol_version: string;
+  daemon_version: string;
+  peer_protocol_version: string;
+  peer_version: string;
+  reason: string;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
@@ -5515,6 +5540,13 @@ export interface StatusResult {
    * deserialize as `false` without bumping `PROTOCOL_VERSION`.
    */
   ipc_envelope?: boolean;
+  /**
+   * Most recent extension handshake rejected due to protocol
+   * incompatibility (within the last 5 minutes, cleared once a compatible
+   * browser connects). Omitted when absent so older CLIs ignore it without
+   * bumping `PROTOCOL_VERSION`.
+   */
+  last_protocol_mismatch?: RejectedHandshake;
   local_auth?: LocalAuthStatus;
   /**
    * Daemon process id.

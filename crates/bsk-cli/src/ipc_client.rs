@@ -76,15 +76,41 @@ pub struct IpcRequestMeta {
     pub explicit_incognito: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub return_scope_meta: bool,
+    /// Only send this field when daemon.json advertises support. Older
+    /// envelope readers reject unknown metadata.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub compact_vom: bool,
+    /// Opt-in signal that this caller will display an unfiltered baseline (and
+    /// hydrate `cached_vom` if `cached_vom_unseen` is true), so the recorded
+    /// observation may serve as the next incremental diff / unchanged baseline.
+    /// Defaults to `false` (fail-closed for unseen wait polls, filtered syncs,
+    /// recipes, and older clients). Only sent when daemon.json advertises support.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub publish_baseline: bool,
 }
 
 impl IpcRequestMeta {
+    pub(crate) fn scope(requested: bool) -> Self {
+        Self {
+            return_scope_meta: requested,
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn for_daemon(mut self, info: &crate::daemon::info::DaemonInfo) -> Self {
+        self.compact_vom &= info.ipc_envelope && info.compact_vom;
+        self.publish_baseline &= info.ipc_envelope && info.publish_baseline;
+        self
+    }
+
     pub fn is_empty(&self) -> bool {
         self.caller_scope.is_none()
             && !self.bind_scope
             && !self.reuse_or_start_scope
             && !self.explicit_incognito
             && !self.return_scope_meta
+            && !self.compact_vom
+            && !self.publish_baseline
     }
 
     /// Strip legacy `"2.0"` `_`-prefixed scope keys from `params` so they never
@@ -191,6 +217,9 @@ pub struct ScopeResultMeta {
     pub short_obs: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cached_vom: Option<String>,
+    /// Exact reusable page verified by the daemon, withheld on this IPC hop only.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached_vom_omitted: bool,
     #[serde(default)]
     pub cached_vom_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,6 +230,15 @@ pub struct ScopeResultMeta {
     pub cached_title: Option<String>,
     #[serde(default)]
     pub cache_reusable: bool,
+    /// True when the cached predecessor came from an unseen non-published sync
+    /// (e.g. a timed-out wait poll, filtered sync, or recipe) and has not yet
+    /// been rendered unfiltered to the caller, blocking `vom_omitted=true` and
+    /// triggering hydration on this reply.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub cached_vom_unseen: bool,
+    /// Compact presentation-only diff against the prior cached observation on the same page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental_diff: Option<crate::cli::cooperate::presentation::IncrementalDiff>,
 }
 
 impl ScopeResultMeta {
@@ -218,6 +256,7 @@ impl ScopeResultMeta {
                 .get("short_obs")
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned),
+            cached_vom_omitted: false,
             cached_vom: obj
                 .get("cached_vom")
                 .and_then(serde_json::Value::as_str)
@@ -242,6 +281,8 @@ impl ScopeResultMeta {
                 .get("cache_reusable")
                 .and_then(serde_json::Value::as_bool)
                 .unwrap_or(false),
+            cached_vom_unseen: false,
+            incremental_diff: None,
         })
     }
 }
@@ -593,6 +634,8 @@ mod tests {
             reuse_or_start_scope: true,
             explicit_incognito: true,
             return_scope_meta: true,
+            compact_vom: false,
+            publish_baseline: false,
         };
         let (wire, legacy_mode) = encode_request_envelope(
             legacy_sock,

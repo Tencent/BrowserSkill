@@ -1254,6 +1254,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -1534,6 +1535,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -1678,6 +1680,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -1803,6 +1806,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -1943,6 +1947,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -2097,6 +2102,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -2222,6 +2228,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -2406,6 +2413,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));

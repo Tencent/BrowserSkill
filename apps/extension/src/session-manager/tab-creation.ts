@@ -17,6 +17,10 @@ export function beginTabCreation(task: SessionContext): () => void {
   };
 }
 
+export function hasPendingTabCreation(task: SessionContext): boolean {
+  return (pending.get(task)?.size ?? 0) > 0;
+}
+
 export async function waitForTabCreation(task: SessionContext): Promise<void> {
   const operations = pending.get(task);
   while (operations?.size) await Promise.all(operations);

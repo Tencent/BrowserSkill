@@ -674,12 +674,29 @@ pub struct StatusResult {
     /// `BrowserStatusEntry.version_skew`.
     #[serde(default)]
     pub version_skew_browsers: Vec<VersionSkewEntry>,
+    /// Most recent extension handshake rejected due to protocol
+    /// incompatibility (within the last 5 minutes, cleared once a compatible
+    /// browser connects). Omitted when absent so older CLIs ignore it without
+    /// bumping `PROTOCOL_VERSION`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_protocol_mismatch: Option<RejectedHandshake>,
     /// True when the daemon's local IPC listener supports the out-of-band
     /// `IpcEnvelope` (`meta` header) in addition to legacy `"2.0"` `_`-prefixed
     /// scope fields. Omitted when false so pre-envelope `"2.0"` daemons
     /// deserialize as `false` without bumping `PROTOCOL_VERSION`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ipc_envelope: bool,
+}
+
+/// Extension handshake rejected by the daemon for protocol incompatibility.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+pub struct RejectedHandshake {
+    pub at: String,
+    pub reason: String,
+    pub peer_protocol_version: String,
+    pub peer_version: String,
+    pub daemon_protocol_version: String,
+    pub daemon_version: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]

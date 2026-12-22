@@ -34,6 +34,7 @@ import {
   actionError,
   checkActionTarget,
   checkExpectations,
+  checkTargetRow,
   parseExpectations,
 } from "./action-checks";
 import { guardedRunner, isInternalActionStep } from "./action-guard";
@@ -105,6 +106,8 @@ interface TabState {
   epoch: number;
   /** Changes to the collected document set, including subframe navigations. */
   frameEpoch: number;
+  /** Authorizing context_id (or "" on bootstrap) right after an agent navigation completes on an unshared target-policy tab. */
+  pendingAgentNavContextId?: string;
   held: boolean;
   stopped: boolean;
   working: boolean;
@@ -170,6 +173,8 @@ export interface CooperationDeps {
   now?: () => number;
 }
 const DEFAULT_FRAME_REPLY_MS = 3_000;
+const DEFAULT_SYNC_FRAME_REPLY_MS = 8_000;
+const HIDDEN_GAP_CHILD_READ_TIMEOUT_MS = 2_000;
 const MAX_FRAME_REPLY_MS = 25_000;
 const QUIET_MS = 2_000;
 /**
@@ -408,6 +413,7 @@ export class CooperationController implements ControlAuthority {
   private readonly tabs = new Map<number, TabState>();
   /** Keep a lost task target until explicit replacement; never fall back to the active tab. */
   private readonly defaultTabs = new Map<string, number>();
+  private readonly stoppedSessions = new Set<string>();
   private readonly sessionCdps = new Map<string, Set<object>>();
   private readonly now: () => number;
   constructor(private readonly deps: CooperationDeps) {
@@ -432,6 +438,22 @@ export class CooperationController implements ControlAuthority {
   }
   hasSession(sessionId: string): boolean {
     return this.defaultTabs.has(sessionId);
+  }
+
+  private hiddenChildReadOptions(state: TabState): {
+    childReadTimeoutMs?: number;
+    hiddenGapUrls?: ReadonlySet<string>;
+  } {
+    const hiddenGapUrls = new Set<string>();
+    for (const gap of state.frameGaps) {
+      if (gap.reason === "hidden_frame" && gap.url) hiddenGapUrls.add(gap.url);
+    }
+    return state.frameGaps.some((gap) => gap.reason === "hidden_frame")
+      ? {
+          childReadTimeoutMs: HIDDEN_GAP_CHILD_READ_TIMEOUT_MS,
+          ...(hiddenGapUrls.size > 0 ? { hiddenGapUrls } : {}),
+        }
+      : {};
   }
 
   private controlError(session: SessionContext, state: TabState): RpcError | undefined {
@@ -581,8 +603,10 @@ export class CooperationController implements ControlAuthority {
   private isLiveTab(state: TabState): boolean {
     return this.tabs.get(state.tabId) === state && this.deps.sessions.has(state.sessionId);
   }
-  private stateView(state: TabState): CooperationView {
+  private stateView(state: TabState, tab?: { url?: string; title?: string }): CooperationView {
     const target = !state.held && !this.humanActive(state) ? state.target : undefined;
+    const url = (tab?.url ?? state.frames.get(0)?.url ?? state.routeUrl)?.trim();
+    const title = tab?.title?.trim();
     return {
       ...(target ? { target } : {}),
       revision: state.revision,
@@ -602,11 +626,21 @@ export class CooperationController implements ControlAuthority {
                     ? "ready"
                     : "syncing",
       editing: [...state.frames.values()].some((frame) => frame.editing),
+      ...(url ? { url } : {}),
+      ...(title ? { title } : {}),
     };
   }
   view(tabId: number): CooperationView | undefined {
     const state = this.tabs.get(tabId);
     return state ? this.stateView(state) : undefined;
+  }
+  /** Whether the user has explicitly held or stopped this session. */
+  isUserHeld(sessionId: string): boolean {
+    if (this.stoppedSessions.has(sessionId)) return true;
+    for (const state of this.tabs.values()) {
+      if (state.sessionId === sessionId && (state.held || state.stopped)) return true;
+    }
+    return false;
   }
   private humanBusyOrRecentInput(state: TabState): boolean {
     return [...state.frames.values()].some(
@@ -725,6 +759,7 @@ export class CooperationController implements ControlAuthority {
       state.authorityRevision++;
       state.epoch++;
       state.context = undefined;
+      state.pendingAgentNavContextId = undefined;
     }
     if (
       frameId === 0 &&
@@ -768,6 +803,7 @@ export class CooperationController implements ControlAuthority {
     state.accessibilityLease.markNeedsEnable();
     state.epoch++;
     state.context = undefined;
+    state.pendingAgentNavContextId = undefined;
     state.routeUrl = undefined;
     state.unavailable = true;
     state.unresponsive = undefined;
@@ -820,6 +856,7 @@ export class CooperationController implements ControlAuthority {
     this.preserve(state);
     state.epoch++;
     state.context = undefined;
+    state.pendingAgentNavContextId = undefined;
     // Reserve the transition before awaiting a renderer. A newer hold wins.
     state.held = action === "hold";
     if (state.held) {
@@ -828,7 +865,17 @@ export class CooperationController implements ControlAuthority {
     }
     state.controlRevision++;
     state.authorityRevision++;
-    if (action === "resume") state.stopped = false;
+    if (action === "resume") {
+      state.stopped = false;
+      let anyStopped = false;
+      for (const candidate of this.tabs.values()) {
+        if (candidate.sessionId === state.sessionId && candidate.stopped) {
+          anyStopped = true;
+          break;
+        }
+      }
+      if (!anyStopped) this.stoppedSessions.delete(state.sessionId);
+    }
     this.sessionActivity(state.sessionId);
     const epoch = state.epoch;
     this.changed(state);
@@ -841,6 +888,7 @@ export class CooperationController implements ControlAuthority {
   release(sessionId: string) {
     for (const [id, state] of this.tabs) if (state.sessionId === sessionId) this.releaseTab(id);
     this.defaultTabs.delete(sessionId);
+    this.stoppedSessions.delete(sessionId);
     const cdps = this.sessionCdps.get(sessionId);
     if (cdps) {
       for (const cdp of cdps) evictSessionCdpRunner(cdp, sessionId);
@@ -874,6 +922,7 @@ export class CooperationController implements ControlAuthority {
     }
   }
   stopSession(sessionId: string) {
+    if (this.deps.sessions.has(sessionId)) this.stoppedSessions.add(sessionId);
     for (const state of this.tabs.values())
       if (state.sessionId === sessionId) {
         this.preserve(state);
@@ -886,6 +935,7 @@ export class CooperationController implements ControlAuthority {
         void state.accessibilityLease.release();
         state.epoch++;
         state.context = undefined;
+        state.pendingAgentNavContextId = undefined;
         this.changed(state);
       }
     this.sessionActivity(sessionId);
@@ -897,6 +947,8 @@ export class CooperationController implements ControlAuthority {
     for (const state of this.tabs.values())
       if (!this.deps.sessions.has(state.sessionId)) stale.add(state.sessionId);
     for (const sessionId of this.sessionCdps.keys())
+      if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
+    for (const sessionId of this.stoppedSessions)
       if (!this.deps.sessions.has(sessionId)) stale.add(sessionId);
     for (const sessionId of stale) this.release(sessionId);
   }
@@ -1080,7 +1132,9 @@ export class CooperationController implements ControlAuthority {
           ? params.timeout_ms
           : params.action === "wait"
             ? 15000
-            : undefined;
+            : params.action === "sync" || params.action === "enable"
+              ? DEFAULT_SYNC_FRAME_REPLY_MS
+              : undefined;
       const requestedTimeoutMs =
         rawTimeoutMs !== undefined
           ? Math.min(Math.max(rawTimeoutMs, 0), MAX_FRAME_REPLY_MS)
@@ -1156,7 +1210,10 @@ export class CooperationController implements ControlAuthority {
           activity: state.activity.filter(
             (event) => event.cursor > (state.baseline?.activityCursor ?? 0),
           ),
-          state: this.stateView(state),
+          state: this.stateView(state, {
+            url: state.frames.get(0)?.url ?? target.url,
+            title: target.title,
+          }),
           ready:
             !state.unavailable &&
             !state.held &&
@@ -1252,12 +1309,14 @@ export class CooperationController implements ControlAuthority {
         if (text && (text.lines.length || text.focusMoved)) evidence = undefined;
         // A delta updates the model's field values. Refresh private semantic
         // evidence too, without replacing refs or repeating page text to the model.
+        const hiddenReadOptions = this.hiddenChildReadOptions(state);
         if (delta && baseline && fieldsComplete && !sameFields(baseline.frames, before))
           await captureVomObservation(guardedRunner(cdp), state.tabId, target.url, {
             signal,
             accessibilityLease: state.accessibilityLease,
             skipRender: true,
             conditionalSurfaceProbe: false,
+            ...hiddenReadOptions,
             onScene: (scene) => {
               evidence = observationEvidence(scene);
             },
@@ -1273,6 +1332,7 @@ export class CooperationController implements ControlAuthority {
                 refStore,
                 accessibilityLease: state.accessibilityLease,
                 includeVisualFacts: true,
+                ...hiddenReadOptions,
                 onScene: (scene) => {
                   evidence = observationEvidence(scene);
                 },
@@ -1361,6 +1421,7 @@ export class CooperationController implements ControlAuthority {
         };
         state.context = context;
         state.baseline = context;
+        state.pendingAgentNavContextId = undefined;
         state.routeUrl = after.get(0)?.url ?? target.url;
         // The agent has now observed the refused change; tolerate it from here on.
         if (state.learned) {
@@ -1400,7 +1461,13 @@ export class CooperationController implements ControlAuthority {
                 (f.events[0]?.sequence ?? f.human + 1) <= old.human + 1
               );
             }),
-          state: { ...this.stateView(state), mode: "ready" as const },
+          state: {
+            ...this.stateView(state, {
+              url: after.get(0)?.url ?? target.url,
+              title: target.title,
+            }),
+            mode: "ready" as const,
+          },
         };
         if (delta && baseline) {
           return {
@@ -1673,6 +1740,7 @@ export class CooperationController implements ControlAuthority {
       }
     }
     const epochs = new Map(states.map((state) => [state, state.epoch]));
+    const authorityRevisions = new Map(states.map((state) => [state, state.authorityRevision]));
     let sent = false;
     let revoked: string | undefined;
     const assert = () => {
@@ -1692,7 +1760,7 @@ export class CooperationController implements ControlAuthority {
           (revoked = "Task window control changed; wait and synchronize before changing tabs"),
         );
     };
-    const prepare = async () => {
+    const prepare = async (reconcilePrivateNav = false) => {
       assert();
       // Blank tabs have no collector. Other owned pages must confirm that no
       // human input was missed while a browser lookup/borrow approval was pending.
@@ -1701,6 +1769,25 @@ export class CooperationController implements ControlAuthority {
           if (state.bootstrap) continue;
           try {
             await this.prepareFrames(state, signal);
+            // An unshared target-policy Agent Window tab whose main document changed
+            // from the agent's own prior completed navigation (not a human address-bar
+            // navigation, which clears pendingAgentNavContextId via invalidate) can
+            // reconcile its frame table before opening/switching tabs instead of
+            // falsely failing as a mid-operation control takeover.
+            if (
+              reconcilePrivateNav &&
+              session.controlPolicy === "target" &&
+              state.pendingAgentNavContextId !== undefined &&
+              session.agentCreatedTabs.has(state.tabId) &&
+              !state.intervened &&
+              !state.held &&
+              !state.stopped &&
+              !this.humanActive(state) &&
+              state.authorityRevision === authorityRevisions.get(state)
+            ) {
+              epochs.set(state, state.epoch);
+              state.pendingAgentNavContextId = undefined;
+            }
           } catch (error) {
             // A blank page or an owned (non-borrowed) agent tab stuck on a settled
             // failed-load error page offers no live document or human input to miss.
@@ -1739,10 +1826,10 @@ export class CooperationController implements ControlAuthority {
       this.changed(state);
     }
     try {
-      await prepare();
+      await prepare(true);
       const result = await invoke(
         guardedRunner(cdp, {
-          prepare,
+          prepare: () => prepare(false),
           dispatch: () => {
             assert();
             sent = true;
@@ -1996,7 +2083,11 @@ export class CooperationController implements ControlAuthority {
       ? [...this.tabs.values()].find(
           (state) =>
             state.sessionId === params.session_id &&
-            (state.context?.id === params.context_id || state.baseline?.id === params.context_id),
+            (state.context?.id === params.context_id ||
+              state.baseline?.id === params.context_id ||
+              (isNavigationAction &&
+                targetPolicy &&
+                state.pendingAgentNavContextId === params.context_id)),
         )
       : undefined;
     if (
@@ -2108,15 +2199,39 @@ export class CooperationController implements ControlAuthority {
       params.capture_id !== undefined ||
       params.image_x !== undefined ||
       params.image_y !== undefined;
+    const privateAgentTab =
+      session.agentCreatedTabs.has(target.tabId) && !state.intervened && !state.held;
+    const privateTabClose =
+      req.method === "tool.tab_close" && privateAgentTab && params.observation_id === undefined;
+    const privateNavigation =
+      privateAgentTab && isNavigationAction && params.observation_id === undefined;
+    const chainedPrivateNavigation =
+      targetPolicy &&
+      privateNavigation &&
+      params.expect === undefined &&
+      !params.depends_on?.length &&
+      state.pendingAgentNavContextId !== undefined &&
+      (params.context_id === undefined || params.context_id === state.pendingAgentNavContextId);
+    const privateDeltaDrag =
+      req.method === "tool.drag" &&
+      params.target === undefined &&
+      privateAgentTab &&
+      params.observation_id === undefined;
     // Authorized by the control context plus explicit checks, not by a strict
-    // observation of the whole page.
+    // observation of the whole page. On unshared Agent Window tabs, explicit
+    // navigation, tab close, and DOM-anchored delta drags need only the active
+    // control context unless the caller passes an explicit observation_id to verify.
     const targeted =
       targetPolicy &&
       (scopedScript ||
+        privateNavigation ||
+        privateTabClose ||
         (policy.domTargeted &&
           !visual &&
           !!(primaryTarget?.ref || primaryTarget?.selector) &&
-          (req.method !== "tool.drag" || !!(params.target?.ref || params.target?.selector))));
+          (req.method !== "tool.drag" ||
+            !!(params.target?.ref || params.target?.selector) ||
+            privateDeltaDrag)));
     let sent = false;
     let finished = false;
     let revoked: string | undefined;
@@ -2131,6 +2246,9 @@ export class CooperationController implements ControlAuthority {
     // All of them in brief, so the caller can judge whether they matter to it.
     let observedSummary: ObservedChanges | undefined;
     let nativeInputStarted = false;
+    // Whether a native input event has been dispatched. A tool that changes the DOM
+    // marks input as started before any event is sent.
+    let nativeInputDispatched = false;
     const context = targetPolicy && !targeted ? state.baseline : state.context;
     const rootFrameId = context?.evidence?.rootFrameId;
     const mainDocumentRef = (ref: string) => {
@@ -2149,8 +2267,10 @@ export class CooperationController implements ControlAuthority {
     let mainDocumentAction =
       targeted &&
       (scopedScript ||
+        privateNavigation ||
+        privateTabClose ||
         (mainDocumentTarget(primaryTarget) &&
-          (req.method !== "tool.drag" || mainDocumentTarget(params.target)))) &&
+          (req.method !== "tool.drag" || mainDocumentTarget(params.target) || privateDeltaDrag))) &&
       expectations.every(({ target }) => !/^@?e\d+$/.test(target) || mainDocumentRef(target));
     const observedFramesChanged = () =>
       !unverified &&
@@ -2331,7 +2451,9 @@ export class CooperationController implements ControlAuthority {
       Number.isFinite(params.timeout_ms) &&
       params.timeout_ms > DEFAULT_FRAME_REPLY_MS
         ? Math.min(params.timeout_ms, MAX_FRAME_REPLY_MS)
-        : undefined;
+        : !isNavigationAction && params.timeout_ms === undefined
+          ? DEFAULT_SYNC_FRAME_REPLY_MS
+          : undefined;
     const verifyEvidence = async () => {
       if (!context || !verifiedFrames) throw new Error((revoked = "Synchronize before acting"));
       if (
@@ -2356,6 +2478,7 @@ export class CooperationController implements ControlAuthority {
         accessibilityLease: state.accessibilityLease,
         skipRender: true,
         conditionalSurfaceProbe: false,
+        ...this.hiddenChildReadOptions(state),
         onScene: (scene) => {
           evidence = observationEvidence(scene);
         },
@@ -2546,6 +2669,17 @@ export class CooperationController implements ControlAuthority {
       if (error) throw new ActionCheckError((checkFailure = error));
       assert();
     };
+    // A target's own scroll into view can make a virtual list re-bind its row slot
+    // to another record after verifyDecision passed. Check its row again before input
+    // and before a DOM write.
+    const verifyRows = async () => {
+      if (!targeted || script) return;
+      for (const node of [actionTarget, destinationTarget]) {
+        if (!node) continue;
+        const error = await checkTargetRow(cdp, node);
+        if (error) throw new ActionCheckError((checkFailure = error));
+      }
+    };
     const verifyExpectations = async () => {
       if (!expectations.length) return;
       const error = await checkExpectations(cdp, session, target, expectations);
@@ -2652,9 +2786,27 @@ export class CooperationController implements ControlAuthority {
         ? Math.max(200, Math.floor(params.timeout_ms / 2))
         : actionReplyTimeoutMs;
     const runEnteredAt = Date.now();
+    let chainedNavContextId: string | undefined;
     try {
       await this.refresh(state, undefined, false, entryReplyTimeoutMs, signal);
-      if (params.context_id && !bound) return invalidControlContext();
+      let chainedNavAuthorized = false;
+      if (
+        chainedPrivateNavigation &&
+        state.pendingAgentNavContextId !== undefined &&
+        !state.stopped &&
+        !state.held &&
+        !this.humanActive(state) &&
+        state.authorityRevision === authorityRevision
+      ) {
+        // Reconcile the document transition from the agent's own prior
+        // completed navigation (with zero human input or address-bar
+        // invalidation) so chained back/forward/reload commands proceed cleanly.
+        chainedNavAuthorized = true;
+        chainedNavContextId = state.pendingAgentNavContextId;
+        epoch = state.epoch;
+        state.pendingAgentNavContextId = undefined;
+      }
+      if (params.context_id && !bound && !chainedNavAuthorized) return invalidControlContext();
       initialRouteKey = routePathnameKey(state.frames.get(0)?.url ?? target.url);
       assert();
       if (
@@ -2669,11 +2821,12 @@ export class CooperationController implements ControlAuthority {
         assert();
       }
       if (
-        !context ||
-        !state.context ||
-        params.context_id !== state.context.id ||
-        context.epoch !== state.epoch ||
-        (!targetPolicy && !unverified && context.refs !== session.refStore.revision)
+        !chainedNavAuthorized &&
+        (!context ||
+          !state.context ||
+          params.context_id !== state.context.id ||
+          context.epoch !== state.epoch ||
+          (!targetPolicy && !unverified && context.refs !== session.refStore.revision))
       )
         return targetPolicy
           ? reportFailure("This action requires a valid control context from cooperate sync")
@@ -2681,7 +2834,7 @@ export class CooperationController implements ControlAuthority {
       if (
         targetPolicy &&
         !targeted &&
-        (params.observation_id !== context.observationId || context.consumed)
+        (!context || params.observation_id !== context.observationId || context.consumed)
       )
         return actionError(
           "observation_required",
@@ -2811,7 +2964,7 @@ export class CooperationController implements ControlAuthority {
           timeout_ms: Math.max(1, deadline - Date.now()),
         };
       if (!targetPolicy) state.context = undefined;
-      else if (!targeted && !context.consumed) {
+      else if (!targeted && context && !context.consumed) {
         context.consumed = true;
         restoreStrictObservation = true;
       }
@@ -2869,9 +3022,13 @@ export class CooperationController implements ControlAuthority {
                 await verifyDecision(false);
               } else if (req.method === "tool.press" && input?.type === "keydown") {
                 await verifyDecision(true);
-              } else if (expectations.length > 0) {
-                await verifyExpectations();
+              } else {
+                await verifyRows();
+                if (expectations.length > 0) await verifyExpectations();
               }
+            } else if (targeted && !nativeInputDispatched) {
+              // Fill marks its DOM mutation first, then scrolls and focuses in one step.
+              await verifyRows();
             }
           },
           finishInput: async (input) => {
@@ -2901,6 +3058,7 @@ export class CooperationController implements ControlAuthority {
               preparationHover ||= method === "Input.dispatchMouseEvent";
             }
             nativeInputStarted ||= startsInput || (targeted && primaryEffect(method));
+            nativeInputDispatched ||= startsInput;
           },
           verifyPointerTarget: async (node, point, offset) => {
             try {
@@ -2915,6 +3073,9 @@ export class CooperationController implements ControlAuthority {
             await this.refresh(state, undefined, false, actionReplyTimeoutMs, operationSignal);
             assert();
             if (targeted) {
+              // Select scrolls to its control before this point; fill does before its
+              // second write. Neither sends native input that would check the row.
+              if (!nativeInputDispatched) await verifyRows();
               if (!nativeInputStarted && expectations.length > 0) {
                 await verifyExpectations();
               }
@@ -3071,6 +3232,10 @@ export class CooperationController implements ControlAuthority {
         // DOM mutations; drop the cached baseline so the next cooperate sync
         // re-captures VOM with the newly visible hover surface.
         state.baseline = undefined;
+      }
+      if (completed && isNavigationAction && targetPolicy && privateAgentTab) {
+        state.pendingAgentNavContextId =
+          params.context_id ?? state.context?.id ?? chainedNavContextId ?? "";
       }
       return withUsedSelector(result);
     } catch (error) {

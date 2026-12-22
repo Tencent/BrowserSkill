@@ -1713,6 +1713,7 @@ impl EnhanceCoordinator {
                 .dialog_operations
                 .bind_daemon_operation(&session_id.0, physical_tab_id, op_id)
         });
+        let mut no_permit = None;
         let eval_fut = bidi.send_command_with_deadline(
             "script.evaluate",
             json!({
@@ -1721,7 +1722,11 @@ impl EnhanceCoordinator {
                 "awaitPromise": await_promise,
                 "resultOwnership": "none",
             }),
-            super::queue::dialog_deadline(timeout, Some(inflight.dialog_pending.subscribe())),
+            super::queue::dialog_deadline(
+                timeout,
+                Some(inflight.dialog_pending.subscribe()),
+                &mut no_permit,
+            ),
         );
         let cancel_tok = inflight.cancel_token();
         let eval_res = tokio::select! {
@@ -3836,6 +3841,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         }));
         let sid = SessionId("sess-owned".into());
@@ -3939,6 +3945,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&browser));
@@ -4026,6 +4033,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         }));
 
@@ -4113,6 +4121,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(Arc::clone(&reconnected));
@@ -4224,6 +4233,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         let ext_client = Arc::clone(&client);
@@ -4337,6 +4347,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         let ext_client = Arc::clone(&client);
@@ -4442,6 +4453,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         let ext_client = Arc::clone(&client);
@@ -4586,6 +4598,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
 

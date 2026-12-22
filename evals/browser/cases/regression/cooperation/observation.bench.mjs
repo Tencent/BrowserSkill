@@ -17,6 +17,8 @@ import { createMcpRegressionClient } from "./mcp-client.mjs";
 // Trace separately to avoid instrumentation in the headline latency numbers.
 const paired = process.env.BSK_BENCH_PAIRED === "1";
 const trace = process.env.BSK_BENCH_TRACE === "1";
+const input = process.env.BSK_BENCH_INPUT === "1";
+const withFrame = process.env.BSK_BENCH_FRAME === "1";
 const changes = trace || process.env.BSK_BENCH_CHANGES === "1";
 const cli = resolve(process.env.BSK_TEST_CLI ?? "target/release/bsk");
 const source = resolve(process.env.BSK_BENCH_EXTENSION ?? "apps/extension/dist/chrome-mv3");
@@ -53,9 +55,12 @@ const orders = `<h1>Orders</h1><form><label>Filter<input></label><button>Search<
 ${Array.from({ length: 200 }, (_, i) => `<tr><td>ORD-${2000 + i}</td><td>Customer ${i}</td><td>Processing</td><td><button onclick="document.querySelector('p').textContent='Selected '+this.textContent">View order ${i}</button></td></tr>`).join("")}
 </tbody></table>`;
 const form = `<form>${Array.from({ length: 160 }, (_, i) => `<input aria-label="Field ${i}" value="record-${i}">`).join("")}</form>`;
+const frame = withFrame
+  ? `<iframe title="Actions" srcdoc="${Array.from({ length: 100 }, (_, i) => `<button>Frame action ${i}</button>`).join("")}"></iframe>`
+  : "";
 const server = createServer((req, res) => {
   res.setHeader("content-type", "text/html; charset=UTF-8");
-  res.end("<!doctype html><title>Orders</title>" + (req.url === "/form" ? form : orders));
+  res.end("<!doctype html><title>Orders</title>" + (req.url === "/form" ? form : orders) + frame);
 });
 // Keep both synchronization points outside the timer in paired runs.
 async function rendezvous(message) {
@@ -65,6 +70,9 @@ async function rendezvous(message) {
 }
 
 const samples = {};
+let defaultCompact = false;
+let compactWaitPosts = false;
+const pageArgs = () => (defaultCompact ? ["--full", "--json"] : ["--json"]);
 async function measure(key, round, run) {
   if (paired) await rendezvous({ key, round });
   const start = performance.now();
@@ -119,6 +127,170 @@ async function changePage(send, url) {
   };
 }
 
+// Apply only against the exact previous receipt. Check reconstructed page text
+// against a subsequent full sync outside the measured input/receipt calls.
+async function checkCompactSync(key, i, sync, previous, expected) {
+  const receipt = JSON.parse(await measure(key, i, () => sync("--compact", "--json")));
+  return checkReceipt(key, i, sync, previous, expected, receipt);
+}
+
+async function checkReceipt(key, i, sync, previous, expected, receipt) {
+  let text = receipt.observation?.text;
+  if (receipt.observation_patch) {
+    assert.equal(receipt.previous_observation_id, previous.observation_id);
+    assert.equal(receipt.previous_context_id, previous.context_id);
+    assert(!receipt.unchanged && !receipt.vom_omitted);
+    if (defaultCompact || key.endsWith(".sync") || key === "orders.ticker") {
+      assert(!receipt.observation);
+    }
+    const lines = previous.observation.text.split("\n");
+    for (const patch of receipt.observation_patch.lines) {
+      assert.equal(lines[patch.line - 1], patch.previous);
+      lines[patch.line - 1] = patch.text;
+    }
+    if (text !== undefined) assert.equal(text, lines.join("\n"));
+    text = lines.join("\n");
+  }
+  assert(text.includes(expected));
+  const next = JSON.parse(await sync(...pageArgs()));
+  assert.equal(text, next.observation.text);
+  if (i >= 0 && receipt.observation_patch) {
+    samples[key].patches = (samples[key].patches ?? 0) + 1;
+  }
+  return next;
+}
+
+async function measureInput(session, sync, skipTracking, evaluate) {
+  let previous = JSON.parse(await sync(...pageArgs()));
+  for (let i = -2; i < rounds; i++) {
+    for (const [key, index] of [
+      ["click", 2],
+      ["click.inPage", 3],
+      ["press.inPage", 4],
+    ]) {
+      const label = "View order " + index;
+      const ref = previous.observation.text.match(new RegExp('(@e\\d+) button "' + label + '"'))[1];
+      const args = key === "press.inPage" ? ["press", "Enter", "--ref", ref] : ["click", ref];
+      args.push("--session", session, "--context", previous.context_id, "--json");
+      // A build predating the opt-out still performs the same in-page action.
+      if (key.endsWith(".inPage") && skipTracking) args.push("--no-popup-tracking");
+      await measure("orders." + key, i, () => bsk(...args));
+      previous = await checkCompactSync(
+        "orders." + key + ".sync",
+        i,
+        sync,
+        previous,
+        "Selected " + label,
+      );
+    }
+  }
+  // Default post-action receipts, with a separate full sync outside each timer.
+  for (const kind of ["step", "plan"]) {
+    for (let i = -2; i < rounds; i++) {
+      const index = (kind === "step" ? 6 : 10) + (i % 2 ? 0 : 2);
+      const click = (n) => {
+        const line = previous.observation.text
+          .split("\n")
+          .find((l) => l.includes('button "View order ' + n + '"'));
+        return { action: "click", ref: line.match(/@(e\d+)/)[1] };
+      };
+      const args =
+        kind === "step"
+          ? ["--action", "click", "--params", JSON.stringify({ ref: click(index).ref })]
+          : ["--steps", JSON.stringify([click(index - 1), click(index)])];
+      const key = "orders." + kind;
+      const result = JSON.parse(
+        await measure(key, i, () => bsk(kind, ...args, "--session", session)),
+      );
+      assert(result.ok);
+      if (kind === "step") assert.equal(result.rpc_calls, 2);
+      else assert.equal(result.completed, 2);
+      previous = await checkReceipt(
+        key,
+        i,
+        sync,
+        previous,
+        "Selected View order " + index,
+        result.post,
+      );
+    }
+  }
+  // Twelve distinct mutation batches at the same leaf, above the ten full
+  // uniqueness walks allowed per second. Only the final sync is timed.
+  for (let i = -2; i < rounds; i++) {
+    const marker = "Ticker-" + (i + 2) + "-";
+    for (let tick = 0; tick < 12; tick++) {
+      await evaluate('document.querySelector("#result").firstChild.data="' + marker + tick + '"');
+    }
+    previous = await checkCompactSync("orders.ticker", i, sync, previous, marker + "11");
+  }
+}
+
+// Adding a row forces a new baseline after each click. A preview must never
+// become a candidate for --baseline or replace the full saved observation.
+async function measureReviewPosts(session, sync) {
+  const saved = join(home, "reviews.json");
+  let count = 250;
+  const modes = defaultCompact
+    ? [
+        [],
+        ["--until-visible", "button"],
+        ["--save-full", saved],
+        ["--json"],
+        ["--full"],
+        ["--max-tokens", "100000"],
+        ["--match-text", "Review 249 "],
+      ]
+    : [[]];
+  for (const flags of modes) {
+    for (const kind of ["step", "plan"]) {
+      const full = JSON.parse(await sync(...pageArgs()));
+      const ref = full.observation.text.match(/@(e\d+) button "See more reviews"/)[1];
+      const args =
+        kind === "step"
+          ? ["--action", "click", "--params", JSON.stringify({ ref })]
+          : ["--steps", JSON.stringify([{ action: "click", ref }])];
+      const run = () => bsk(kind, ...args, "--session", session, ...flags);
+      const save = flags.includes("--save-full");
+      const wait = flags.includes("--until-visible");
+      const suffix = wait ? ".wait" : save ? ".save" : "";
+      const timed = !flags.length || wait || save;
+      const result = JSON.parse(
+        timed ? await measure("reviews." + kind + suffix, 0, run) : await run(),
+      );
+      const post = result.post;
+      assert(result.ok);
+      assert.equal(post.kind, "baseline");
+      const last = "Review " + count++ + " ";
+      if (defaultCompact && (!flags.length || (compactWaitPosts && (wait || save)))) {
+        assert(post.presentation.filtered && !post.presentation.complete);
+        assert(post.presentation.omitted_lines > 0 && post.observation.truncated);
+        assert.equal(post.observation.capture_truncated, false);
+        assert.equal(post.presentation.recover, "bsk sync --full");
+        if (post.presentation.strategy === "incremental_diff") {
+          assert(post.observation.text.includes("@vom-diff 1"));
+          assert(post.observation.text.includes(last));
+          assert(!post.observation.text.includes("Review 10 "));
+        } else {
+          assert(!post.observation.text.includes(last));
+          assert(post.observation.text.includes("See more reviews"));
+        }
+        const restored = JSON.parse(await sync("--full", "--json"));
+        assert(restored.observation.text.includes(last));
+      } else {
+        assert(post.observation.text.includes(last));
+        assert(!post.observation.truncated);
+      }
+      if (save) {
+        const file = JSON.parse(await readFile(saved, "utf8"));
+        assert(file.post.observation.text.includes(last));
+        assert(!file.post.observation.truncated);
+        await rm(saved);
+      }
+    }
+  }
+}
+
 let daemon;
 try {
   server.listen(0, "127.0.0.1");
@@ -128,8 +300,12 @@ try {
     async () => JSON.parse(await readFile(join(home, "daemon.json"), "utf8")).ws_port,
   );
   const extensionPath = await copyIsolatedExtension(source, join(home, "extension"), port);
-  const compact =
-    process.env.BSK_BENCH_COMPACT !== "0" && (await bsk("sync", "--help")).includes("--compact");
+  const syncHelp = await bsk("sync", "--help");
+  const slimDefault = syncHelp.includes("--full");
+  defaultCompact = syncHelp.includes("--no-compact");
+  compactWaitPosts = input && (await bsk("plan", "--help")).includes("Actions after --");
+  const compact = process.env.BSK_BENCH_COMPACT !== "0" && syncHelp.includes("--compact");
+  const skipTracking = input && (await bsk("click", "--help")).includes("--no-popup-tracking");
   await withChrome(
     {
       executable,
@@ -149,7 +325,12 @@ try {
         for (const page of ["orders", "form"]) {
           const url = "http://127.0.0.1:" + server.address().port + "/" + page;
           const opened = await measure(page + ".open.json", 0, () =>
-            bsk("open", url, "--json", ...(compact ? ["--compact"] : [])),
+            bsk(
+              "open",
+              url,
+              "--json",
+              ...(compact === defaultCompact ? [] : [compact ? "--compact" : "--full"]),
+            ),
           );
           const {
             session_id: session,
@@ -182,21 +363,45 @@ try {
                 );
                 const full = await measure("orders.full", i, () => sync());
                 assert(!capped.includes("unchanged=true") && !full.includes("unchanged=true"));
-                for (const output of [full, capped]) {
-                  assert(output.includes("ORD-2199"));
-                  assert.equal(output.match(/@e\d+ button "View order \d+"/g)?.length, 200);
-                  // Chrome can resize the viewport as the debugger banner appears.
+                assert(capped.includes("ORD-2199"));
+                assert.equal(capped.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                // Chrome can resize the viewport as the debugger banner appears.
+                assert.equal(
+                  capped.slice(capped.indexOf("@layers ")).trimEnd(),
+                  text.slice(text.indexOf("@layers ")).trimEnd(),
+                );
+                assert(full.includes("ORD-2199"));
+                if (full.includes("[presentation truncated=true")) {
+                  assert(full.length <= 13 * 1024);
+                  const restored = await sync("--full");
+                  assert.equal(restored.match(/@e\d+ button "View order \d+"/g)?.length, 200);
+                } else {
+                  assert.equal(full.match(/@e\d+ button "View order \d+"/g)?.length, 200);
                   assert.equal(
-                    output.slice(output.indexOf("@layers ")).trimEnd(),
+                    full.slice(full.indexOf("@layers ")).trimEnd(),
                     text.slice(text.indexOf("@layers ")).trimEnd(),
                   );
                 }
               }
               const normal = await measure(page + ".sync", i, () => sync());
-              assert(normal.includes(page === "orders" ? "ORD-2199" : "record-159"));
+              const marker = page === "orders" ? "ORD-2199" : "record-159";
+              if (slimDefault && normal.includes("unchanged=true")) {
+                assert.match(normal.split("\n")[0], /\bobs=o\d+\b/);
+                assert(!normal.includes("@vom 1") && !normal.includes(marker));
+                // Outside the measured call, check that the current page is recoverable.
+                assert((await sync("--full")).includes(marker));
+              } else {
+                assert(normal.includes(marker));
+              }
               if (page === "orders") {
                 const receipt = JSON.parse(await measure("orders.json", i, () => sync("--json")));
-                assert(receipt.unchanged && receipt.vom === receipt.observation.text);
+                assert(receipt.unchanged);
+                if (defaultCompact) {
+                  assert(receipt.vom_omitted && !receipt.observation && !("vom" in receipt));
+                  const expanded = JSON.parse(await sync("--no-compact", "--json"));
+                  assert.equal(expanded.vom, expanded.observation.text);
+                  assert(expanded.vom.includes(marker));
+                } else assert.equal(receipt.vom, receipt.observation.text);
                 await measure("orders.mcp", i, () => viaMcp(false));
               }
               if (compact) {
@@ -220,7 +425,7 @@ try {
                 }
               }
             }
-            const evaluate = (changes || page === "form") && (await changePage(send, url));
+            const evaluate = (changes || input || page === "form") && (await changePage(send, url));
             if (changes) {
               for (let i = -2; i < rounds; i++) {
                 const marker = "Revision-" + (i + 2);
@@ -234,10 +439,26 @@ try {
                 if (trace) await readTrace();
                 const output = await measure(page + ".changed", i, () => sync());
                 assert(!output.includes("unchanged=true"));
+                const isDiff = output.includes("strategy=incremental_diff");
+                if (withFrame && !isDiff)
+                  assert.equal(output.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
                 if (page === "orders") {
                   assert(output.includes("Order " + marker) && output.includes("View " + marker));
-                  assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
-                  assert(output.includes("ORD-2199"));
+                  if (isDiff) {
+                    assert(output.includes("@vom-diff 1"));
+                    const restored = await sync("--full");
+                    assert.equal(restored.match(/@e\d+ button "View /g)?.length, 200);
+                    assert(restored.includes("ORD-2199"));
+                    if (withFrame)
+                      assert.equal(restored.match(/@e\d+ button "Frame action \d+"/g)?.length, 100);
+                  } else if (output.includes("[presentation truncated=true")) {
+                    assert(output.includes("ORD-2199"));
+                    const restored = await sync("--full");
+                    assert.equal(restored.match(/@e\d+ button "View /g)?.length, 200);
+                  } else {
+                    assert.equal(output.match(/@e\d+ button "View /g)?.length, 200);
+                    assert(output.includes("ORD-2199"));
+                  }
                 } else {
                   assert(output.includes("Field " + marker) && output.includes("Tail-" + marker));
                 }
@@ -249,7 +470,12 @@ try {
                     return matches[0];
                   };
                   const [, domStart, domEnd] = one("DOMSnapshot.captureSnapshot");
-                  const [, axStart, axEnd] = one("Accessibility.getFullAXTree");
+                  const trees = calls.filter(
+                    ([method]) => method === "Accessibility.getFullAXTree",
+                  );
+                  assert.equal(trees.length, withFrame ? 2 : 1);
+                  const axStart = Math.min(...trees.map((entry) => entry[1]));
+                  const axEnd = Math.max(...trees.map((entry) => entry[2]));
                   // Includes decoding and live form enrichment in both schedules.
                   const identity = calls.find(
                     ([method, start]) =>
@@ -259,6 +485,9 @@ try {
                   assert(identity);
                   if (i >= 0) {
                     const timings = samples[page + ".changed"];
+                    (timings.domMs ??= []).push(domEnd - domStart);
+                    (timings.axMs ??= []).push(axEnd - axStart);
+                    (timings.afterTreesMs ??= []).push(identity[1] - Math.max(domEnd, axEnd));
                     (timings.captureMs ??= []).push(identity[1] - Math.min(domStart, axStart));
                     (timings.overlapMs ??= []).push(
                       Math.max(0, Math.min(domEnd, axEnd) - Math.max(domStart, axStart)),
@@ -282,6 +511,7 @@ try {
                   assert(receipt.observation.text.includes("ORD-2199") && !receipt.vom_omitted);
                 }
               }
+              if (input) await measureInput(session, sync, skipTracking, evaluate);
               const ref = text.match(/(@e\d+) button "View order 199"/)[1];
               await bsk("click", ref, "--session", session);
               assert(
@@ -289,6 +519,34 @@ try {
                   "Selected View order 199",
                 ),
               );
+              if (input) {
+                await evaluate(`(() => {
+                  const reviews = Array.from({ length: 250 }, (_, i) => {
+                    const row = document.createElement("p");
+                    row.textContent = "Review " + i + " " + "A fairly detailed product review. ".repeat(4);
+                    return row;
+                  });
+                  const button = document.createElement("button");
+                  button.textContent = "See more reviews";
+                  let count = reviews.length;
+                  button.onclick = () => {
+                    const row = document.createElement("p");
+                    row.textContent = "Review " + count++ + " " + "Another detailed product review. ".repeat(4);
+                    button.before(row);
+                  };
+                  document.body.replaceChildren(...reviews, button);
+                })()`);
+                const view = await measure("reviews.preview", 0, () => sync());
+                assert.match(view, /@e\d+ button "See more reviews"/);
+                if (defaultCompact) {
+                  assert(view.includes('recover="bsk sync --full"'));
+                  assert(!view.includes("Review 249 "));
+                  const expanded = await sync("--full");
+                  assert(expanded.includes("Review 249 ") && expanded.includes("Review 0 "));
+                  assert(!expanded.includes("omitted_lines="));
+                } else assert(view.includes("Review 249 "));
+                await measureReviewPosts(session, sync);
+              }
             }
           } finally {
             await bsk("close", "--session", session);
@@ -299,8 +557,12 @@ try {
             chrome: (await send("Browser.getVersion")).product,
             rounds,
             changes,
+            withFrame,
             trace,
             compact,
+            defaultCompact,
+            input,
+            skipTracking,
             samples,
           }),
         );

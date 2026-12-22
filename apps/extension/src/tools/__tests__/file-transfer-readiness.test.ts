@@ -98,6 +98,7 @@ async function fixture(kind: "upload" | "download", hidden = true) {
     },
     send: (async (_tabId, method, params) => {
       calls.push({ method, params });
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 3 };
       if (
         holdDisable &&
         method === "Emulation.setFocusEmulationEnabled" &&
@@ -468,6 +469,7 @@ it("wakes a hidden background tab before dispatching file-drop drag events", asy
   const cdp: CdpRunner = createStubCdpRunner({
     send: (async (_tabId, method, params) => {
       calls.push({ method, params });
+      if (method === "Page.createIsolatedWorld") return { executionContextId: 3 };
       if (
         method === "Runtime.evaluate" &&
         String((params as { expression?: string })?.expression).includes("requestAnimationFrame")

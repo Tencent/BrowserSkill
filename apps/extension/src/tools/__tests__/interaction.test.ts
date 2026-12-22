@@ -54,6 +54,7 @@ function makeFakeCdp(
     )
       return { result: { value: visibility() } };
     if (method === "Page.captureScreenshot") return { data: (await rendered()) ? "pixel" : "" };
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 3 };
     if (
       method === "Runtime.evaluate" &&
       String((params as { expression?: string })?.expression).includes("requestAnimationFrame")
@@ -895,12 +896,15 @@ describe("click input readiness", () => {
     );
     const restored = steps.indexOf("restoreBackgroundExecution");
     expect(steps.slice(0, restored)).toEqual(["visibility"]);
-    expect(steps.slice(restored, restored + 3)).toEqual([
+    expect(steps.slice(restored, restored + 5)).toEqual([
       "restoreBackgroundExecution",
       "visibility",
+      "Page.getFrameTree",
+      "Page.createIsolatedWorld",
       "frames",
     ]);
-    expect(steps.indexOf("Input.dispatchMouseEvent")).toBeGreaterThan(restored + 2);
+    expect(f.sent[restored + 4]?.params).toHaveProperty("contextId", 3);
+    expect(steps.indexOf("Input.dispatchMouseEvent")).toBeGreaterThan(restored + 4);
     expect(steps).not.toContain("Page.captureScreenshot");
     expect(steps).not.toContain("Page.bringToFront");
     expect(f.mouseCommands()).toHaveLength(3);

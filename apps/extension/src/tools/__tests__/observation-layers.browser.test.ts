@@ -256,7 +256,8 @@ function fixture(c: (typeof cases)[number]): string {
   <${tag} id="panel" ${c.role ? `role="${c.role}"` : ""} ${c.ariaModal || (c.modal && !c.native) ? 'aria-modal="true"' : c.role ? 'aria-modal="false"' : ""} ${c.ignored ? 'aria-hidden="true"' : ""}>
     <button id="inside">Panel action</button>
     ${c.position && c.modal ? '<canvas aria-label="Panel canvas" width="40" height="30"></canvas>' : ""}
-  </${tag}>`;
+  </${tag}>
+  ${c.position === "relative" ? '<ul role="listbox" style="position:absolute;top:60px;right:12px;z-index:60"><li role="option">Portal choice</li></ul>' : ""}`;
 }
 
 function partialOverlapFixture(): string {
@@ -402,7 +403,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
           ${
             c.position && c.modal && c.role
               ? `document.addEventListener('click', e => {
-            if (!document.querySelector('#panel').contains(e.target)) {
+            if (!e.target.closest('#panel, [role=listbox]')) {
               e.preventDefault(); e.stopImmediatePropagation();
             }
           }, true);`
@@ -442,6 +443,7 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser observation layers",
               expect(result.text, c.name).toContain('button "Panel action"');
             if (c.position && c.modal)
               expect(result.text, c.name).toContain('canvas "Panel canvas" [visual:screenshot]');
+            if (c.position === "relative") expect(result.text, c.name).toContain("Portal choice");
             if (c.backdrop) expect(result.text, c.name).toContain("L1 mask cover=100%");
             expect(result.text.includes("[visual:screenshot]"), c.name + "\n" + result.text).toBe(
               !blocked || Boolean(c.position && c.modal),

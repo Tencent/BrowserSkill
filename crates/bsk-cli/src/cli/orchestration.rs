@@ -265,25 +265,56 @@ pub fn check_explicit_session_browser_conflict(
     Ok(())
 }
 
+/// Benign Chrome prerender/bfcache documents (`inactive_document`) are outside
+/// the active page observation and do not invalidate predecessor reuse; active
+/// missing frames (`load_error`, `hidden_frame`, or untyped gaps) still block reuse.
+fn has_active_frame_gaps(reply: &Value) -> bool {
+    reply.get("frame_gaps").is_some_and(|gaps| {
+        gaps.as_array().is_none_or(|items| {
+            items
+                .iter()
+                .any(|gap| gap.get("reason").and_then(Value::as_str) != Some("inactive_document"))
+        })
+    })
+}
+
 /// Only a caller holding the immediately preceding full observation can
 /// opt out of replay. Waits may advance through unseen intermediate states.
-pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
-    reply["kind"] == "unchanged"
-        && reply["history_complete"] == true
+fn complete_cached_predecessor(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["history_complete"] == true
         && reply["previous_context_id"].is_string()
         && (!reply["observation_id"].is_string() || reply["previous_observation_id"].is_string())
-        && reply
-            .get("frame_gaps")
-            .is_none_or(|gaps| gaps.as_array().is_some_and(Vec::is_empty))
-        && reply["changes"].as_array().is_some_and(Vec::is_empty)
+        && !has_active_frame_gaps(reply)
         && reply.get("observation").is_none()
-        && reply.get("observation_patch").is_none()
         && meta.is_some_and(|m| {
             m.cache_reusable
-                && m.cached_vom.is_some()
+                && !m.cached_vom_unseen
+                && (m.cached_vom.is_some() || m.cached_vom_omitted)
                 && !m.cached_vom_truncated
                 && m.cached_vom_next_cursor.is_none()
         })
+}
+
+pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "unchanged"
+        && reply["changes"].as_array().is_some_and(Vec::is_empty)
+        && reply.get("observation_patch").is_none()
+        && complete_cached_predecessor(reply, meta)
+}
+
+/// The daemon only marks a delta reusable after checking its predecessor,
+/// budget, line numbers and old text against the cached observation.
+pub fn can_return_text_patch(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "delta"
+        && reply["observation_id"].is_string()
+        && reply["previous_observation_id"].is_string()
+        && reply["changes"].as_array().is_some_and(|changes| {
+            !changes.is_empty() && changes.iter().all(|change| change["kind"] == "text")
+        })
+        && reply["observation_patch"]["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty())
+        && complete_cached_predecessor(reply, meta)
 }
 
 /// Hydrate `/observation/*` fields from [`ScopeResultMeta`] when `cache_reusable`
@@ -344,6 +375,7 @@ mod tests {
 
     fn base_click() -> ClickParams {
         ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,
@@ -486,11 +518,14 @@ mod tests {
             short_ctx: Some("c1".into()),
             short_obs: Some("o1".into()),
             cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
+            cached_vom_omitted: false,
             cached_vom_truncated: true,
             cached_vom_next_cursor: Some("cur-2".into()),
             cached_url: Some("https://example.test/app".into()),
             cached_title: Some("App".into()),
             cache_reusable: true,
+            cached_vom_unseen: false,
+            incremental_diff: None,
         };
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
         assert_eq!(

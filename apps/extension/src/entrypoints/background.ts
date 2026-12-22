@@ -168,6 +168,8 @@ export default defineBackground(() => {
   const cooperation = attachCooperation(
     sessions,
     (tabId) => {
+      // A hand-back can happen after the last tabs.onUpdated for an external link.
+      windowRouting.resumeDeferred();
       void chrome.tabs
         .get(tabId)
         .then((tab) => pushOverlayStateForTab(tabId, tab.windowId))
@@ -187,12 +189,13 @@ export default defineBackground(() => {
       void ensureOverlayInjected(details.tabId, { documentId: details.documentId });
     },
   );
-  // Default collaboration is always present; only explicit help or recording
-  // suspends routing of unrelated tabs out of the task window.
+  // Default collaboration is always present; explicit help, recording, or user-held
+  // control suspends routing of unrelated tabs out of the task window.
   const windowRouting = new AgentWindowRouting(
     sessions,
     chrome,
     (id) => hasActiveHelp(id) || hasActiveRecording(id),
+    (id) => cooperation.isUserHeld(id),
   );
   attachLongScreenshot({
     isTabBusy: (tabId) => sessions.list().some((session) => isAgentControlledTab(session, tabId)),
@@ -331,22 +334,22 @@ export default defineBackground(() => {
   chrome.webNavigation.onBeforeNavigate.addListener((details) => {
     if (details.frameId !== 0) return;
     if (cdpBlockedUrlReason(details.url))
-      void video.stopTab(details.tabId, "capture_failed").catch(() => {});
-    else void video.navigationStarted(details.tabId, details.timeStamp).catch(() => {});
+      void video.stopTab(details.tabId, "capture_failed")?.catch(() => {});
+    else void video.navigationStarted(details.tabId, details.timeStamp)?.catch(() => {});
   });
   chrome.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId === 0)
-      void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
+      void video.navigationSettled(details.tabId, details.timeStamp)?.catch(() => {});
   });
   chrome.webNavigation.onErrorOccurred.addListener((details) => {
     if (details.frameId === 0)
-      void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
+      void video.navigationSettled(details.tabId, details.timeStamp)?.catch(() => {});
   });
   if (typeof chrome.debugger?.onDetach?.addListener === "function") {
     chrome.debugger.onDetach.addListener((source) => {
       if (source.tabId !== undefined) debug.stopTab(source.tabId, "debugger_detached");
       if (source.tabId !== undefined)
-        void video.stopTab(source.tabId, "debugger_detached").catch(() => {});
+        void video.stopTab(source.tabId, "debugger_detached")?.catch(() => {});
     });
   }
   // On Firefox (Plan B / D10), never register `<all_urls>` dynamic content scripts;
@@ -355,7 +358,10 @@ export default defineBackground(() => {
     liveSessions: () => (firefox ? 0 : sessions.list().length),
     activeRecordings: () => (firefox ? 0 : (activeRecordingCount() ?? 0)),
   });
-  subscribeActiveRecordings?.(() => runtimeScripts.sync());
+  subscribeActiveRecordings?.(() => {
+    windowRouting.resumeDeferred();
+    return runtimeScripts.sync();
+  });
   const popupSnapshotRefreshers = new Set<() => void>();
   const controlModes = new Map<string, OverlayMode>();
   const minimizedControlSessions = new Set<string>();
@@ -453,16 +459,42 @@ export default defineBackground(() => {
     return ctx !== null && isAgentControlledTab(ctx, tabId);
   }
 
-  async function pushOverlayStateForTab(tabId: number, windowId?: number): Promise<void> {
+  const OVERLAY_MESSAGE_TIMEOUT_MS = 1_000;
+  const inflightOverlayPushes = new Map<number, Promise<void>>();
+  const queuedOverlayPushes = new Map<number, number | undefined>();
+
+  async function runOverlayPushForTab(tabId: number, windowId?: number): Promise<void> {
     if (isControlledTabInWindow(tabId, windowId)) {
       await ensureOverlayInjected(tabId);
     }
     const state = overlayStateForTab(tabId, windowId);
     try {
-      await sendTabMessageBounded(tabId, state);
+      await sendTabMessageBounded(tabId, state, OVERLAY_MESSAGE_TIMEOUT_MS, { frameId: 0 });
     } catch {
       // Restricted pages and uninjected free tabs cannot receive messages.
     }
+  }
+
+  function pushOverlayStateForTab(tabId: number, windowId?: number): Promise<void> {
+    if (inflightOverlayPushes.has(tabId)) {
+      queuedOverlayPushes.set(tabId, windowId);
+      return inflightOverlayPushes.get(tabId)!;
+    }
+    const run = (async () => {
+      try {
+        let nextWindowId = windowId;
+        while (true) {
+          await runOverlayPushForTab(tabId, nextWindowId);
+          if (!queuedOverlayPushes.has(tabId)) break;
+          nextWindowId = queuedOverlayPushes.get(tabId);
+          queuedOverlayPushes.delete(tabId);
+        }
+      } finally {
+        inflightOverlayPushes.delete(tabId);
+      }
+    })();
+    inflightOverlayPushes.set(tabId, run);
+    return run;
   }
 
   async function pushOverlayStateForWindow(windowId: number): Promise<void> {
@@ -545,6 +577,7 @@ export default defineBackground(() => {
   });
   chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
     forgetOverlayInjectedTab(tabId);
+    queuedOverlayPushes.delete(tabId);
     void video.stopTab(tabId, "tab_closed").catch(() => {});
     debug.stopTab(tabId, "tab_closed");
     const closedSessions = sessions.forgetClosedTab(tabId, {
@@ -569,6 +602,7 @@ export default defineBackground(() => {
   });
   chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
     forgetOverlayInjectedTab(removedTabId);
+    queuedOverlayPushes.delete(removedTabId);
     const replacedSessions = sessions.replaceTab(addedTabId, removedTabId);
     windowRouting.handleTabReplaced(addedTabId, removedTabId);
     cdp.replaceTab(addedTabId, removedTabId);
@@ -619,7 +653,7 @@ export default defineBackground(() => {
             type: OVERLAY_AUTOMATION_BYPASS,
             enabled,
           },
-          undefined,
+          OVERLAY_MESSAGE_TIMEOUT_MS,
           { frameId: 0 },
         );
       } catch {

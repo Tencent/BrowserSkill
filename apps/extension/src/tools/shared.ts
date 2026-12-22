@@ -62,6 +62,7 @@ export interface ResolvedTargetTab {
   active: boolean;
   url?: string;
   pendingUrl?: string;
+  title?: string;
 }
 
 export type { DialogCursor, FrameDocumentGraphOptions };
@@ -925,7 +926,10 @@ export async function resolveTargetTab(
 
 function isExcludedImplicitTarget(ctx: SessionContext, tabId: number): boolean {
   return (
-    ((ctx.pendingRoutingTabs?.has(tabId) ?? false) && !isAgentControlledTab(ctx, tabId)) ||
+    (((ctx.pendingRoutingTabs?.has(tabId) ?? false) ||
+      (ctx.userAddedTabs?.has(tabId) ?? false) ||
+      Boolean(ctx.remote)) &&
+      !isAgentControlledTab(ctx, tabId)) ||
     (ctx.temporaryInputTabs?.has(tabId) ?? false)
   );
 }
@@ -971,6 +975,7 @@ async function resolveVisibleTargetTab(
       active: tab.active === true,
       url: tab.url,
       pendingUrl: tab.pendingUrl,
+      title: tab.title,
     };
   }
   const tabs = await api.query({ active: true, windowId: ctx.agentWindowId });
@@ -1007,6 +1012,7 @@ async function resolveVisibleTargetTab(
     active: first.active === true,
     url: first.url,
     pendingUrl: first.pendingUrl,
+    title: first.title,
   };
 }
 
@@ -1076,6 +1082,7 @@ function resolvedTargetFromChromeTab(
     windowId: typeof tab.windowId === "number" ? tab.windowId : fallbackWindowId,
     active: tab.active === true,
     url: tab.url,
+    title: tab.title,
   };
 }
 

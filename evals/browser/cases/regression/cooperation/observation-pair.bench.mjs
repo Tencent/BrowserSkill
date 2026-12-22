@@ -1,4 +1,5 @@
-// Compare two extension builds under the same CLI and changing host load.
+// Compare two extension builds under changing host load. A separate baseline
+// CLI is optional when the comparison also covers CLI output or input flags.
 // Each worker owns a separate daemon, extension copy, and Chrome profile.
 // Only one timed command runs at a time. Alternate the leader each round.
 import assert from "node:assert/strict";
@@ -12,6 +13,9 @@ const workers = [before, process.env.BSK_BENCH_EXTENSION].map((extension, index)
   const worker = fork(new URL("./observation.bench.mjs", import.meta.url), [], {
     env: {
       ...process.env,
+      ...(index === 0 && process.env.BSK_BENCH_BASE_CLI
+        ? { BSK_TEST_CLI: process.env.BSK_BENCH_BASE_CLI }
+        : {}),
       BSK_BENCH_EXTENSION: extension ?? "apps/extension/dist/chrome-mv3",
       BSK_BENCH_CHANGES: "1",
       BSK_BENCH_PAIRED: "1",

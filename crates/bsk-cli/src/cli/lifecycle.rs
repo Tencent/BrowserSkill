@@ -4,7 +4,7 @@
 //! to maximize LLM prompt prefix cache hit rates across turns.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use anyhow::Context;
@@ -40,9 +40,8 @@ const WAIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 
 #[derive(Debug, Clone, Args)]
 pub struct OpenArgs {
-    /// In JSON, emit the VOM once in observation.text and omit the duplicate vom field.
-    #[arg(long)]
-    pub compact: bool,
+    #[command(flatten)]
+    pub output: super::PageOutput,
 
     /// Destination URL to open.
     pub url: String,
@@ -95,17 +94,15 @@ pub struct OpenArgs {
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
     pub timeout_ms: Option<u32>,
 
-    /// Token budget for the VOM observation.
+    /// Token budget for capture (0 = unbounded). Human output remains bounded.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct SyncArgs {
-    /// Omit a fully cached unchanged VOM if you hold the previous observation.
-    /// JSON includes full text only in observation.text.
-    #[arg(long)]
-    pub compact: bool,
+    #[command(flatten)]
+    pub output: super::PageOutput,
 
     /// Explicit session ID (omit to resolve via caller scope).
     #[arg(long)]
@@ -135,17 +132,38 @@ pub struct SyncArgs {
     #[arg(long = "timeout-ms", value_parser = clap::value_parser!(u32).range(1..=120_000))]
     pub timeout_ms: Option<u32>,
 
-    /// Token budget for the VOM observation.
+    /// Token budget for capture (0 = unbounded). Human output remains bounded.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+
+    /// Read a live 1-based VOM window (up to 8 KiB). Use --find if the page changed.
+    #[arg(long, conflicts_with_all = ["find", "match_text"], value_parser = clap::value_parser!(u32).range(1..))]
+    pub start_line: Option<u32>,
+
+    /// Number of lines to request with --start-line (default 100).
+    #[arg(long, requires = "start_line", value_parser = clap::value_parser!(u32).range(1..=2000))]
+    pub line_count: Option<u32>,
+
+    /// Save the unfiltered observation before display limits to a new local JSON file for bsk view.
+    #[arg(long, value_name = "FILE")]
+    pub save_full: Option<std::path::PathBuf>,
+
+    /// Return only VOM lines matching this case-insensitive literal, with ancestors and nearby context (repeatable).
+    #[arg(
+        long = "find",
+        value_name = "TEXT",
+        value_parser = nonempty_single_line,
+        conflicts_with = "match_text"
+    )]
+    pub find: Vec<String>,
 
     /// Fold stateless numbered fallback buttons outside literal-match windows (repeatable).
     #[arg(long = "match-text", value_parser = nonempty_single_line)]
     pub match_text: Vec<String>,
 
-    /// Keep numbered fallback buttons within this many lines around each `--match-text`.
-    #[arg(long = "context-lines", default_value_t = 12, value_parser = clap::value_parser!(u32).range(0..=200))]
-    pub context_lines: u32,
+    /// Context lines to keep around each `--find` (default 4) or `--match-text` (default 12) match.
+    #[arg(long = "context-lines", value_parser = clap::value_parser!(u32).range(0..=200))]
+    pub context_lines: Option<u32>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -241,18 +259,27 @@ pub fn dispatch_open(
         ));
     }
 
+    let unbounded = args.max_tokens == Some(0);
+    let full = args.output.full || unbounded;
+    let compact = args.output.is_compact() && !unbounded;
+    let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
     let reply = settled_sync_with_conditions(
-        &info.sock_path,
+        &info,
         &aux_ctx,
         Some(session_id.as_str()),
         Some(nav_reply.tab_id),
         ControlPolicy::Auto,
-        args.max_tokens,
+        effective_max_tokens,
         args.wait_for.as_deref(),
         args.wait_not.as_deref(),
         wait_budget,
         "committed",
+        full,
+        SyncIpcOptions {
+            compact_vom: compact && args.wait_for.is_none() && args.wait_not.is_none(),
+            publish_baseline: args.wait_for.is_none() && args.wait_not.is_none(),
+        },
     )?;
 
     render_state_receipt(
@@ -265,7 +292,10 @@ pub fn dispatch_open(
             .or(Some(nav_reply.url.as_str())),
         None,
         ReceiptOptions {
-            compact: args.compact,
+            compact,
+            full,
+            has_wait_conditions: args.wait_for.is_some() || args.wait_not.is_some(),
+            explicit_budget: args.max_tokens.is_some(),
             ..Default::default()
         },
         format,
@@ -287,19 +317,45 @@ pub fn dispatch_sync(
     let aux_ctx = op_ctx.without_action_metadata();
     let control_policy = ControlPolicy::from(args.policy);
 
+    let unbounded = args.max_tokens == Some(0);
+    let full = args.output.full || unbounded;
+    let compact = args.output.is_compact() && !unbounded;
+    let saved = args
+        .save_full
+        .as_deref()
+        .map(|path| {
+            cooperate::saved_reply::SavedReply::prepare(path)
+                .map(|pending| (pending, path))
+                .map_err(|err| {
+                    CliError::file_validation(
+                        err,
+                        "use a new --save-full path in a writable directory",
+                    )
+                })
+        })
+        .transpose()?;
+    let has_find = !args.find.is_empty();
+    let filtered = has_find || !args.match_text.is_empty() || args.start_line.is_some();
+    let effective_max_tokens = super::effective_max_tokens(args.max_tokens);
     let info = ensure_daemon().context("ensure daemon is running")?;
     let wait_budget = args.timeout_ms.unwrap_or(DEFAULT_WAIT_BUDGET_MS);
+    let context_lines = args.context_lines.unwrap_or(if has_find { 4 } else { 12 });
     let reply = settled_sync_with_conditions(
-        &info.sock_path,
+        &info,
         &aux_ctx,
         args.session.as_deref(),
         args.tab_id,
         control_policy,
-        args.max_tokens,
+        effective_max_tokens,
         args.wait_for.as_deref(),
         args.wait_not.as_deref(),
         wait_budget,
         "none",
+        full || has_find || args.start_line.is_some() || saved.is_some(),
+        SyncIpcOptions {
+            compact_vom: compact && !has_wait_conditions && !filtered && saved.is_none(),
+            publish_baseline: !has_wait_conditions && !filtered,
+        },
     )?;
 
     render_state_receipt(
@@ -310,10 +366,17 @@ pub fn dispatch_sync(
         None,
         ReceiptOptions {
             sync: true,
-            compact: args.compact,
+            compact,
+            full,
             has_wait_conditions,
+            explicit_budget: args.max_tokens.is_some(),
+            window: args
+                .start_line
+                .map(|first| (first, args.line_count.unwrap_or(100))),
+            saved,
+            find: &args.find,
             match_text: &args.match_text,
-            context_lines: args.context_lines,
+            context_lines,
         },
         format,
     )
@@ -452,7 +515,7 @@ fn resolve_or_start_open_session(
         bind_scope: true,
         reuse_or_start_scope: true,
         explicit_incognito: args.incognito,
-        return_scope_meta: false,
+        ..Default::default()
     };
 
     match ctx.call_envelope::<Value, StartReply>(
@@ -503,9 +566,15 @@ fn verify_explicit_session_browser(
     .map_err(CliError::from_rpc)
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SyncIpcOptions {
+    compact_vom: bool,
+    publish_baseline: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn settled_sync_with_conditions(
-    sock: &Path,
+    daemon: &crate::daemon::info::DaemonInfo,
     ctx: &business_rpc::ClientContext,
     explicit_session: Option<&str>,
     tab_id: Option<i64>,
@@ -515,9 +584,10 @@ fn settled_sync_with_conditions(
     wait_not: Option<&str>,
     wait_budget_ms: u32,
     prior_effect_state: &'static str,
+    require_vom: bool,
+    ipc_opts: SyncIpcOptions,
 ) -> Result<SyncedState, CliError> {
-    let sock_buf: PathBuf = sock.to_path_buf();
-    settled_sync_with_conditions_using(
+    settled_sync_with_output(
         explicit_session,
         tab_id,
         control_policy,
@@ -526,14 +596,17 @@ fn settled_sync_with_conditions(
         wait_not,
         wait_budget_ms,
         prior_effect_state,
-        |prefix, method, req_val, meta| {
+        require_vom,
+        |prefix, method, req_val, mut meta| {
+            meta.compact_vom = ipc_opts.compact_vom && meta.return_scope_meta;
+            meta.publish_baseline = ipc_opts.publish_baseline && meta.return_scope_meta;
             let ipc_timeout = super::cooperate::cooperate_rpc_ipc_timeout(&method, &req_val);
             ctx.call_envelope(
-                sock_buf.clone(),
+                daemon.sock_path.clone(),
                 prefix,
                 method,
                 Some(req_val),
-                meta,
+                meta.for_daemon(daemon),
                 ipc_timeout,
             )
         },
@@ -551,6 +624,40 @@ pub(crate) fn settled_sync_with_conditions_using(
     wait_not: Option<&str>,
     wait_budget_ms: u32,
     prior_effect_state: &'static str,
+    call_rpc: impl FnMut(
+        &'static str,
+        Method,
+        Value,
+        IpcRequestMeta,
+    ) -> Result<(Value, IpcResponseMeta), CliError>,
+    pause: impl FnMut(Duration),
+) -> Result<SyncedState, CliError> {
+    settled_sync_with_output(
+        explicit_session,
+        tab_id,
+        control_policy,
+        max_tokens,
+        wait_for,
+        wait_not,
+        wait_budget_ms,
+        prior_effect_state,
+        false,
+        call_rpc,
+        pause,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn settled_sync_with_output(
+    explicit_session: Option<&str>,
+    tab_id: Option<i64>,
+    control_policy: ControlPolicy,
+    max_tokens: Option<u32>,
+    wait_for: Option<&str>,
+    wait_not: Option<&str>,
+    wait_budget_ms: u32,
+    prior_effect_state: &'static str,
+    require_vom: bool,
     mut call_rpc: impl FnMut(
         &'static str,
         Method,
@@ -580,7 +687,12 @@ pub(crate) fn settled_sync_with_conditions_using(
             &mut call_rpc,
         )?;
 
-        if wait_for.is_none() && wait_not.is_none() {
+        // A field-only delta may invalidate the daemon cache. For --full, recover
+        // through the same pinned snapshot + sync as a wait, never with stale refs.
+        if wait_for.is_none()
+            && wait_not.is_none()
+            && (!require_vom || authoritative_full_vom(&state).is_some())
+        {
             if let Some(obj) = state.reply.as_object_mut() {
                 obj.remove("settle");
             }
@@ -649,11 +761,20 @@ pub(crate) fn settled_sync_with_conditions_using(
                 )?;
                 carried.absorb(&state.reply);
                 state = resynced;
-                if authoritative_full_vom(&state).is_none() && start.elapsed() < deadline {
+                if authoritative_full_vom(&state).is_none()
+                    && (require_vom || start.elapsed() < deadline)
+                {
                     // Another caller synchronized in between; poll again rather
                     // than return a frame without the page it was checked against.
                     carried.absorb(&state.reply);
-                    pause(WAIT_POLL_INTERVAL.min(deadline - start.elapsed()));
+                    if start.elapsed() >= deadline {
+                        return Err(CliError::from_rpc(RpcError {
+                            code: ErrorCode::Timeout,
+                            message: "could not obtain the current observation".into(),
+                            data: Some(json!({"effect_state":prior_effect_state})),
+                        }));
+                    }
+                    pause(WAIT_POLL_INTERVAL.min(deadline.saturating_sub(start.elapsed())));
                     continue;
                 }
             }
@@ -667,6 +788,9 @@ pub(crate) fn settled_sync_with_conditions_using(
         let elapsed = start.elapsed();
         if elapsed >= deadline {
             let mut unmet = Vec::new();
+            if require_vom && evaluation.is_none() {
+                unmet.push("current observation".to_owned());
+            }
             if !for_ok && let Some(w) = wait_for {
                 unmet.push(format!("--wait-for {w:?}"));
             }
@@ -1043,7 +1167,12 @@ fn format_activity_lines(reply: &Value) -> Vec<String> {
 struct ReceiptOptions<'a> {
     sync: bool,
     compact: bool,
+    full: bool,
+    explicit_budget: bool,
     has_wait_conditions: bool,
+    window: Option<(u32, u32)>,
+    saved: Option<(cooperate::saved_reply::SavedReply, &'a Path)>,
+    find: &'a [String],
     match_text: &'a [String],
     context_lines: u32,
 }
@@ -1082,7 +1211,12 @@ fn format_state_receipt(
     let ReceiptOptions {
         sync,
         compact,
+        full,
+        explicit_budget,
         has_wait_conditions,
+        saved,
+        window,
+        find,
         match_text,
         context_lines,
     } = options;
@@ -1102,23 +1236,90 @@ fn format_state_receipt(
     // Hydrate `observation.text` (along with `cached_vom_truncated` and
     // `cached_vom_next_cursor`) from `ScopeResultMeta` when `cache_reusable`
     // confirms an exact unchanged or text-delta-patched predecessor (`bsk open`,
-    // `bsk sync --json`, or `bsk sync --match-text`). Plain human `bsk sync` on
-    // `delta` (without `--match-text` or `--json`) stays slim; unpatched field
-    // deltas set `cache_reusable = false` and `cached_vom = None`, so stale VOM
-    // is never resurrected.
-    let omit = compact
+    // `bsk sync --json`, `bsk sync --full`, `bsk sync --find`, `bsk sync --match-text`,
+    // or `bsk sync --wait-for/--wait-not`). Plain human `bsk sync` on `unchanged`
+    // or `delta` stays slim. Paging and saving need the entire source. Unpatched field deltas
+    // set `cache_reusable = false` and `cached_vom = None`, so stale VOM is never
+    // resurrected.
+    let reuse = compact
         && sync
         && !has_wait_conditions
         && match_text.is_empty()
-        && !carried_activity
-        && super::orchestration::can_omit_cached_vom(reply, meta);
+        && find.is_empty()
+        && window.is_none()
+        && saved.is_none()
+        && !carried_activity;
+    let omit = reuse && super::orchestration::can_omit_cached_vom(reply, meta);
+    let patch = reuse
+        && matches!(format, Format::Json)
+        && super::orchestration::can_return_text_patch(reply, meta);
+    let must_hydrate_cached = meta.is_some_and(|m| {
+        m.cached_vom_unseen
+            || (compact
+                && unchanged
+                && (m.cached_vom_truncated || m.cached_vom_next_cursor.is_some()))
+    });
     let hydrated_from_cache = !omit
-        && (!sync || unchanged || !match_text.is_empty() || matches!(format, Format::Json))
+        && !patch
+        && (!sync
+            || full
+            || saved.is_some()
+            || window.is_some()
+            || must_hydrate_cached
+            || has_wait_conditions
+            || !find.is_empty()
+            || !match_text.is_empty()
+            || matches!(format, Format::Json))
         && cache_reusable
         && super::orchestration::hydrate_cached_observation(reply, meta);
 
-    if !match_text.is_empty() {
-        cooperate::presentation::filter(reply, match_text, context_lines as usize);
+    // Save the hydrated observation before any display projection. Only explicit
+    // saves touch disk, and publication never overwrites an existing file.
+    let saved_path = saved.as_ref().map(|(_, path)| *path);
+    if let Some((pending, _)) = saved {
+        let session = meta
+            .map(|m| m.session_id.as_str())
+            .filter(|id| !id.is_empty())
+            .or(fallback_session)
+            .unwrap_or_default();
+        if reply
+            .pointer("/observation/text")
+            .and_then(Value::as_str)
+            .is_none()
+        {
+            return Err(CliError::Local(anyhow::anyhow!(
+                "no observation available to save"
+            )));
+        }
+        super::observation_view::attach(reply, session, None);
+        if hydrated_from_cache {
+            reply["observation_origin"]["kind"] = if is_delta { "merged" } else { "reused" }.into();
+        }
+        pending
+            .finish(reply)
+            .context("save unfiltered sync observation")?;
+    }
+
+    if let Some((first, count)) = window {
+        cooperate::line_view::window(reply, first, count);
+    } else if !find.is_empty() {
+        cooperate::presentation::find(
+            reply,
+            find,
+            context_lines as usize,
+            !full || matches!(format, Format::Human),
+        );
+    } else if !match_text.is_empty() {
+        let limit = match format {
+            Format::Human => cooperate::line_view::PAGE_BYTES,
+            Format::Json => usize::MAX,
+        };
+        cooperate::presentation::filter_with_limit(
+            reply,
+            match_text,
+            context_lines as usize,
+            limit,
+        );
     }
 
     let session_id = meta
@@ -1171,14 +1372,25 @@ fn format_state_receipt(
         .unwrap_or("");
     let obs_truncated = reply
         .pointer("/observation/truncated")
-        .and_then(Value::as_bool);
+        .and_then(Value::as_bool)
+        .or_else(|| {
+            (matches!(format, Format::Human) && unchanged && cache_reusable)
+                .then(|| meta.filter(|m| m.cached_vom_truncated).map(|_| true))
+                .flatten()
+        });
     let obs_capture_truncated = reply
         .pointer("/observation/capture_truncated")
         .and_then(Value::as_bool);
     let obs_next_cursor = reply
         .pointer("/observation/next_cursor")
         .and_then(Value::as_str)
-        .filter(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            (matches!(format, Format::Human) && unchanged && cache_reusable)
+                .then(|| meta.and_then(|m| m.cached_vom_next_cursor.as_deref()))
+                .flatten()
+                .filter(|s| !s.is_empty())
+        });
 
     match format {
         Format::Json => {
@@ -1191,11 +1403,18 @@ fn format_state_receipt(
                 "url": url,
                 "title": title,
             });
+            if let Some(path) = saved_path {
+                out["full_output_path"] = json!(path);
+            }
             if !compact {
                 out["vom"] = Value::String(vom.to_owned());
             }
-            if omit {
-                out["vom_omitted"] = Value::Bool(true);
+            if omit || patch {
+                if patch {
+                    out["observation_patch"] = reply["observation_patch"].clone();
+                } else {
+                    out["vom_omitted"] = Value::Bool(true);
+                }
                 out["previous_context_id"] = reply["previous_context_id"].clone();
                 if let Some(id) = reply.get("previous_observation_id") {
                     out["previous_observation_id"] = id.clone();
@@ -1254,16 +1473,19 @@ fn format_state_receipt(
         }
         Format::Human => {
             let mut rendered = String::new();
-            let quoted_url = serde_json::to_string(url).unwrap_or_else(|_| "\"\"".into());
-            let quoted_title = serde_json::to_string(title).unwrap_or_else(|_| "\"\"".into());
+            let quoted_url = cooperate::line_view::quote_field(url);
+            let quoted_title = cooperate::line_view::quote_field(title);
             let mut extra_flags = String::new();
+            if let Some(obs) = short_obs.or(observation_id) {
+                let _ = write!(extra_flags, " obs={obs}");
+            }
             if sync && unchanged {
                 extra_flags.push_str(" unchanged=true");
             } else if is_delta {
                 extra_flags.push_str(" delta=true");
             }
-            if compact && let Some(obs) = short_obs.or(observation_id) {
-                let _ = write!(extra_flags, " obs={obs}");
+            if let Some(path) = saved_path {
+                let _ = write!(extra_flags, " full_output_path={}", json!(path));
             }
             if omit {
                 extra_flags.push_str(" vom_omitted=true");
@@ -1282,7 +1504,42 @@ fn format_state_receipt(
                 rendered,
                 "[state session={session_id} tab={tab_id} ctx={short_ctx}{extra_flags} url={quoted_url} title={quoted_title}]"
             );
-            if !vom.is_empty() {
+            let preview_eligible = compact
+                && !explicit_budget
+                && !has_wait_conditions
+                && window.is_none()
+                && find.is_empty()
+                && match_text.is_empty()
+                && obs_truncated != Some(true)
+                && obs_capture_truncated != Some(true)
+                && obs_next_cursor.is_none()
+                && (!history_incomplete || kind.as_deref() == Some("baseline"));
+            if preview_eligible
+                && sync
+                && kind.as_deref() == Some("baseline")
+                && let Some(diff) = meta.and_then(|m| m.incremental_diff.as_ref())
+            {
+                let _ = writeln!(
+                    rendered,
+                    "[presentation complete=false strategy=incremental_diff changed_lines={} omitted_lines={} recover=\"{}\"]",
+                    diff.changed_lines,
+                    diff.omitted_lines,
+                    cooperate::presentation::PREVIEW_RECOVER_HINT
+                );
+                let _ = writeln!(rendered, "{}", diff.text.trim_end_matches('\n'));
+            } else if preview_eligible && let Some(preview) = cooperate::presentation::preview(vom)
+            {
+                let _ = writeln!(
+                    rendered,
+                    "[presentation truncated=true complete=false strategy={} omitted_lines={} recover=\"{}\"]",
+                    preview.strategy,
+                    preview.omitted_lines,
+                    cooperate::presentation::PREVIEW_RECOVER_HINT
+                );
+                let _ = writeln!(rendered, "{}", preview.text.trim_end_matches('\n'));
+            } else if vom.len() > cooperate::line_view::PAGE_BYTES {
+                rendered.push_str(&cooperate::line_view::outline(vom));
+            } else if !vom.is_empty() {
                 let _ = writeln!(rendered, "{vom}");
             }
             if let Some(p) = reply.get("presentation") {
@@ -1297,8 +1554,29 @@ fn format_state_receipt(
                 let total = p.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
                 let omitted = p.get("omitted_lines").and_then(Value::as_u64).unwrap_or(0);
                 let mut line = format!(
-                    "[presentation filtered={filtered} complete={complete} capture_truncated={capture_truncated} matched_lines={matched} shown_lines={shown}/{total} omitted_lines={omitted}"
+                    "[presentation filtered={filtered} complete={complete} capture_truncated={capture_truncated} shown_lines={shown}/{total} omitted_lines={omitted}"
                 );
+                if let Some(first) = p["start_line"].as_u64() {
+                    let _ = write!(line, " strategy=line_window start_line={first}");
+                    if let Some(next) = p["next_line"].as_u64()
+                        && let Some((_, count)) = window
+                    {
+                        let _ = write!(
+                            line,
+                            " next=\"bsk sync --start-line {next} --line-count {count}\""
+                        );
+                    }
+                    if p["line_clipped"] == true {
+                        line.push_str(
+                            " line_clipped=true recover=\"bsk sync --save-full page.json\"",
+                        );
+                    }
+                } else {
+                    let _ = write!(line, " matched_lines={matched}");
+                    if let Some(first) = p["first_match_line"].as_u64() {
+                        let _ = write!(line, " first_match_line={first}");
+                    }
+                }
                 if let Some(reason) = p.get("fallback_reason").and_then(Value::as_str) {
                     let _ = write!(line, " fallback_reason={reason}");
                 }
@@ -1320,6 +1598,7 @@ fn format_state_receipt(
                     let _ = writeln!(rendered, "{line}");
                 }
             }
+            cooperate::line_view::bound_receipt(&mut rendered);
             Ok(rendered)
         }
     }
@@ -1372,6 +1651,144 @@ mod tests {
     }
 
     #[test]
+    fn page_commands_default_to_compact_and_have_an_explicit_opt_out() {
+        use crate::cli::{Cli, Command};
+        use clap::Parser;
+        for args in [
+            &["bsk", "open", "https://example.test/"][..],
+            &["bsk", "sync", "--json"],
+            &["bsk", "step", "--action", "click", "--params", "{}"],
+            &["bsk", "plan", "--steps", "[]"],
+        ] {
+            for (extra, expected) in [
+                (&[][..], true),
+                (&["--compact"], true),
+                (&["--full"], false),
+                (&["--no-compact"], false),
+            ] {
+                let cli = Cli::try_parse_from(args.iter().chain(extra)).unwrap();
+                let output = match cli.command {
+                    Command::Open(a) => a.output,
+                    Command::Sync(a) => a.output,
+                    Command::Step(a) => a.output,
+                    Command::Plan(a) => a.output,
+                    _ => unreachable!(),
+                };
+                assert_eq!(output.is_compact(), expected);
+            }
+            assert!(Cli::try_parse_from(args.iter().chain(&["--compact", "--full"])).is_err());
+        }
+    }
+
+    #[test]
+    fn human_overflow_is_bounded_even_when_compact_preview_is_disabled() {
+        let text = format!(
+            "@vom 1\n{}",
+            "  paragraph \"Long text on a product page for review\"\n".repeat(800)
+        );
+        let state = SyncedState {
+            reply: json!({"observation":{"text":text}}),
+            ..Default::default()
+        };
+        let preview = compact_receipt(state.clone(), Default::default(), Format::Human);
+        assert!(
+            preview.contains("complete=false")
+                && preview.contains(&format!(
+                    "recover=\"{}\"",
+                    cooperate::presentation::PREVIEW_RECOVER_HINT
+                ))
+                && !preview.contains("--match-text")
+        );
+        let json: Value = serde_json::from_str(&compact_receipt(
+            state.clone(),
+            Default::default(),
+            Format::Json,
+        ))
+        .unwrap();
+        assert_eq!(json["observation"]["text"], text);
+        for opts in [
+            ReceiptOptions {
+                explicit_budget: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                match_text: &["Long".into()],
+                ..Default::default()
+            },
+        ] {
+            let result = compact_receipt(state.clone(), opts, Format::Human);
+            assert!(result.len() < 3000 && result.contains("strategy=line_index"));
+            assert!(result.contains("complete=false") && !result.contains("complete=true"));
+        }
+    }
+
+    #[test]
+    fn full_text_is_unchanged_up_to_the_display_limit() {
+        let limit = cooperate::line_view::PAGE_BYTES;
+        for size in [limit, limit + 1] {
+            let mut text = String::from("@vom 1\n  paragraph \"");
+            text.push_str(&"x".repeat(size - text.len() - 1));
+            text.push('"');
+            let human = format_state_receipt(
+                SyncedState {
+                    reply: json!({"observation":{"text":text}}),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+                None,
+                ReceiptOptions {
+                    full: true,
+                    sync: true,
+                    ..Default::default()
+                },
+                Format::Human,
+            )
+            .unwrap();
+            assert_eq!(human.contains(&text), size == limit);
+            assert_eq!(human.contains("strategy=line_index"), size > limit);
+        }
+    }
+
+    #[test]
+    fn large_metadata_and_changes_preserve_state_and_bounded_page() {
+        let state = SyncedState {
+            reply: json!({"context_id":"c42","observation_id":"o17",
+                "observation":{"text":"@vom 1\n  @e1 link \"Read\"","title":"界\"".repeat(9000),"url":"a".repeat(20000)},
+                "changes":[{"value":"z".repeat(20000)}],
+                "activity":[{"type":"input","label":"漢".repeat(9000)}]}),
+            carried_activity: true,
+            ..Default::default()
+        };
+        let human = compact_receipt(state.clone(), Default::default(), Format::Human);
+        assert!(human.len() <= 12 * 1024);
+        assert!(human.contains("ctx=c42 obs=o17") && human.contains("@e1 link"));
+        assert!(human.contains("strategy=receipt_cap") && !human.contains("[change "));
+        let machine = compact_receipt(state, Default::default(), Format::Json);
+        assert!(machine.contains(&"a".repeat(20000)));
+    }
+
+    #[test]
+    fn line_windows_validate_ranges_and_filters_before_sync() {
+        use crate::cli::Cli;
+        use clap::Parser;
+        for args in [
+            &["--start-line", "0"][..],
+            &["--line-count", "3"],
+            &["--start-line", "2", "--line-count", "2001"],
+            &["--start-line", "2", "--find", "needle"],
+            &["--start-line", "2", "--match-text", "needle"],
+        ] {
+            assert!(Cli::try_parse_from(["bsk", "sync"].iter().chain(args)).is_err());
+        }
+    }
+
+    #[test]
     fn compact_sync_omits_only_an_exact_complete_replay() {
         let state = SyncedState {
             reply: json!({
@@ -1389,7 +1806,7 @@ mod tests {
             ..Default::default()
         };
         let human = compact_receipt(state.clone(), Default::default(), Format::Human);
-        assert!(human.contains("unchanged=true obs=o2 vom_omitted=true"));
+        assert!(human.contains("obs=o2 unchanged=true vom_omitted=true"));
         assert!(!human.contains("@vom"));
         let slim: Value = serde_json::from_str(&compact_receipt(
             state.clone(),
@@ -1421,12 +1838,17 @@ mod tests {
         let meta = truncated.scope_meta.as_mut().unwrap();
         meta.cached_vom_truncated = true;
         meta.cached_vom_next_cursor = Some("next".into());
-        let out = compact_receipt(truncated, Default::default(), Format::Human);
-        assert!(out.contains("next_cursor=") && out.contains("Save"));
+        let human = compact_receipt(truncated.clone(), Default::default(), Format::Human);
+        assert!(human.contains("next_cursor=") && human.contains("Save"));
+        assert!(!human.contains("vom_omitted"));
+        let out = compact_receipt(truncated, Default::default(), Format::Json);
+        assert!(out.contains("\"next_cursor\"") && out.contains("Save"));
         for change in [
             json!({"history_complete":false}),
             json!({"previous_observation_id":null}),
             json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"frame_gaps":[{"frame_id":2,"reason":"load_error","url":"https://a.test/f"}]}),
+            json!({"frame_gaps":[{"frame_id":2,"reason":"hidden_frame","url":"https://a.test/h"}]}),
             json!({"changes":[{"value":"new"}]}),
             json!({"kind":"delta","observation_patch":{"lines":[]}}),
             json!({"kind":"baseline","observation":{"text":"new"}}),
@@ -1442,10 +1864,125 @@ mod tests {
                 changed.scope_meta.as_ref()
             ));
         }
+        // Benign Chrome prerender/bfcache `inactive_document` frame_gaps must NOT block
+        // predecessor reuse, and even when an active frame_gap blocks `vom_omitted=true`,
+        // plain human `bsk sync` on untruncated `unchanged=true` must NOT re-dump full VOM.
+        let mut warmup_gap = state.clone();
+        warmup_gap.reply["frame_gaps"] = json!([{
+            "frame_id": 12,
+            "reason": "inactive_document",
+            "url": "https://www.google.com/search/warmup.html"
+        }]);
+        assert!(super::super::orchestration::can_omit_cached_vom(
+            &warmup_gap.reply,
+            warmup_gap.scope_meta.as_ref()
+        ));
+        let warmup_human = compact_receipt(warmup_gap, Default::default(), Format::Human);
+        assert!(warmup_human.contains("unchanged=true vom_omitted=true"));
+        assert!(!warmup_human.contains("Save"));
+
+        let mut active_gap = state.clone();
+        active_gap.reply["frame_gaps"] = json!([{
+            "frame_id": 2,
+            "reason": "load_error",
+            "url": "https://a.test/frame"
+        }]);
+        let active_gap_human = compact_receipt(active_gap, Default::default(), Format::Human);
+        assert!(active_gap_human.contains("unchanged=true"));
+        assert!(!active_gap_human.contains("vom_omitted"));
+        assert!(
+            !active_gap_human.contains("Save"),
+            "plain human unchanged sync must not re-dump untruncated cached VOM: {active_gap_human}"
+        );
         let mut uncached = state;
         uncached.scope_meta.as_mut().unwrap().cache_reusable = false;
         let out = compact_receipt(uncached, Default::default(), Format::Human);
         assert!(!out.contains("vom_omitted") && !out.contains("Save"));
+    }
+
+    #[test]
+    fn compact_json_returns_only_a_verified_text_patch_with_both_predecessor_ids() {
+        let scopes = ImplicitScopeRegistry::new();
+        let sid = SessionId("one".into());
+        scopes.record_cooperate_result(
+            &sid,
+            &json!({
+                "kind":"baseline", "tab_id":7, "context_id":"ctx", "observation_id":"obs1",
+                "observation":{"text":"@vom 1\n  status \"Pending\"\n  @e1 button \"Details\""}
+            }),
+        );
+        let reply = json!({
+            "kind":"delta", "tab_id":7, "context_id":"ctx", "previous_context_id":"ctx",
+            "observation_id":"obs2", "previous_observation_id":"obs1", "history_complete":true,
+            "changes":[{"kind":"text","previous_value":"Pending","value":"Ready","lines":[2]}],
+            "observation_patch":{"lines":[{"line":2,"previous":"  status \"Pending\"","text":"  status \"Ready\""}]}
+        });
+        let state = SyncedState {
+            scope_meta: Some(scopes.record_cooperate_result(&sid, &reply)),
+            reply,
+            ..Default::default()
+        };
+        let render = |s| compact_receipt(s, Default::default(), Format::Json);
+        let slim: Value = serde_json::from_str(&render(state.clone())).unwrap();
+        assert_eq!(slim["kind"], "delta");
+        assert_eq!(slim["unchanged"], false);
+        assert_eq!(slim["previous_context_id"], "ctx");
+        assert_eq!(slim["previous_observation_id"], "obs1");
+        assert_eq!(slim["observation_id"], "obs2");
+        assert_eq!(slim["observation_patch"], state.reply["observation_patch"]);
+        assert_eq!(slim["changes"], state.reply["changes"]);
+        assert!(slim.get("observation").is_none() && slim.get("vom_omitted").is_none());
+        let full = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                ..Default::default()
+            },
+            Format::Json,
+        )
+        .unwrap();
+        assert!(full.contains("Ready") && full.contains("Details"));
+        for opts in [
+            ReceiptOptions {
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            ReceiptOptions {
+                match_text: &["Ready".into()],
+                ..Default::default()
+            },
+        ] {
+            let out = compact_receipt(state.clone(), opts, Format::Json);
+            assert!(out.contains("Details") && !out.contains("observation_patch"));
+        }
+        for change in [
+            json!({"previous_observation_id":null}),
+            json!({"frame_gaps":[{"frame_id":2}]}),
+            json!({"history_complete":false}),
+            json!({"changes":[{"kind":"field"}]}),
+            json!({"observation_patch":{"lines":[]}}),
+        ] {
+            let mut incomplete = state.clone();
+            incomplete
+                .reply
+                .as_object_mut()
+                .unwrap()
+                .extend(change.as_object().unwrap().clone());
+            assert!(render(incomplete).contains("Details"));
+        }
+        let mut truncated = state.clone();
+        truncated.scope_meta.as_mut().unwrap().cached_vom_truncated = true;
+        assert!(render(truncated).contains("Details"));
+        let mut carried = state.clone();
+        carried.carried_activity = true;
+        assert!(render(carried).contains("Details"));
+        let mut rejected = state;
+        rejected.scope_meta.as_mut().unwrap().cache_reusable = false;
+        assert!(!render(rejected).contains("observation_patch"));
     }
 
     #[test]
@@ -1821,6 +2358,43 @@ mod tests {
     }
 
     #[test]
+    fn explicit_full_restores_a_missing_page_without_reusing_replaced_refs() {
+        let mut calls = Vec::new();
+        let state = settled_sync_with_output(
+            Some("s"), Some(7), ControlPolicy::Strict, Some(1234), None, None, 5000, "none", true,
+            |_, method, params, _| {
+                calls.push(method.clone());
+                assert_eq!(params["max_tokens"], 1234);
+                assert_eq!(params["tab_id"], 7);
+                assert_eq!(params["session_id"], "s");
+                let reply = match calls.len() {
+                    1 => json!({"tab_id":7,"control_policy":"strict","kind":"unchanged","context_id":"old"}),
+                    2 => json!({"tab_id":7,"text":"@vom 1","truncated":false,"ref_count":0}),
+                    3 => json!({"tab_id":7,"control_policy":"strict","kind":"baseline","context_id":"fresh",
+                        "observation":{"text":"@vom 1\n  @e2 button \"Save\""}}),
+                    _ => panic!("unexpected read"),
+                };
+                Ok((reply, IpcResponseMeta::default()))
+            }, |_| panic!("unexpected wait"),
+        ).unwrap();
+        assert_eq!(
+            calls,
+            [
+                Method::ToolCooperate,
+                Method::ToolSnapshot,
+                Method::ToolCooperate
+            ]
+        );
+        assert_eq!(state.reply["context_id"], "fresh");
+        assert!(
+            state.reply["observation"]["text"]
+                .as_str()
+                .unwrap()
+                .contains("@e2")
+        );
+    }
+
+    #[test]
     fn sync_without_wait_conditions_preserves_slim_delta_and_unchanged_with_zero_snapshots() {
         let mut methods = Vec::new();
         let state = settled_sync_with_conditions_using(
@@ -1932,7 +2506,7 @@ mod tests {
 
         assert_eq!(methods, vec![Method::ToolCooperate]);
 
-        let human = format_state_receipt(
+        let human_plain = format_state_receipt(
             state.clone(),
             None,
             None,
@@ -1946,9 +2520,44 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            human,
-            "[state session=s1 tab=7 ctx=c1 unchanged=true url=\"https://app.test/dashboard\" title=\"Dashboard\"]\nStatus: Ready\n@e1 button \"Submit\"\n"
+            human_plain,
+            "[state session=s1 tab=7 ctx=c1 obs=o2 unchanged=true url=\"https://app.test/dashboard\" title=\"Dashboard\"]\n"
         );
+
+        let human_wait = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                has_wait_conditions: true,
+                ..Default::default()
+            },
+            Format::Human,
+        )
+        .unwrap();
+        assert_eq!(
+            human_wait,
+            "[state session=s1 tab=7 ctx=c1 obs=o2 unchanged=true url=\"https://app.test/dashboard\" title=\"Dashboard\"]\nStatus: Ready\n@e1 button \"Submit\"\n"
+        );
+
+        let human_full = format_state_receipt(
+            state.clone(),
+            None,
+            None,
+            None,
+            None,
+            ReceiptOptions {
+                sync: true,
+                full: true,
+                ..Default::default()
+            },
+            Format::Human,
+        )
+        .unwrap();
+        assert_eq!(human_full, human_wait);
 
         let json_out: Value = serde_json::from_str(
             &format_state_receipt(
@@ -2440,11 +3049,14 @@ mod tests {
                 short_ctx: Some("c1".into()),
                 short_obs: Some("o1".into()),
                 cached_vom: Some(vom),
+                cached_vom_omitted: false,
                 cached_vom_truncated: true,
                 cached_vom_next_cursor: Some("line:28".into()),
                 cached_url: Some("https://app.test/shop".into()),
                 cached_title: Some("Shop".into()),
                 cache_reusable: true,
+                cached_vom_unseen: false,
+                incremental_diff: None,
             }),
             carried_activity: false,
         };

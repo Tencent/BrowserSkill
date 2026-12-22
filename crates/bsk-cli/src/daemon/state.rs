@@ -30,6 +30,8 @@ pub struct DaemonState {
     pub local_auth: Arc<super::local_auth::LocalAuth>,
     last_unpaired_attempt:
         std::sync::Mutex<Option<(std::time::Instant, bsk_protocol::system::UnpairedAttempt)>>,
+    last_protocol_mismatch:
+        std::sync::Mutex<Option<(std::time::Instant, bsk_protocol::system::RejectedHandshake)>>,
     pub browsers: Arc<BrowserRegistry>,
     pub sessions: Arc<SessionRegistry>,
     pub(super) record_session_stops: Mutex<HashMap<SessionId, RecordSessionStop>>,
@@ -256,6 +258,40 @@ impl DaemonState {
             .filter(|(when, _)| when.elapsed() < std::time::Duration::from_secs(300))
             .map(|(_, attempt)| attempt.clone())
     }
+    pub fn record_protocol_mismatch(
+        &self,
+        peer_protocol_version: &str,
+        peer_version: &str,
+        daemon_protocol_version: &str,
+        daemon_version: &str,
+        reason: String,
+    ) {
+        let at = time::OffsetDateTime::now_utc()
+            .format(&time::format_description::well_known::Rfc3339)
+            .expect("current timestamp");
+        *self.last_protocol_mismatch.lock().unwrap() = Some((
+            std::time::Instant::now(),
+            bsk_protocol::system::RejectedHandshake {
+                at,
+                reason,
+                peer_protocol_version: peer_protocol_version.to_string(),
+                peer_version: peer_version.to_string(),
+                daemon_protocol_version: daemon_protocol_version.to_string(),
+                daemon_version: daemon_version.to_string(),
+            },
+        ));
+    }
+    pub fn clear_protocol_mismatch(&self) {
+        *self.last_protocol_mismatch.lock().unwrap() = None;
+    }
+    pub fn recent_protocol_mismatch(&self) -> Option<bsk_protocol::system::RejectedHandshake> {
+        self.last_protocol_mismatch
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|(when, _)| when.elapsed() < std::time::Duration::from_secs(300))
+            .map(|(_, mismatch)| mismatch.clone())
+    }
     pub fn local_auth_status(&self) -> Option<bsk_protocol::system::LocalAuthStatus> {
         if self.config.server.is_some() {
             return None;
@@ -323,6 +359,7 @@ impl DaemonState {
             audit,
             local_auth: Arc::new(super::local_auth::LocalAuth::memory(config.local_auth)),
             last_unpaired_attempt: Default::default(),
+            last_protocol_mismatch: Default::default(),
             config,
             browsers,
             sessions,

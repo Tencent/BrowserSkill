@@ -142,6 +142,8 @@ struct CooperateSyncPlan {
     is_sync: bool,
     req_tab_id: Option<i64>,
     requested_max_tokens: Option<u32>,
+    compact_vom: bool,
+    publish_baseline: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -180,6 +182,8 @@ impl ToolReconcilePlan {
                         is_sync: action == "sync",
                         req_tab_id,
                         requested_max_tokens,
+                        compact_vom: req_meta.compact_vom,
+                        publish_baseline: req_meta.publish_baseline,
                     })
                 } else {
                     None
@@ -229,9 +233,11 @@ async fn reconcile_completed_tool_rpc(
     if let (Some(coop), ResponseBody::Ok(value)) = (&plan.cooperate, body)
         && state.sessions.get(&coop.session_id).is_some()
     {
-        let recorded = state.scopes.record_cooperate_result_with_budget(
+        let recorded = state.scopes.record_cooperate_result_with_options(
             &coop.session_id,
             coop.requested_max_tokens,
+            coop.compact_vom,
+            (coop.compact_vom || coop.publish_baseline) && plan.return_scope_meta,
             value,
         );
         if coop.is_sync {
@@ -2210,6 +2216,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(crate::daemon::browsers::BrowserEnhanceRuntime {
                 state: bsk_protocol::enhance::EnhanceState::Enhanced,
                 enhanced: true,

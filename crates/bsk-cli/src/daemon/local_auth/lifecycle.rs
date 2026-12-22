@@ -265,6 +265,7 @@ mod tests {
             connected_at_ms: 0,
             version_skew: false,
             liveness: Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
             enhance: Mutex::new(Default::default()),
         });
         state.browsers.insert(client.clone());

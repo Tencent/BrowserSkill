@@ -68,6 +68,8 @@ export interface VomNode {
   dragHint?: "draggable" | "drag-handle" | "drop-target" | false;
   /** Browser-reported clickability, independent of role and inline attributes. */
   clickable?: boolean;
+  /** A row action already represents this passive cell across projection and rendering. */
+  rowActionSuppressed?: boolean;
   attrs?: Record<string, string>;
   domParentId?: number | null;
   domAncestorIds?: number[];

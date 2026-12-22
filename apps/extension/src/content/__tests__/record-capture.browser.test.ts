@@ -226,3 +226,182 @@ describe.skipIf(!chromeExecutable)("label activation recording in Chrome", () =>
     }
   });
 });
+
+interface OptionCase {
+  name: string;
+  markup: string;
+  setup: string;
+  typed?: string;
+  /** Selector of the option to click, or `keyboard` / `tab` for ArrowDown twice and that key. */
+  pick: string;
+  steps: unknown[];
+}
+
+const cityList = (attrs: string) =>
+  `<input id="field" aria-label="City" ${attrs}><div role="listbox" id="menu"><div role="option">New York</div><div role="option">New York Mills</div></div><button id="go" type="button">Search</button>`;
+const keepFocus = "menu.addEventListener('mousedown', event => event.preventDefault());";
+const writeOnClick =
+  "menu.addEventListener('click', event => { const option = event.target.closest('[role=option]'); if (option) field.value = option.textContent; });";
+
+describe.skipIf(!chromeExecutable)("autocomplete option recording in Chrome", () => {
+  it.each<OptionCase>([
+    {
+      name: "an option the list's click handler writes into the field",
+      markup:
+        '<input id="field" aria-label="City"><ul class="ui-autocomplete" id="menu"><li>New York</li><li>Newark</li></ul><button id="go" type="button">Search</button>',
+      setup: `${keepFocus} menu.addEventListener('click', event => { field.value = event.target.textContent; });`,
+      typed: "new y",
+      pick: "#menu li",
+      steps: [
+        ["fill", "New York", "suggestion"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "an option the list writes on mousedown",
+      markup: cityList(""),
+      setup:
+        "menu.addEventListener('mousedown', event => { event.preventDefault(); field.value = event.target.textContent; });",
+      typed: "new y",
+      pick: "#menu [role=option]",
+      steps: [
+        ["fill", "New York", "suggestion"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "an option picked without typing",
+      markup: cityList('role="combobox"'),
+      setup: `${keepFocus} ${writeOnClick}`,
+      pick: "#menu [role=option]",
+      steps: [
+        ["fill", "New York", "suggestion"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "an option that becomes a chip and clears the field",
+      markup: `<div id="chips"></div>${cityList('role="combobox"')}`,
+      setup: `${keepFocus} menu.addEventListener('click', event => { chips.append(event.target.textContent); field.value = ''; });`,
+      typed: "new",
+      pick: "#menu [role=option]",
+      steps: [
+        ["fill", "new", "suggestion"],
+        ["click", "New York"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "a highlighted option picked with Enter",
+      markup: cityList('role="combobox" aria-autocomplete="list"'),
+      setup:
+        "let active = -1; field.addEventListener('keydown', event => { const options = [...menu.children]; if (event.key === 'ArrowDown') { active = Math.min(active + 1, options.length - 1); event.preventDefault(); } else if (event.key === 'Enter' && active >= 0) { field.value = options[active].textContent; event.preventDefault(); } });",
+      typed: "new y",
+      pick: "keyboard",
+      steps: [
+        ["fill", "New York Mills", "enter"],
+        ["press", "Enter"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "a highlighted option picked with Tab",
+      markup: cityList('role="combobox" aria-autocomplete="list"'),
+      setup:
+        "let active = -1; field.addEventListener('keydown', event => { const options = [...menu.children]; if (event.key === 'ArrowDown') { active = Math.min(active + 1, options.length - 1); event.preventDefault(); } else if (event.key === 'Tab' && active >= 0) { field.value = options[active].textContent; } });",
+      typed: "new y",
+      pick: "tab",
+      steps: [
+        ["fill", "New York Mills", "blur"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "typed text kept when Tab turns the option into a chip and clears the field",
+      markup: `<div id="chips"></div>${cityList('role="combobox" aria-autocomplete="list"')}`,
+      setup:
+        "let active = -1; field.addEventListener('keydown', event => { const options = [...menu.children]; if (event.key === 'ArrowDown') { active = Math.min(active + 1, options.length - 1); event.preventDefault(); } else if (event.key === 'Tab' && active >= 0) { chips.append(options[active].textContent); field.value = ''; } });",
+      typed: "new",
+      pick: "tab",
+      steps: [
+        ["fill", "new", "blur"],
+        ["click", "Search"],
+      ],
+    },
+    {
+      name: "typed text left as it is when Tab picks nothing",
+      markup: cityList('role="combobox" aria-autocomplete="list"'),
+      setup: "",
+      typed: "new y",
+      pick: "tab",
+      steps: [
+        ["fill", "new y", "blur"],
+        ["click", "Search"],
+      ],
+    },
+  ])("records $name", async (fixture: OptionCase) => {
+    const { targetId } = await send<{ targetId: string }>("Target.createTarget", {
+      url: "about:blank",
+    });
+    try {
+      const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      });
+      const evaluate = async <T>(expression: string): Promise<T> => {
+        const result = await send<{ result: { value: T }; exceptionDetails?: unknown }>(
+          "Runtime.evaluate",
+          { expression, returnByValue: true, awaitPromise: true },
+          sessionId,
+        );
+        expect(result.exceptionDetails).toBeUndefined();
+        return result.result.value;
+      };
+      const click = async (selector: string) => {
+        const point = await evaluate<{ x: number; y: number }>(`(() => {
+          const rect=document.querySelector(${JSON.stringify(selector)}).getBoundingClientRect();
+          return {x:rect.x+rect.width/2,y:rect.y+rect.height/2};
+        })()`);
+        for (const type of ["mousePressed", "mouseReleased"]) {
+          await send(
+            "Input.dispatchMouseEvent",
+            { type, ...point, button: "left", clickCount: 1 },
+            sessionId,
+          );
+        }
+      };
+      const press = async (key: string, windowsVirtualKeyCode: number) => {
+        for (const type of ["rawKeyDown", "keyUp"]) {
+          await send(
+            "Input.dispatchKeyEvent",
+            { type, key, code: key, windowsVirtualKeyCode },
+            sessionId,
+          );
+        }
+      };
+      await evaluate(`document.body.innerHTML=${JSON.stringify(fixture.markup)}; ${fixture.setup}`);
+      await evaluate(source);
+      await evaluate(`window.steps=[];
+        window.capture=RecordCaptureFixture.startRecordCapture('option-pick',step=>steps.push(step),{captureNavigation:false});`);
+      await click("#field");
+      if (fixture.typed) await send("Input.insertText", { text: fixture.typed }, sessionId);
+      if (fixture.pick === "keyboard" || fixture.pick === "tab") {
+        await press("ArrowDown", 40);
+        await press("ArrowDown", 40);
+        if (fixture.pick === "tab") await press("Tab", 9);
+        else await press("Enter", 13);
+      } else await click(fixture.pick);
+      await click("#go");
+      const steps = await evaluate<RecordStepPayload[]>("capture.dispose(); steps");
+      expect(
+        steps.map((step) =>
+          step.op === "fill"
+            ? [step.op, step.value, step.commit]
+            : [step.op, step.op === "press" ? step.key : step.target?.name],
+        ),
+      ).toEqual(fixture.steps);
+    } finally {
+      await send("Target.closeTarget", { targetId });
+    }
+  });
+});
