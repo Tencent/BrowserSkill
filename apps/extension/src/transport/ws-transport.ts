@@ -152,17 +152,14 @@ export class WSTransport implements Transport {
         // ignore
       }
     }
-    this.setState("disconnected");
-    // Honour the Promise contract: if connect() never settled because
-    // the caller chose to disconnect first, reject the pending promise
-    // so awaiting code (e.g. ConnectionController.attach) observes the
-    // outcome rather than hanging silently (review M4/M5 round 3
-    // m-R3-2).
+    // A state listener can synchronously start a replacement connection.
+    // Settle only the interrupted attempt before notifying it.
     const reject = this.rejectConnect;
     this.connectingPromise = null;
     this.resolveConnect = null;
     this.rejectConnect = null;
     reject?.(new Error("[WSTransport] disconnect during connect"));
+    this.setState("disconnected");
   }
 
   send(msg: ProtocolFrame): void {
@@ -212,14 +209,13 @@ export class WSTransport implements Transport {
       reject?.(err instanceof Error ? err : new Error(String(err)));
       return;
     }
-    this.setState("connecting");
     const generation = ++this.socketGeneration;
     this.socket = socket;
     this.startConnectTimer(socket, generation);
 
     socket.addEventListener("open", () => {
-      this.clearConnectTimer();
       if (!this.isCurrentSocket(socket, generation)) return;
+      this.clearConnectTimer();
       const connected = () => {
         if (!this.isCurrentSocket(socket, generation)) return;
         if (socket.readyState !== 1) {
@@ -230,12 +226,12 @@ export class WSTransport implements Transport {
         this.endAuthentication();
         this.resetAuthenticationBackoff();
         this.reconnectAttempt = 0;
-        this.setState("connected");
         const resolve = this.resolveConnect;
         this.resolveConnect = null;
         this.rejectConnect = null;
         this.connectingPromise = null;
         resolve?.();
+        this.setState("connected");
       };
       const failed = (error: unknown) => {
         if (!this.isCurrentSocket(socket, generation)) return;
@@ -280,6 +276,9 @@ export class WSTransport implements Transport {
       // The 'close' handler always fires after 'error' in browsers, so we
       // just record the error and let close drive reconnect logic.
     });
+    // Listeners may immediately disable the connection. Publish it only once
+    // disconnect() can retire the socket and its timer.
+    this.setState("connecting");
   }
 
   private handleInbound(data: unknown): void {
@@ -315,8 +314,8 @@ export class WSTransport implements Transport {
   }
 
   private handleClose(socket: WebSocket, generation: number, _ev: CloseLikeEvent): void {
-    this.clearConnectTimer();
     if (!this.isCurrentSocket(socket, generation)) return;
+    this.clearConnectTimer();
     // Let the authenticator observe close and settle its failure before
     // reconnecting. Its total timeout bounds an unresponsive hook.
     if (this.authentication) return;
@@ -327,7 +326,7 @@ export class WSTransport implements Transport {
       return;
     }
     this.setState("disconnected");
-    this.scheduleReconnect();
+    if (generation === this.socketGeneration) this.scheduleReconnect();
   }
 
   private scheduleReconnect(): void {
