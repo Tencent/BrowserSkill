@@ -749,12 +749,35 @@ fn parse<T: DeserializeOwned>(arguments: &Value) -> Result<T, CliError> {
         .map_err(|err| invalid(format!("invalid arguments: {err}")))
 }
 
+fn format_only_error(mut invalid_keys: Vec<&str>, action: &str, allowed: &[&str]) -> CliError {
+    invalid_keys.sort_unstable();
+    let subject = invalid_keys.join(", ");
+    let verb = if invalid_keys.len() == 1 {
+        "does"
+    } else {
+        "do"
+    };
+    let allowed_note = if allowed.is_empty() {
+        format!("{action} accepts no extra parameters beyond action")
+    } else {
+        format!("allowed parameters for {action}: {}", allowed.join(", "))
+    };
+    invalid(format!(
+        "{subject} {verb} not apply to {action}; {allowed_note}"
+    ))
+}
+
 /// Reject arguments that the selected action would otherwise ignore.
 fn only(arguments: &Value, action: &str, allowed: &[&str]) -> Result<(), CliError> {
-    for key in arguments.as_object().into_iter().flat_map(Map::keys) {
-        if key != "action" && !allowed.contains(&key.as_str()) {
-            return Err(invalid(format!("{key} does not apply to {action}")));
-        }
+    let invalid_keys: Vec<&str> = arguments
+        .as_object()
+        .into_iter()
+        .flat_map(Map::keys)
+        .map(String::as_str)
+        .filter(|key| *key != "action" && !allowed.contains(key))
+        .collect();
+    if !invalid_keys.is_empty() {
+        return Err(format_only_error(invalid_keys, action, allowed));
     }
     Ok(())
 }
@@ -2935,10 +2958,12 @@ impl RecipeArgs {
             ("description", self.description.is_some()),
             ("recipe", self.recipe.is_some()),
         ];
-        for (key, set) in present {
-            if set && !allowed.contains(&key) {
-                return Err(invalid(format!("{key} does not apply to {action}")));
-            }
+        let invalid_keys: Vec<&str> = present
+            .into_iter()
+            .filter_map(|(key, set)| (set && !allowed.contains(&key)).then_some(key))
+            .collect();
+        if !invalid_keys.is_empty() {
+            return Err(format_only_error(invalid_keys, action, allowed));
         }
         Ok(())
     }
@@ -5614,6 +5639,84 @@ pub(crate) mod tests {
             defs["bsk_inspect"]["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("Never guess CSS selectors"))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_reports_all_disallowed_parameters_and_lists_allowed_parameters() {
+        let daemon = Daemon::Fixed {
+            sock: PathBuf::from("/nonexistent/bsk-mcp-only-validation.sock"),
+            protocol: bsk_protocol::PROTOCOL_VERSION.into(),
+        };
+        let control = Arc::new(CallControl::default());
+
+        let open_reply = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({
+                "action": "open",
+                "url": "https://example.test",
+                "name": "task-1",
+                "project": "proj-1"
+            }),
+        )
+        .await;
+        assert_eq!(open_reply["isError"], true);
+        let open_text = open_reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            open_text.contains("name, project do not apply to open"),
+            "{open_text}"
+        );
+        assert!(
+            open_text.contains("allowed parameters for open: url, browser"),
+            "{open_text}"
+        );
+
+        let browsers_reply = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({
+                "action": "browsers",
+                "session": "s1"
+            }),
+        )
+        .await;
+        assert_eq!(browsers_reply["isError"], true);
+        let browsers_text = browsers_reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            browsers_text.contains("session does not apply to browsers"),
+            "{browsers_text}"
+        );
+        assert!(
+            browsers_text.contains("browsers accepts no extra parameters beyond action"),
+            "{browsers_text}"
+        );
+
+        let recipe_err = RecipeArgs {
+            action: RecipeAction::List,
+            name: Some("r1".into()),
+            params: None,
+            session: Some("s1".into()),
+            scope: None,
+            tab_id: None,
+            browser: None,
+            keep_session: None,
+            checked: None,
+            site: None,
+            description: None,
+            recipe: None,
+        }
+        .only("list", &["site"])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            recipe_err.contains("name, session do not apply to list")
+                && recipe_err.contains("allowed parameters for list: site"),
+            "{recipe_err}"
         );
     }
 }
