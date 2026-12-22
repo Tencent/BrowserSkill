@@ -731,10 +731,10 @@ pub fn reason_info_for_error(
                 info(
                     "the pointer target moved before the input was sent",
                     Some(
-                        "no click or input was sent; the control context is still valid. Inspect the target's current position and retry, or run `bsk sync` for a fresh observation",
+                        "no pointer input was sent; the control context is still valid. Inspect the target's current position and retry, or run `bsk sync` for a fresh observation",
                     ),
                     Some(
-                        "no click or input was sent; the control context is still valid. Inspect the target via bsk_inspect(action='observe') and retry with the same context, or call bsk_session(action='sync') to refresh its position (or call bsk_inspect(action='read', selector=..., read_fields=[...]) to read href and navigate with the same context)",
+                        "no pointer input was sent; the control context is still valid. Inspect the target via bsk_inspect(action='observe') and retry with the same context, or call bsk_session(action='sync') to refresh its position",
                     ),
                     base.exit_code,
                 )
@@ -760,7 +760,7 @@ pub fn reason_info_for_error(
                 )
             }
         }
-        (_, RpcErrorReason::TargetCovered | RpcErrorReason::TargetFocusLost) => {
+        (_, RpcErrorReason::TargetCovered) => {
             if unsubmitted {
                 info(
                     "the selected target is not currently actionable",
@@ -791,6 +791,42 @@ pub fn reason_info_for_error(
                     ),
                     Some(
                         "inspect via bsk_inspect(action='observe') or wait via bsk_page(action='wait_for_element'), and call bsk_session(action='sync') if the control context changed",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
+        (_, RpcErrorReason::TargetFocusLost) => {
+            if unsubmitted {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "no primary input was sent; the control context is still valid. Restore keyboard focus on the target, then retry",
+                    ),
+                    Some(
+                        "no primary input was sent; the control context is still valid. Focus the target via bsk_interact(action='focus') or inspect via bsk_inspect(action='observe'), then retry with the same context",
+                    ),
+                    base.exit_code,
+                )
+            } else if effect_unknown {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "run `bsk sync` and inspect the page before choosing another action; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before choosing another action; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "inspect or wait for the target, restore keyboard focus, and run `bsk sync` if the control context changed",
+                    ),
+                    Some(
+                        "inspect via bsk_inspect(action='observe') or focus the target via bsk_interact(action='focus'), and call bsk_session(action='sync') if the control context changed",
                     ),
                     base.exit_code,
                 )
@@ -2267,7 +2303,7 @@ mod tests {
         for (reason, phrase) in [
             ("precondition_failed", "business fact"),
             ("target_covered", "not currently actionable"),
-            ("target_focus_lost", "not currently actionable"),
+            ("target_focus_lost", "keyboard focus"),
             ("control_context_invalid", "control context"),
             ("observation_required", "explicit current observation"),
             ("human_intervention", "user has control"),
@@ -2355,11 +2391,27 @@ mod tests {
             })),
         );
         let moved_hint = moved_unsubmitted.mcp_hint.unwrap();
-        assert!(moved_hint.contains("no click or input was sent"));
+        assert!(moved_hint.contains("no pointer input was sent"));
         assert!(moved_hint.contains("control context is still valid"));
         assert!(moved_hint.contains("bsk_session(action='sync')"));
         assert!(!moved_hint.contains("invalidated the control context"));
         assert!(!moved_hint.contains("do not require a new control context"));
+        assert!(!moved_hint.contains("read href"));
+        assert!(!moved_hint.contains("click"));
+
+        let focus_lost = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_focus_lost",
+                "effect_state": "unknown",
+                "dispatched": false
+            })),
+        );
+        let focus_hint = focus_lost.mcp_hint.unwrap();
+        assert!(focus_lost.summary.contains("keyboard focus"));
+        assert!(focus_hint.contains("control context is still valid"));
+        assert!(focus_hint.contains("bsk_interact(action='focus')"));
+        assert!(!focus_hint.contains("covering layer"));
 
         let detached = info_for_error(
             ErrorCode::PermissionDenied,

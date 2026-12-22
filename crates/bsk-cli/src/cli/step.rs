@@ -1274,7 +1274,7 @@ mod tests {
             "{action_hint}"
         );
         assert!(
-            action_hint.contains("no click or input was sent"),
+            action_hint.contains("no pointer input was sent"),
             "{action_hint}"
         );
 

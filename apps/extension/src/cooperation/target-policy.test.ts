@@ -2816,8 +2816,43 @@ describe("same-document routes, concurrent background observation, and handler f
     });
     expect(String(movedResult.data.recovery)).toContain("not sent");
     expect(String(movedResult.data.recovery)).toContain("same control context");
+    expect(String(movedResult.data.recovery)).not.toContain("click");
+    expect(String(movedResult.data.recovery)).not.toContain("href");
     expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
     expect(String(movedResult.data.recovery)).not.toContain("invalidated the control context");
+    expect(await f.run()).toEqual({});
+  });
+
+  it("keeps action-neutral recovery when a drag is refused as target_moved before dispatch", async () => {
+    const f = await fixture();
+    const moved = new ActionCheckError(
+      actionError(
+        "target_moved",
+        "The pointer target moved or disappeared; synchronize before acting",
+        "target",
+        "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
+      ),
+    );
+    const movedResult = (await f.run(
+      { source: { ref: "e1" }, target: { ref: "e2" } },
+      "tool.drag",
+      async (runner) => {
+        await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+        throw moved;
+      },
+    )) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        dispatched: false,
+      },
+    });
+    expect(String(movedResult.data.recovery)).toContain("The action was not sent");
+    expect(String(movedResult.data.recovery)).toContain("same control context");
+    expect(String(movedResult.data.recovery)).not.toContain("click");
+    expect(String(movedResult.data.recovery)).not.toContain("href");
     expect(await f.run()).toEqual({});
   });
 

@@ -12,6 +12,9 @@ determines which versions can connect.
 ### Fixed
 
 - Under `target` policy, a click refused as `target_moved` or `target_covered` before `mousePressed` (`press_sent: false`) keeps the reusable control context, so the next action is no longer rejected as `control_context_invalid`. Recovery text and MCP hints tell the caller the input was not sent and the same context can be reused after inspecting the target. Human intervention, document changes, and clicks whose press was actually sent still revoke the context.
+- MCP `bsk_page` now documents that `wait_for_element` and `wait_for_navigation` accept no caller `context`, matching the runtime rejection of action metadata on those waits.
+- Shared pointer-target `target_moved` recovery no longer describes every refused pointer action as a click, so `hover` and `drag` receive action-neutral retry guidance.
+- MCP and CLI hints for `target_focus_lost` now describe lost keyboard focus instead of asking the caller to dismiss a covering layer.
 
 ## [0.7.1] - 2026-12-18
 

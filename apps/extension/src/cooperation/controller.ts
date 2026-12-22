@@ -2412,7 +2412,7 @@ export class CooperationController implements ControlAuthority {
                 recovery:
                   !controlReason && unsubmitted
                     ? checkFailure?.data?.reason === "target_moved"
-                      ? "The click was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation. To open a link, read its href and navigate."
+                      ? "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation."
                       : `${typeof checkFailure?.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}No primary input was sent; the control context is still valid.`
                     : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission.",
               }

@@ -32,9 +32,9 @@ export function pointerTargetValidator(
       throw new ActionCheckError(
         actionError(
           "target_moved",
-          "The pointer target moved or disappeared; synchronize before clicking",
+          "The pointer target moved or disappeared; synchronize before acting",
           "target",
-          "The click was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
+          "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
           {
             backend_node_id: handle.backendNodeId,
             expected: point,
@@ -58,9 +58,9 @@ export function pointerTargetValidator(
       throw new ActionCheckError(
         actionError(
           "target_moved",
-          "The pointer target moved or disappeared; synchronize before clicking",
+          "The pointer target moved or disappeared; synchronize before acting",
           "target",
-          "The click was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
+          "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
           {
             backend_node_id: handle.backendNodeId,
             expected: point,
@@ -72,7 +72,7 @@ export function pointerTargetValidator(
       throw new ActionCheckError(
         actionError(
           "target_covered",
-          "The pointer target is covered or unavailable; synchronize before clicking",
+          "The pointer target is covered or unavailable; synchronize before acting",
           "target",
           "Inspect or dismiss the covering layer before choosing another action.",
           { backend_node_id: handle.backendNodeId, point },

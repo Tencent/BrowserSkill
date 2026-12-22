@@ -8,6 +8,9 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 ### 修复
 
 - 在 `target` 策略下，点击在 `mousePressed` 之前因 `target_moved` 或 `target_covered` 被拒绝（`press_sent: false`）时保留可复用的控制上下文，后续动作不再被误报为 `control_context_invalid`。recovery 与 MCP hint 会说明输入尚未发出，检查目标后仍可沿用同一上下文。人工介入、文档变化，以及已经发出按下事件的点击，仍会撤销该上下文。
+- MCP `bsk_page` 现已写明 `wait_for_element` 与 `wait_for_navigation` 不接受调用方传入的 `context`，与这两类等待在运行时拒绝 action metadata 的行为一致。
+- 共享指针目标检查的 `target_moved` recovery 不再把每一次被拒绝的指针动作都写成点击，`hover` 与 `drag` 会收到不区分动作类型的重试说明。
+- `target_focus_lost` 的 MCP 与 CLI hint 改为说明键盘焦点已经移走，不再要求调用方去掉遮挡层。
 
 ## [0.7.1] - 2026-12-18
 

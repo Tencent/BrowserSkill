@@ -138,9 +138,10 @@ fn base_definitions() -> Vec<Value> {
              navigate, back, forward and reload accept context (on unshared Agent Window tabs, \
              pass context only and omit observation unless enforcing a strict whole-page check; \
              borrowed user tabs require both context and observation), wait_until and timeout_ms. \
-             wait_for_element needs ref or selector (accepts optional context only; never \
-             observation/expect/depends_on); satisfied=false means the wait timed out, not \
-             success. wait_ms pauses for duration_ms. A navigation timeout may still have changed \
+             wait_for_element needs ref or selector and does not accept context, observation, \
+             expect, or depends_on; wait_for_navigation likewise accepts no action metadata; \
+             satisfied=false means the wait timed out, not success. wait_ms pauses for \
+             duration_ms. A navigation timeout may still have changed \
              the page; inspect it before retrying. Sync again after navigation: refs from the \
              previous document are no longer valid.",
             Hints {
@@ -1693,7 +1694,7 @@ struct PageArgs {
     duration_ms: Option<u64>,
     /// context_id from the latest sync. Required on an already-synchronized session for
     /// navigate, back, forward and reload (pass context only on unshared Agent Window tabs);
-    /// optional on wait_for_element and wait_for_navigation.
+    /// never valid on wait_for_element, wait_for_navigation or wait_ms.
     context: Option<String>,
     /// observation_id from the latest sync. Omit for navigate, back, forward and reload on
     /// unshared Agent Window tabs (passing observation forces a strict whole-page check that
@@ -5281,6 +5282,10 @@ pub(crate) mod tests {
                 json!({"action":"wait_for_element","session":"s","selector":"#ready","observation":"obs-1"}),
             ),
             (
+                "bsk_page",
+                json!({"action":"wait_for_element","session":"s","selector":"#ready","context":"ctx-1"}),
+            ),
+            (
                 "bsk_tabs",
                 json!({"action":"list","session":"s","context":"ctx-1"}),
             ),
@@ -5634,6 +5639,19 @@ pub(crate) mod tests {
             defs["bsk_page"]["description"]
                 .as_str()
                 .is_some_and(|s| s.contains("omit observation"))
+        );
+        assert!(defs["bsk_page"]["description"].as_str().is_some_and(|s| {
+            s.contains("wait_for_element needs ref or selector and does not accept context")
+                && s.contains("wait_for_navigation likewise accepts no action metadata")
+                && !s.contains("accepts optional context only")
+        }));
+        assert!(
+            page_props["context"]["description"]
+                .as_str()
+                .is_some_and(|s| {
+                    s.contains("never valid on wait_for_element, wait_for_navigation or wait_ms")
+                        && !s.contains("optional on wait_for_element")
+                })
         );
         assert!(
             defs["bsk_inspect"]["description"]
