@@ -1088,6 +1088,36 @@ describe("negotiated target control", () => {
     expect(await f.run({ context_id: next.context_id })).toEqual({});
   });
 
+  it("fails fill on the first check for a read-only target", async () => {
+    const f = await fixture();
+    vi.mocked(checkActionTarget).mockResolvedValueOnce({
+      code: "permission_denied",
+      message: "The fill target is read-only",
+      data: { reason: "target_readonly", effect_state: "none" },
+    });
+    expect(await f.run({ ref: "e1" }, "tool.fill")).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "target_readonly", effect_state: "none" },
+    });
+    expect(checkActionTarget).toHaveBeenCalledTimes(1);
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "target_hidden",
+    "target_disabled",
+  ] as const)("waits for a fill target to become ready after %s and sends input once", async (reason) => {
+    const f = await fixture();
+    vi.mocked(checkActionTarget).mockResolvedValueOnce({
+      code: "permission_denied",
+      message: reason,
+      data: { reason, effect_state: "none" },
+    });
+    expect(await f.run({ ref: "e1" }, "tool.fill")).toEqual({});
+    expect(checkActionTarget).toHaveBeenCalledTimes(2);
+    expect(f.send).toHaveBeenCalledTimes(1);
+  });
+
   it("waits only for initial target readiness and never repeats input", async () => {
     const f = await fixture();
     f.readFrames.mockClear();
@@ -1102,7 +1132,13 @@ describe("negotiated target control", () => {
     expect(f.readFrames).toHaveBeenCalledTimes(2);
   });
 
-  it("caps pre-action target readiness waiting at 5s for default 30s and long transfer timeouts", async () => {
+  it.each([
+    { method: "tool.download", timeout_ms: 120_000 },
+    { method: "tool.fill", timeout_ms: 30_000 },
+  ])("caps readiness waiting for a disabled $method target at 5s", async ({
+    method,
+    timeout_ms,
+  }) => {
     const f = await fixture();
     let now = 1_000_000;
     const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
@@ -1118,34 +1154,15 @@ describe("negotiated target control", () => {
           return disabled;
         })
         .mockImplementationOnce(async () => {
-          // Past the capped 5s readiness budget (far below the 120s download timeout).
+          // Past the 5s readiness budget, well before the command timeout.
           now += 100;
           return disabled;
         });
-      expect(await f.run({ ref: "e1", timeout_ms: 120_000 }, "tool.download")).toMatchObject({
+      expect(await f.run({ ref: "e1", timeout_ms }, method)).toMatchObject({
         code: "timeout",
         data: { reason: "target_disabled", effect_state: "none" },
       });
-      expect(f.send).not.toHaveBeenCalled();
-
-      const readonly = {
-        code: "permission_denied" as const,
-        message: "The fill target is read-only",
-        data: { reason: "target_readonly" as const, effect_state: "none" as const },
-      };
-      vi.mocked(checkActionTarget)
-        .mockImplementationOnce(async () => {
-          now += 4_950;
-          return readonly;
-        })
-        .mockImplementationOnce(async () => {
-          now += 100;
-          return readonly;
-        });
-      expect(await f.run({ ref: "e1", timeout_ms: 30_000 }, "tool.fill")).toMatchObject({
-        code: "timeout",
-        data: { reason: "target_readonly", effect_state: "none" },
-      });
+      expect(checkActionTarget).toHaveBeenCalledTimes(2);
       expect(f.send).not.toHaveBeenCalled();
     } finally {
       nowSpy.mockRestore();

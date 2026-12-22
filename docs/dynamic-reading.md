@@ -39,9 +39,10 @@ frames, application JS objects or data not loaded in the DOM. Use screenshots
 for visual evidence and `extract` for normalized table/list data. Transform JSON
 on the host when arbitrary computation is needed.
 
-Target removal/replacement must not redirect an old ref. Hidden/disabled/read-only
-targets wait only within their action budget; missing targets and failed business
-conditions fail without replay. A ref identifies a node, not a record. Protect
+Target removal/replacement must not redirect an old ref. Hidden or disabled targets
+can wait up to 5 seconds within the action budget. `fill` returns `target_readonly`
+as soon as the target check detects a read-only field. Missing targets and failed
+business conditions fail without replay. A ref identifies a node, not a record. Protect
 recycled row IDs, button meaning, price, recipient and input values with `expect`.
 Check all facts needed for a comparison, not just one chosen candidate. Restored
 values can match again; this is a value check, not a promise of unbroken history.

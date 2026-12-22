@@ -179,7 +179,7 @@ const MAX_FRAME_REPLY_MS = 25_000;
 const QUIET_MS = 2_000;
 /**
  * Default wait budget for transient target readiness (`target_hidden`,
- * `target_disabled`, `target_readonly`) when callers omit `timeout_ms`.
+ * `target_disabled`) when callers omit `timeout_ms`.
  * Kept well below the daemon's 30s default tool RPC timeout so permanently
  * hidden/disabled targets return a structured readiness error instead of
  * losing the race to a generic transport timeout.
@@ -2906,10 +2906,10 @@ export class CooperationController implements ControlAuthority {
         }
       }
       // Wait only before execution, and only for transient element readiness.
-      // Business facts, missing nodes and ambiguous selectors fail immediately.
+      // Read-only fill targets, failed preconditions and missing or ambiguous targets fail immediately.
       // Cap the pre-execution readiness poll at `DEFAULT_TARGET_READINESS_TIMEOUT_MS`
       // (and below the caller's transport timeout with a short reply margin) so
-      // permanently hidden/disabled/readonly controls return structured readiness
+      // permanently hidden/disabled controls return structured readiness
       // diagnostics instead of hanging for 30s/2m and losing the race to the
       // daemon's RPC timeout.
       const deadline = runEnteredAt + (params.timeout_ms ?? 30_000);
@@ -2927,9 +2927,7 @@ export class CooperationController implements ControlAuthority {
           if (
             !targeted ||
             !(error instanceof ActionCheckError) ||
-            !["target_hidden", "target_disabled", "target_readonly"].includes(
-              error.rpcError.data?.reason ?? "",
-            )
+            !["target_hidden", "target_disabled"].includes(error.rpcError.data?.reason ?? "")
           )
             throw error;
           if (Date.now() >= readinessDeadline) {
