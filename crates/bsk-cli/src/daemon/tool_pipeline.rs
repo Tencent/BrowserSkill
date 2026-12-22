@@ -1506,15 +1506,14 @@ async fn handle_tool_dispatch(
         params = serde_json::to_value(download).unwrap_or(Value::Null);
     }
 
-    let firefox_remap_browser = state
-        .sessions
-        .get(&session_id)
-        .map(|s| s.browser_id)
+    // A disconnect can remove the session before the dispatched call returns.
+    let browser_id = state.sessions.get(&session_id).map(|s| s.browser_id);
+    let firefox_remap_browser = browser_id
+        .clone()
         .filter(|bid| state.enhance.has_tab_id_remap(bid));
-    let is_firefox_session = state
-        .sessions
-        .get(&session_id)
-        .and_then(|s| state.browsers.get(&s.browser_id))
+    let is_firefox_session = browser_id
+        .as_ref()
+        .and_then(|bid| state.browsers.get(bid))
         .is_some_and(|b| b.is_firefox());
     let external_params_for_wal = params.clone();
     if let Some(ref bid) = firefox_remap_browser
@@ -1752,6 +1751,14 @@ async fn handle_tool_dispatch(
                 && !obj.contains_key("tab_id")
             {
                 obj.insert("tab_id".into(), Value::from(tid));
+            }
+            if let Some(data) = error.data.as_mut().and_then(Value::as_object_mut)
+                && data.contains_key("transport_reason")
+            {
+                data.insert("session_id".into(), Value::from(session_id.0.clone()));
+                if let Some(bid) = browser_id {
+                    data.insert("browser_id".into(), Value::from(bid.0));
+                }
             }
             if error.code == ErrorCode::EnhancedModeRequired {
                 // D6: Auto-initiate Firefox enhanced-mode consent when an agent directly invokes

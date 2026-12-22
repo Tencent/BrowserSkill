@@ -260,10 +260,10 @@ impl Fixture {
     fn wait_for_info(&self) -> DaemonInfo {
         let deadline = Instant::now() + BUDGET;
         loop {
-            if let Ok(bytes) = fs::read(self.home.join("daemon.json")) {
-                if let Ok(info) = serde_json::from_slice(&bytes) {
-                    return info;
-                }
+            if let Ok(bytes) = fs::read(self.home.join("daemon.json"))
+                && let Ok(info) = serde_json::from_slice(&bytes)
+            {
+                return info;
             }
             assert!(
                 Instant::now() < deadline,
@@ -288,16 +288,16 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         // Only this fixture can publish into this fresh private home. Keep a
         // process handle through termination, so cleanup cannot target a new PID.
-        if let Ok(bytes) = fs::read(self.home.join("daemon.json")) {
-            if let Ok(info) = serde_json::from_slice::<DaemonInfo>(&bytes) {
-                let handle =
-                    unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, info.pid) };
-                if !handle.is_null() {
-                    let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
-                    unsafe {
-                        TerminateProcess(handle.as_raw_handle(), 0);
-                        WaitForSingleObject(handle.as_raw_handle(), 5000);
-                    }
+        if let Ok(bytes) = fs::read(self.home.join("daemon.json"))
+            && let Ok(info) = serde_json::from_slice::<DaemonInfo>(&bytes)
+        {
+            let handle =
+                unsafe { OpenProcess(PROCESS_TERMINATE | PROCESS_SYNCHRONIZE, 0, info.pid) };
+            if !handle.is_null() {
+                let handle = unsafe { OwnedHandle::from_raw_handle(handle) };
+                unsafe {
+                    TerminateProcess(handle.as_raw_handle(), 0);
+                    WaitForSingleObject(handle.as_raw_handle(), 5000);
                 }
             }
         }

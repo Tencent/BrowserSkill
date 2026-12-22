@@ -509,7 +509,7 @@ async fn dispatch_envelope_rpc(
     (body, IpcResponseMeta::default())
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::daemon::DaemonConfig;
@@ -520,11 +520,7 @@ mod tests {
         EXTENSION_RESPONSE_GRACE, handle_wait_ms, tool_dispatch_timeout,
         tool_dispatch_transport_timeout,
     };
-    use bsk_protocol::{Frame, Method, RequestFrame};
     use std::time::Duration;
-    use tempfile::TempDir;
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    use tokio::net::UnixStream;
 
     #[test]
     fn compact_ipc_is_negotiated_and_keeps_recovery_data() {
@@ -852,6 +848,15 @@ mod tests {
             other => panic!("expected ok, got {other:?}"),
         }
     }
+}
+
+#[cfg(all(test, unix))]
+mod unix_tests {
+    use super::*;
+    use bsk_protocol::{Frame, RequestFrame};
+    use tempfile::TempDir;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::UnixStream;
 
     #[tokio::test]
     async fn ping_round_trip() {

@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 输入操作结果不确定且浏览器 WebSocket 断开时，继续以 `input_outcome_unknown` 作为主 `reason` / `effect_state`，将断连原因保留在 `transport_reason` 中（同步更新 `data` 字段与恢复提示），并在派发前记录浏览器 ID，避免断连清理后丢失诊断信息（Refs #334）。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增

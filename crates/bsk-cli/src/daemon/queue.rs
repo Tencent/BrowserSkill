@@ -1503,12 +1503,12 @@ async fn forward_one(
                 Outcome::EffectAwareInput | Outcome::EffectAwarePage => {
                     return Err(RpcError {
                         code: ErrorCode::ProtocolError,
-                        message: "transport closed mid-call".into(),
-                        data: Some(input_effect_data(
+                        message: "extension disconnected after dispatch; input outcome is unknown"
+                            .into(),
+                        data: Some(input_link_data(
                             &job.method,
                             policy.outcome,
-                            None,
-                            "transport",
+                            bsk_protocol::RpcErrorReason::ExtensionDisconnected,
                         )),
                     });
                 }
@@ -1627,7 +1627,11 @@ fn link_failure_error(method: &Method, outcome: Outcome, err: RpcError) -> RpcEr
         Outcome::EffectAwareInput | Outcome::EffectAwarePage => RpcError {
             code: err.code,
             message: err.message,
-            data: Some(input_effect_data(method, outcome, None, "transport")),
+            data: Some(input_link_data(
+                method,
+                outcome,
+                bsk_protocol::RpcErrorReason::ExtensionReconnected,
+            )),
         },
         Outcome::FileTransfer => unknown_transfer_error(
             err.code,
@@ -1641,6 +1645,18 @@ fn link_failure_error(method: &Method, outcome: Outcome, err: RpcError) -> RpcEr
         | Outcome::RequestHelp
         | Outcome::FullPageCapture => err,
     }
+}
+
+// Keep the primary reason for replay protection even when the transport
+// cause is known. A disconnect cannot tell us whether the page changed.
+fn input_link_data(
+    method: &Method,
+    outcome: Outcome,
+    cause: bsk_protocol::RpcErrorReason,
+) -> Value {
+    let mut data = input_effect_data(method, outcome, None, "transport");
+    data["transport_reason"] = cause.as_str().into();
+    data
 }
 
 /// Stamp structured pre-dispatch absence proof onto errors returned strictly
@@ -2363,7 +2379,10 @@ mod link_error_tests {
         for stage in stages {
             for method in [Method::ToolClick, Method::ToolDrag] {
                 let input = settled(method, stage);
-                assert_eq!(input.data.unwrap()["reason"], "input_outcome_unknown");
+                let data = input.data.unwrap();
+                assert_eq!(data["reason"], "input_outcome_unknown");
+                assert_eq!(data["effect_state"], "unknown");
+                assert_eq!(data["transport_reason"], "extension_reconnected");
             }
 
             let upload = settled(Method::ToolUpload, stage);
