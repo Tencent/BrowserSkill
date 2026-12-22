@@ -265,6 +265,34 @@ describe("shouldTrustReadyStateProbe", () => {
 });
 
 describe("handleNavigate", () => {
+  it.each([
+    "Page.enable",
+    "Page.navigate",
+  ])("explains a policy denial during %s without retrying", async (blocked) => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const { cdp, tabsApi } = makeFakeCdp();
+    const send = cdp.send;
+    const calls: string[] = [];
+    cdp.send = (async (tabId, method, params) => {
+      calls.push(method);
+      if (method === blocked) throw new Error("Host access is restricted by policy.");
+      return send(tabId, method, params);
+    }) as CdpRunner["send"];
+    const result = await handleNavigate(
+      sm,
+      { session_id: "aa11", url: "https://example.com/" },
+      { cdp, tabsApi },
+    );
+    expect(result).toMatchObject({
+      code: "cdp_failed",
+      message: "Host access is restricted by policy.",
+      data: { recovery: expect.stringContaining("debugger access") },
+    });
+    expect(calls.filter((method) => method === blocked)).toHaveLength(1);
+    if (blocked === "Page.enable") expect(calls).not.toContain("Page.navigate");
+  });
+
   it("waits for the beforeunload decision when Page.navigate reports ERR_ABORTED before the close event", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     await sm.start("aa11");

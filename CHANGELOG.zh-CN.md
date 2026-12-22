@@ -3,6 +3,12 @@
 BrowserSkill 的重要变更记录于此，格式参考 [Keep a Changelog](https://keepachangelog.com/)。
 CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新日志的中英文版本须在同一 PR 中同步更新。
 
+## [Unreleased]
+
+### 修复
+
+- 为调试器宿主策略拒绝错误（`Host access is restricted by policy`，兼容纯文本与 JSON 编码的 CDP 错误响应）补充可操作的恢复指引，提示检查扩展宿主策略或改用受支持的浏览器构建（Refs #490）。
+
 ## [0.7.1] - 2026-12-18
 
 ### 新增
