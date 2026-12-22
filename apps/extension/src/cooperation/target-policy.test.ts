@@ -2791,4 +2791,100 @@ describe("same-document routes, concurrent background observation, and handler f
       ),
     ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
   });
+
+  it("reports target_moved with press_sent: false and recovery without uncertain-submission warning", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        press_sent: false,
+      },
+    });
+    expect(String(movedResult.data.recovery)).toContain("not sent");
+    expect(String(movedResult.data.recovery)).toContain("Synchronize");
+    expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
+    expect(await f.run()).toMatchObject({ data: { reason: "control_context_invalid" } });
+  });
+
+  it("marks observation_changed and media changes on unshared Agent Window navigation when observation_id is passed", async () => {
+    const f = await fixture();
+    const media = {
+      id: "hero-video",
+      src: null,
+      currentSrc: "one.webm",
+      srcObject: null,
+      sources: [{ id: "source", src: "one.webm", type: "video/webm", media: "" }],
+    };
+    f.change({ media: [media] }, false);
+    const synced = await f.sync();
+
+    // Passing stale observation_id on an unshared agent tab marks observation optional.
+    expect(
+      await f.run(
+        {
+          context_id: synced.context_id,
+          url: "https://example.test/next",
+          observation_id: "stale-obs",
+        },
+        "tool.navigate",
+      ),
+    ).toMatchObject({
+      data: {
+        reason: "observation_required",
+        agent_navigation_observation_optional: true,
+        effect_state: "none",
+      },
+    });
+
+    // Media source churn on a strict navigation observation reports observation_changed,
+    // not control_context_invalid, and advises omitting observation_id.
+    const rev = f.readFrames.mock.results.at(-1)!.value;
+    const { frames } = await rev;
+    f.change(
+      { media: [{ ...media, currentSrc: "two.webm" }], revision: frames.get(0)!.revision },
+      false,
+    );
+    const mediaRefusal = (await f.run(
+      {
+        context_id: synced.context_id,
+        url: "https://example.test/next",
+        observation_id: synced.observation_id,
+      },
+      "tool.navigate",
+    )) as { data: Record<string, unknown> };
+    expect(mediaRefusal).toMatchObject({
+      data: {
+        reason: "observation_changed",
+        agent_navigation_observation_optional: true,
+        effect_state: "none",
+      },
+    });
+    expect(String(mediaRefusal.data.recovery)).toContain("omit observation_id");
+
+    // Retrying the same navigation on the unshared Agent Window tab with context_id only succeeds.
+    expect(
+      await f.run(
+        {
+          context_id: synced.context_id,
+          url: "https://example.test/next",
+          observation_id: undefined,
+        },
+        "tool.navigate",
+        async (runner) => {
+          await runner.send(7, "Page.navigate", { url: "https://example.test/next" });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toEqual({ tab_id: 7 });
+  });
 });
