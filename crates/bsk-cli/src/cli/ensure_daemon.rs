@@ -132,6 +132,8 @@ pub(crate) fn ensure_daemon_with_protocol() -> Result<(DaemonInfo, String)> {
         return Ok((daemon.info, daemon.status.protocol_version));
     }
     ensure!(auto_start_enabled(), DaemonStartFailure::AutoStartDisabled);
+    #[cfg(windows)]
+    let _ = crate::daemon::supervisor::clear_daemon_stop_request();
     // `start_background` waits via `probe::wait_for_ready`, which records the
     // winning daemon's `status.ipc_envelope` and returns its live `protocol_version`
     // even if a concurrent starter won `daemon.lock`.

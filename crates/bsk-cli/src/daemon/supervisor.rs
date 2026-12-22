@@ -14,7 +14,7 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use anyhow::Context;
 use anyhow::{Result, bail};
 use serde::Serialize;
@@ -25,6 +25,9 @@ use crate::daemon::paths;
 pub const TASK_NAME: &str = "BrowserSkill Daemon";
 /// Hidden launcher script stored in the bsk home.
 pub const LAUNCHER_FILE_NAME: &str = "supervisor.vbs";
+/// Marker written by an explicit `bsk daemon stop`; the supervisor leaves the
+/// daemon stopped until the next sign-in or `bsk daemon start`.
+pub const STOP_MARKER_FILE_NAME: &str = "daemon.stopped";
 /// How often the hidden supervisor checks that the daemon is still running.
 pub const SUPERVISOR_POLL_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -83,6 +86,56 @@ pub fn launcher_path() -> Result<PathBuf> {
     Ok(paths::bsk_home()?.join(LAUNCHER_FILE_NAME))
 }
 
+/// Record an explicit `bsk daemon stop` for the current bsk home.
+#[cfg(windows)]
+pub(crate) fn request_daemon_stop() -> Result<()> {
+    request_daemon_stop_in(&paths::ensure_bsk_home()?)
+}
+
+#[cfg(any(windows, test))]
+fn request_daemon_stop_in(home: &Path) -> Result<()> {
+    std::fs::write(home.join(STOP_MARKER_FILE_NAME), b"stopped\r\n")
+        .with_context(|| format!("record daemon stop in {}", home.display()))
+}
+
+/// Forget a recorded stop when the daemon is started again explicitly or on demand.
+#[cfg(windows)]
+pub(crate) fn clear_daemon_stop_request() -> Result<()> {
+    clear_daemon_stop_in(&paths::bsk_home()?)
+}
+
+#[cfg(any(windows, test))]
+fn clear_daemon_stop_in(home: &Path) -> Result<()> {
+    match std::fs::remove_file(home.join(STOP_MARKER_FILE_NAME)) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "clear recorded daemon stop in {}",
+                home.join(STOP_MARKER_FILE_NAME).display()
+            )
+        }),
+    }
+}
+
+#[cfg(any(windows, test))]
+fn daemon_stop_requested_in(home: &Path) -> bool {
+    home.join(STOP_MARKER_FILE_NAME).is_file()
+}
+
+/// Whether the installed supervisor task manages the current bsk home.
+#[cfg(windows)]
+pub(crate) fn manages_current_home() -> bool {
+    let Ok(home) = paths::bsk_home() else {
+        return false;
+    };
+    let Ok(task) = inspect_task() else {
+        return false;
+    };
+    task.state == TaskState::HiddenSupervisor
+        && task.launcher_path.as_deref().and_then(Path::parent) == Some(home.as_path())
+}
+
 /// Inspect the logon supervisor task without contacting the daemon.
 pub fn inspect_task() -> Result<TaskStatus> {
     #[cfg(not(windows))]
@@ -93,25 +146,24 @@ pub fn inspect_task() -> Result<TaskStatus> {
     #[cfg(windows)]
     {
         let xml = query_task_xml()?;
-        let launcher_path = paths::bsk_home()
+        let current_launcher = paths::bsk_home()
             .ok()
             .map(|home| home.join(LAUNCHER_FILE_NAME));
+        let enabled = xml.as_deref().is_some_and(task_enabled);
+        let (state, launcher_path) = match xml.as_deref() {
+            Some(xml) => (
+                classify_task_xml(xml),
+                task_launcher_path(xml).or(current_launcher),
+            ),
+            None => (TaskState::Missing, current_launcher),
+        };
         let launcher_exists = launcher_path.as_ref().is_some_and(|path| path.is_file());
-        Ok(match xml {
-            Some(xml) => TaskStatus {
-                task_name: TASK_NAME.to_string(),
-                state: classify_task_xml(&xml),
-                enabled: task_enabled(&xml),
-                launcher_path,
-                launcher_exists,
-            },
-            None => TaskStatus {
-                task_name: TASK_NAME.to_string(),
-                state: TaskState::Missing,
-                enabled: false,
-                launcher_path,
-                launcher_exists,
-            },
+        Ok(TaskStatus {
+            task_name: TASK_NAME.to_string(),
+            state,
+            enabled,
+            launcher_path,
+            launcher_exists,
         })
     }
 }
@@ -174,7 +226,17 @@ pub fn run_supervisor() -> Result<()> {
     #[cfg(windows)]
     {
         loop {
-            ensure_daemon_once();
+            let Ok(home) = paths::bsk_home() else {
+                return Ok(());
+            };
+            // `uninstall` deletes the launcher; a surviving supervisor process
+            // then exits instead of starting the daemon again.
+            if !home.join(LAUNCHER_FILE_NAME).is_file() {
+                return Ok(());
+            }
+            if !daemon_stop_requested_in(&home) {
+                ensure_daemon_once();
+            }
             std::thread::sleep(SUPERVISOR_POLL_INTERVAL);
         }
     }
@@ -185,17 +247,23 @@ pub fn run_supervisor() -> Result<()> {
 pub(crate) fn render_launcher_vbs(exe: &Path, bsk_home: &Path) -> Result<String> {
     let exe = exe.to_string_lossy();
     let home = bsk_home.to_string_lossy();
+    let stop_file_path = bsk_home.join(STOP_MARKER_FILE_NAME);
+    let stop_file = stop_file_path.to_string_lossy();
     let command_line = format!("\"{exe}\" daemon supervisor run");
     let lines = [
         "' BrowserSkill daemon logon supervisor.".to_string(),
         "' Generated by `bsk daemon supervisor install`; remove with `bsk daemon supervisor uninstall`.".to_string(),
         "Option Explicit".to_string(),
-        "Dim shell, env, command".to_string(),
+        "Dim shell, fso, env, command, stopFile".to_string(),
         "Set shell = CreateObject(\"WScript.Shell\")".to_string(),
-        "Set env = shell.Environment(\"Process\")".to_string(),
+        "Set fso = CreateObject(\"Scripting.FileSystemObject\")".to_string(),
         format!("env(\"BSK_HOME\") = {}", vbs_string(&home)?),
         format!("command = {}", vbs_string(&command_line)?),
+        format!("stopFile = {}", vbs_string(&stop_file)?),
+        "' A new logon clears an explicit stop from the previous session.".to_string(),
+        "If fso.FileExists(stopFile) Then fso.DeleteFile stopFile, True".to_string(),
         "Do".to_string(),
+        "    If Not fso.FileExists(WScript.ScriptFullName) Then WScript.Quit".to_string(),
         "    shell.Run command, 0, True".to_string(),
         "    WScript.Sleep 5000".to_string(),
         "Loop".to_string(),
@@ -286,6 +354,56 @@ pub(crate) fn classify_task_xml(xml: &str) -> TaskState {
 pub(crate) fn task_enabled(xml: &str) -> bool {
     !xml.to_ascii_lowercase()
         .contains("<enabled>false</enabled>")
+}
+
+/// Read the hidden launcher path back from a task XML document.
+///
+/// The task action is `wscript.exe //B //Nologo "<launcher>"`; reading it back
+/// keeps `status`, `doctor`, and `uninstall` on the bsk home the task was
+/// installed with, even when `BSK_HOME` in the current shell differs.
+#[cfg(any(windows, test))]
+pub(crate) fn task_launcher_path(xml: &str) -> Option<PathBuf> {
+    let lower = xml.to_ascii_lowercase();
+    let start = lower.find("<arguments>")? + "<arguments>".len();
+    let end = lower[start..].find("</arguments>")? + start;
+    let arguments = xml_unescape(&xml[start..end]);
+    let lower_arguments = arguments.to_ascii_lowercase();
+    let name = lower_arguments.find(LAUNCHER_FILE_NAME)?;
+    let open = arguments[..name].rfind('"')?;
+    let close = arguments[name..].find('"')? + name;
+    Some(PathBuf::from(&arguments[open + 1..close]))
+}
+
+#[cfg(any(windows, test))]
+fn xml_unescape(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    while let Some(index) = rest.find('&') {
+        out.push_str(&rest[..index]);
+        rest = &rest[index..];
+        let Some(end) = rest.find(';') else {
+            out.push('&');
+            rest = &rest[1..];
+            continue;
+        };
+        let decoded = match &rest[1..end] {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            _ => None,
+        };
+        if let Some(ch) = decoded {
+            out.push(ch);
+            rest = &rest[end + 1..];
+        } else {
+            out.push('&');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
 }
 
 /// Encode text as UTF-16LE with a BOM, the encoding Windows Task Scheduler XML and WSH accept.
@@ -432,9 +550,35 @@ fn install_windows() -> Result<()> {
 fn uninstall_windows() -> Result<()> {
     use std::ffi::OsStr;
 
-    let had_task = query_task_xml()?.is_some();
+    let task_xml = query_task_xml()?;
+    let had_task = task_xml.is_some();
+    let state = task_xml.as_deref().map(classify_task_xml);
+    let task_launcher = task_xml.as_deref().and_then(task_launcher_path);
+    let launcher = task_launcher.clone().or_else(|| launcher_path().ok());
+    let home = launcher
+        .as_deref()
+        .and_then(Path::parent)
+        .map(Path::to_path_buf);
+
     if had_task {
-        let _ = run_schtasks(&[OsStr::new("/End"), OsStr::new("/TN"), OsStr::new(TASK_NAME)]);
+        // A surviving `bsk daemon supervisor run` child must not start the
+        // daemon again after this command stops it, and a hidden launcher that
+        // is still present must be told about the stop before the task ends.
+        if task_launcher.is_some() || state == Some(TaskState::HiddenSupervisor) {
+            if let Some(home) = &home {
+                request_daemon_stop_in(home)?;
+            }
+        }
+        match run_schtasks(&[OsStr::new("/End"), OsStr::new("/TN"), OsStr::new(TASK_NAME)]) {
+            Ok(output) if output.status.success() => {}
+            Ok(output) => eprintln!(
+                "warning: could not end logon supervisor task `{TASK_NAME}`: {}; removing it anyway",
+                schtasks_error(&output)
+            ),
+            Err(err) => eprintln!(
+                "warning: could not run schtasks /End for `{TASK_NAME}`: {err:#}; removing it anyway"
+            ),
+        }
         let delete = run_schtasks(&[
             OsStr::new("/Delete"),
             OsStr::new("/TN"),
@@ -447,31 +591,68 @@ fn uninstall_windows() -> Result<()> {
         println!("Logon supervisor task `{TASK_NAME}` was not installed.");
     }
 
-    if let Ok(launcher) = launcher_path()
-        && launcher.exists()
-    {
-        match std::fs::remove_file(&launcher) {
-            Ok(()) => println!("Removed hidden launcher {}.", launcher.display()),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-            Err(err) => {
-                eprintln!(
-                    "warning: could not remove hidden launcher {}: {err}",
-                    launcher.display()
-                );
+    if let Some(launcher) = &launcher {
+        if launcher.exists() {
+            match std::fs::remove_file(launcher) {
+                Ok(()) => println!("Removed hidden launcher {}.", launcher.display()),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => {
+                    eprintln!(
+                        "warning: could not remove hidden launcher {}: {err}",
+                        launcher.display()
+                    );
+                }
             }
         }
     }
 
-    if had_task {
-        match crate::daemon::start::stop_if_running() {
-            Ok(true) => println!("Stopped the running daemon."),
+    if had_task && let Some(home) = &home {
+        match stop_daemon_in_home(home) {
+            Ok(true) => println!("Stopped the daemon in {}.", home.display()),
             Ok(false) => {}
             Err(err) => eprintln!(
-                "warning: could not stop the running daemon: {err:#}; run `bsk daemon stop` manually"
+                "warning: could not stop the daemon in {}: {err:#}; run `bsk daemon stop` with BSK_HOME set to that directory manually",
+                home.display()
             ),
         }
     }
     Ok(())
+}
+
+/// Stop the daemon belonging to a bsk home other than the current shell's.
+#[cfg(windows)]
+fn stop_daemon_in_home(home: &Path) -> Result<bool> {
+    /// Set `BSK_HOME` for the duration of one stop command.
+    struct HomeEnvGuard {
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl HomeEnvGuard {
+        fn set(home: &Path) -> Self {
+            let previous = std::env::var_os(paths::BSK_HOME_ENV);
+            // SAFETY: `bsk daemon supervisor uninstall` is a single-threaded
+            // CLI command; no other thread reads the environment here.
+            unsafe {
+                std::env::set_var(paths::BSK_HOME_ENV, home);
+            }
+            Self { previous }
+        }
+    }
+
+    impl Drop for HomeEnvGuard {
+        fn drop(&mut self) {
+            // SAFETY: same single-threaded command as `set` above.
+            unsafe {
+                match self.previous.take() {
+                    Some(value) => std::env::set_var(paths::BSK_HOME_ENV, value),
+                    None => std::env::remove_var(paths::BSK_HOME_ENV),
+                }
+            }
+        }
+    }
+
+    let _guard = HomeEnvGuard::set(home);
+    crate::daemon::start::stop_if_running()
 }
 
 #[cfg(windows)]
@@ -495,10 +676,46 @@ fn query_task_xml() -> Result<Option<String>> {
         OsStr::new("/XML"),
     ])?;
     if !output.status.success() {
-        return Ok(None);
+        let message = schtasks_error(&output);
+        if task_not_found_message(&message) {
+            return Ok(None);
+        }
+        let message = if message.trim().is_empty() {
+            format!("schtasks exited with {}", output.status)
+        } else {
+            message
+        };
+        bail!("could not query logon supervisor task `{TASK_NAME}`: {message}");
     }
     let xml = decode_schtasks_output(&output.stdout);
     Ok((!xml.trim().is_empty()).then_some(xml))
+}
+
+/// Distinguish a missing task from an access or scheduler failure.
+///
+/// `schtasks` reports a missing task as "cannot find" / "does not exist" and
+/// otherwise leaves an actionable message; never treat every failure as absent,
+/// because uninstall would then delete a launcher that a still-registered task
+/// points at.
+#[cfg(any(windows, test))]
+fn task_not_found_message(message: &str) -> bool {
+    let lower = message.to_lowercase();
+    [
+        "cannot find",
+        "does not exist",
+        "not exist",
+        "no such",
+        "nicht finden",
+        "ne trouve pas",
+        "no puede encontrar",
+        "не удается найти",
+        "找不到",
+        "不存在",
+        "見つかりません",
+        "찾을 수 없습니다",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 #[cfg(windows)]
@@ -582,21 +799,66 @@ mod tests {
 
     #[test]
     fn launcher_uses_hidden_wscript_friendly_window_style_and_preserves_home() {
-        let vbs = render_launcher_vbs(
-            Path::new(r"C:\Program Files\bsk\bsk.exe"),
-            Path::new(r"C:\Users\a&b\.bsk"),
-        )
-        .unwrap();
+        let home = Path::new(r"C:\Users\a&b\.bsk");
+        let vbs = render_launcher_vbs(Path::new(r"C:\Program Files\bsk\bsk.exe"), home).unwrap();
 
         assert!(vbs.contains("Set shell = CreateObject(\"WScript.Shell\")"));
         assert!(vbs.contains("env(\"BSK_HOME\") = \"C:\\Users\\a&b\\.bsk\""));
         assert!(vbs.contains(
             "command = \"\"\"C:\\Program Files\\bsk\\bsk.exe\"\" daemon supervisor run\""
         ));
+        assert!(vbs.contains(&format!(
+            "stopFile = \"{}\"",
+            home.join(STOP_MARKER_FILE_NAME).display()
+        )));
+        assert!(vbs.contains("If fso.FileExists(stopFile) Then fso.DeleteFile stopFile, True"));
+        assert!(vbs.contains("If Not fso.FileExists(WScript.ScriptFullName) Then WScript.Quit"));
         assert!(vbs.contains("shell.Run command, 0, True"));
         assert!(vbs.contains("WScript.Sleep 5000"));
         assert!(!vbs.to_ascii_lowercase().contains("powershell"));
         assert!(!vbs.contains("-WindowStyle"));
+    }
+
+    #[test]
+    fn task_xml_launcher_path_is_read_back_from_the_action() {
+        let launcher = Path::new(r"C:\Users\a&b\bsk home\supervisor.vbs");
+        let xml = render_task_xml(launcher, r"DOMAIN\a&b");
+
+        assert_eq!(task_launcher_path(&xml).as_deref(), Some(launcher));
+        assert_eq!(
+            task_launcher_path(
+                "<Task><Actions><Exec><Command>other.exe</Command><Arguments>--flag</Arguments></Exec></Actions></Task>"
+            ),
+            None
+        );
+        assert_eq!(
+            xml_unescape("a&amp;b &lt;x&gt; &quot;y&quot; &apos;z&apos;"),
+            "a&b <x> \"y\" 'z'"
+        );
+    }
+
+    #[test]
+    fn explicit_stop_marker_round_trips() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path().join("bsk");
+        std::fs::create_dir_all(&home).unwrap();
+
+        assert!(!daemon_stop_requested_in(&home));
+        request_daemon_stop_in(&home).unwrap();
+        assert!(daemon_stop_requested_in(&home));
+        clear_daemon_stop_in(&home).unwrap();
+        assert!(!daemon_stop_requested_in(&home));
+        clear_daemon_stop_in(&home).unwrap();
+    }
+
+    #[test]
+    fn only_missing_task_messages_are_treated_as_not_installed() {
+        assert!(task_not_found_message(
+            "ERROR: The system cannot find the file specified."
+        ));
+        assert!(task_not_found_message("任务不存在"));
+        assert!(!task_not_found_message("ERROR: Access is denied."));
+        assert!(!task_not_found_message("错误: 拒绝访问。"));
     }
 
     #[test]

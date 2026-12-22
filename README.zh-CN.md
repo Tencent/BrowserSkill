@@ -200,7 +200,7 @@ bsk session stop <id>
 
 在 WorkBuddy/CodeBuddy 或会回收命令子进程的宿主中，Agent 应先复用已有 daemon；需要启动时，在宿主管理的后台任务中运行 `bsk daemon start --foreground`，并在另一条工具调用中验证连接。[宿主配置指南](docs/sandboxed-agents.md)说明了如何共用 `BSK_HOME`、设置 `BSK_AUTO_START=0`，以及宿主无法维持任务时的独立终端兜底方式。
 
-在 Windows 上，`bsk` 不会隐式注册任何登录启动任务。如需在登录时启动本地 daemon 且不弹出终端窗口，请显式执行 `bsk daemon supervisor install`：它会注册一个隐藏的当前用户计划任务（`BrowserSkill Daemon`），通过 `wscript.exe` 启动 `bsk`，并以分离后台模式保持 daemon 运行。可用 `bsk daemon supervisor status` 查看状态，用 `bsk daemon supervisor uninstall` 移除任务并停止它启动的 daemon。`bsk doctor` 也会显示 supervisor 状态，并标出会打开可见控制台窗口的旧式 `powershell.exe` / `--foreground` 任务。若由你自己的进程管理器托管，仍可使用 `bsk daemon start --foreground --daemon-idle never`，此时启停由该管理器负责，`bsk daemon stop` 仍可停止 daemon。
+在 Windows 上，`bsk` 不会隐式注册任何登录启动任务。如需在登录时启动本地 daemon 且不弹出终端窗口，请显式执行 `bsk daemon supervisor install`：它会注册一个隐藏的当前用户计划任务（`BrowserSkill Daemon`），通过 `wscript.exe` 启动 `bsk`，并以分离后台模式保持 daemon 运行。可用 `bsk daemon supervisor status` 查看状态，用 `bsk daemon supervisor uninstall` 移除任务、隐藏启动脚本以及它启动的 daemon。`bsk daemon stop` 会记录一次显式停止，supervisor 会尊重该状态，直到下次登录或执行 `bsk daemon start`，因此在更新或调试 daemon 时它不会在下一个轮询周期内自动恢复；安装脚本会在替换 `bsk.exe` 前结束 supervisor，并在替换后重新启动它。`bsk doctor` 也会显示 supervisor 状态，并标出会打开可见控制台窗口的旧式 `powershell.exe` / `--foreground` 任务。若由你自己的进程管理器托管，仍可使用 `bsk daemon start --foreground --daemon-idle never`，此时启停由该管理器负责。
 
 ### 关闭闲置的代理窗口
 
