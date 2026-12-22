@@ -16,6 +16,7 @@ import { runPlanScenarios } from "./plan.mjs";
 import { runRecipeScenarios } from "./recipes.mjs";
 import { runGenericScenarios } from "./scenarios.mjs";
 import { runTargetPolicyScenarios } from "./target-policy.mjs";
+import { runUploadScenarios } from "./upload.mjs";
 
 const executable = process.env.BSK_TEST_CHROME;
 const defaultCli = process.platform === "win32" ? "target/debug/bsk.exe" : "target/debug/bsk";
@@ -129,6 +130,7 @@ const html = await readFile(new URL("fixture.html", import.meta.url));
 const targetHtml = await readFile(new URL("target-policy.html", import.meta.url));
 const brokenFrameHtml = await readFile(new URL("broken-frame.html", import.meta.url));
 const recipeHtml = await readFile(new URL("recipes.html", import.meta.url));
+const uploadHtml = await readFile(new URL("upload.html", import.meta.url));
 const submissions = [];
 const recipeRequests = [];
 const server = createServer(async (req, res) => {
@@ -142,6 +144,9 @@ const server = createServer(async (req, res) => {
       res.setHeader("content-type", "text/html; charset=utf-8");
       res.end(recipeHtml);
     }
+  } else if (req.url === "/upload") {
+    res.setHeader("content-type", "text/html; charset=utf-8");
+    res.end(uploadHtml);
   } else if (req.url === "/submit") {
     let body = "";
     for await (const chunk of req) body += chunk;
@@ -165,6 +170,7 @@ const server = createServer(async (req, res) => {
 let browserVersion;
 let compatibility;
 let targetPolicy;
+let uploads;
 let plan;
 let recipes;
 let frameObservability;
@@ -254,6 +260,7 @@ try {
         frameObservability = await runFrameObservabilityScenarios({ send, bsk: runBsk, base });
       if (framesOnly) return;
       if (!compatibilityOnly) {
+        uploads = await runUploadScenarios({ send, bsk: runBsk, base, directory });
         targetPolicy = await runTargetPolicyScenarios({ send, bsk: runBsk, cli, env, base });
         plan = await runPlanScenarios({ send, bsk: runBsk, cli, env, base });
         recipes = await runRecipeScenarios(scenarios);
@@ -937,6 +944,7 @@ try {
       : {}),
     frameObservability,
     targetPolicy,
+    uploads,
     plan,
     recipes,
     compatibility,

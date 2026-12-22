@@ -4,13 +4,7 @@
 
 import { isStaleFrameHandleError } from "@/browser-driver/frame-handles";
 import type { RpcError, TransferEffectState } from "@/transport/types";
-import {
-  FILE_URL_ACCESS_MESSAGE,
-  FILE_URL_ACCESS_RECOVERY,
-  isCdpFileAccessDenied,
-  rpcError,
-  transferError,
-} from "./errors";
+import { CDP_FILE_ACCESS_RECOVERY, isCdpFileAccessDenied, rpcError, transferError } from "./errors";
 import { resolveNodeGeometry } from "./frame-geometry";
 import type { ResolvedActionTarget } from "./interaction";
 import { type CdpRunner, isRpcError, sendToFrameHandle } from "./shared";
@@ -240,10 +234,10 @@ export async function uploadThroughFileDrop(
               return failure(
                 "cdp_failed",
                 "file_drop_failed",
-                FILE_URL_ACCESS_MESSAGE,
+                "The browser denied Input.dispatchDragEvent (Not allowed).",
                 "none",
                 phase,
-                FILE_URL_ACCESS_RECOVERY,
+                CDP_FILE_ACCESS_RECOVERY,
               );
             }
             return failure(

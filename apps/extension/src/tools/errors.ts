@@ -84,6 +84,10 @@ export const FILE_URL_ACCESS_MESSAGE =
 export const FILE_URL_ACCESS_RECOVERY =
   "Open chrome://extensions (or edge://extensions) -> BrowserSkill -> Details -> enable 'Allow access to file URLs', then retry.";
 
+// A CDP denial can also arrive after the extension permission check passed.
+export const CDP_FILE_ACCESS_RECOVERY =
+  "In BrowserSkill's extension settings, enable 'Allow access to file URLs' if it is off. If already enabled, request a manual upload instead of retrying.";
+
 export function rpcError(
   code: ErrorCode,
   reason: RpcErrorReason,

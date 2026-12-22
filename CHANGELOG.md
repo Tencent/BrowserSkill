@@ -7,6 +7,12 @@ See the [Chinese changelog](CHANGELOG.zh-CN.md). Update both versions in the sam
 The CLI and extension may release separately. Protocol compatibility
 determines which versions can connect.
 
+## [Unreleased]
+
+### Fixed
+
+- Distinguished browser-side file-access refusals from a disabled "Allow access to file URLs" permission in `bsk upload`, reporting the denied CDP operation with manual-upload recovery guidance when permission is already enabled and propagating that recovery into MCP hints for no-effect `set_files` and `drag_enter` denials (Refs #641).
+
 ## [0.7.1] - 2026-12-18
 
 ### Added
