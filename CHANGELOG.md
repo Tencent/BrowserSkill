@@ -11,6 +11,7 @@ determines which versions can connect.
 
 ### Fixed
 
+- Fixed `bsk view` and MCP `bsk_inspect(action="view")` reporting a missing, unreadable, or malformed saved observation file as a daemon failure (`is the daemon running?`, exit code 2) even though `bsk view` never contacts the daemon. File and format failures now use the caller-side `local_file_error` contract (exit code 1, `not_found` for a missing file, `invalid_params` otherwise) with a hint pointing at the saved file, and an empty `--find` is rejected as `invalid_params`.
 - Report a missing URL in `bsk navigate` as an invalid argument (#684).
 
 ## [0.7.1] - 2026-12-18

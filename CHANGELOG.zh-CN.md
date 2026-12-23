@@ -7,6 +7,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- 修复 `bsk view` 与 MCP `bsk_inspect(action="view")` 在保存的观察文件缺失、不可读或格式错误时误报为守护进程故障（提示 `is the daemon running?`，退出码 2）的问题——即便 `bsk view` 从不连接守护进程。文件与格式错误现在使用调用方侧的 `local_file_error` 契约（退出码 1；文件缺失为 `not_found`，其余为 `invalid_params`）并给出指向保存文件的提示；空的 `--find` 按 `invalid_params` 拒绝。
 - 将 `bsk navigate` 缺少 URL 的情况报告为参数错误（#684）。
 
 ## [0.7.1] - 2026-12-18
