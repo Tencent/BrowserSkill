@@ -304,3 +304,9 @@ the script relies on with `--expect` rather than retrying; `--unverified` skips 
 page check entirely and comes last ([scripts](cooperation.md#scripts)). `record start` captures user actions;
 read its help first and never record banking, SSO or password-manager pages.
 Use `bsk --help` to find navigation/history, tab, wait and window commands.
+
+To include HTTP request metadata, start recording with `bsk record start --capture-network` or call
+`bsk_record` with `{"action":"start","capture_network":true}`. The recording saves request methods,
+redacted URLs, status codes, and associated step IDs in `trace.json`. Unmatched requests have a null
+step ID. The trace keeps the first 1,000 requests and reports any additional requests in
+`requests_dropped`.
