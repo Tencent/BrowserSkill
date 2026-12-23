@@ -12,11 +12,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
-- 在 `target` 策略下，点击在 `mousePressed` 之前因 `target_moved` 或 `target_covered` 被拒绝（`press_sent: false`）时保留可复用的控制上下文，后续动作不再被误报为 `control_context_invalid`。recovery 与 MCP hint 会说明输入尚未发出，检查目标后仍可沿用同一上下文。人工介入、文档变化，以及已经发出按下事件的点击，仍会撤销该上下文。
-- MCP `bsk_page` 现已写明 `wait_for_element` 与 `wait_for_navigation` 不接受调用方传入的 `context`，与这两类等待在运行时拒绝 action metadata 的行为一致。
-- 共享指针目标检查的 `target_moved` recovery 不再把每一次被拒绝的指针动作都写成点击，`hover` 与 `drag` 会收到不区分动作类型的重试说明。
-- `target_focus_lost` 的 MCP 与 CLI hint 改为说明键盘焦点已经移走，不再要求调用方去掉遮挡层。
-- 在 `target` 策略下，输入尚未派发的 `target_moved`、`target_covered` 与 `target_focus_lost` 回执会标明控制上下文和观测是否仍可复用。上下文已经失效时，MCP 与 CLI hint 要求重新同步；上下文仍有效但原观测已被消耗时，要求先获取新观测。
+- 在 `target` 策略下，指针动作在主输入发出前因 `target_moved` 或 `target_covered` 被拒绝时（`click` 带 `press_sent: false`，`hover`/`drag` 带 `dispatched: false`），扩展与守护进程隐式上下文缓存均保留可复用的控制上下文，并上报 `context_valid`（对依赖严格观察的无目标动作同时上报 `observation_valid`），后续动作不再被误报为 `control_context_invalid`。recovery 与 CLI/MCP hint 会明确区分可复用上下文、已失效上下文以及已消耗的严格观察；人工介入、文档/路由变化以及已发出的输入仍会撤销控制权（#940、#944）。
+- MCP 的 `bsk_interact`（开启 `sync_after` 或 `until_visible`）与 `bsk_plan` 在动作、就绪等待或后置同步失败时，现改为按 MCP 错误结构输出并保留 `hint` 字段（#940、#944）。
+- 未归属的用户标签页改为返回 `agent_window_scope`（不再返回 `cooperation_sync_required`）并给出可执行的 MCP 恢复指引（`list(scope='agent')`、`borrow`、`create`、`open`）；为 `extract_target_ambiguous`、`selector_not_found`、`target_focus_lost` 以及未共享 Agent Window 导航多余传入 `observation`（`agent_navigation_observation_optional`）补充针对性 CLI/MCP 提示；共享指针目标检查的 `target_moved` recovery 改为动作中立，适配 `hover` 与 `drag`（#940、#944）。
+- 收紧 MCP 工具 Schema 描述与参数校验报错（`bsk_session`、`bsk_page`、`bsk_inspect`、`bsk_interact`、`bsk_tabs`）：明确 `wait_for_element` 与 `wait_for_navigation` 拒绝调用方传入 `context`、区分 `params.timeout_ms` 与顶层 `wait_timeout_ms`、说明单次消费的 `observation`、`wait_ms` 禁止传入 `session`、`bsk_tabs` 仅 `close` 接受条件元数据以及 `bsk_session(open)` 已返回初始观察；MCP 侧 action metadata 报错统一使用 MCP 工具与字段名；`only()` 一次性聚合全部非法参数并列出允许的参数清单（#940、#944）。
 - 修复扩展 `WSTransport` 鉴权退避期间的重连处理（`apps/extension/src/transport/ws-transport.ts`）：改用单调时钟（`performance.now()`，不可用时回退至 `Date.now()`）计算 `authBackoffUntil`，避免系统时钟回调后持续以 `local_auth_backoff` 拒绝重连；在定时器提前唤醒时重新按剩余退避时间调度重连；调用 `resetAuthenticationBackoff()` 时取消并缩短未到期的长退避定时器，且在显式断开后不重新触发重连（#843）。
 - 修复 `bsk view` 与 MCP `bsk_inspect(action="view")` 在保存的观察文件缺失、不可读或格式错误时误报为守护进程故障（提示 `is the daemon running?`，退出码 2）的问题——即便 `bsk view` 从不连接守护进程。文件与格式错误现在使用调用方侧的 `local_file_error` 契约（退出码 1；文件缺失为 `not_found`，其余为 `invalid_params`）并给出指向保存文件的提示；空的 `--find` 按 `invalid_params` 拒绝。
 - 将 `bsk navigate` 缺少 URL 的情况报告为参数错误（#684）。

@@ -2297,6 +2297,7 @@ export class CooperationController implements ControlAuthority {
     let epoch = state.epoch;
     let detachedByHandler = false;
     let postRefreshFailed = false;
+    let deferRouteInvalidation = false;
     const authorityRevision = state.authorityRevision;
     const idleAtEntry = this.canAutoResumeIdle(state, this.now());
     let verifiedFrames = context?.frames;
@@ -2307,16 +2308,21 @@ export class CooperationController implements ControlAuthority {
     let checkFailure: RpcError | undefined;
     // Preparation such as scrolling or pointer positioning counts as an effect, so an
     // action can be `unknown` without having dispatched its native input. Recording
-    // `press_sent: false` (click) or `dispatched: false` (wheel/drag/press/transfer
+    // `press_sent: false` (click) or `dispatched: false` (hover/wheel/drag/press/transfer
     // without focus side effects) lets callers and the daemon WAL distinguish a safe retry.
     const undispatched = (effect: unknown) => {
       if (effect !== "unknown" || nativeInputStarted) return {};
       if (req.method === "tool.click") return { press_sent: false };
       if (
         !preparationFocus &&
-        ["tool.wheel", "tool.drag", "tool.press", "tool.download", "tool.upload"].includes(
-          req.method,
-        )
+        [
+          "tool.hover",
+          "tool.wheel",
+          "tool.drag",
+          "tool.press",
+          "tool.download",
+          "tool.upload",
+        ].includes(req.method)
       )
         return { dispatched: false };
       return {};
@@ -2325,28 +2331,33 @@ export class CooperationController implements ControlAuthority {
       const flags = undispatched(effect);
       return flags.press_sent === false || flags.dispatched === false;
     };
-    const reuseState = () => {
+    const usesStrictObservation = targetPolicy && !targeted;
+    const reuseState = (): { context_valid: boolean; observation_valid?: boolean } => {
       const contextValid =
         targetPolicy &&
+        !deferRouteInvalidation &&
         !!state.context &&
         context !== undefined &&
         state.context.id === context.id &&
         state.context.epoch === state.epoch &&
         !state.unavailable;
+      if (!usesStrictObservation) {
+        return { context_valid: contextValid };
+      }
       const observationValid =
         contextValid &&
         !!state.baseline &&
         !state.baseline.consumed &&
         !!state.baseline.observationId;
       return {
-        context_valid: !!contextValid,
-        observation_valid: !!observationValid,
+        context_valid: contextValid,
+        observation_valid: observationValid,
       };
     };
     const unsubmittedRecovery = (reuse: ReturnType<typeof reuseState>, moved: boolean) => {
       if (!reuse.context_valid)
         return "The action was not sent, but the control context is no longer valid. Synchronize and inspect the live page before acting again.";
-      if (!reuse.observation_valid)
+      if (reuse.observation_valid === false)
         return "No primary input was sent; the control context is still valid. Synchronize for a fresh observation before retrying.";
       return moved
         ? "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation."
@@ -2367,7 +2378,9 @@ export class CooperationController implements ControlAuthority {
             effect_state: effect,
             ...undispatched(effect),
             ...(targetPolicy && unsubmitted ? reuse : {}),
-            ...(unsubmitted && (!reuse.context_valid || !reuse.observation_valid)
+            ...(targetPolicy &&
+            unsubmitted &&
+            (!reuse.context_valid || reuse.observation_valid === false)
               ? { recovery: unsubmittedRecovery(reuse, false) }
               : {}),
           },
@@ -2423,10 +2436,12 @@ export class CooperationController implements ControlAuthority {
       const undispatchedEffect = undispatched(effect);
       const unsubmitted = unsubmittedInput(effect);
       // Preparation can mark the receipt unknown before native input. When the
-      // press or dispatch never happened and control is still valid, keep the
-      // reusable target-policy context so the next action is not refused as
-      // control_context_invalid.
-      if (effect === "unknown" && !(unsubmitted && !controlReason)) state.context = undefined;
+      // press or dispatch never happened, control is still valid, and a specific
+      // check failure explains the refusal, keep the reusable target-policy
+      // context so the next action is not refused as control_context_invalid.
+      const keepTargetContext =
+        unsubmitted && !controlReason && !!checkFailure && !deferRouteInvalidation;
+      if (effect === "unknown" && !keepTargetContext) state.context = undefined;
       const reuse = reuseState();
       const issue =
         !controlReason && checkFailure
@@ -2449,14 +2464,13 @@ export class CooperationController implements ControlAuthority {
           ...(targetPolicy && unsubmitted ? reuse : {}),
           ...(effect === "unknown"
             ? {
-                recovery:
-                  !controlReason && unsubmitted
-                    ? reuse.observation_valid
-                      ? checkFailure?.data?.reason === "target_moved"
-                        ? unsubmittedRecovery(reuse, true)
-                        : `${typeof checkFailure?.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}${unsubmittedRecovery(reuse, false)}`
-                      : unsubmittedRecovery(reuse, false)
-                    : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission.",
+                recovery: keepTargetContext
+                  ? reuse.observation_valid === false
+                    ? unsubmittedRecovery(reuse, false)
+                    : checkFailure?.data?.reason === "target_moved"
+                      ? unsubmittedRecovery(reuse, true)
+                      : `${typeof checkFailure?.data?.recovery === "string" ? `${checkFailure.data.recovery} ` : ""}${unsubmittedRecovery(reuse, false)}`
+                  : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission.",
               }
             : {}),
         },
@@ -2825,7 +2839,6 @@ export class CooperationController implements ControlAuthority {
             };
     let initialRouteKey = routePathnameKey(state.frames.get(0)?.url ?? target.url);
     let actionRouteChanged = false;
-    let deferRouteInvalidation = false;
     const onActionRouteChange = (nextUrl?: string) => {
       actionRouteChanged = true;
       if (!sent) return false;
@@ -3151,7 +3164,10 @@ export class CooperationController implements ControlAuthority {
               preparationFocus ||= method === "DOM.focus";
               preparationHover ||= method === "Input.dispatchMouseEvent";
             }
-            nativeInputStarted ||= startsInput || (targeted && primaryEffect(method));
+            nativeInputStarted ||=
+              startsInput ||
+              (targeted && primaryEffect(method)) ||
+              (req.method === "tool.hover" && method === "Input.dispatchMouseEvent");
             nativeInputDispatched ||= startsInput;
           },
           verifyPointerTarget: async (node, point, offset) => {
@@ -3304,6 +3320,7 @@ export class CooperationController implements ControlAuthority {
         const controlStillValid =
           !detachedByHandler &&
           !postRefreshFailed &&
+          !deferRouteInvalidation &&
           !state.unavailable &&
           state.epoch === epoch &&
           !state.held &&
@@ -3322,11 +3339,13 @@ export class CooperationController implements ControlAuthority {
             ...(targetPolicy && unsubmitted ? reuse : {}),
             phase: result.data?.phase ?? "execution",
             recovery:
-              unsubmitted && (!reuse.context_valid || !reuse.observation_valid)
+              targetPolicy &&
+              unsubmitted &&
+              (!reuse.context_valid || reuse.observation_valid === false)
                 ? unsubmittedRecovery(reuse, result.data?.reason === "target_moved")
                 : (result.data?.recovery ??
                   (effect === "unknown"
-                    ? unsubmitted && controlStillValid
+                    ? targetPolicy && unsubmitted && controlStillValid
                       ? "No primary input was sent; the control context is still valid. Inspect the page before choosing another action."
                       : "Inspect the application result and synchronize before choosing another action. Never replay an uncertain submission."
                     : "Inspect the reported target or parameter before choosing another action.")),

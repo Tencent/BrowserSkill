@@ -2930,6 +2930,123 @@ describe("same-document routes, concurrent background observation, and handler f
     expect(await f.run()).toEqual({});
   });
 
+  it("keeps control context and action-neutral recovery when hover is refused as target_moved after scrolling", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({ ref: "e1" }, "tool.hover", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        dispatched: false,
+        context_valid: true,
+      },
+    });
+    expect(movedResult.data).not.toHaveProperty("observation_valid");
+    expect(String(movedResult.data.recovery)).toContain("The action was not sent");
+    expect(String(movedResult.data.recovery)).toContain("same control context");
+    expect(String(movedResult.data.recovery)).not.toContain("click");
+    expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
+    expect(await f.run()).toEqual({});
+  });
+
+  it("omits dispatched: false when strict-policy hover fails or cancels after mouseMoved", async () => {
+    const f = await fixture("strict");
+    const afterMove = (await f.run({ ref: "e1" }, "tool.hover", async (runner) => {
+      await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+      f.abort.abort();
+      throw new DOMException("hover aborted", "AbortError");
+    })) as { code: string; data: Record<string, unknown> };
+    expect(afterMove.code).toBe("cancelled");
+    expect(afterMove.data.effect_state).toBe("unknown");
+    expect(afterMove.data).not.toHaveProperty("dispatched");
+  });
+
+  it("does not report observation_valid: false or clobber target recovery on targeted clicks after hover or wheel", async () => {
+    // 1. After a hover clears state.baseline, a targeted click refused as target_covered
+    //    before press must keep its covering-layer recovery and reusable context.
+    const fAfterHover = await fixture();
+    expect(await fAfterHover.run({ ref: "e1" }, "tool.hover")).toEqual({});
+    const coveredAfterHover = (await fAfterHover.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      throw new ActionCheckError(
+        actionError(
+          "target_covered",
+          "The pointer target is covered or unavailable; synchronize before acting",
+          "target",
+          "Inspect or dismiss the covering layer before choosing another action.",
+        ),
+      );
+    })) as { data: Record<string, unknown> };
+    expect(coveredAfterHover.data).toMatchObject({
+      reason: "target_covered",
+      effect_state: "unknown",
+      press_sent: false,
+      context_valid: true,
+    });
+    expect(coveredAfterHover.data).not.toHaveProperty("observation_valid");
+    expect(String(coveredAfterHover.data.recovery)).toContain("covering layer");
+    expect(String(coveredAfterHover.data.recovery)).toContain("control context is still valid");
+    expect(String(coveredAfterHover.data.recovery)).not.toContain("fresh observation");
+    expect(await fAfterHover.run()).toEqual({});
+
+    // 2. After an untargeted wheel consumes state.baseline, a targeted click refused as
+    //    target_moved before press still keeps its targeted position recovery.
+    const fAfterWheel = await fixture();
+    expect(
+      await fAfterWheel.run(
+        { delta_y: 400, observation_id: fAfterWheel.first.observation_id },
+        "tool.wheel",
+      ),
+    ).toEqual({});
+    const movedAfterWheel = (await fAfterWheel.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { data: Record<string, unknown> };
+    expect(movedAfterWheel.data).toMatchObject({
+      reason: "target_moved",
+      effect_state: "unknown",
+      press_sent: false,
+      context_valid: true,
+    });
+    expect(movedAfterWheel.data).not.toHaveProperty("observation_valid");
+    expect(String(movedAfterWheel.data.recovery)).toContain("target's current position");
+    expect(String(movedAfterWheel.data.recovery)).toContain("same control context");
+    expect(await fAfterWheel.run()).toEqual({});
+  });
+
+  it("marks context_valid: false when a same-document route changes before an unsubmitted target_moved refusal", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      f.controller.invalidateRoute(7, "https://fixture.test/other-route");
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { data: Record<string, unknown> };
+    expect(movedResult.data).toMatchObject({
+      reason: "target_moved",
+      effect_state: "unknown",
+      press_sent: false,
+      context_valid: false,
+    });
+    expect(String(movedResult.data.recovery)).not.toContain("control context is still valid");
+    expect(await f.run()).toMatchObject({ data: { reason: "control_context_invalid" } });
+  });
+
   it("marks observation_changed and media changes on unshared Agent Window navigation when observation_id is passed", async () => {
     const f = await fixture();
     const media = {

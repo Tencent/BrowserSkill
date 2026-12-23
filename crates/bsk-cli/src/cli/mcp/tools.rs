@@ -956,7 +956,10 @@ struct SessionArgs {
     reason: Option<String>,
     /// open: context_id from the latest sync when navigating an already-synchronized session.
     context: Option<String>,
-    /// open: observation_id from the latest sync when navigating an already-synchronized session.
+    /// open: observation_id from the latest sync when navigating an already-synchronized session
+    /// (target policy only). Omit on unshared Agent Window tabs (pass context only unless
+    /// enforcing a strict whole-page check); required on borrowed or human-intervened user tabs
+    /// under target policy; strict policy uses context only.
     observation: Option<String>,
     /// open: literal facts checked immediately before navigation, at most 16.
     expect: Option<Vec<ActionExpectation>>,
@@ -1696,10 +1699,11 @@ struct PageArgs {
     /// navigate, back, forward and reload (pass context only on unshared Agent Window tabs);
     /// never valid on wait_for_element, wait_for_navigation or wait_ms.
     context: Option<String>,
-    /// observation_id from the latest sync. Omit for navigate, back, forward and reload on
-    /// unshared Agent Window tabs (passing observation forces a strict whole-page check that
-    /// fails on dynamic pages). Required only on borrowed user tabs or strict policy; never
-    /// valid on wait_for_element, wait_for_navigation or wait_ms.
+    /// observation_id from the latest sync (target policy only). Omit for navigate, back, forward
+    /// and reload on unshared Agent Window tabs (passing observation forces a strict whole-page
+    /// check that fails on dynamic pages). Required on borrowed or human-intervened user tabs
+    /// under target policy; strict policy uses context only; never valid on wait_for_element,
+    /// wait_for_navigation or wait_ms.
     observation: Option<String>,
     /// Literal facts checked immediately before navigation/reload, at most 16.
     expect: Option<Vec<ActionExpectation>>,
@@ -5664,9 +5668,15 @@ pub(crate) mod tests {
         assert!(
             page_props["observation"]["description"]
                 .as_str()
-                .is_some_and(
-                    |s| s.contains("Omit for navigate") && s.contains("unshared Agent Window")
-                )
+                .is_some_and(|s| s.contains("Omit for navigate")
+                    && s.contains("unshared Agent Window")
+                    && s.contains("strict policy uses context only"))
+        );
+        assert!(
+            defs["bsk_session"]["inputSchema"]["properties"]["observation"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("Omit on unshared Agent Window")
+                    && s.contains("strict policy uses context only"))
         );
         assert!(
             defs["bsk_page"]["description"]

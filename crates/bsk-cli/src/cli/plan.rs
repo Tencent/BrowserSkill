@@ -1322,7 +1322,8 @@ mod tests {
                 data: Some(json!({
                     "reason": "target_moved",
                     "effect_state": "unknown",
-                    "press_sent": false
+                    "press_sent": false,
+                    "context_valid": true
                 })),
             }))
         });

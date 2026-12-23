@@ -733,37 +733,29 @@ pub fn reason_info_for_error(
             base.exit_code,
         ),
         (_, RpcErrorReason::TargetMoved) => {
-            if unsubmitted && context_valid == Some(false) {
-                info(
-                    "the pointer target moved before the input was sent",
-                    Some(
-                        "no pointer input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the target before acting again",
-                    ),
-                    Some(
-                        "no pointer input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
-                    ),
-                    base.exit_code,
-                )
-            } else if unsubmitted && observation_valid == Some(false) {
-                info(
-                    "the pointer target moved before the input was sent",
-                    Some(
+            if unsubmitted {
+                let (cli, mcp) = match (context_valid, observation_valid) {
+                    (Some(true), Some(false)) => (
                         "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then retry",
-                    ),
-                    Some(
                         "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then retry",
                     ),
-                    base.exit_code,
-                )
-            } else if unsubmitted {
-                info(
-                    "the pointer target moved before the input was sent",
-                    Some(
+                    (Some(true), _) => (
                         "no pointer input was sent; the control context is still valid. Inspect the target's current position and retry, or run `bsk sync` for a fresh observation",
-                    ),
-                    Some(
                         "no pointer input was sent; the control context is still valid. Inspect the target via bsk_inspect(action='observe') and retry with the same context, or call bsk_session(action='sync') to refresh its position",
                     ),
+                    (Some(false), _) => (
+                        "no pointer input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the target before acting again",
+                        "no pointer input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    (None, _) => (
+                        "no pointer input was sent; run `bsk sync` to refresh the target's position and control context before retrying",
+                        "no pointer input was sent; call bsk_session(action='sync') to refresh the target's position and control context before retrying",
+                    ),
+                };
+                info(
+                    "the pointer target moved before the input was sent",
+                    Some(cli),
+                    Some(mcp),
                     base.exit_code,
                 )
             } else if effect_unknown {
@@ -789,37 +781,29 @@ pub fn reason_info_for_error(
             }
         }
         (_, RpcErrorReason::TargetCovered) => {
-            if unsubmitted && context_valid == Some(false) {
-                info(
-                    "the selected target is not currently actionable",
-                    Some(
-                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the page before acting again",
-                    ),
-                    Some(
-                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
-                    ),
-                    base.exit_code,
-                )
-            } else if unsubmitted && observation_valid == Some(false) {
-                info(
-                    "the selected target is not currently actionable",
-                    Some(
+            if unsubmitted {
+                let (cli, mcp) = match (context_valid, observation_valid) {
+                    (Some(true), Some(false)) => (
                         "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then inspect or dismiss any covering layer and retry",
-                    ),
-                    Some(
                         "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then inspect or dismiss any covering layer via bsk_inspect(action='observe') and retry",
                     ),
-                    base.exit_code,
-                )
-            } else if unsubmitted {
-                info(
-                    "the selected target is not currently actionable",
-                    Some(
+                    (Some(true), _) => (
                         "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer, then retry",
-                    ),
-                    Some(
                         "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer via bsk_inspect(action='observe'), then retry with the same context",
                     ),
+                    (Some(false), _) => (
+                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the page before acting again",
+                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    (None, _) => (
+                        "no primary input was sent; run `bsk sync` and inspect or dismiss any covering layer before retrying",
+                        "no primary input was sent; call bsk_session(action='sync') and inspect or dismiss any covering layer via bsk_inspect(action='observe') before retrying",
+                    ),
+                };
+                info(
+                    "the selected target is not currently actionable",
+                    Some(cli),
+                    Some(mcp),
                     base.exit_code,
                 )
             } else if effect_unknown {
@@ -847,47 +831,14 @@ pub fn reason_info_for_error(
             }
         }
         (_, RpcErrorReason::TargetFocusLost) => {
-            if unsubmitted && context_valid == Some(false) {
+            if effect_unknown {
                 info(
                     "keyboard focus moved away from the requested target",
                     Some(
-                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and restore keyboard focus before acting again",
+                        "run `bsk sync`, inspect the page, and restore keyboard focus before acting again; do not replay an uncertain submission",
                     ),
                     Some(
-                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and restore keyboard focus via bsk_interact(action='focus') before acting again",
-                    ),
-                    base.exit_code,
-                )
-            } else if unsubmitted && observation_valid == Some(false) {
-                info(
-                    "keyboard focus moved away from the requested target",
-                    Some(
-                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then restore keyboard focus and retry",
-                    ),
-                    Some(
-                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then restore keyboard focus via bsk_interact(action='focus') and retry",
-                    ),
-                    base.exit_code,
-                )
-            } else if unsubmitted {
-                info(
-                    "keyboard focus moved away from the requested target",
-                    Some(
-                        "no primary input was sent; the control context is still valid. Restore keyboard focus on the target, then retry",
-                    ),
-                    Some(
-                        "no primary input was sent; the control context is still valid. Focus the target via bsk_interact(action='focus') or inspect via bsk_inspect(action='observe'), then retry with the same context",
-                    ),
-                    base.exit_code,
-                )
-            } else if effect_unknown {
-                info(
-                    "keyboard focus moved away from the requested target",
-                    Some(
-                        "run `bsk sync` and inspect the page before choosing another action; do not replay an uncertain submission",
-                    ),
-                    Some(
-                        "call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before choosing another action; do not replay an uncertain submission",
+                        "call bsk_session(action='sync'), inspect via bsk_inspect(action='observe'), and restore keyboard focus via bsk_interact(action='focus') before acting again; do not replay an uncertain submission",
                     ),
                     base.exit_code,
                 )
@@ -2459,7 +2410,8 @@ mod tests {
             Some(&serde_json::json!({
                 "reason": "target_moved",
                 "effect_state": "unknown",
-                "press_sent": false
+                "press_sent": false,
+                "context_valid": true
             })),
         );
         let moved_hint = moved_unsubmitted.mcp_hint.unwrap();
@@ -2471,19 +2423,40 @@ mod tests {
         assert!(!moved_hint.contains("read href"));
         assert!(!moved_hint.contains("click"));
 
+        // When context_valid is absent (strict policy or older extension), never
+        // claim the control context is still valid.
+        let moved_unknown_ctx = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false
+            })),
+        );
+        let moved_unknown_hint = moved_unknown_ctx.mcp_hint.unwrap();
+        assert!(moved_unknown_hint.contains("no pointer input was sent"));
+        assert!(moved_unknown_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_unknown_hint.contains("control context is still valid"));
+        assert!(!moved_unknown_hint.contains("retry with the same context"));
+
+        // Real target_focus_lost happens after DOM.focus (effect_state: "unknown"
+        // without dispatched: false) and must still advise restoring keyboard focus.
         let focus_lost = info_for_error(
             ErrorCode::PermissionDenied,
             Some(&serde_json::json!({
                 "reason": "target_focus_lost",
-                "effect_state": "unknown",
-                "dispatched": false
+                "effect_state": "unknown"
             })),
         );
         let focus_hint = focus_lost.mcp_hint.unwrap();
         assert!(focus_lost.summary.contains("keyboard focus"));
-        assert!(focus_hint.contains("control context is still valid"));
+        assert!(focus_hint.contains("bsk_session(action='sync')"));
         assert!(focus_hint.contains("bsk_interact(action='focus')"));
+        assert!(focus_hint.contains("do not replay an uncertain submission"));
         assert!(!focus_hint.contains("covering layer"));
+        let focus_cli = focus_lost.hint.unwrap();
+        assert!(focus_cli.contains("restore keyboard focus"));
+        assert!(focus_cli.contains("do not replay an uncertain submission"));
 
         let moved_invalid_context = info_for_error(
             ErrorCode::PermissionDenied,
