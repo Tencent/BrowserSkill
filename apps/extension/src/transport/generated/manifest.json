@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "0910a09c5618d4ab7894e710b5797aa9423740a9230dcf4d1c153fed7506e360",
+  "fingerprint": "fe7ea494d11eee3f90cbabb8c8841c4eef9eea6645529a80ebd5735cc66b4ccc",
   "protocol_version": "2.1",
   "min_compatible_protocol": "2.0",
   "events": [
@@ -386,6 +386,7 @@
     "TabSelectResult",
     "TargetDescriptorV3",
     "TraceEntry",
+    "TraceRequest",
     "TraceStateV3",
     "TraceV3",
     "TransferBeginParams",

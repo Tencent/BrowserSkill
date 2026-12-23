@@ -835,6 +835,8 @@ async fn wave3c_ephemeral_record_and_recipe_sessions_preserve_bound_scope() {
         })),
         Method::ToolRecordAwait | Method::ToolRecordStop => ResponseBody::Ok(json!({
             "trace": bsk_protocol::tools::TraceV3 {
+                requests: None,
+                requests_dropped: None,
                 version: 3,
                 purpose: None,
                 started_at: Some("2026-11-14T10:00:00Z".into()),

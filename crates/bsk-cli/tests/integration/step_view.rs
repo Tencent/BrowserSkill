@@ -40,6 +40,61 @@ fn local_view_never_starts_or_requires_a_daemon_and_keeps_duplicate_matches() {
     assert!(!home.exists());
 }
 #[test]
+fn local_view_file_failures_are_caller_side_and_never_suggest_a_daemon() {
+    let d = tempfile::tempdir().unwrap();
+    let home = d.path().join("no-daemon");
+    let missing = d.path().join("missing.json");
+    let malformed = d.path().join("malformed.json");
+    let no_reply = d.path().join("no-reply.json");
+    std::fs::write(&malformed, "not json").unwrap();
+    std::fs::write(&no_reply, r#"{"post":null}"#).unwrap();
+    for (path, code) in [
+        (&missing, "not_found"),
+        (&malformed, "invalid_params"),
+        (&no_reply, "invalid_params"),
+    ] {
+        let out = command(&home)
+            .args(["view", path.to_str().unwrap(), "--json"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(v["code"], code, "{v}");
+        assert_eq!(v["exit_code"], 1, "{v}");
+        assert_eq!(v["data"]["reason"], "local_file_error", "{v}");
+        let hint = v["hint"].as_str().unwrap();
+        assert!(hint.contains("bsk view"), "{hint}");
+        assert!(!hint.contains("daemon"), "{hint}");
+        assert!(!home.exists(), "bsk view contacted the daemon");
+    }
+    let out = command(&home)
+        .args(["view", missing.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let stderr = String::from_utf8(out.stderr).unwrap();
+    assert!(stderr.contains("hint:"), "{stderr}");
+    assert!(!stderr.contains("daemon"), "{stderr}");
+    assert!(!home.exists());
+
+    let saved = d.path().join("saved.json");
+    std::fs::write(
+        &saved,
+        serde_json::to_vec(&json!({"observation":{"text":"@vom 1\nline one"}})).unwrap(),
+    )
+    .unwrap();
+    let out = command(&home)
+        .args(["view", saved.to_str().unwrap(), "--find", "", "--json"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(v["code"], "invalid_params", "{v}");
+    assert!(!v["hint"].as_str().unwrap().contains("daemon"), "{v}");
+    assert!(!home.exists());
+}
+#[test]
 fn malformed_action_fails_before_any_runtime_or_output_is_created() {
     let d = tempfile::tempdir().unwrap();
     let home = d.path().join("no-daemon");

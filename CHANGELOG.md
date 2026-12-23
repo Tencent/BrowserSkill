@@ -9,6 +9,11 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
+- `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
+
 ### Fixed
 
 - Under `target` policy, a click refused as `target_moved` or `target_covered` before `mousePressed` (`press_sent: false`) keeps the reusable control context, so the next action is no longer rejected as `control_context_invalid`. Recovery text and MCP hints tell the caller the input was not sent and the same context can be reused after inspecting the target. Human intervention, document changes, and clicks whose press was actually sent still revoke the context.
@@ -16,6 +21,9 @@ determines which versions can connect.
 - Shared pointer-target `target_moved` recovery no longer describes every refused pointer action as a click, so `hover` and `drag` receive action-neutral retry guidance.
 - MCP and CLI hints for `target_focus_lost` now describe lost keyboard focus instead of asking the caller to dismiss a covering layer.
 - Under `target` policy, unsubmitted `target_moved`, `target_covered`, and `target_focus_lost` receipts now report whether the control context and observation are still reusable. MCP and CLI hints require a fresh sync when the context is gone, and require a fresh observation when the context remains but the previous observation was consumed.
+- Fixed extension `WSTransport` authentication-backoff reconnect handling (`apps/extension/src/transport/ws-transport.ts`): track `authBackoffUntil` with a monotonic clock (`performance.now()`, with `Date.now()` fallback) so backward wall-clock shifts cannot keep rejecting reconnect attempts with `local_auth_backoff`, re-arm the reconnect timer if it wakes before backoff expires, and shorten a pending auth-backoff timer when `resetAuthenticationBackoff()` is called on an active transport without re-arming after an explicit disconnect (#843).
+- Fixed `bsk view` and MCP `bsk_inspect(action="view")` reporting a missing, unreadable, or malformed saved observation file as a daemon failure (`is the daemon running?`, exit code 2) even though `bsk view` never contacts the daemon. File and format failures now use the caller-side `local_file_error` contract (exit code 1, `not_found` for a missing file, `invalid_params` otherwise) with a hint pointing at the saved file, and an empty `--find` is rejected as `invalid_params`.
+- Report a missing URL in `bsk navigate` as an invalid argument (#684).
 
 ## [0.7.1] - 2026-12-18
 

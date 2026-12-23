@@ -5,6 +5,11 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ## [Unreleased]
 
+### 新增
+
+- CLI 和 MCP 录制可选采集 HTTP 请求，将脱敏后的 URL 和关联步骤 ID 写入 `trace.json`（#140）。
+- `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
+
 ### 修复
 
 - 在 `target` 策略下，点击在 `mousePressed` 之前因 `target_moved` 或 `target_covered` 被拒绝（`press_sent: false`）时保留可复用的控制上下文，后续动作不再被误报为 `control_context_invalid`。recovery 与 MCP hint 会说明输入尚未发出，检查目标后仍可沿用同一上下文。人工介入、文档变化，以及已经发出按下事件的点击，仍会撤销该上下文。
@@ -12,6 +17,9 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 共享指针目标检查的 `target_moved` recovery 不再把每一次被拒绝的指针动作都写成点击，`hover` 与 `drag` 会收到不区分动作类型的重试说明。
 - `target_focus_lost` 的 MCP 与 CLI hint 改为说明键盘焦点已经移走，不再要求调用方去掉遮挡层。
 - 在 `target` 策略下，输入尚未派发的 `target_moved`、`target_covered` 与 `target_focus_lost` 回执会标明控制上下文和观测是否仍可复用。上下文已经失效时，MCP 与 CLI hint 要求重新同步；上下文仍有效但原观测已被消耗时，要求先获取新观测。
+- 修复扩展 `WSTransport` 鉴权退避期间的重连处理（`apps/extension/src/transport/ws-transport.ts`）：改用单调时钟（`performance.now()`，不可用时回退至 `Date.now()`）计算 `authBackoffUntil`，避免系统时钟回调后持续以 `local_auth_backoff` 拒绝重连；在定时器提前唤醒时重新按剩余退避时间调度重连；调用 `resetAuthenticationBackoff()` 时取消并缩短未到期的长退避定时器，且在显式断开后不重新触发重连（#843）。
+- 修复 `bsk view` 与 MCP `bsk_inspect(action="view")` 在保存的观察文件缺失、不可读或格式错误时误报为守护进程故障（提示 `is the daemon running?`，退出码 2）的问题——即便 `bsk view` 从不连接守护进程。文件与格式错误现在使用调用方侧的 `local_file_error` 契约（退出码 1；文件缺失为 `not_found`，其余为 `invalid_params`）并给出指向保存文件的提示；空的 `--find` 按 `invalid_params` 拒绝。
+- 将 `bsk navigate` 缺少 URL 的情况报告为参数错误（#684）。
 
 ## [0.7.1] - 2026-12-18
 
