@@ -4122,6 +4122,8 @@ struct RecordArgs {
     max_page_tokens: Option<u32>,
     /// start: redact all form values in page observations (`[filled]` only).
     redact_values: Option<bool>,
+    /// start: include HTTP request metadata with redacted URLs in trace.json.
+    capture_network: Option<bool>,
     /// Trace v3 bundle directory (default "./trace"). Writes `<output>/trace.json` and `<output>/states/`.
     output: Option<PathBuf>,
 }
@@ -4295,6 +4297,7 @@ async fn run_record(
                 purpose: args.purpose,
                 max_page_tokens: args.max_page_tokens,
                 redact_values: Some(args.redact_values.unwrap_or(false)),
+                capture_network: args.capture_network,
             })
             .map_err(|e| invalid(e.to_string()))?;
 
@@ -4405,6 +4408,7 @@ async fn run_record(
                 || args.purpose.is_some()
                 || args.max_page_tokens.is_some()
                 || args.redact_values.is_some()
+                || args.capture_network.is_some()
             {
                 return Err(invalid("stop accepts only scope and output"));
             }

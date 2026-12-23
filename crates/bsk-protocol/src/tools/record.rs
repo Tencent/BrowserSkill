@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 pub use super::record_common::TraceEntry;
 pub use super::record_v3::{
     FillCommit, NavigationCause, RecorderInfo, SelectedOptionV3, StepCommonV3, StepResultV3,
-    StepV3, StopReason, TRACE_VERSION_V3, TargetDescriptorV3, TraceStateV3, TraceV3,
+    StepV3, StopReason, TRACE_VERSION_V3, TargetDescriptorV3, TraceRequest, TraceStateV3, TraceV3,
     VOM_FORMAT_VERSION,
 };
 
@@ -30,6 +30,9 @@ pub struct RecordStartParams {
     pub max_page_tokens: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub redact_values: Option<bool>,
+    /// Include HTTP request metadata in the trace.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_network: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -95,6 +98,8 @@ mod tests {
 
     fn sample_trace() -> TraceV3 {
         TraceV3 {
+            requests: None,
+            requests_dropped: None,
             version: TRACE_VERSION_V3,
             purpose: Some("把草稿商品发布上架".into()),
             started_at: Some("2026-08-10T02:10:41.080Z".into()),
@@ -274,10 +279,12 @@ mod tests {
             purpose: None,
             max_page_tokens: Some(4_000),
             redact_values: Some(true),
+            capture_network: Some(true),
         };
         let value = serde_json::to_value(minimal).unwrap();
         assert_eq!(value["max_page_tokens"], 4_000);
         assert_eq!(value["redact_values"], true);
+        assert_eq!(value["capture_network"], true);
 
         let legacy_wire = json!({
             "session_id": "session",

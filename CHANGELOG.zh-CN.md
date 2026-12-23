@@ -7,6 +7,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 新增
 
+- CLI 和 MCP 录制可选采集 HTTP 请求，将脱敏后的 URL 和关联步骤 ID 写入 `trace.json`（#140）。
 - `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
 
 ### 修复
