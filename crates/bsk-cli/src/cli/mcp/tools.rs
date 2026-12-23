@@ -1904,8 +1904,7 @@ async fn inspect(
             })
         })
         .await
-        .map_err(|err| CliError::Local(anyhow::anyhow!("view task failed: {err}")))?
-        .map_err(CliError::Local)?;
+        .map_err(|err| CliError::Local(anyhow::anyhow!("view task failed: {err}")))??;
         return Ok(Reply::json(value));
     }
 
@@ -5173,6 +5172,36 @@ pub(crate) mod tests {
         assert_eq!(
             view_ok["isError"], false,
             "unexpected view error: {view_ok}"
+        );
+        // `bsk_inspect(action="view")` is local-only: a missing saved file must
+        // be a caller-side file error, not a daemon reachability failure.
+        let view_missing = call(
+            &valid_daemon,
+            &control,
+            None,
+            "bsk_inspect",
+            json!({"action":"view","file":view_file}),
+        )
+        .await;
+        assert_eq!(view_missing["isError"], true, "{view_missing}");
+        let view_error: Value =
+            serde_json::from_str(view_missing["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(view_error["code"], "not_found", "{view_error}");
+        assert_eq!(view_error["exit_code"], 1, "{view_error}");
+        assert_eq!(
+            view_error["data"]["reason"], "local_file_error",
+            "{view_error}"
+        );
+        assert!(
+            view_error["data"]["recovery"]
+                .as_str()
+                .unwrap()
+                .contains("bsk view"),
+            "{view_error}"
+        );
+        assert!(
+            !view_error["hint"].as_str().unwrap().contains("daemon"),
+            "{view_error}"
         );
 
         let caps_ok = call(
