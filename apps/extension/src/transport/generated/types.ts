@@ -313,6 +313,7 @@ export type { TabSelectParams } from './input';
 export type { TabSelectResult } from './output';
 export type { TargetDescriptorV3 } from './output';
 export type { TraceEntry } from './output';
+export type { TraceRequest } from './output';
 export type { TraceStateV3 } from './output';
 export type { TraceV3 } from './output';
 export type { TransferBeginParams } from './input';

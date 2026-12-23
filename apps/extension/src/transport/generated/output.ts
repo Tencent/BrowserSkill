@@ -1441,6 +1441,7 @@ export interface ProtocolTypes {
   TabSelectResult: TabSelectResult;
   TargetDescriptorV3: TargetDescriptorV3;
   TraceEntry: TraceEntry;
+  TraceRequest: TraceRequest;
   TraceStateV3: TraceStateV3;
   TraceV3: TraceV3;
   TransferBeginParams: TransferBeginParams;
@@ -4821,6 +4822,11 @@ export interface TraceV3 {
   purpose?: string;
   recorded_at: string;
   recorder: RecorderInfo;
+  requests?: TraceRequest[];
+  /**
+   * Number of HTTP requests omitted after the capture limit was reached.
+   */
+  requests_dropped?: number;
   started_at?: string;
   states: TraceStateV3[];
   steps: StepV3[];
@@ -4841,6 +4847,22 @@ export interface TraceEntry {
 export interface RecorderInfo {
   bsk: string;
   vom: number;
+}
+/**
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "TraceRequest".
+ */
+export interface TraceRequest {
+  method: string;
+  /**
+   * HTTP status, or null when no response was observed.
+   */
+  status: number | null;
+  /**
+   * Final trace step ID, or null when no step could be associated.
+   */
+  step_id: number | null;
+  url: string;
 }
 /**
  * Page observation dictionary entry — referenced by steps via `state` / `result.state`.
@@ -4893,6 +4915,10 @@ export interface SelectedOptionV3 {
  * via the `definition` "RecordStartParams".
  */
 export interface RecordStartParams {
+  /**
+   * Include HTTP request metadata in the trace.
+   */
+  capture_network?: boolean;
   max_page_tokens?: number;
   purpose?: string;
   redact_values?: boolean;
