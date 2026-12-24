@@ -11,6 +11,7 @@ determines which versions can connect.
 
 ### Added
 
+- Added a **Reuse idle Agent Windows** preference under popup Automation settings (`bsk_interaction_preferences.reuseAgentWindow`, on by default) so new sessions reuse a live, unoccupied, unfocused, mode-matched (`normal` or `incognito`) Agent Window previously released with user/observed tabs instead of opening a new window. Background reuse leaves the active tab unchanged, windows focused at or after release (or currently referenced as a live/staged borrow's original window) are skipped, pre-existing tabs stay in `user` scope and can be explicitly borrowed/returned in place (without moving windows or breaking orphan reaping), reused windows are not automatically minimized or resized unless requested, empty Agent Windows still close on session stop, non-abort reuse failures drop the bad candidate and fall back to creating a new window, and aborted starts on a reused window remove only the newly created agent tab without closing the window.
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
 

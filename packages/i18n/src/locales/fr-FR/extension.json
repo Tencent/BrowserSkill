@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Ouvrir les fenêtres de l'agent réduites",
       "openAgentWindowMinimizedHint": "Si activé, les nouvelles fenêtres de l'agent en arrière-plan démarrent directement réduites au lieu d'apparaître à l'écran. Si désactivé, elles s'ouvrent comme des fenêtres normales sans focus.",
       "openAgentWindowMinimizedScope": "Enregistré automatiquement pour ce profil de navigateur. S'applique aux nouvelles fenêtres de l'agent en arrière-plan ; les sessions explicites au premier plan et l'enregistrement d'actions s'ouvrent toujours visiblement.",
-      "openAgentWindowMinimizedInfoLabel": "À propos de l'ouverture réduite des fenêtres de l'agent"
+      "openAgentWindowMinimizedInfoLabel": "À propos de l'ouverture réduite des fenêtres de l'agent",
+      "reuseAgentWindow": "Réutiliser les fenêtres de l'agent inactives",
+      "reuseAgentWindowHint": "Si activé, les nouvelles sessions réutilisent une fenêtre de l'agent inactive et non focalisée du même mode (normal ou navigation privée) au lieu d'en ouvrir une nouvelle. La réutilisation en arrière-plan ne change pas l'onglet actif et ignore les fenêtres focalisées après libération. Les onglets existants restent dans la portée utilisateur, sauf emprunt explicite sur place. Si désactivé, chaque session ouvre une nouvelle fenêtre.",
+      "reuseAgentWindowScope": "Enregistré automatiquement pour ce profil de navigateur. S'applique aux nouvelles sessions ; les sessions existantes ne sont pas affectées. Les fenêtres de l'agent sans onglet utilisateur restant sont toujours fermées à la fin d'une session.",
+      "reuseAgentWindowInfoLabel": "À propos de la réutilisation des fenêtres de l'agent inactives"
     },
     "remoteLocal": "Basculer en local",
     "remotePairing": "Lien de couplage",

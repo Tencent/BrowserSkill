@@ -218,6 +218,8 @@ export interface BorrowConfirmationContext {
   timeoutMs?: number;
   sessionId: string;
   tabId: number;
+  /** Reused Agent Window hosting an in-place borrow (fallback confirmation host only). */
+  inPlaceWindowId?: number;
   signal?: AbortSignal;
 }
 
@@ -285,7 +287,12 @@ export async function handleTabList(
     if (typeof t.id !== "number") continue;
     const winId = typeof t.windowId === "number" ? t.windowId : -1;
     if (otherAgentWindowIds.has(winId)) continue;
-    const tabScope: "user" | "agent" = winId === myAgentWindowId ? "agent" : "user";
+    const isUnborrowedUserTab =
+      winId === myAgentWindowId &&
+      Boolean(ctx.userAddedTabs?.has(t.id)) &&
+      !isAgentControlledTab(ctx, t.id);
+    const tabScope: "user" | "agent" =
+      winId === myAgentWindowId && !isUnborrowedUserTab ? "agent" : "user";
     if (scope === "user" && tabScope !== "user") continue;
     if (scope === "agent" && tabScope !== "agent") continue;
     tabs.push({
@@ -822,6 +829,7 @@ interface ExecuteBorrowCoreOk {
   originalGroupId?: number;
   originalGroup?: BorrowedTabGroupMetadata;
   originalPinned?: boolean;
+  inPlace?: boolean;
 }
 
 function getLeftNeighbors(entry: BorrowedTab): number[] {
@@ -1004,20 +1012,24 @@ async function validateBorrowTarget(
       `tab_borrow: tab ${tabId} is already controlled by session ${owner}`,
     );
   if (tab.windowId === ctx.agentWindowId) {
-    // Issue #465 §6: both branches mean "already inside an Agent Window",
-    // which the reference docs describe as needing a user move to a user
-    // window before borrowing; a tab the session itself opened is already
-    // controlled, so no borrow is needed at all. The stable reason lets
-    // the CLI render this instead of the generic invalid-parameters copy.
-    const lives =
-      ctx.remote && !isAgentControlledTab(ctx, tabId)
-        ? "not authorized and already lives in the Agent Window; a user must move it to a regular browser window, then borrow it"
-        : "already lives in the Agent Window — an unowned tab needs a user move to a user window before borrowing; a tab this session opened is already controlled and needs no borrow";
-    return rpcError(
-      "invalid_params",
-      "borrow_agent_window_tab",
-      `tab_borrow: tab ${tabId} ${lives}`,
-    );
+    const isInPlaceUserTab =
+      Boolean(ctx.userAddedTabs?.has(tabId)) && !isAgentControlledTab(ctx, tabId);
+    if (!isInPlaceUserTab) {
+      // Issue #465 §6: both branches mean "already inside an Agent Window",
+      // which the reference docs describe as needing a user move to a user
+      // window before borrowing; a tab the session itself opened is already
+      // controlled, so no borrow is needed at all. The stable reason lets
+      // the CLI render this instead of the generic invalid-parameters copy.
+      const lives =
+        ctx.remote && !isAgentControlledTab(ctx, tabId)
+          ? "not authorized and already lives in the Agent Window; a user must move it to a regular browser window, then borrow it"
+          : "already lives in the Agent Window — an unowned tab needs a user move to a user window before borrowing; a tab this session opened is already controlled and needs no borrow";
+      return rpcError(
+        "invalid_params",
+        "borrow_agent_window_tab",
+        `tab_borrow: tab ${tabId} ${lives}`,
+      );
+    }
   }
   for (const s of manager.list()) {
     if (s.sessionId !== ctx.sessionId && s.agentWindowId === tab.windowId) {
@@ -1041,6 +1053,7 @@ async function requestBorrowApproval(
   tabId: number,
   signal?: AbortSignal,
   timeoutMs?: number,
+  inPlaceWindowId?: number,
 ): Promise<RpcError | null> {
   if (signal?.aborted) return aborted(signal, "tab_borrow");
   let approved: boolean | RpcError;
@@ -1049,6 +1062,7 @@ async function requestBorrowApproval(
       sessionId: ctx.sessionId,
       tabId,
       timeoutMs,
+      ...(inPlaceWindowId !== undefined ? { inPlaceWindowId } : {}),
       ...(signal !== undefined ? { signal } : {}),
     });
   } catch (err) {
@@ -1145,6 +1159,7 @@ async function executeBorrowCore(
     p.tabId,
     p.signal,
     p.confirmationTimeoutMs,
+    tab.windowId === p.ctx.agentWindowId ? p.ctx.agentWindowId : undefined,
   );
   if (approvalErr) return approvalErr;
   const currentTab = await validateBorrowTarget(p.tabsApi, p.manager, p.ctx, p.tabId);
@@ -1155,16 +1170,20 @@ async function executeBorrowCore(
 
   const originalWindowId = currentTab.windowId;
   const originalIndex = typeof currentTab.index === "number" ? currentTab.index : 0;
-  const snapshot = await captureBorrowSnapshot(
-    p.manager,
-    p.tabsApi,
-    p.tabsQuery,
-    p.tabGroupsApi,
-    currentTab,
-    p.tabId,
-    originalWindowId,
-    originalIndex,
-  );
+  const inPlace = originalWindowId === p.ctx.agentWindowId;
+  const snapshot: ExecuteBorrowCoreOk = {
+    ...(await captureBorrowSnapshot(
+      p.manager,
+      p.tabsApi,
+      p.tabsQuery,
+      p.tabGroupsApi,
+      currentTab,
+      p.tabId,
+      originalWindowId,
+      originalIndex,
+    )),
+    ...(inPlace ? { inPlace: true } : {}),
+  };
   if (p.manager.get(p.ctx.sessionId) !== p.ctx || aborted(p.signal, "tab_borrow")) {
     return { code: "cancelled", message: "tab_borrow session ended" };
   }
@@ -1180,22 +1199,24 @@ async function executeBorrowCore(
     await p.manager.unstageBorrowedTab(p.ctx.sessionId, p.tabId);
     return { code: "cancelled", message: "tab_borrow session ended" };
   }
-  const moveErr = await moveTabForBorrow(
-    p.tabsApi,
-    p.tabId,
-    p.ctx.agentWindowId,
-    originalWindowId,
-    originalIndex,
-    () => p.manager.get(p.ctx.sessionId) === p.ctx,
-    p.signal,
-    p.mutate,
-  );
-  if (moveErr) {
-    const moveData = moveErr.data as { reason?: string; effect_state?: string } | undefined;
-    if (moveData?.reason !== "borrow_outcome_unknown" && moveData?.effect_state !== "unknown") {
-      await p.manager.unstageBorrowedTab(p.ctx.sessionId, p.tabId);
+  if (!inPlace) {
+    const moveErr = await moveTabForBorrow(
+      p.tabsApi,
+      p.tabId,
+      p.ctx.agentWindowId,
+      originalWindowId,
+      originalIndex,
+      () => p.manager.get(p.ctx.sessionId) === p.ctx,
+      p.signal,
+      p.mutate,
+    );
+    if (moveErr) {
+      const moveData = moveErr.data as { reason?: string; effect_state?: string } | undefined;
+      if (moveData?.reason !== "borrow_outcome_unknown" && moveData?.effect_state !== "unknown") {
+        await p.manager.unstageBorrowedTab(p.ctx.sessionId, p.tabId);
+      }
+      return moveErr;
     }
-    return moveErr;
   }
 
   return snapshot;
@@ -1303,23 +1324,25 @@ export async function handleTabBorrow(
     } catch (err) {
       if (manager.get(ctx.sessionId) !== ctx)
         return { code: "cancelled", message: "tab_borrow session ended" };
-      try {
-        await moveExpectedTab(
-          tabsApi,
-          params.tab_id,
-          { windowId: coreResult.originalWindowId, index: coreResult.originalIndex },
-          undefined,
-          () => manager.get(ctx.sessionId) === ctx,
-        );
-      } catch (rollbackError) {
-        if (manager.get(ctx.sessionId) !== ctx)
-          return { code: "cancelled", message: "tab_borrow session ended" };
-        return rpcError(
-          "protocol_error",
-          "borrow_outcome_unknown",
-          `tab_borrow commit failed and rollback could not be confirmed: ${describeError(rollbackError)}`,
-          { effect_state: "unknown", tab_id: params.tab_id },
-        );
+      if (!coreResult.inPlace) {
+        try {
+          await moveExpectedTab(
+            tabsApi,
+            params.tab_id,
+            { windowId: coreResult.originalWindowId, index: coreResult.originalIndex },
+            undefined,
+            () => manager.get(ctx.sessionId) === ctx,
+          );
+        } catch (rollbackError) {
+          if (manager.get(ctx.sessionId) !== ctx)
+            return { code: "cancelled", message: "tab_borrow session ended" };
+          return rpcError(
+            "protocol_error",
+            "borrow_outcome_unknown",
+            `tab_borrow commit failed and rollback could not be confirmed: ${describeError(rollbackError)}`,
+            { effect_state: "unknown", tab_id: params.tab_id },
+          );
+        }
       }
       await manager.unstageBorrowedTab(ctx.sessionId, params.tab_id);
       return {
@@ -1855,6 +1878,24 @@ async function returnBorrowedTabCore(
   const { isAgentWindowId } = deps;
   const alreadyCancelled = aborted(deps.signal, "tab_return", deps.isSessionLive);
   if (alreadyCancelled) return alreadyCancelled;
+
+  if (entry.inPlace === true || entry.originalWindowId === ctx.agentWindowId) {
+    const liveTab = await tabsApi.get(tabId).catch(() => undefined);
+    const cancelledInPlace = aborted(deps.signal, "tab_return", deps.isSessionLive);
+    if (cancelledInPlace) return cancelledInPlace;
+    const toWindowId = typeof liveTab?.windowId === "number" ? liveTab.windowId : ctx.agentWindowId;
+    const toIndex = typeof liveTab?.index === "number" ? liveTab.index : entry.originalIndex;
+    await releaseReturnedTabState(ctx, tabId, deps);
+    if (liveTab?.windowId === ctx.agentWindowId) {
+      (ctx.userAddedTabs ??= new Set()).add(tabId);
+    }
+    return {
+      tabId,
+      toWindowId,
+      toIndex,
+      fallback: false,
+    };
+  }
 
   let targetWindowId = entry.originalWindowId;
   let plan: ReturnMovePlan = {

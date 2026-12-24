@@ -291,14 +291,16 @@ By default, an Agent Window shares the selected profile's login state; **it is n
 
 New tasks enable shared control automatically. BrowserSkill observes page changes and supported manual activity in controlled tabs so the agent can yield while you edit and synchronize before acting again. This coordination works even when debugging, audit and video recording are off. Use the task's manual hold and resume controls to keep control while you work. [Shared-control guide](crates/bsk-cli/skill/references/cooperation.md)
 
-The extension has two independent **Automation settings**, both enabled by default:
+The extension has independent **Automation settings** saved per browser profile:
 
-| Setting | What it controls |
-| --- | --- |
-| **Confirm before borrowing tabs** | Ask before an agent takes control of one of your existing tabs. Turning it off permits borrowing without that prompt. |
-| **Allow requests for human help** | Let the agent ask you to handle login, verification, or another step that needs your participation. |
+| Setting | Default | What it controls |
+| --- | --- | --- |
+| **Confirm before borrowing tabs** | On | Ask before an agent takes control of one of your existing tabs. Turning it off permits borrowing without that prompt. |
+| **Allow requests for human help** | On | Let the agent ask you to handle login, verification, or another step that needs your participation. |
+| **Open Agent Windows minimized** | Off | Start new background Agent Windows directly minimized instead of appearing on screen. Foreground sessions (`--focus`) and recording stay visible. |
+| **Reuse idle Agent Windows** | On | Let new sessions reuse a released, unfocused, mode-matched Agent Window while skipping windows focused at or after release and leaving the active tab unchanged on background starts. Pre-existing tabs stay in user scope unless explicitly borrowed in place. Empty Agent Windows still close when a session ends. |
 
-These browser settings apply to existing and new sessions. Legacy `--unattended`, `tab borrow --no-confirm`, and `BSK_REQUEST_HELP=off` inputs cannot override them. Disabling human help does not mean the requested step was completed. Close the Agent Window to stop its tasks.
+The borrowing and human-help settings apply to existing and new sessions; legacy `--unattended`, `tab borrow --no-confirm`, and `BSK_REQUEST_HELP=off` inputs cannot override them. Disabling human help does not mean the requested step was completed. Window reuse and minimized startup apply to new sessions. Close the Agent Window to stop its tasks.
 
 BrowserSkill does not operate a mandatory cloud service or collect product telemetry. Automation results go to your selected daemon or gateway and the agent using it; that agent or service may process or retain them under its own policies. The extension does not independently call an AI provider.
 

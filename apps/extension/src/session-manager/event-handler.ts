@@ -5,8 +5,9 @@ import { isAgentControlledTab, type SessionContext, type SessionManager } from "
 import { expectedTabMoves } from "./tab-moves";
 
 /**
- * Listener interface that mirrors `chrome.windows.onRemoved` so vitest
- * can drive the handler without a real Chrome runtime.
+ * Listener interface that mirrors `chrome.windows.onRemoved` /
+ * `chrome.windows.onFocusChanged` so vitest can drive the handler without a
+ * real Chrome runtime.
  */
 export interface WindowRemovedListener {
   addListener(cb: (windowId: number) => void): void;
@@ -17,6 +18,7 @@ export interface SessionEventHandlerOptions {
   manager: SessionManager;
   transport: Pick<Transport, "send">;
   windowEvents?: WindowRemovedListener;
+  windowFocusEvents?: WindowRemovedListener;
   tabEvents?: {
     [K in "onDetached" | "onAttached" | "onRemoved"]: Pick<
       (typeof chrome.tabs)[K],
@@ -47,6 +49,20 @@ function chromeWindowEvents(): WindowRemovedListener {
   };
 }
 
+function chromeWindowFocusEvents(): WindowRemovedListener | undefined {
+  if (
+    typeof chrome === "undefined" ||
+    typeof chrome.windows?.onFocusChanged?.addListener !== "function" ||
+    typeof chrome.windows?.onFocusChanged?.removeListener !== "function"
+  ) {
+    return undefined;
+  }
+  return {
+    addListener: (cb) => chrome.windows.onFocusChanged.addListener(cb),
+    removeListener: (cb) => chrome.windows.onFocusChanged.removeListener(cb),
+  };
+}
+
 /**
  * Watch for the user closing an Agent Window. When that happens we:
  *  1. Drop the local SessionContext (without trying to close the window
@@ -61,6 +77,7 @@ export function attachSessionEventHandler(options: SessionEventHandlerOptions): 
 } {
   const { manager, transport, onSessionsChanged } = options;
   const events = options.windowEvents ?? chromeWindowEvents();
+  const focusEvents = options.windowFocusEvents ?? chromeWindowFocusEvents();
   const tabs = options.tabEvents ?? globalThis.chrome?.tabs;
 
   const onDetached = (tabId: number, info: chrome.tabs.TabDetachInfo): void => {
@@ -129,6 +146,7 @@ export function attachSessionEventHandler(options: SessionEventHandlerOptions): 
     expectedTabMoves.forget(removedTabId);
 
   const onRemoved = (windowId: number): void => {
+    manager.forgetClosedWindow(windowId);
     const ctx = manager.findByWindowId(windowId);
     if (!ctx) return;
     // Chrome also emits onRemoved when session.stop removes the last tab or
@@ -203,7 +221,12 @@ export function attachSessionEventHandler(options: SessionEventHandlerOptions): 
     });
   };
 
+  const onFocusChanged = (windowId: number): void => {
+    manager.noteWindowFocused(windowId);
+  };
+
   events.addListener(onRemoved);
+  focusEvents?.addListener(onFocusChanged);
   tabs?.onDetached.addListener(onDetached);
   tabs?.onAttached.addListener(onAttached);
   tabs?.onRemoved.addListener(onTabRemoved);
@@ -211,6 +234,7 @@ export function attachSessionEventHandler(options: SessionEventHandlerOptions): 
   return {
     dispose: () => {
       events.removeListener(onRemoved);
+      focusEvents?.removeListener(onFocusChanged);
       tabs?.onDetached.removeListener(onDetached);
       tabs?.onAttached.removeListener(onAttached);
       tabs?.onRemoved.removeListener(onTabRemoved);

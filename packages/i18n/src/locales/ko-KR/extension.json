@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Agent 창을 최소화하여 열기",
       "openAgentWindowMinimizedHint": "켜면 새 백그라운드 Agent 창이 화면에 나타나지 않고 처음부터 최소화된 상태로 열립니다. 끄면 포커스 없는 일반 창으로 열립니다.",
       "openAgentWindowMinimizedScope": "이 브라우저 프로필에 자동 저장되며 새 백그라운드 Agent 창에 적용됩니다. 명시적인 포그라운드 세션과 작업 기록은 계속 화면에 표시된 상태로 열립니다.",
-      "openAgentWindowMinimizedInfoLabel": "Agent 창 최소화 열기 안내"
+      "openAgentWindowMinimizedInfoLabel": "Agent 창 최소화 열기 안내",
+      "reuseAgentWindow": "유휴 Agent 창 재사용",
+      "reuseAgentWindowHint": "켜면 새 세션이 새 창을 여는 대신 같은 모드(일반 또는 시크릿)의 유휴 상태이며 포커스되지 않은 Agent 창을 재사용합니다. 백그라운드 재사용 시 활성 탭을 바꾸지 않으며 해제 후 포커스된 창도 건너뜁니다. 기존 탭은 명시적으로 제자리에서 빌리지 않는 한 사용자 범위로 유지됩니다. 끄면 각 세션마다 새 창을 엽니다.",
+      "reuseAgentWindowScope": "이 브라우저 프로필에 자동 저장되며 새 세션에 적용됩니다. 기존 세션에는 영향을 주지 않습니다. 남은 사용자 탭이 없는 Agent 창은 세션 종료 시 계속 닫힙니다.",
+      "reuseAgentWindowInfoLabel": "유휴 Agent 창 재사용 안내"
     },
     "remoteLocal": "로컬로 전환",
     "remotePairing": "페어링 링크",

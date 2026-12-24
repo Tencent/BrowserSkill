@@ -93,6 +93,11 @@ export interface RequestBorrowConfirmationDeps {
   notifications?: ChromeNotificationsForBorrow | null;
   /** Returns `true` when `windowId` belongs to *any* live session's Agent Window. */
   isAgentWindowId?: (windowId: number) => boolean;
+  /**
+   * Reused Agent Window hosting an in-place borrow. Used only when no other
+   * user window can display the confirmation overlay.
+   */
+  inPlaceWindowId?: number;
   notificationCopy?: BorrowNotificationCopy;
 }
 
@@ -299,6 +304,7 @@ interface ConfirmationCandidate {
 async function listConfirmationCandidates(
   windows: ChromeWindowsForBorrow,
   isAgentWindowId: (windowId: number) => boolean,
+  inPlaceWindowId?: number,
 ): Promise<ConfirmationCandidate[]> {
   const seen = new Set<number>();
   const ordered: chrome.windows.Window[] = [];
@@ -342,6 +348,20 @@ async function listConfirmationCandidates(
     const tabUrl = activeTab.url ?? activeTab.pendingUrl ?? undefined;
     if (!isInjectableContentScriptUrl(tabUrl)) continue;
     candidates.push({ tabId: activeTab.id, windowId: w.id, tabUrl });
+  }
+  if (candidates.length === 0 && typeof inPlaceWindowId === "number") {
+    const host = ordered.find((w) => w.id === inPlaceWindowId);
+    const activeTab = host?.tabs?.find((t) => t.active === true) ?? null;
+    const tabUrl = activeTab?.url ?? activeTab?.pendingUrl ?? undefined;
+    if (
+      host &&
+      typeof host.id === "number" &&
+      activeTab &&
+      typeof activeTab.id === "number" &&
+      isInjectableContentScriptUrl(tabUrl)
+    ) {
+      candidates.push({ tabId: activeTab.id, windowId: host.id, tabUrl });
+    }
   }
   return candidates;
 }
@@ -409,7 +429,11 @@ export async function requestBorrowConfirmation(
     tabTitle = String(tabId);
   }
 
-  const candidates = await listConfirmationCandidates(windowsApi, isAgentWindowId);
+  const candidates = await listConfirmationCandidates(
+    windowsApi,
+    isAgentWindowId,
+    deps.inPlaceWindowId,
+  );
   if (signal?.aborted) return { code: "cancelled", message: "tab_borrow aborted" };
   if (options.autoAllow?.get()) return true;
   const canUsePopupFallback =

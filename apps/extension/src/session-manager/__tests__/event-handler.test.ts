@@ -231,13 +231,39 @@ describe("attachSessionEventHandler", () => {
     });
     const transport = fakeTransport();
     const events = fakeWindowEvents();
+    const focusEvents = fakeWindowEvents();
     const handle = attachSessionEventHandler({
       manager,
       transport,
       windowEvents: events.api,
+      windowFocusEvents: focusEvents.api,
     });
     expect(events.listenerCount()).toBe(1);
+    expect(focusEvents.listenerCount()).toBe(1);
     handle.dispose();
     expect(events.listenerCount()).toBe(0);
+    expect(focusEvents.listenerCount()).toBe(0);
+  });
+
+  it("forwards window focus changes to manager.noteWindowFocused", () => {
+    const manager = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 1, initialTabIds: [] })),
+        remove: vi.fn(),
+        ensureActiveTab: vi.fn(async () => 1),
+      },
+    });
+    const spy = vi.spyOn(manager, "noteWindowFocused");
+    const events = fakeWindowEvents();
+    const focusEvents = fakeWindowEvents();
+    const handle = attachSessionEventHandler({
+      manager,
+      transport: fakeTransport(),
+      windowEvents: events.api,
+      windowFocusEvents: focusEvents.api,
+    });
+    focusEvents.emit(77);
+    expect(spy).toHaveBeenCalledWith(77);
+    handle.dispose();
   });
 });

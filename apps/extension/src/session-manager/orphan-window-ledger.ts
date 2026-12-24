@@ -26,6 +26,11 @@ export interface OrphanWindowReapDeps {
     entry: OrphanAgentWindowEntry,
     orphanWindowIds: ReadonlySet<number>,
   ) => Promise<boolean>;
+  /**
+   * Called for orphan windows preserved because they contain non-agent tabs
+   * and have zero remaining unreturned borrowed tabs.
+   */
+  onWindowPreservedReusable?: (windowId: number) => void | Promise<void>;
 }
 
 export interface OrphanWindowReapReport {
@@ -107,6 +112,7 @@ function normalizeBorrowedTab(raw: unknown): BorrowedTab | null {
       : {}),
     ...(originalGroup ? { originalGroup } : {}),
     ...(candidate.originalPinned === true ? { originalPinned: true } : {}),
+    ...(candidate.inPlace === true ? { inPlace: true } : {}),
   };
 }
 
@@ -303,11 +309,15 @@ export class OrphanAgentWindowLedger {
       const liveBorrowed = (entry.borrowedTabs ?? []).filter((borrowed) =>
         liveTabIds.has(borrowed.tabId),
       );
-      let unreturnedBorrowed: BorrowedTab[] = liveBorrowed;
-      if (liveBorrowed.length > 0 && deps.returnBorrowedTab) {
+      const isInPlaceBorrow = (borrowed: BorrowedTab) =>
+        borrowed.inPlace === true || borrowed.originalWindowId === windowId;
+      const inPlaceBorrowed = liveBorrowed.filter(isInPlaceBorrow);
+      const crossWindowBorrowed = liveBorrowed.filter((borrowed) => !isInPlaceBorrow(borrowed));
+      let unreturnedBorrowed: BorrowedTab[] = crossWindowBorrowed;
+      if (crossWindowBorrowed.length > 0 && deps.returnBorrowedTab) {
         let returnedAny = false;
         const failedBorrowed: BorrowedTab[] = [];
-        for (const borrowed of liveBorrowed) {
+        for (const borrowed of crossWindowBorrowed) {
           if (deps.isActiveAgentWindow(windowId)) break;
           try {
             if (await deps.returnBorrowedTab(windowId, borrowed, entry, orphanWindowIds)) {
@@ -346,6 +356,7 @@ export class OrphanAgentWindowLedger {
 
       const ownedSet = new Set(entry.ownedTabIds);
       const allOwnedByAgent =
+        inPlaceBorrowed.length === 0 &&
         ownedSet.size > 0 &&
         tabs.every((tab) => typeof tab.id === "number" && ownedSet.has(tab.id));
 
@@ -364,6 +375,16 @@ export class OrphanAgentWindowLedger {
           retainedEntries.set(windowId, stillUnreturned);
         } else {
           retiredWindowIds.push(windowId);
+          if (deps.onWindowPreservedReusable) {
+            try {
+              await deps.onWindowPreservedReusable(windowId);
+            } catch (error) {
+              console.debug("[bsk orphan-ledger] onWindowPreservedReusable failed", {
+                windowId,
+                error,
+              });
+            }
+          }
         }
         continue;
       }
