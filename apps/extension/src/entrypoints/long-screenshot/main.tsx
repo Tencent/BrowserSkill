@@ -4,6 +4,9 @@ import React from "react";
 import ReactDOM from "react-dom/client";
 import { Preview } from "./preview";
 import "./style.css";
+import { bindDocumentLanguage } from "@/lib/document-language";
+
+bindDocumentLanguage(document.documentElement);
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>

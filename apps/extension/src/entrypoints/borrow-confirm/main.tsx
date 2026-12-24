@@ -1,4 +1,7 @@
 import { createRoot } from "react-dom/client";
+import { bindDocumentLanguage } from "@/lib/document-language";
+
+bindDocumentLanguage(document.documentElement);
 
 function BorrowConfirmPage() {
   const params = new URLSearchParams(window.location.search);

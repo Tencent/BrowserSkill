@@ -175,6 +175,7 @@ export function RuleEditor({
         <label className={labelClass}>
           {t("debug.matchUrl")}
           <input
+            dir="ltr"
             aria-label={t("debug.matchUrl")}
             className={`${inputClass} font-mono`}
             required
@@ -280,6 +281,7 @@ export function RuleEditor({
               <label className={labelClass}>
                 {t("debug.newUrl")}
                 <input
+                  dir="ltr"
                   className={inputClass}
                   value={newUrl}
                   onChange={(e) => setNewUrl(e.target.value)}
@@ -449,7 +451,7 @@ export function RulesPanel({
             </span>
             {active && ["enabled", "disabled"].includes(rule.state) && (
               <Button
-                className="ml-auto"
+                className="ms-auto"
                 size="sm"
                 variant="outline"
                 disabled={busy}
@@ -615,6 +617,7 @@ export function ReplayEditor({
           <label className={labelClass}>
             URL
             <input
+              dir="ltr"
               required
               className={inputClass}
               value={url}

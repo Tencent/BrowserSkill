@@ -53,7 +53,7 @@ export function AuditRunList({
           type="button"
           key={run.id}
           onClick={() => onSelect(run.id)}
-          className="flex w-full items-center gap-2 rounded-xl border border-border/80 bg-card/60 px-3 py-3 text-left transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
+          className="flex w-full items-center gap-2 rounded-xl border border-border/80 bg-card/60 px-3 py-3 text-start transition-colors hover:bg-muted focus-visible:outline-2 focus-visible:outline-ring"
         >
           <div className="min-w-0 flex-1">
             <p className="truncate text-sm font-medium">
@@ -63,7 +63,7 @@ export function AuditRunList({
               {t(`audit.status.${run.status}`)} ·{" "}
               {t("audit.operationCount", { count: run.operations })}
               {run.errors > 0 && (
-                <span className="ml-1 text-destructive dark:text-red-400">
+                <span className="ms-1 text-destructive dark:text-red-400">
                   {" "}
                   · {t("audit.errorCount", { count: run.errors })}
                 </span>
@@ -73,7 +73,10 @@ export function AuditRunList({
               <p className="mt-1 text-xs text-muted-foreground">{t("audit.partialLabel")}</p>
             )}
           </div>
-          <RiArrowRightSLine className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+          <RiArrowRightSLine
+            className="rtl:-scale-x-100 size-4 shrink-0 text-muted-foreground"
+            aria-hidden
+          />
         </button>
       ))}
     </div>

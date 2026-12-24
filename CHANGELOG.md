@@ -11,6 +11,7 @@ determines which versions can connect.
 
 ### Added
 
+- Added an Arabic (`ar-EG`) extension locale. Extension pages and the in-page overlay now set `lang` and `dir` from the active language, so right-to-left text lays out correctly (#884).
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
 

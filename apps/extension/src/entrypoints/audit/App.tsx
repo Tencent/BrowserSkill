@@ -58,10 +58,12 @@ function TimelineStep({
         <div className="min-w-0 flex-1 basis-48">
           <p className="break-words text-sm font-medium">
             {key ? t(`audit.methods.${key as "click"}`) : method}
-            {target && <span className="ml-2 font-normal text-muted-foreground">「{target}」</span>}
+            {target && <span className="ms-2 font-normal text-muted-foreground">「{target}」</span>}
           </p>
           {typeof url === "string" && (
-            <p className="mt-1 break-all text-xs text-muted-foreground">{url}</p>
+            <p className="mt-1 break-all text-xs text-muted-foreground">
+              <bdi>{url}</bdi>
+            </p>
           )}
           {step.data.input_redacted === true && (
             <p className="mt-1 text-xs text-muted-foreground">{t("audit.inputRedacted")}</p>
@@ -255,8 +257,8 @@ export function AuditApp() {
           <h1 className="text-xl font-semibold">{t("audit.title")}</h1>
         </div>
         {id && (
-          <Button variant="outline" className="ml-auto" onClick={() => navigate(null)}>
-            <RiArrowLeftLine className="size-4" aria-hidden />
+          <Button variant="outline" className="ms-auto" onClick={() => navigate(null)}>
+            <RiArrowLeftLine className="rtl:-scale-x-100 size-4" aria-hidden />
             {t("audit.viewAll")}
           </Button>
         )}
@@ -392,7 +394,11 @@ export function AuditApp() {
               {t("audit.loadMore")}
             </Button>
           )}
-          {list && <p className="mt-6 break-all text-xs text-muted-foreground">{list.directory}</p>}
+          {list && (
+            <p className="mt-6 break-all text-xs text-muted-foreground">
+              <bdi>{list.directory}</bdi>
+            </p>
+          )}
         </>
       )}
       <footer className="mt-8 border-t border-border pt-4 text-xs leading-relaxed text-muted-foreground">

@@ -60,6 +60,10 @@ describe("createLanguageNormalizer", () => {
     ["es-ES", "es-ES"],
     ["pt", "pt-BR"],
     ["pt-BR", "pt-BR"],
+    ["ar", "ar-EG"],
+    ["ar-EG", "ar-EG"],
+    ["ar-SA", "ar-EG"],
+    ["AR-ae", "ar-EG"],
 
     // No translation shipped — returned unchanged so i18next applies the
     // `default` fallback (en-US) rather than Chinese.

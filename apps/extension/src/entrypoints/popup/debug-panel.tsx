@@ -110,7 +110,7 @@ export function DebugPanel({ connected }: { connected: boolean }) {
               {run?.name || task.title || t("debug.task")}
             </p>
             <p className="break-all text-[11px] text-muted-foreground">
-              {run?.url || task.url || "about:blank"}
+              <bdi>{run?.url || task.url || "about:blank"}</bdi>
             </p>
             {run && (
               <div className="grid grid-cols-3 divide-x divide-border border-y border-border py-3">

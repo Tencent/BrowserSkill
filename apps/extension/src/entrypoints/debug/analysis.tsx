@@ -136,7 +136,7 @@ export function AnalysisPanel({
           data.aggregates.map((group) => (
             <section key={group.id} className={panel + " p-5"}>
               <h3 className="break-all font-mono text-xs">
-                <span className="mr-2 text-muted-foreground">{group.method}</span>
+                <span className="me-2 text-muted-foreground">{group.method}</span>
                 {group.endpoint}
               </h3>
               <div className="mt-4 grid grid-cols-2 gap-4 sm:grid-cols-4">
@@ -287,7 +287,9 @@ export function PerformancePanel({
               </span>
               <span className="font-mono">{load.id}</span>
             </div>
-            <h3 className="mt-3 break-all text-xs">{load.url}</h3>
+            <h3 className="mt-3 break-all text-xs">
+              <bdi>{load.url}</bdi>
+            </h3>
             {(!load.early || load.state === "interrupted") && (
               <p className="mt-3 text-xs text-[var(--debug-accent)]">
                 {t("debug.performancePartial")}
@@ -302,7 +304,7 @@ export function PerformancePanel({
                   <p className="my-2 font-mono text-xl">
                     {number(metric.value)}
                     {metric.value !== undefined && key.endsWith("_ms") && (
-                      <span className="ml-1 text-[10px] text-muted-foreground">ms</span>
+                      <span className="ms-1 text-[10px] text-muted-foreground">ms</span>
                     )}
                   </p>
                   <p className="text-[10px] text-muted-foreground">
