@@ -47,6 +47,14 @@ pub(crate) enum DaemonStartFailure {
          but could not be resumed; retry `bsk daemon start`"
     )]
     ResumeFailed,
+
+    /// The caller reached an existing Windows named pipe but its account or
+    /// token is not allowed to open it. This is not a daemon-start failure.
+    #[cfg(any(windows, test))]
+    #[error(
+        "cannot access the existing Windows daemon IPC pipe; do not start or delete another daemon; run the CLI from the same Windows user and integrity level as the daemon"
+    )]
+    ExistingIpcAccessDenied,
 }
 
 impl DaemonStartFailure {
@@ -103,6 +111,13 @@ impl DaemonStartFailure {
                  The suspended daemon process was terminated before it ran. \
                  Retry `bsk daemon start`. If it keeps failing, check whether security \
                  software is blocking bsk.exe."
+            }
+            #[cfg(any(windows, test))]
+            Self::ExistingIpcAccessDenied => {
+                "Do not start or delete another daemon. A sandbox account or restricted token \
+                 cannot open this daemon's Windows pipe. Run the browser command from the same \
+                 Windows account as the daemon, or use the host's authorized per-command exception. \
+                 See docs/sandboxed-agents.md#Windows-sandbox-users-access-denied-on-the-pipe."
             }
         }
     }
