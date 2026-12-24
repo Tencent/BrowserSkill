@@ -293,7 +293,7 @@ export function DebugApp() {
           <span className="text-border">/</span>
           <span className="text-xs text-muted-foreground">{t("debug.title")}</span>
           {!isHistory && (
-            <Button size="sm" variant="ghost" className="ml-auto" onClick={() => select()}>
+            <Button size="sm" variant="ghost" className="ms-auto" onClick={() => select()}>
               <RiHistoryLine className="size-4" aria-hidden />
               {t("debug.history")}
             </Button>
@@ -311,7 +311,9 @@ export function DebugApp() {
               {isHistory ? t("debug.history") : run?.name || task?.title || t("debug.title")}
             </h1>
             <p className="mt-3 break-all text-xs leading-relaxed text-muted-foreground">
-              {isHistory ? t("debug.historyHelp") : run?.url || task?.url || t("debug.emptyHelp")}
+              <bdi>
+                {isHistory ? t("debug.historyHelp") : run?.url || task?.url || t("debug.emptyHelp")}
+              </bdi>
             </p>
           </div>
           {!isHistory && (
@@ -392,7 +394,7 @@ export function DebugApp() {
                       type="button"
                       key={item.session_id}
                       onClick={() => select(item.session_id, item.run?.id)}
-                      className="flex min-w-0 items-center gap-3 rounded-xl border border-border px-4 py-3 text-left text-xs hover:bg-muted"
+                      className="flex min-w-0 items-center gap-3 rounded-xl border border-border px-4 py-3 text-start text-xs hover:bg-muted"
                     >
                       <span className="max-w-72 truncate">
                         {item.run?.name || item.title || item.session_id}
@@ -425,7 +427,7 @@ export function DebugApp() {
                     type="button"
                     key={item.id}
                     onClick={() => select(item.session_id, item.id)}
-                    className="group min-w-0 rounded-2xl border border-border/80 bg-card p-5 text-left transition-colors hover:border-[var(--debug-accent)]/50"
+                    className="group min-w-0 rounded-2xl border border-border/80 bg-card p-5 text-start transition-colors hover:border-[var(--debug-accent)]/50"
                   >
                     <div className="mb-4 flex items-center justify-between gap-2 text-[10px] text-muted-foreground">
                       <time>{new Date(item.started_at).toLocaleString()}</time>
@@ -449,7 +451,7 @@ export function DebugApp() {
                       <span>
                         {item.errors} {t("debug.exceptions")}
                       </span>
-                      <RiArrowRightUpLine className="ml-auto size-3.5" aria-hidden />
+                      <RiArrowRightUpLine className="ms-auto size-3.5" aria-hidden />
                     </div>
                     {item.storage_error && (
                       <p className="mt-3 text-xs text-destructive">{t("debug.storageFailed")}</p>
@@ -487,7 +489,7 @@ export function DebugApp() {
             </h2>
             <Quiet>{t("debug.emptyHelp")}</Quiet>
             <Button variant="outline" size="sm" onClick={() => select()}>
-              <RiArrowLeftLine className="size-4" aria-hidden />
+              <RiArrowLeftLine className="rtl:-scale-x-100 size-4" aria-hidden />
               {t("debug.history")}
             </Button>
           </div>
@@ -520,7 +522,7 @@ export function DebugApp() {
                   [errorCounts.website ?? 0, "websiteErrors"],
                 ] as const
               ).map(([value, key]) => (
-                <div key={key} className="border-r border-border/70 px-5 py-5 last:border-r-0">
+                <div key={key} className="border-e border-border/70 px-5 py-5 last:border-e-0">
                   <span className="block text-[11px] text-muted-foreground">
                     {t(`debug.${key}`)}
                   </span>
@@ -576,7 +578,7 @@ export function DebugApp() {
                       setSelectedRequest(undefined);
                     }}
                     aria-pressed={!operationId && mode === value}
-                    className={`flex w-full items-center justify-between border-b border-border/60 px-5 py-3 text-left text-xs ${!operationId && mode === value ? "bg-[var(--debug-tint)] text-[var(--debug-accent)]" : "text-muted-foreground"}`}
+                    className={`flex w-full items-center justify-between border-b border-border/60 px-5 py-3 text-start text-xs ${!operationId && mode === value ? "bg-[var(--debug-tint)] text-[var(--debug-accent)]" : "text-muted-foreground"}`}
                   >
                     {t(`debug.${value}`)}
                     <span className="font-mono text-[10px]">
@@ -605,7 +607,7 @@ export function DebugApp() {
                           setDetail(undefined);
                           setSelectedRequest(undefined);
                         }}
-                        className={`flex w-full gap-3 border-b border-border/50 px-4 py-4 text-left last:border-b-0 ${operationId === item.id ? "bg-[var(--debug-tint)]" : "hover:bg-muted/50"}`}
+                        className={`flex w-full gap-3 border-b border-border/50 px-4 py-4 text-start last:border-b-0 ${operationId === item.id ? "bg-[var(--debug-tint)]" : "hover:bg-muted/50"}`}
                       >
                         <span className="mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-full border border-border text-[9px] text-muted-foreground">
                           {String(index + 1).padStart(2, "0")}
@@ -772,7 +774,8 @@ export function DebugApp() {
                           className="border-b border-border/60 p-5 last:border-b-0"
                         >
                           <summary className="mb-4 cursor-pointer break-all text-xs text-muted-foreground">
-                            {clock(page.at)} · {page.title || page.url || t("debug.unavailable")}
+                            {clock(page.at)} ·{" "}
+                            <bdi>{page.title || page.url || t("debug.unavailable")}</bdi>
                           </summary>
                           <PageState page={page} />
                         </details>
@@ -803,7 +806,7 @@ export function DebugApp() {
             <RiShieldCheckLine className="mt-0.5 size-3.5 shrink-0" aria-hidden />
             {t("debug.retention")}
           </span>
-          <details className="ml-auto max-w-lg">
+          <details className="ms-auto max-w-lg">
             <summary className="cursor-pointer">{t("debug.coverage")}</summary>
             <p className="pt-3">{t("debug.coverageHelp")}</p>
             {run?.coverage.some((value) => value.startsWith("child_capture")) && (

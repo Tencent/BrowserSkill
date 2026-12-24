@@ -61,7 +61,7 @@ function VideoLibrary() {
               key={value.recording_id}
               type="button"
               aria-pressed={value.recording_id === recording?.recording_id}
-              className={`w-full space-y-1 rounded-lg border p-3 text-left text-sm ${value.recording_id === recording?.recording_id ? "border-primary" : ""}`}
+              className={`w-full space-y-1 rounded-lg border p-3 text-start text-sm ${value.recording_id === recording?.recording_id ? "border-primary" : ""}`}
               onClick={() => setSelected(value.recording_id)}
             >
               <span className="block truncate">{value.title}</span>

@@ -62,7 +62,7 @@ export function DaemonUpgradeNotice({
         </p>
       )}
       <p className="text-xs leading-snug">{t("popup.daemonUpgrade.runCommand")}</p>
-      <div className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-background/80 py-1 pl-2.5 pr-1">
+      <div className="flex items-center justify-between gap-2 rounded-md border border-border/80 bg-background/80 py-1 ps-2.5 pe-1">
         <code className="shrink-0 font-mono text-xs">bsk update</code>
         <Button
           type="button"

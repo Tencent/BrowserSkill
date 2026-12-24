@@ -532,7 +532,7 @@ export function HelpRequestOverlay({ request }: Props) {
           display: none;
           align-items: center;
           gap: 10px;
-          margin-left: auto;
+          margin-inline-start: auto;
           overflow: hidden;
         }
 
@@ -558,12 +558,12 @@ export function HelpRequestOverlay({ request }: Props) {
           padding: 4px;
           line-height: 1;
           color: #6b7280;
-          margin-left: auto;
-          transition: margin-left var(--bsk-help-duration) var(--bsk-help-ease);
+          margin-inline-start: auto;
+          transition: margin-inline-start var(--bsk-help-duration) var(--bsk-help-ease);
         }
 
         .bsk-help-banner[data-collapsed="true"] .bsk-help-collapse-toggle {
-          margin-left: 0;
+          margin-inline-start: 0;
         }
 
         .bsk-help-collapse-icon {

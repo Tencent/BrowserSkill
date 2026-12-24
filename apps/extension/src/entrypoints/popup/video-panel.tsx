@@ -192,7 +192,7 @@ export function VideoPanel() {
           <button
             type="button"
             key={value.recording_id}
-            className="w-full rounded-lg border p-2 text-left text-xs"
+            className="w-full rounded-lg border p-2 text-start text-xs"
             onClick={() => void openVideo(value.recording_id)}
           >
             <span className="block truncate">{value.title}</span>

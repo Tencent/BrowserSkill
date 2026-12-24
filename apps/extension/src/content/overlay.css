@@ -95,7 +95,7 @@
   justify-content: space-between;
   gap: 12px;
   margin-bottom: 14px;
-  padding-right: 28px;
+  padding-inline-end: 28px;
   font-size: 11px;
 }
 
@@ -246,7 +246,7 @@
 .bsk-cooperation .bsk-cooperation-minimize {
   position: absolute;
   top: 12px;
-  right: 12px;
+  inset-inline-end: 12px;
   flex-shrink: 0;
   width: 24px;
   min-height: 24px;
