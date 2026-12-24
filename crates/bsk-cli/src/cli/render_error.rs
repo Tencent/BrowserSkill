@@ -344,6 +344,24 @@ pub fn reason_info_for_error(
     let detail = data
         .and_then(|d| d.get("component"))
         .and_then(|value| value.as_str());
+    let unsubmitted = data.is_some_and(|d| {
+        d.get("press_sent").and_then(serde_json::Value::as_bool) == Some(false)
+            || d.get("dispatched").and_then(serde_json::Value::as_bool) == Some(false)
+    });
+    let context_valid = data
+        .and_then(|d| d.get("context_valid"))
+        .and_then(serde_json::Value::as_bool);
+    let observation_valid = data
+        .and_then(|d| d.get("observation_valid"))
+        .and_then(serde_json::Value::as_bool);
+    let effect_unknown = data
+        .and_then(|d| d.get("effect_state"))
+        .and_then(serde_json::Value::as_str)
+        == Some("unknown");
+    let agent_nav_obs_optional = data
+        .and_then(|d| d.get("agent_navigation_observation_optional"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
     match (code, reason) {
         (ErrorCode::Unsupported, RpcErrorReason::UnsupportedFeature) => info(
             "a connected component does not support the requested feature",
@@ -673,35 +691,170 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
-        (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged) => info(
-            "this action needs an explicit current observation",
-            Some(
-                "for DOM data use read/extract. Inspect the current state (bsk sync --find '<text>' if needed). Pass obs=oN as --observation oN for a new decision, including bsk open on an existing target tab. Never replay uncertain actions",
-            ),
-            Some(
-                "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; scripts/visual actions require a fresh bsk_session(action='sync') and explicit observation. Never replay uncertain actions",
-            ),
-            base.exit_code,
-        ),
+        (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged) => {
+            if agent_nav_obs_optional {
+                info(
+                    "this navigation requested an unnecessary strict whole-page observation",
+                    Some(
+                        "on an unshared Agent Window tab, navigate/back/forward/reload only need `--context` — omit `--observation` unless asserting the whole page did not change, or run `bsk sync` for a fresh observation",
+                    ),
+                    Some(
+                        "on an unshared Agent Window tab, bsk_page(action='navigate', url=..., context=...) (or back/forward/reload) only needs context — retry with context only (omit observation) unless enforcing a strict whole-page check, or call bsk_session(action='sync') first",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "this action needs an explicit current observation",
+                    Some(
+                        "for DOM data use read/extract. Inspect the current state (bsk sync --find '<text>' if needed). Pass obs=oN as --observation oN for a new decision, including bsk open on an existing target tab. Never replay uncertain actions",
+                    ),
+                    Some(
+                        "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; scripts/visual actions require a fresh bsk_session(action='sync') and explicit observation (on unshared Agent Window tabs, bsk_page(action='navigate', url=..., context=...) needs context only). Never replay uncertain actions",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
         (
             _,
             RpcErrorReason::TargetDetached
             | RpcErrorReason::TargetHidden
             | RpcErrorReason::TargetDisabled
-            | RpcErrorReason::TargetReadonly
-            | RpcErrorReason::TargetMoved
-            | RpcErrorReason::TargetCovered
-            | RpcErrorReason::TargetFocusLost,
+            | RpcErrorReason::TargetReadonly,
         ) => info(
             "the selected target is not currently actionable",
             Some(
                 "inspect or wait for the target; unrelated page updates do not require a new control context",
             ),
             Some(
-                "inspect via bsk_inspect or wait via bsk_page(action='wait_for_element'); unrelated page updates do not require a new control context",
+                "inspect via bsk_inspect(action='observe') or wait via bsk_page(action='wait_for_element'); unrelated page updates do not require a new control context",
             ),
             base.exit_code,
         ),
+        (_, RpcErrorReason::TargetMoved) => {
+            if unsubmitted {
+                let (cli, mcp) = match (context_valid, observation_valid) {
+                    (Some(true), Some(false)) => (
+                        "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then retry",
+                        "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then retry",
+                    ),
+                    (Some(true), _) => (
+                        "no pointer input was sent; the control context is still valid. Inspect the target's current position and retry, or run `bsk sync` for a fresh observation",
+                        "no pointer input was sent; the control context is still valid. Inspect the target via bsk_inspect(action='observe') and retry with the same context, or call bsk_session(action='sync') to refresh its position",
+                    ),
+                    (Some(false), _) => (
+                        "no pointer input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the target before acting again",
+                        "no pointer input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    (None, _) => (
+                        "no pointer input was sent; run `bsk sync` to refresh the target's position and control context before retrying",
+                        "no pointer input was sent; call bsk_session(action='sync') to refresh the target's position and control context before retrying",
+                    ),
+                };
+                info(
+                    "the pointer target moved before the input was sent",
+                    Some(cli),
+                    Some(mcp),
+                    base.exit_code,
+                )
+            } else if effect_unknown {
+                info(
+                    "the pointer target moved or disappeared",
+                    Some(
+                        "run `bsk sync` and inspect the current page before choosing another action; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before choosing another action; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "the pointer target moved or disappeared",
+                    Some("run `bsk sync` to refresh the target's position before acting again"),
+                    Some(
+                        "call bsk_session(action='sync') to refresh the target's position and context before acting again",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
+        (_, RpcErrorReason::TargetCovered) => {
+            if unsubmitted {
+                let (cli, mcp) = match (context_valid, observation_valid) {
+                    (Some(true), Some(false)) => (
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then inspect or dismiss any covering layer and retry",
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then inspect or dismiss any covering layer via bsk_inspect(action='observe') and retry",
+                    ),
+                    (Some(true), _) => (
+                        "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer, then retry",
+                        "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer via bsk_inspect(action='observe'), then retry with the same context",
+                    ),
+                    (Some(false), _) => (
+                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the page before acting again",
+                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    (None, _) => (
+                        "no primary input was sent; run `bsk sync` and inspect or dismiss any covering layer before retrying",
+                        "no primary input was sent; call bsk_session(action='sync') and inspect or dismiss any covering layer via bsk_inspect(action='observe') before retrying",
+                    ),
+                };
+                info(
+                    "the selected target is not currently actionable",
+                    Some(cli),
+                    Some(mcp),
+                    base.exit_code,
+                )
+            } else if effect_unknown {
+                info(
+                    "the selected target is not currently actionable",
+                    Some(
+                        "run `bsk sync` and inspect the page before choosing another action; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before choosing another action; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "the selected target is not currently actionable",
+                    Some(
+                        "inspect or wait for the target, and run `bsk sync` if the control context changed",
+                    ),
+                    Some(
+                        "inspect via bsk_inspect(action='observe') or wait via bsk_page(action='wait_for_element'), and call bsk_session(action='sync') if the control context changed",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
+        (_, RpcErrorReason::TargetFocusLost) => {
+            if effect_unknown {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "run `bsk sync`, inspect the page, and restore keyboard focus before acting again; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync'), inspect via bsk_inspect(action='observe'), and restore keyboard focus via bsk_interact(action='focus') before acting again; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "inspect or wait for the target, restore keyboard focus, and run `bsk sync` if the control context changed",
+                    ),
+                    Some(
+                        "inspect via bsk_inspect(action='observe') or focus the target via bsk_interact(action='focus'), and call bsk_session(action='sync') if the control context changed",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
         (_, RpcErrorReason::VirtualRowRecycled) => info(
             "the target row was recycled in place and now belongs to a different record",
             Some(
@@ -895,9 +1048,11 @@ pub fn reason_info_for_error(
         ),
         (ErrorCode::NotFound, RpcErrorReason::SelectorNotFound) => info(
             "selector did not match any element",
-            Some("verify the CSS selector or wait for the element to appear before retrying"),
             Some(
-                "verify the CSS selector or wait for the element via bsk_page(action='wait_for_element') before retrying",
+                "do not guess CSS selectors: inspect the page with `bsk extract discover` / `bsk observe` / `bsk read`, or wait for a known dynamic element with `bsk wait-for-element` before retrying",
+            ),
+            Some(
+                "do not guess CSS selectors: inspect the page with bsk_inspect(action='extract', extract_action='discover') or bsk_inspect(action='observe') / bsk_inspect(action='read'), or wait for a known dynamic element via bsk_page(action='wait_for_element') before retrying",
             ),
             base.exit_code,
         ),
@@ -1204,6 +1359,26 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
+        (_, RpcErrorReason::AgentWindowScope) => info(
+            "operation denied by the Agent Window sandbox",
+            Some(
+                "tabs outside an Agent Window must first be borrowed via `bsk tab borrow <tab-id> --session <id>`",
+            ),
+            Some(
+                "target tab is not controlled by this session; call bsk_tabs(action='list', scope='agent') to pick an owned tab, bsk_tabs(action='borrow', tab_id=...) to borrow a user tab, or bsk_tabs(action='create') / bsk_session(action='open', url=...) to open a new agent tab",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::ExtractTargetAmbiguous) => info(
+            "multiple extractable containers matched or no unique container was selected",
+            Some(
+                "run `bsk extract discover` first and pass the returned target_id or a unique container selector/ref (do not pass item_selector alone); if discover finds no container, use `bsk read` instead of evaluate",
+            ),
+            Some(
+                "call bsk_inspect(action='extract', extract_action='discover') first and pass the returned target_id or a unique container selector/ref (do not pass item_selector alone); if discover finds no container (such as div cards), use bsk_inspect(action='read', selector=..., read_fields=[...]) instead of evaluate",
+            ),
+            base.exit_code,
+        ),
         (
             _,
             RpcErrorReason::ReadParamsInvalid
@@ -1213,7 +1388,6 @@ pub fn reason_info_for_error(
             | RpcErrorReason::ReadLimit
             | RpcErrorReason::ExtractParamsInvalid
             | RpcErrorReason::ExtractTargetStale
-            | RpcErrorReason::ExtractTargetAmbiguous
             | RpcErrorReason::ExtractTargetHidden
             | RpcErrorReason::ExtractSelectorInvalid
             | RpcErrorReason::ExtractStructureInvalid
@@ -1225,7 +1399,6 @@ pub fn reason_info_for_error(
             | RpcErrorReason::TaskStopping
             | RpcErrorReason::UiDeadline
             | RpcErrorReason::PreviewBusy
-            | RpcErrorReason::AgentWindowScope
             | RpcErrorReason::WindowResizeInactiveTab
             | RpcErrorReason::WindowResizeConstrained
             | RpcErrorReason::WindowResizeUnconfirmed
@@ -2153,7 +2326,7 @@ mod tests {
         for (reason, phrase) in [
             ("precondition_failed", "business fact"),
             ("target_covered", "not currently actionable"),
-            ("target_focus_lost", "not currently actionable"),
+            ("target_focus_lost", "keyboard focus"),
             ("control_context_invalid", "control context"),
             ("observation_required", "explicit current observation"),
             ("human_intervention", "user has control"),
@@ -2228,5 +2401,142 @@ mod tests {
         .unwrap();
         assert!(line.contains('…'), "{line}");
         assert!(line.chars().count() < 250, "{line}");
+    }
+
+    #[test]
+    fn target_moved_agent_window_scope_and_extract_ambiguous_hints_are_accurate() {
+        let moved_unsubmitted = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false,
+                "context_valid": true
+            })),
+        );
+        let moved_hint = moved_unsubmitted.mcp_hint.unwrap();
+        assert!(moved_hint.contains("no pointer input was sent"));
+        assert!(moved_hint.contains("control context is still valid"));
+        assert!(moved_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_hint.contains("invalidated the control context"));
+        assert!(!moved_hint.contains("do not require a new control context"));
+        assert!(!moved_hint.contains("read href"));
+        assert!(!moved_hint.contains("click"));
+
+        // When context_valid is absent (strict policy or older extension), never
+        // claim the control context is still valid.
+        let moved_unknown_ctx = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false
+            })),
+        );
+        let moved_unknown_hint = moved_unknown_ctx.mcp_hint.unwrap();
+        assert!(moved_unknown_hint.contains("no pointer input was sent"));
+        assert!(moved_unknown_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_unknown_hint.contains("control context is still valid"));
+        assert!(!moved_unknown_hint.contains("retry with the same context"));
+
+        // Real target_focus_lost happens after DOM.focus (effect_state: "unknown"
+        // without dispatched: false) and must still advise restoring keyboard focus.
+        let focus_lost = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_focus_lost",
+                "effect_state": "unknown"
+            })),
+        );
+        let focus_hint = focus_lost.mcp_hint.unwrap();
+        assert!(focus_lost.summary.contains("keyboard focus"));
+        assert!(focus_hint.contains("bsk_session(action='sync')"));
+        assert!(focus_hint.contains("bsk_interact(action='focus')"));
+        assert!(focus_hint.contains("do not replay an uncertain submission"));
+        assert!(!focus_hint.contains("covering layer"));
+        let focus_cli = focus_lost.hint.unwrap();
+        assert!(focus_cli.contains("restore keyboard focus"));
+        assert!(focus_cli.contains("do not replay an uncertain submission"));
+
+        let moved_invalid_context = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false,
+                "context_valid": false
+            })),
+        );
+        let moved_invalid_hint = moved_invalid_context.mcp_hint.unwrap();
+        assert!(moved_invalid_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_invalid_hint.contains("control context is still valid"));
+        assert!(!moved_invalid_hint.contains("retry with the same context"));
+        let moved_invalid_cli = moved_invalid_context.hint.unwrap();
+        assert!(moved_invalid_cli.contains("bsk sync"));
+        assert!(!moved_invalid_cli.contains("control context is still valid"));
+
+        let covered_stale_observation = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_covered",
+                "effect_state": "unknown",
+                "dispatched": false,
+                "context_valid": true,
+                "observation_valid": false
+            })),
+        );
+        let covered_stale_hint = covered_stale_observation.mcp_hint.unwrap();
+        assert!(covered_stale_hint.contains("control context is still valid"));
+        assert!(covered_stale_hint.contains("fresh observation"));
+        assert!(covered_stale_hint.contains("bsk_session(action='sync')"));
+        assert!(!covered_stale_hint.contains("retry with the same context"));
+
+        let detached = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({ "reason": "target_detached" })),
+        );
+        assert!(
+            detached
+                .mcp_hint
+                .unwrap()
+                .contains("do not require a new control context")
+        );
+
+        let scope = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({ "reason": "agent_window_scope" })),
+        );
+        let scope_mcp = scope.mcp_hint.unwrap();
+        assert!(scope_mcp.contains("bsk_tabs(action='list', scope='agent')"));
+        assert!(scope_mcp.contains("bsk_tabs(action='borrow', tab_id=...)"));
+        assert!(scope_mcp.contains("bsk_tabs(action='create')"));
+
+        let extract_ambiguous = info_for_error(
+            ErrorCode::InvalidParams,
+            Some(&serde_json::json!({ "reason": "extract_target_ambiguous" })),
+        );
+        let extract_mcp = extract_ambiguous.mcp_hint.unwrap();
+        assert!(extract_mcp.contains("extract_action='discover'"));
+        assert!(extract_mcp.contains("target_id"));
+        assert!(extract_mcp.contains("bsk_inspect(action='read'"));
+
+        let agent_nav_obs = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "observation_changed",
+                "agent_navigation_observation_optional": true
+            })),
+        );
+        let nav_mcp = agent_nav_obs.mcp_hint.unwrap();
+        assert!(nav_mcp.contains("omit observation"));
+        assert!(nav_mcp.contains("bsk_page(action='navigate', url=..., context=...)"));
+
+        let selector_not_found = info_for_error(
+            ErrorCode::NotFound,
+            Some(&serde_json::json!({ "reason": "selector_not_found" })),
+        );
+        let selector_mcp = selector_not_found.mcp_hint.unwrap();
+        assert!(selector_mcp.contains("extract_action='discover'"));
+        assert!(selector_mcp.contains("bsk_inspect(action='observe')"));
     }
 }

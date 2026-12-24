@@ -308,4 +308,39 @@ describe("operation evidence", () => {
     expect(result.fields[0].value).toBeUndefined();
     expect(result.fields[1].value).toHaveLength(256);
   });
+
+  const storedField = (name: string, label: string) =>
+    sanitizeFields({
+      fields: [
+        {
+          key: `https://app.test/form||name:${name}`,
+          name,
+          label,
+          value: "typed",
+          state: "available",
+        },
+      ],
+    }).fields[0];
+
+  it.each([
+    ["private_key", "Key"],
+    ["sshPrivateKey", "Key"],
+    ["passphrase", "Unlock"],
+    ["pass_phrase", "Unlock"],
+    ["field_1", "Private key"],
+    ["field_2", "Pass phrase"],
+  ])("redacts a private key or passphrase field by name or label: %s, %s", (name, label) => {
+    const field = storedField(name, label);
+    expect(field.state).toBe("redacted");
+    expect(field.value).toBeUndefined();
+  });
+
+  it.each([
+    "public_key",
+    "passport",
+    "bypass",
+    "private_message",
+  ])("keeps a field that only resembles a private key or passphrase: %s", (name) => {
+    expect(storedField(name, name)).toMatchObject({ state: "available", value: "typed" });
+  });
 });
