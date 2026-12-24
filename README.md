@@ -204,6 +204,15 @@ In WorkBuddy/CodeBuddy, or hosts that reap command children, the agent should re
 
 For a supervisor that starts the local daemon once at sign-in, use `bsk daemon start --foreground --daemon-idle never` to keep it available even when no browser is connected. The supervisor owns startup and restart, and `bsk daemon stop` still stops the daemon.
 
+### Use it with no browser window open
+
+On Windows and Linux, Chromium browsers normally exit when their last window closes, which disconnects `bsk`. To keep the browser available, turn on both:
+
+- **Stay available without windows** in the BrowserSkill popup
+- **Continue running background apps when the browser is closed** in the browser's System settings (the wording varies by browser)
+
+The browser then keeps using memory with no windows open, and on Windows may start when you sign in. If it is set to continue where you left off, opening an Agent Window can also restore your last session.
+
 ### Close an unused Agent Window
 
 Ask your agent to end its browser session when the task finishes. If a task was interrupted and its Agent Window is still open, list sessions from the same daemon:

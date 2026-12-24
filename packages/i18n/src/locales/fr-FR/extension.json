@@ -51,6 +51,12 @@
     "controlHintsToggleTitle": "Indices de contrôle",
     "controlHintsToggleHint": "Affiche la pastille d'état et le halo orange pendant que l'Agent contrôle une page.",
     "controlHintsInfoLabel": "À propos des indices de contrôle",
+    "background": {
+      "title": "Rester disponible sans fenêtre",
+      "infoLabel": "À propos de la disponibilité sans fenêtre",
+      "hint": "Garde le navigateur actif après la fermeture de la dernière fenêtre, afin que les agents puissent encore l'utiliser. Il utilise de la mémoire et peut démarrer à l'ouverture de session. Le réglage du navigateur autorisant les applications en arrière-plan doit aussi être activé.",
+      "failed": "Impossible de modifier ce réglage. Veuillez réessayer."
+    },
     "daemonPortLabel": "Port local",
     "daemonPortHint": "Connexion au daemon local sur ce port. Démarrez d'abord le daemon et faites-le écouter sur ce port. Ce paramètre modifie uniquement l'adresse de connexion de l'extension, pas la configuration locale du CLI. Enregistrer une modification met fin aux sessions en cours et reconnecte si la connexion est activée.",
     "daemonPortInfoLabel": "À propos du port local",
