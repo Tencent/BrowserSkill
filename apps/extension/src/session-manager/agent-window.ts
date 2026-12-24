@@ -68,9 +68,13 @@ export const chromeAgentWindowApi: AgentWindowApi = {
     // on an empty window (`kShowWindow` -> `X11Window::Show(false)`) before reaching
     // `ShowInactive()`, stealing X11 focus. Moving a pre-created inactive tab via
     // `tabId` skips `Navigate()` so `ShowInactive()` maps with `_NET_WM_USER_TIME=0`.
+    // However, on GNOME/Wayland the tab move activates the new window and ignores
+    // `state: "minimized"`; minimized background windows must use the plain `url`
+    // form so the compositor creates them minimized/unfocused (issue #878).
     let seedTabId: number | undefined;
     if (
       !focused &&
+      !minimized &&
       typeof chrome.windows.getAll === "function" &&
       typeof chrome.tabs?.create === "function" &&
       (await isLinuxPlatform())
