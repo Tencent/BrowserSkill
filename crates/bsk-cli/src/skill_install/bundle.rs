@@ -99,6 +99,23 @@ pub(super) fn valid_path(name: &str) -> bool {
         })
 }
 
+#[derive(Debug)]
+pub(super) struct SymlinkedResourceError {
+    pub(super) path: PathBuf,
+}
+
+impl std::fmt::Display for SymlinkedResourceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "skill resource is not a regular file or has an unsafe parent: {}",
+            self.path.display()
+        )
+    }
+}
+
+impl std::error::Error for SymlinkedResourceError {}
+
 /// Reject symlinks and non-directory parents rather than reading or writing outside
 /// the installed package. The root can live under a symlinked harness/home directory.
 pub(super) fn resource_path(root: &Path, name: &str) -> Result<PathBuf> {
@@ -110,9 +127,11 @@ pub(super) fn resource_path(root: &Path, name: &str) -> Result<PathBuf> {
     for (index, part) in parts.iter().enumerate() {
         path.push(part);
         match fs::symlink_metadata(&path) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(SymlinkedResourceError { path }.into());
+            }
             Ok(meta)
-                if meta.file_type().is_symlink()
-                    || (index + 1 < parts.len() && !meta.is_dir())
+                if (index + 1 < parts.len() && !meta.is_dir())
                     || (index + 1 == parts.len() && !meta.is_file()) =>
             {
                 bail!(
