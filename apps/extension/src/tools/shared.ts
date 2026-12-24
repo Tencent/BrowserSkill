@@ -163,6 +163,7 @@ export interface CdpRunner {
       reason?: "decision_timeout",
     ) => void,
   ): { dispose(): void };
+  ensureNetworkCapture(tabId: number): Promise<void>;
   ensureConsoleCapture(tabId: number, signal?: AbortSignal): Promise<void>;
   consoleEntriesSince(
     tabId: number,
@@ -505,6 +506,7 @@ export function createStubCdpRunner<T extends CdpRunnerStubOverrides>(
       throw new Error("No pending JavaScript dialog");
     },
     onDialogChanged: () => ({ dispose: () => {} }),
+    ensureNetworkCapture: async () => {},
     ensureConsoleCapture: async () => {},
     consoleEntriesSince: (tabId) => ({
       tab_id: tabId,
