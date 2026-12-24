@@ -272,6 +272,22 @@ pub(crate) fn action_params(
     }
     Ok(result)
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ErrorStyle {
+    #[default]
+    Cli,
+    Mcp,
+}
+
+impl ErrorStyle {
+    pub(crate) fn render(self, error: &CliError) -> Value {
+        match self {
+            Self::Cli => failure(error),
+            Self::Mcp => crate::cli::error::mcp_json_error_value(error),
+        }
+    }
+}
+
 pub(crate) fn failure(error: &CliError) -> Value {
     json!({"message":error.to_string(),"code":error.code(),"data":error.data(),"exit_code":error.exit_code()})
 }
@@ -282,22 +298,27 @@ pub(crate) fn interrupted(error: &CliError) -> bool {
     )
 }
 
+pub(crate) struct AwaitReadyOptions<'a> {
+    pub(crate) session: &'a str,
+    pub(crate) tab: Option<i64>,
+    pub(crate) selector: &'a str,
+    pub(crate) wait_timeout_ms: u32,
+    pub(crate) error_style: ErrorStyle,
+}
+
 /// Wait for a known selector on the action's tab. Returns whether the wait was
 /// interrupted, which ends the operation without a follow-up sync.
 pub(crate) fn await_ready(
-    session: &str,
-    tab: Option<i64>,
-    selector: &str,
-    wait_timeout_ms: u32,
+    opts: AwaitReadyOptions<'_>,
     result: &mut Value,
     exit: &mut u8,
     call: &mut impl FnMut(Method, Value, Duration) -> Result<Value, CliError>,
 ) -> bool {
     let wait = call(
         Method::ToolWaitForElement,
-        json!({"session_id":session,"tab_id":tab,
-        "selector":selector,"state":"visible","timeout_ms":wait_timeout_ms,"poll_ms":100}),
-        business_rpc::ipc_timeout(wait_timeout_ms),
+        json!({"session_id":opts.session,"tab_id":opts.tab,
+        "selector":opts.selector,"state":"visible","timeout_ms":opts.wait_timeout_ms,"poll_ms":100}),
+        business_rpc::ipc_timeout(opts.wait_timeout_ms),
     );
     match wait {
         Ok(wait) => {
@@ -308,7 +329,7 @@ pub(crate) fn await_ready(
             false
         }
         Err(error) => {
-            result["readiness"] = json!({"error":failure(&error)});
+            result["readiness"] = json!({"error":opts.error_style.render(&error)});
             *exit = (*exit).max(error.exit_code());
             interrupted(&error)
         }
@@ -323,6 +344,7 @@ pub(crate) struct PostSyncOptions<'a> {
     pub(crate) hydrate_cache: bool,
     pub(crate) compact: bool,
     pub(crate) publish_baseline: bool,
+    pub(crate) error_style: ErrorStyle,
 }
 
 /// The read-only sync that ends an operation, stored as `post` or `post_error`.
@@ -406,7 +428,7 @@ pub(crate) fn post_sync_with_meta(
         }
         Err(error) => {
             *exit = (*exit).max(error.exit_code());
-            result["post_error"] = failure(&error);
+            result["post_error"] = opts.error_style.render(&error);
         }
     }
 }
@@ -423,6 +445,7 @@ pub(crate) fn run(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn run_with_meta(
     args: &StepArgs,
     method: Method,
@@ -441,6 +464,30 @@ pub(crate) fn run_with_meta(
         params,
         hydrate_cache,
         false,
+        ErrorStyle::Cli,
+        |m, p, t, meta| call(m, p, t, meta.return_scope_meta),
+    )
+}
+
+pub(crate) fn run_mcp_with_meta(
+    args: &StepArgs,
+    method: Method,
+    params: Value,
+    hydrate_cache: bool,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        bool,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
+    run_with_output(
+        args,
+        method,
+        params,
+        hydrate_cache,
+        false,
+        ErrorStyle::Mcp,
         |m, p, t, meta| call(m, p, t, meta.return_scope_meta),
     )
 }
@@ -455,6 +502,7 @@ fn run_with_output(
     params: Value,
     hydrate_cache: bool,
     compact: bool,
+    error_style: ErrorStyle,
     mut call: impl FnMut(
         Method,
         Value,
@@ -479,7 +527,7 @@ fn run_with_output(
         Ok((value, meta)) => (value, meta),
         Err(error) => {
             return (
-                json!({"ok":false,"phase":"action","action":{"error":failure(&error)},
+                json!({"ok":false,"phase":"action","action":{"error":error_style.render(&error)},
                 "action_replayed":false,"rpc_calls":1,"elapsed_ms":start.elapsed().as_millis()}),
                 error.exit_code(),
             );
@@ -511,10 +559,13 @@ fn run_with_output(
             counted_call(method, params, timeout, Default::default()).map(|(val, _)| val)
         };
         if await_ready(
-            session,
-            tab,
-            selector,
-            args.wait_timeout_ms,
+            AwaitReadyOptions {
+                session,
+                tab,
+                selector,
+                wait_timeout_ms: args.wait_timeout_ms,
+                error_style,
+            },
             &mut result,
             &mut exit,
             &mut plain_call,
@@ -537,6 +588,7 @@ fn run_with_output(
             hydrate_cache,
             compact: compact_post(args, compact),
             publish_baseline: hydrate_cache && args.match_text.is_empty(),
+            error_style,
         },
         &mut result,
         &mut exit,
@@ -714,6 +766,7 @@ pub fn dispatch(
         params,
         hydrate_cache,
         compact,
+        ErrorStyle::Cli,
         |method, params, timeout, meta| {
             let is_cooperate = method == Method::ToolCooperate;
             let rpc_ctx = if std::mem::take(&mut first_rpc) {
@@ -789,8 +842,14 @@ mod tests {
         use crate::ipc_client::ScopeResultMeta;
         let run = |args: &StepArgs, truncated: bool, compact: bool, ready: bool| {
             let (method, params) = prepare(args).unwrap();
-            let (reply, exit) =
-                run_with_output(args, method, params, true, compact, |m, _, _, _| match m {
+            let (reply, exit) = run_with_output(
+                args,
+                method,
+                params,
+                true,
+                compact,
+                ErrorStyle::Cli,
+                |m, _, _, _| match m {
                     Method::ToolClick => Ok((json!({"tab_id":7}), None)),
                     Method::ToolWaitForElement => Ok((json!({"satisfied":ready}), None)),
                     Method::ToolCooperate => Ok((
@@ -808,7 +867,8 @@ mod tests {
                         }),
                     )),
                     _ => panic!("unexpected RPC"),
-                });
+                },
+            );
             assert_eq!(exit, u8::from(args.until_visible.is_some() && !ready));
             reply["post"].clone()
         };
@@ -1187,6 +1247,89 @@ mod tests {
                 (Method::ToolWaitForElement, "sess-a".into(), false),
                 (Method::ToolCooperate, "sess-a".into(), true),
             ]
+        );
+    }
+
+    #[test]
+    fn mcp_step_preserves_mcp_hint_on_action_readiness_and_post_sync_failures() {
+        let mut a1 = args();
+        a1.until_visible = None;
+        let (action_fail, exit1) =
+            run_mcp_with_meta(&a1, Method::ToolClick, json!({}), true, |_, _, _, _| {
+                Err(CliError::from_rpc(RpcError {
+                    code: ErrorCode::PermissionDenied,
+                    message: "moved".into(),
+                    data: Some(json!({
+                        "reason": "target_moved",
+                        "effect_state": "unknown",
+                        "press_sent": false,
+                        "context_valid": true
+                    })),
+                }))
+            });
+        assert_ne!(exit1, 0);
+        assert_eq!(action_fail["phase"], "action");
+        let action_hint = action_fail["action"]["error"]["hint"].as_str().unwrap();
+        assert!(
+            action_hint.contains("bsk_session(action='sync')"),
+            "{action_hint}"
+        );
+        assert!(
+            action_hint.contains("no pointer input was sent"),
+            "{action_hint}"
+        );
+
+        let a2 = args();
+        let (readiness_fail, exit2) = run_mcp_with_meta(
+            &a2,
+            Method::ToolClick,
+            json!({}),
+            true,
+            |method, _, _, _| {
+                if method == Method::ToolWaitForElement {
+                    Err(CliError::from_rpc(RpcError {
+                        code: ErrorCode::PermissionDenied,
+                        message: "tab is not owned".into(),
+                        data: Some(json!({"reason": "agent_window_scope", "effect_state": "none"})),
+                    }))
+                } else {
+                    Ok((json!({"tab_id": 7}), None))
+                }
+            },
+        );
+        assert_ne!(exit2, 0);
+        let ready_hint = readiness_fail["readiness"]["error"]["hint"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ready_hint.contains("bsk_tabs(action='borrow'"),
+            "{ready_hint}"
+        );
+
+        let mut a3 = args();
+        a3.until_visible = None;
+        let (post_fail, exit3) = run_mcp_with_meta(
+            &a3,
+            Method::ToolClick,
+            json!({}),
+            true,
+            |method, _, _, _| {
+                if method == Method::ToolCooperate {
+                    Err(CliError::from_rpc(RpcError {
+                        code: ErrorCode::PermissionDenied,
+                        message: "Cooperation requires an owned tab".into(),
+                        data: Some(json!({"reason": "agent_window_scope", "effect_state": "none"})),
+                    }))
+                } else {
+                    Ok((json!({"tab_id": 7}), None))
+                }
+            },
+        );
+        assert_ne!(exit3, 0);
+        let post_hint = post_fail["post_error"]["hint"].as_str().unwrap();
+        assert!(
+            post_hint.contains("bsk_tabs(action='list', scope='agent')"),
+            "{post_hint}"
         );
     }
 }

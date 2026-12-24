@@ -48,7 +48,11 @@ describe("pointerTargetValidator", () => {
 
     await expect(pointerTargetValidator(cdp)(target, { x: 474, y: 520 })).rejects.toSatisfy(
       (err: unknown) =>
-        err instanceof ActionCheckError && err.rpcError.data?.reason === "target_moved",
+        err instanceof ActionCheckError &&
+        err.rpcError.data?.reason === "target_moved" &&
+        String(err.rpcError.data?.recovery).includes("The action was not sent") &&
+        !String(err.rpcError.message).includes("clicking") &&
+        !String(err.rpcError.data?.recovery).includes("click"),
     );
   });
 
