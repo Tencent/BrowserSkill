@@ -438,7 +438,48 @@ async fn transfer_staging_preserves_explicit_action_conditions() {
         ResponseBody::Ok(json!({"tab_id":7,"used_selector":"#picker","file_names":["input.txt"]})),
     )
     .await;
-    successful_json(&output(upload).await);
+    let uploaded = output(upload).await;
+    successful_json(&uploaded);
+    // #873: the staged bytes are deleted when the session ends, so a returned
+    // draft can still show the file name while a submit fails with
+    // \`net::ERR_FILE_NOT_FOUND\`. The CLI must say so before handoff, and the
+    // warning must go to stderr so \`--json\` output stays machine-readable.
+    let stderr = String::from_utf8_lossy(&uploaded.stderr);
+    assert!(
+        stderr.contains("staged until the session ends"),
+        "upload did not warn about session-scoped staging: {stderr}"
+    );
+
+    // The note is informational, so the global --quiet flag suppresses it.
+    let quiet_upload = command(
+        temp.path(),
+        &[
+            "upload",
+            "#picker",
+            "--session",
+            session,
+            "--file",
+            file.to_str().unwrap(),
+            "--quiet",
+            "--json",
+        ],
+    )
+    .spawn()
+    .unwrap();
+    let request = next_request(&mut ws, Method::ToolUpload).await;
+    reply(
+        &mut ws,
+        request,
+        ResponseBody::Ok(json!({"tab_id":7,"used_selector":"#picker","file_names":["input.txt"]})),
+    )
+    .await;
+    let quiet_upload = output(quiet_upload).await;
+    successful_json(&quiet_upload);
+    let quiet_stderr = String::from_utf8_lossy(&quiet_upload.stderr);
+    assert!(
+        !quiet_stderr.contains("staged until the session ends"),
+        "upload warned despite --quiet: {quiet_stderr}"
+    );
 
     let path = temp.path().join("download.txt");
     let download = command(

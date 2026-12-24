@@ -19,6 +19,11 @@ Use agent-local paths, not browser-internal staging paths.
   [human-help rules](help-and-recovery.md). There is no automatic fallback between mechanisms.
 - Never retry or switch upload modes for `effect_state=unknown` or `committed`.
   A successful drop proves dispatch, not site acceptance; observe the attachment.
+- Uploaded files are staged only for the current session. Closing the session
+  deletes the staged bytes, so a form that still shows the file name fails to
+  submit with `net::ERR_FILE_NOT_FOUND`. Submit the form, or re-select the files
+  from their agent-local paths, before closing the session. After a successful
+  CLI upload the same note is printed to stderr unless `--quiet` is set.
 - Download refuses overwrite by default; add `--overwrite` only when replacement
   is intended. Consult each command's help for other flags.
 - For download directory conflicts with other extensions, see

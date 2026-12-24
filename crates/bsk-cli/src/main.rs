@@ -126,7 +126,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<(), CliError> {
         Command::Fill(args) => cli::interaction::dispatch_fill(args, &base_ctx, format),
         Command::Press(args) => cli::interaction::dispatch_press(args, &base_ctx, format),
         Command::Select(args) => cli::interaction::dispatch_select(args, &base_ctx, format),
-        Command::Upload(args) => cli::upload::dispatch(args, &base_ctx, format),
+        Command::Upload(args) => cli::upload::dispatch(args, &cli.flags, &base_ctx, format),
         Command::Download(args) => cli::download::dispatch(args, &base_ctx, format),
         Command::Evaluate(args) => cli::evaluate::dispatch(args, &base_ctx, format),
         Command::WaitForNavigation(args) => {
