@@ -252,11 +252,15 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         .ok_or_else(|| "duration is too large".into())
 }
 
-pub fn dispatch(cmd: DaemonCmd) -> anyhow::Result<()> {
+pub fn dispatch(cmd: DaemonCmd, flags: &super::GlobalFlags) -> anyhow::Result<()> {
+    let logging = daemon::start::DaemonLogging {
+        quiet: flags.quiet,
+        verbose: flags.verbose,
+    };
     match cmd {
-        DaemonCmd::Start(args) => daemon::start::run_start(args),
+        DaemonCmd::Start(args) => daemon::start::run_start(args, logging),
         DaemonCmd::Stop => daemon::start::run_stop(),
-        DaemonCmd::Restart(args) => daemon::start::run_restart(args),
+        DaemonCmd::Restart(args) => daemon::start::run_restart(args, logging),
         DaemonCmd::Pair { replace } => {
             super::ensure_daemon::ensure_daemon()?;
             let value = maintain(

@@ -52,6 +52,37 @@ pub(crate) const DAEMONIZED_ENV: &str = "BSK_DAEMONIZED";
 /// daemon lock, IPC socket, and WS port — before taking over.
 pub(crate) const DAEMON_REPLACEMENT_WAIT_ENV: &str = "BSK_DAEMON_REPLACES_PID";
 
+/// Global console verbosity forwarded from the CLI for this daemon process.
+///
+/// `RUST_LOG`, when set, still selects the tracing filter. Otherwise the
+/// rotated daemon log keeps its `info` default and the stderr mirror follows
+/// the `--quiet` / `--verbose` flags: `--quiet` silences info output, while
+/// `-v` / `-vv` raise only the `bsk` target so dependency logs keep their
+/// existing level.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct DaemonLogging {
+    pub quiet: bool,
+    pub verbose: u8,
+}
+
+impl DaemonLogging {
+    /// `EnvFilter` directive for the stderr mirror when `RUST_LOG` is unset.
+    ///
+    /// Mirrors the `bsk`-target levels of `init_cli_tracing` while keeping
+    /// the daemon's existing `info` default for dependencies.
+    fn stderr_filter(self) -> &'static str {
+        if self.quiet {
+            "warn"
+        } else {
+            match self.verbose {
+                0 => "info",
+                1 => "info,bsk=debug",
+                _ => "info,bsk=trace",
+            }
+        }
+    }
+}
+
 /// Concrete daemon configuration resolved from CLI flags / defaults.
 #[derive(Debug, Clone)]
 pub struct DaemonConfig {
@@ -141,14 +172,14 @@ impl From<&StartArgs> for DaemonConfig {
 }
 
 /// `bsk daemon start` entrypoint.
-pub fn run_start(args: StartArgs) -> Result<()> {
+pub fn run_start(args: StartArgs, logging: DaemonLogging) -> Result<()> {
     let server = args.server_config()?;
 
     if args.foreground || server.is_some() {
         let effective = args.with_env_idle()?;
         let mut cfg = DaemonConfig::from(&effective);
         cfg.server = server;
-        return run_foreground(cfg);
+        return run_foreground(cfg, logging);
     }
 
     // Detached child mode (set by parent before spawn).
@@ -158,7 +189,7 @@ pub fn run_start(args: StartArgs) -> Result<()> {
         detach_stdio()?;
         cfg.detached = true;
         cfg.replaces = replaced_daemon();
-        return run_foreground(cfg);
+        return run_foreground(cfg, logging);
     }
 
     let exe = std::env::current_exe().context("locate daemon executable")?;
@@ -305,12 +336,12 @@ pub fn run_stop() -> Result<()> {
 /// explicitly specified on the restart command, so daemons started on a custom
 /// or ephemeral port restart on the same port instead of falling back to the
 /// default `52800`.
-pub fn run_restart(args: StartArgs) -> Result<()> {
+pub fn run_restart(args: StartArgs, logging: DaemonLogging) -> Result<()> {
     args.server_config()?;
     args.with_env_idle()?;
     let stopped_port = stop_running_and_port().context("restart failed during stop phase")?;
     let restart_args = resolve_cli_restart_args(args, stopped_port);
-    run_start(restart_args)
+    run_start(restart_args, logging)
 }
 
 fn resolve_cli_restart_args(mut args: StartArgs, previous_ws_port: Option<u16>) -> StartArgs {
@@ -421,11 +452,11 @@ fn wait_for_stopped(expected: &daemon_info::DaemonInfo, timeout: Duration) -> Re
 
 /// Run the daemon in the foreground of the current process: acquire
 /// the lock, bind IPC, publish `daemon.json`, and serve until shutdown.
-pub fn run_foreground(cfg: DaemonConfig) -> Result<()> {
+pub fn run_foreground(cfg: DaemonConfig, logging: DaemonLogging) -> Result<()> {
     // Before any update can replace the executable (see the function).
     let _ = crate::cli::update::installed_executable();
     paths::ensure_bsk_home()?;
-    let _log_guard = init_tracing();
+    let _log_guard = init_tracing(logging);
     let result = run_daemon(&cfg);
     if let Err(err) = &result {
         // Detached daemons have no stderr; keep the reason in the log.
@@ -1530,13 +1561,18 @@ fn spawn_daily_log_pruner() -> tokio::task::JoinHandle<()> {
 /// Initialise tracing for the daemon: write a daily-rotated file in
 /// `~/.bsk/` and (best-effort) also mirror to stderr. Returns the
 /// non-blocking writer guard which must outlive the daemon loop.
-fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
+fn init_tracing(logging: DaemonLogging) -> Option<tracing_appender::non_blocking::WorkerGuard> {
     use tracing_subscriber::EnvFilter;
     use tracing_subscriber::fmt;
     use tracing_subscriber::prelude::*;
 
     let log_dir = paths::log_dir().ok();
-    let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // The rotated log file keeps its existing `RUST_LOG`/`info` policy; the
+    // stderr mirror also honors the global CLI output flags when `RUST_LOG`
+    // is not set.
+    let file_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    let stderr_filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(logging.stderr_filter()));
 
     let (file_layer, guard) = if let Some(dir) = log_dir {
         // Deliberately avoid `tracing-appender`'s prefix-based `max_log_files`
@@ -1554,7 +1590,8 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
                     .with_writer(writer)
                     .with_ansi(false)
                     .with_target(true)
-                    .json();
+                    .json()
+                    .with_filter(file_filter);
                 (Some(layer), Some(guard))
             }
             Err(_) => (None, None),
@@ -1563,10 +1600,12 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         (None, None)
     };
 
-    let stderr_layer = fmt::layer().with_writer(std::io::stderr).with_ansi(true);
+    let stderr_layer = fmt::layer()
+        .with_writer(std::io::stderr)
+        .with_ansi(true)
+        .with_filter(stderr_filter);
 
     let _ = tracing_subscriber::registry()
-        .with(env_filter)
         .with(file_layer)
         .with(stderr_layer)
         .try_init();
@@ -1800,6 +1839,43 @@ fn send_kill(_pid: u32) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn daemon_logging_flags_select_console_filter() {
+        assert_eq!(DaemonLogging::default().stderr_filter(), "info");
+        assert_eq!(
+            DaemonLogging {
+                quiet: true,
+                verbose: 0
+            }
+            .stderr_filter(),
+            "warn"
+        );
+        assert_eq!(
+            DaemonLogging {
+                quiet: false,
+                verbose: 1
+            }
+            .stderr_filter(),
+            "info,bsk=debug"
+        );
+        assert_eq!(
+            DaemonLogging {
+                quiet: false,
+                verbose: 2
+            }
+            .stderr_filter(),
+            "info,bsk=trace"
+        );
+        assert_eq!(
+            DaemonLogging {
+                quiet: true,
+                verbose: 2
+            }
+            .stderr_filter(),
+            "warn"
+        );
+    }
+
     // A gated real daemon makes the launcher/other-client interleaving
     // deterministic, without test hooks or timing knobs in the shipped CLI.
     #[test]
@@ -1816,7 +1892,7 @@ mod tests {
         }
         let mut config = DaemonConfig::new(0);
         config.daemon_idle = Duration::from_secs(10);
-        run_foreground(config).unwrap();
+        run_foreground(config, DaemonLogging::default()).unwrap();
     }
 
     fn gated_daemon() -> DaemonChild {
@@ -1895,7 +1971,7 @@ mod tests {
                 let ready = probe::wait_for_ready(Duration::from_secs(5)).unwrap();
                 let pid = ready.info.pid;
                 drop(ready);
-                run_start(StartArgs::default()).unwrap();
+                run_start(StartArgs::default(), DaemonLogging::default()).unwrap();
                 // Resume A with an expired budget, exactly as after SIGSTOP/SIGCONT.
                 let error =
                     wait_for_background(child, &StartArgs::default(), Instant::now()).unwrap_err();
@@ -1926,7 +2002,7 @@ mod tests {
                 let ready = probe::wait_for_ready(Duration::from_secs(5)).unwrap();
                 let pid = ready.status.pid;
                 drop(ready);
-                run_start(StartArgs::default()).unwrap();
+                run_start(StartArgs::default(), DaemonLogging::default()).unwrap();
                 let Probe::Ready(after) = probe::probe(Duration::from_secs(1)).unwrap() else {
                     panic!("daemon must be reusable after the launcher's timeout");
                 };
@@ -1950,7 +2026,7 @@ mod tests {
                 let pid = ready.status.pid;
                 let wrong_port = (ready.status.ws_port % u16::MAX) + 1;
                 drop(ready);
-                run_start(StartArgs::default()).unwrap();
+                run_start(StartArgs::default(), DaemonLogging::default()).unwrap();
                 let args = StartArgs {
                     port: Some(wrong_port),
                     ..Default::default()
