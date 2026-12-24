@@ -264,6 +264,34 @@ describe("chromeAgentWindowApi.create", () => {
     expect(tabRemove).toHaveBeenCalledWith(43);
   });
 
+  it("uses the plain url form on Linux for minimized background windows so Wayland does not steal focus", async () => {
+    const getAll = vi.fn().mockResolvedValue([{ id: 10, focused: true, incognito: false }]);
+    const tabCreate = vi.fn().mockResolvedValue({ id: 42 });
+    vi.stubGlobal("chrome", {
+      windows: { create, getAll },
+      tabs: { create: tabCreate },
+      runtime: { getPlatformInfo: vi.fn().mockResolvedValue({ os: "linux" }) },
+      extension: { isAllowedIncognitoAccess },
+    });
+    create.mockResolvedValueOnce({ id: 100, tabs: [{ id: 99 }] });
+
+    expect(
+      await chromeAgentWindowApi.create(AGENT_WINDOW_HOME, { minimized: true }),
+    ).toEqual({
+      windowId: 100,
+      initialTabIds: [99],
+      incognito: undefined,
+    });
+    expect(tabCreate).not.toHaveBeenCalled();
+    expect(create).toHaveBeenCalledWith({
+      type: "normal",
+      focused: false,
+      state: "minimized",
+      incognito: false,
+      url: AGENT_WINDOW_HOME,
+    });
+  });
+
   it("excludes other active Agent Windows when picking a Linux seed-tab donor through SessionManager", async () => {
     const { SessionManager } = await import("../manager");
     const { AgentWindowRouting } = await import("../window-routing");
