@@ -1,6 +1,6 @@
 # 命令覆盖与场景执行配方
 
-先执行候选版本帮助发现（含隐藏的实验命令树 `bsk recipe`），读当前 `browser-skill` 对应 reference 及 `docs/recipes.md`。以下是操作/验收配方，不是可脱离当前帮助直接复制的参数表。每个叶命令/枚举 action 都生成独立 `CMD-*`；版本新增命令同样必测。
+先执行候选版本帮助发现（含 `bsk recipe` 命令树），读当前 `browser-skill` 对应 reference 及 `docs/recipes.md`。以下是操作/验收配方，不是可脱离当前帮助直接复制的参数表。每个叶命令/枚举 action 都生成独立 `CMD-*`；版本新增命令同样必测。
 
 ## 覆盖定义与 Benchmark 口径
 
@@ -15,7 +15,7 @@ Benchmark 自动采集每次命令的**交互轮次（`interaction_turns`）、�
 | 命令 | 适用页/执行与验收 |
 | --- | --- |
 | status / doctor / browsers / logs / help | 环境和隔离 admin：核对连接/版本/协议、doctor 问题提示、可读日志；`help` 本身实际执行算此命令，其他命令的 `--help` 不算覆盖 |
-| session start/list/request/stop | 明确 browser，两个独立 session 隔离；权限 request 按当前帮助真正请求；stop 后不存在本轮活 session，不停止别人 |
+| session start/list/request/stop | 明确 browser，两个独立 session 隔离；可恢复启动 request（status/prepare/claim/cancel）按当前帮助实测；stop 后不存在本轮活 session，不停止别人 |
 | tab list/create/select/close/borrow/return | 两个任务页互切、关闭自建页；借用专用普通页→操作→归还，核对窗口/URL/状态，实际用户确认不可跳过 |
 | window resize / emulate | 两个尺寸与一个移动设备/自定义模式，Bsk evaluate/read 只读核对 UA/viewport/DPR/touch，恢复本轮页 |
 | cooperate enable/status/sync/wait | target 与 strict 独立会话，状态/receipt/等待不锁输入队列；`sync --save-full` / `--baseline` / `--match-text` 路径实测并核对未丢业务语义 |
@@ -23,7 +23,7 @@ Benchmark 自动采集每次命令的**交互轮次（`interaction_turns`）、�
 | **plan** | target 策略下一次 sync 后批量执行 1–20 个已决定步骤（`click`、`fill`、`select`、`press`、`hover`、`scroll-to`、`wheel`、`drag`、`wait-for-element`），支持步骤级 `expect`、首步无目标动作（需 `--observation`）、`--until-visible`、`--save-full`、`--baseline`。验证正例 `ok:true` 与 `completed==total`；验证负例首错即停（`stopped.index`、`stopped.effect_state`、`not_run`）且绝不自动重试 |
 | **recipe list/show/rm/save/approve/draft/run** | 默认开启 `BSK_RECIPES=1`。在真实会话操作 `/recipe/form?source=first` 后用 `recipe draft` 导出脱敏草稿（验证 `site.start` 为 `/recipe/form`、不含输入明文与 query secret），审查补齐 `until`/`outputs` 后 `recipe save`、`recipe approve`（无降级步骤返回 `approval_required:false`）、`recipe list`、`recipe show`；用 `recipe run` 验证良性漂移（`ids/order/late/popup/rerender`）下的零模型轮次回放与多 `segments` 跨页执行；验证语义漂移下安全 `handoff`（连续 3 次同位偏离标为 `stale`）及不可逆 `commit` 步骤、未人工审批降级步骤（`approval_required` / `approval_needs_person`）、非法参数、`borrowed_tab` 的 `refused` 拒止 |
 | **read** | 零 JS 注入的有界 DOM 读取：在静态页、高频更新页（`/live-update`）、视频站（`/video-portal`、Bilibili）、论坛站（`/forum-hub`、V2EX）及 iframe/shadow 节点上，分别用 `--selector` 与 `--ref`、`--fields-json`（`text`、`attribute`、`value`、`checked`、`exists`）及 `--max-nodes` / `--max-bytes` 实测 |
-| navigate / navigate back/forward / navigate-back / navigate-forward / reload | 本地原生链接、pushState SPA 和公网站点；已有页面导航/历史/reload 按当前合同携带 context 与顶层 observation；历史两步均校验最终 URL/正文 |
+| navigate / navigate back/forward / navigate-back / navigate-forward / reload | 本地原生链接、pushState SPA 和公网站点；未共享 Agent Window 标签按当前合同仅携带 context（省略 observation），借用或人工介入标签携带 context 与顶层 observation；历史两步均校验最终 URL/正文 |
 | snapshot / observe / get-html | 表单、长列表、iframe、Shadow、Canvas/closed-root 边界，检查语义、图层 `@layers` 和 source；全页及元素 HTML 各验一次 |
 | extract discover/table/list | 表格/卡片/分页/跨源 frame/视频推荐卡片/论坛主题列表，核对列、行、关联、缺省字段不串列和 provenance |
 | click / hover / focus / blur / press | ref+CSS、中文快捷键、菜单、焦点事件、原生导航、右下角 CTA；click 成功要业务 handler/URL 正确 |
@@ -86,5 +86,5 @@ Benchmark 自动采集每次命令的**交互轮次（`interaction_turns`）、�
 | `/frame` | 同/跨源 frame 输入保存、frame 表格，host/value 事件 |
 | **`/arena-joint-forms`** | 三表联动联合申报（~1,650 DOM 节点 + 600ms 汇率牌价）：Form A 三级异步级联（含 95 字符长选项与 `:disabled` 选项）、信用代码规范化、8 位敏感授权码、`readonly`/`disabled`/`maxlength`、70ms 延迟焦点代理、5 类时间控件、多选与两种 label；Form B 动态成员与 `sum==100%`；Form C 跨表精算、富文本根与 `contenteditable=false` 子节点、HTML5 拖拽会签、隐藏 chooser/拖放上传、45 行台账；全部校验通过并提交后核定单链接才获得 href，服务器对无回执下载返回 403，CSV 按 RFC 4180 转义并中和公式前缀 |
 | **`/arena-shadow-iframe`** (`+ /arena-frame-outer`, `/arena-frame-inner`) | 三层嵌套 Open Shadow（命名 `<slot>`、内联 `<style>`/Lit 注释防污染、`composed:true` 事件、Shadow 内悬浮菜单与表格）、Open Shadow 插槽列表 `#shadow-slotted-runbook`（具名/默认/回退 `<slot>` 顺序、闭合 `<details>` 隐藏行位置保留、嵌套子列表 `#shadow-nested-sublist` 隔离）、Closed Shadow 视觉坐标兜底；同源 L1 帧 + 跨源 `localhost` L1 帧 + 回切 `127.0.0.1` 的 L2 帧（A->B->A），`postMessage` 中继与子帧局部重载 |
-| **`/arena-media-studio`** (`+ /arena-audio.wav`, `/captions-zh.vtt`, `/captions-en.vtt`) | 原生 `<video controls>` 与 `<audio controls>`（服务器支持 HTTP `206 Range`）：章节寻址 `0.2s/1.8s/3.5s`、倍速、音量 `fill`/`drag`、静音/循环；中英 WebVTT 字幕 zh/en/off 切换与 `#active-caption-banner`；寻址后 `<canvas>` 帧像素采样；4 期节目单切歌与 48 行打点表 |
+| **`/arena-media-studio`** (`+ /arena-audio.wav`, `/captions-zh.vtt`, `/captions-en.vtt`) | 原生 `<video controls>` 与 `<audio controls>`（服务器支持 HTTP `206 Range`）：章节寻址 `0.2s/1.8s/3.5s`、倍速、音量 `drag`/`press`、静音/循环；中英 WebVTT 字幕 zh/en/off 切换与 `#active-caption-banner`；寻址后 `<canvas>` 帧像素采样；4 期节目单切歌与 48 行打点表 |
 | **`/arena-modern-spa-grid`** (`+ /arena-bfcache-detail`, `/redirect-cross-origin`, `/slow-doc`, `/download-stream`) | `?hydrate_ms=180` 水合替换与 pushState 路由；`Cache-Control: no-cache`、零 `unload` 的真实 bfcache 往返；650ms 延迟导航、慢文档、`127.0.0.1 -> localhost` 跨源 302、默认无 `Content-Length` 的流式下载（`known_length=1` 可加回）；`oklch()` 白字/渐变字保留 vs 隐藏文本诱饵；密码与 `autocomplete=one-time-code` 跨通道脱敏；5,000 行虚拟表默认键控复用（仍可见行保留 DOM 节点），`?vgrid=pool` 为 ag-grid 式滚动槽位就地重绑；三层 `rowspan/colspan` 财务表；`?mega=1` 约 6,800 节点、可见文本 >200KB。所有动态路由的 HEAD 请求只返回头部，不写事件、不等待 |
