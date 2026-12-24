@@ -51,6 +51,12 @@
     "controlHintsToggleTitle": "控制提示",
     "controlHintsToggleHint": "Agent 控制頁面時顯示提示條和橙色閃光。",
     "controlHintsInfoLabel": "控制提示說明",
+    "background": {
+      "title": "關閉視窗後保持可用",
+      "infoLabel": "關閉視窗後保持可用說明",
+      "hint": "關閉最後一個視窗後讓瀏覽器繼續執行，Agent 仍可使用。瀏覽器會占用記憶體，並可能在登入系統時啟動。還需開啟瀏覽器本身的「關閉後繼續執行背景應用程式」設定。",
+      "failed": "無法變更此設定，請重試。"
+    },
     "daemonPortLabel": "本機連接埠",
     "daemonPortHint": "透過此連接埠連線本機 daemon，請先啟動 daemon 並讓其監聽此連接埠。此設定僅變更擴充功能的連線位址，不會修改本機 CLI 設定。儲存變更會結束目前的工作階段，並在連線開關開啟時重新連線。",
     "daemonPortInfoLabel": "本機連接埠說明",
