@@ -58,6 +58,11 @@ pub enum CliError {
     /// daemon, JSON encode failed). Maps to exit code 2.
     #[error("{0:#}")]
     Local(#[from] Error),
+
+    /// An update command failed after its own preflight or installation
+    /// checks. Update failures do not imply that a daemon is unavailable.
+    #[error("{0:#}")]
+    Update(Error),
 }
 
 impl CliError {
@@ -104,7 +109,7 @@ impl CliError {
             CliError::Rpc { code, .. } => Some(*code),
             CliError::Rendered { code, .. } => Some(*code),
             CliError::RenderedExit { .. } => None,
-            CliError::Local(_) => None,
+            CliError::Local(_) | CliError::Update(_) => None,
         }
     }
 
@@ -129,7 +134,10 @@ impl CliError {
         }
         match self.code() {
             Some(code) => exit_code_for(code),
-            None => 2, // local / protocol-level transport failure
+            None => match self {
+                CliError::Update(_) => 1,
+                _ => 2, // local / protocol-level transport failure
+            },
         }
     }
 }
@@ -385,6 +393,7 @@ fn hint_for<'a>(
                         .or(Some(
                             "is the daemon running? try `bsk daemon start` or `bsk status`",
                         )),
+                    CliError::Update(error) => Some(super::update::update_recovery_hint(error)),
                     _ => None,
                 })
         })
@@ -418,6 +427,7 @@ fn mcp_hint_for(err: &CliError) -> Option<&str> {
                 .or(Some(
                     "is the bsk daemon running? check bsk_session(action='browsers') or ask the user to start the bsk daemon",
                 )),
+            CliError::Update(error) => Some(super::update::update_recovery_hint(error)),
             _ => None,
         })
 }
@@ -635,6 +645,23 @@ mod tests {
         let any: CliError = anyhow::anyhow!("daemon unreachable").into();
         assert_eq!(any.code(), None);
         assert_eq!(any.exit_code(), 2);
+    }
+
+    #[test]
+    fn update_errors_use_update_recovery_instead_of_daemon_hint() {
+        let error = CliError::Update(anyhow::anyhow!(
+            "no bsk release asset for platform `linux-x64`"
+        ));
+        assert_eq!(error.code(), None);
+        assert_eq!(error.exit_code(), 1);
+        let hint = hint_for(&error, None).expect("update errors have a recovery hint");
+        assert!(hint.contains("supports this platform"));
+        assert!(!hint.contains("daemon"));
+        let json: serde_json::Value =
+            serde_json::from_str(&json_error_string(&error, error.exit_code(), Some(hint)))
+                .unwrap();
+        assert_eq!(json["exit_code"], 1);
+        assert!(!json["hint"].as_str().unwrap().contains("daemon"));
     }
 
     #[test]
