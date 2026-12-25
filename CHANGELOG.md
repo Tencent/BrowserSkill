@@ -16,6 +16,8 @@ determines which versions can connect.
 
 ### Fixed
 
+- Observations respect static and relative modal dialogs, including pointer-transparent
+  containers with interactive contents, and keep popups opened above the dialog visible.
 - Under `target` policy, pointer actions refused as `target_moved` or `target_covered` before primary input (`click` with `press_sent: false`, and `hover`/`drag` with `dispatched: false`) now keep the reusable control context in both the extension and the daemon's implicit tab-context cache, reporting `context_valid` (and `observation_valid` for untargeted strict-observation actions) so subsequent actions are no longer rejected as `control_context_invalid`. Recovery text and CLI/MCP hints distinguish reusable contexts, expired contexts, and consumed strict observations, while human intervention, document/route changes, and already-sent input still revoke control (#940, #944).
 - MCP `bsk_interact` (with `sync_after` or `until_visible`) and `bsk_plan` now render failed action, readiness, and post-sync errors with MCP-native `hint` fields instead of dropping `hint` (#940, #944).
 - Unowned user tabs now return `agent_window_scope` instead of `cooperation_sync_required` with actionable MCP hints (`list(scope='agent')`, `borrow`, `create`, `open`), `extract_target_ambiguous`, `selector_not_found`, `target_focus_lost`, and unshared Agent Window navigations with unnecessary `observation` (`agent_navigation_observation_optional`) now return targeted CLI/MCP hints, and shared pointer-target `target_moved` recovery is action-neutral for `hover` and `drag` (#940, #944).

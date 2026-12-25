@@ -5,6 +5,7 @@ import {
   isRootDocumentShell,
   looksLikeDialog,
   spansViewport,
+  usesModalSubtree,
 } from "./layers";
 import { estimateLineTokens, estimateTokens } from "./tokens";
 import type {
@@ -3057,7 +3058,7 @@ export function prepareObservationRender(
   }
   const scopeNodes = hasVisuals ? [...recovered, ...visualTargets] : recovered;
   const members = layer ? new Set(layer.members) : undefined;
-  if (hasVisuals && members && layer) {
+  if (hasVisuals && members && layer && !usesModalSubtree(recoveredById.get(layer.rootId)!)) {
     const blocker = recoveredById.get(layer.rootId)!;
     for (let i = 0; i < visualTargets.length; i++) {
       const target = visualTargets[i];

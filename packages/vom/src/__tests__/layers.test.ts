@@ -217,6 +217,83 @@ describe("detectBlockingLayer", () => {
     expect(layer).toMatchObject({ rootId: 2, kind: "modal" });
   });
 
+  it.each(["static", "relative"])("limits a %s modal to its subtree", (position) => {
+    const layer = detectBlockingLayer(
+      [
+        node({ id: 1, tag: "body", rect: { x: 0, y: 0, w: 1000, h: 800 } }),
+        node({ id: 3, parentId: 1, tag: "button", paintOrder: 20 }),
+        node({
+          id: 2,
+          parentId: 1,
+          modal: true,
+          position,
+          paintOrder: 10,
+          rect: { x: 400, y: 300, w: 100, h: 60 },
+        }),
+      ],
+      VP,
+    );
+    expect(layer).toMatchObject({ rootId: 2, kind: "modal" });
+    expect([...layer!.members]).toEqual([2]);
+  });
+
+  it("keeps a portaled popup above a relative modal in the same frame", () => {
+    const dialog = node({
+      id: 1,
+      modal: true,
+      position: "relative",
+      paintOrder: 10,
+      rect: { x: 100, y: 100, w: 600, h: 400 },
+    });
+    const menu = node({ id: 2, role: "menu", position: "absolute", paintOrder: 11 });
+    const layer = detectBlockingLayer(
+      [
+        dialog,
+        menu,
+        { ...menu, id: 3, paintOrder: 10 },
+        { ...menu, id: 4, frameId: "child" },
+        { ...menu, id: 5, role: "button" },
+      ],
+      VP,
+    );
+    expect(layer?.members).toEqual(new Set([1, 2]));
+  });
+
+  it("prefers a smaller confirmation dialog painted above the first modal", () => {
+    const dialog = node({
+      id: 1,
+      position: "relative",
+      modal: true,
+      paintOrder: 10,
+      rect: { x: 100, y: 100, w: 600, h: 400 },
+    });
+    const confirm = node({
+      id: 2,
+      position: "fixed",
+      modal: true,
+      paintOrder: 20,
+      rect: { x: 300, y: 250, w: 200, h: 100 },
+    });
+    for (const nodes of [
+      [dialog, confirm],
+      [confirm, dialog],
+    ]) {
+      const layer = detectBlockingLayer(nodes, VP);
+      expect(layer?.rootId).toBe(2);
+      expect(layer?.members).toEqual(new Set([2]));
+    }
+  });
+
+  it("recognizes an explicit modal with a pointer-transparent container", () => {
+    const modal = node({
+      id: 1,
+      modal: true,
+      pointerEvents: "none",
+      rect: { x: 400, y: 300, w: 100, h: 60 },
+    });
+    expect(detectBlockingLayer([modal], VP)).toMatchObject({ rootId: 1, kind: "modal" });
+  });
+
   it("keeps child-frame modality local and ignores offscreen modal nodes", () => {
     const modal = node({
       id: 2,
