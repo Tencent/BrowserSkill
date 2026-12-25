@@ -510,6 +510,7 @@ fn assert_local_argument_error(output: &Output) -> Value {
 #[test]
 fn local_argument_errors_are_caller_side_and_never_touch_the_daemon() {
     for args in [
+        vec!["navigate", "--json"],
         vec!["click", "--json"],
         vec!["--json", "click"],
         vec!["click", "--ref", "@e1", "--selector", "#submit", "--json"],

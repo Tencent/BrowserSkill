@@ -9,10 +9,23 @@ determines which versions can connect.
 
 ## [Unreleased]
 
+### Added
+
+- Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
+- `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
+
 ### Fixed
 
 - Observations respect static and relative modal dialogs, including pointer-transparent
   containers with interactive contents, and keep popups opened above the dialog visible.
+- Under `target` policy, pointer actions refused as `target_moved` or `target_covered` before primary input (`click` with `press_sent: false`, and `hover`/`drag` with `dispatched: false`) now keep the reusable control context in both the extension and the daemon's implicit tab-context cache, reporting `context_valid` (and `observation_valid` for untargeted strict-observation actions) so subsequent actions are no longer rejected as `control_context_invalid`. Recovery text and CLI/MCP hints distinguish reusable contexts, expired contexts, and consumed strict observations, while human intervention, document/route changes, and already-sent input still revoke control (#940, #944).
+- MCP `bsk_interact` (with `sync_after` or `until_visible`) and `bsk_plan` now render failed action, readiness, and post-sync errors with MCP-native `hint` fields instead of dropping `hint` (#940, #944).
+- Unowned user tabs now return `agent_window_scope` instead of `cooperation_sync_required` with actionable MCP hints (`list(scope='agent')`, `borrow`, `create`, `open`), `extract_target_ambiguous`, `selector_not_found`, `target_focus_lost`, and unshared Agent Window navigations with unnecessary `observation` (`agent_navigation_observation_optional`) now return targeted CLI/MCP hints, and shared pointer-target `target_moved` recovery is action-neutral for `hover` and `drag` (#940, #944).
+- Tightened MCP tool schemas and validation errors (`bsk_session`, `bsk_page`, `bsk_inspect`, `bsk_interact`, `bsk_tabs`): documented `wait_for_element` and `wait_for_navigation` rejecting caller `context`, `params.timeout_ms` vs top-level `wait_timeout_ms`, single-use `observation`, `wait_ms` rejecting `session`, `bsk_tabs` `close`-only metadata, and `bsk_session(open)` returning the initial observation; formatted MCP action-metadata errors with MCP tool and field names; and aggregated all disallowed arguments plus allowed parameters in `only()` (#940, #944).
+- Fixed debug evidence keeping text typed into private key and passphrase fields in clear. A page field whose name or label contains `private_key` or `passphrase` (`sshPrivateKey`, "Private key") now has its value redacted, like password, secret and API key fields. Names such as `public_key`, `passport` and `private_message` are kept.
+- Fixed extension `WSTransport` authentication-backoff reconnect handling (`apps/extension/src/transport/ws-transport.ts`): track `authBackoffUntil` with a monotonic clock (`performance.now()`, with `Date.now()` fallback) so backward wall-clock shifts cannot keep rejecting reconnect attempts with `local_auth_backoff`, re-arm the reconnect timer if it wakes before backoff expires, and shorten a pending auth-backoff timer when `resetAuthenticationBackoff()` is called on an active transport without re-arming after an explicit disconnect (#843).
+- Fixed `bsk view` and MCP `bsk_inspect(action="view")` reporting a missing, unreadable, or malformed saved observation file as a daemon failure (`is the daemon running?`, exit code 2) even though `bsk view` never contacts the daemon. File and format failures now use the caller-side `local_file_error` contract (exit code 1, `not_found` for a missing file, `invalid_params` otherwise) with a hint pointing at the saved file, and an empty `--find` is rejected as `invalid_params`.
+- Report a missing URL in `bsk navigate` as an invalid argument (#684).
 
 ## [0.7.1] - 2026-12-18
 

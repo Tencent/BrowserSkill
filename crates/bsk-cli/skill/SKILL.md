@@ -32,4 +32,4 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 ## References
 
-[Coop](references/cooperation.md), [Debug](references/debugging.md), [Extract](references/extraction.md), [Tabs](references/tabs-and-profiles.md), [Interact](references/interaction-details.md), [Canvas](references/screenshots-and-canvas.md), [Video](references/video.md), [Files](references/files.md), [Recipes](references/recipes.md), [Env](references/environment.md), [Help](references/help-and-recovery.md)
+[Coop](references/cooperation.md), [Debug](references/debugging.md), [Extract](references/extraction.md), [Tabs](references/tabs-and-profiles.md), [Interact](references/interaction-details.md), [Canvas](references/screenshots-and-canvas.md), [Video](references/video.md), [Files](references/files.md), [Recipes](references/recipes.md), [Env/diag](references/environment.md), [Help](references/help-and-recovery.md)

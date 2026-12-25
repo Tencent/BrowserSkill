@@ -181,7 +181,9 @@ pub fn dispatch_navigate(
     format: Format,
 ) -> Result<(), CliError> {
     let Some(url) = args.url.clone() else {
-        return Err(CliError::Local(anyhow::anyhow!("navigate requires a url")));
+        return Err(CliError::invalid_params(anyhow::anyhow!(
+            "navigate requires a url"
+        )));
     };
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
