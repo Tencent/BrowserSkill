@@ -186,7 +186,10 @@ pub fn validate_sync_timeout_ms(
         }
     } else if allow_zero_without_wait {
         if timeout_ms > MAX_PLAIN_SYNC_TIMEOUT_MS {
-            return Err("timeout_ms must be 0..=25000".into());
+            return Err(
+                "timeout_ms must be 0..=25000 without wait_for/wait_not (1..=120000 with wait_for/wait_not)"
+                    .into(),
+            );
         }
     } else if !(1..=MAX_PLAIN_SYNC_TIMEOUT_MS).contains(&timeout_ms) {
         return Err("timeout_ms must be 1..=25000 without --wait-for/--wait-not".into());
@@ -460,7 +463,11 @@ mod tests {
             60_000
         );
         assert!(validate_sync_timeout_ms(60_000, false, false).is_err());
-        assert!(validate_sync_timeout_ms(60_000, false, true).is_err());
+        let plain_mcp_err = validate_sync_timeout_ms(30_000, false, true).unwrap_err();
+        assert!(
+            plain_mcp_err.contains("without wait_for/wait_not"),
+            "{plain_mcp_err}"
+        );
         assert_eq!(validate_sync_timeout_ms(0, false, true).unwrap(), 0);
         assert!(validate_sync_timeout_ms(0, false, false).is_err());
     }

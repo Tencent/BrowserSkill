@@ -4577,4 +4577,62 @@ describe("tool.record_start cooperation guard", () => {
       title: "Shoes — OneStopShop",
     });
   });
+
+  it("refuses unowned user tabs with agent_window_scope instead of cooperation_sync_required", async () => {
+    const f = await fixture();
+    const userTab = { id: 99, windowId: 1, active: true, url: "https://user.test/" };
+    vi.stubGlobal("chrome", {
+      tabs: {
+        get: async (id: number) => (id === 99 ? userTab : f.tab),
+        query: async () => [f.tab, userTab],
+      },
+    });
+
+    const syncRes = await f.controller.command(
+      { session_id: "shared", action: "sync", tab_id: 99 },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(syncRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const selectRes = await f.controller.run(
+      { id: "sel", method: "tool.tab_select", params: { session_id: "shared", tab_id: 99 } },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ tab_id: 99 }),
+    );
+    expect(selectRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const clickRes = await f.controller.run(
+      { id: "clk", method: "tool.click", params: { session_id: "shared", tab_id: 99 } },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ tab_id: 99 }),
+    );
+    expect(clickRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const helpRes = await f.controller.run(
+      {
+        id: "hlp",
+        method: "tool.request_help",
+        params: { session_id: "shared", tab_id: 99, prompt: "Help" },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ outcome: "continued" }),
+    );
+    expect(helpRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+  });
 });
