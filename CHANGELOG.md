@@ -24,6 +24,7 @@ determines which versions can connect.
 - Fixed extension `WSTransport` authentication-backoff reconnect handling (`apps/extension/src/transport/ws-transport.ts`): track `authBackoffUntil` with a monotonic clock (`performance.now()`, with `Date.now()` fallback) so backward wall-clock shifts cannot keep rejecting reconnect attempts with `local_auth_backoff`, re-arm the reconnect timer if it wakes before backoff expires, and shorten a pending auth-backoff timer when `resetAuthenticationBackoff()` is called on an active transport without re-arming after an explicit disconnect (#843).
 - Fixed `bsk view` and MCP `bsk_inspect(action="view")` reporting a missing, unreadable, or malformed saved observation file as a daemon failure (`is the daemon running?`, exit code 2) even though `bsk view` never contacts the daemon. File and format failures now use the caller-side `local_file_error` contract (exit code 1, `not_found` for a missing file, `invalid_params` otherwise) with a hint pointing at the saved file, and an empty `--find` is rejected as `invalid_params`.
 - Report a missing URL in `bsk navigate` as an invalid argument (#684).
+- `navigate`, `tab new --url` and `record start --url` reject a URL without a scheme, such as `example.com` or `localhost:3000`, with `invalid_params`. Chrome resolved `example.com` against the extension and opened `chrome-extension://<id>/example.com` when it opened a tab or navigated a page it could not drive over CDP; over CDP the request failed as `cdp_failed: Invalid URL` (#580).
 
 ## [0.7.1] - 2026-12-18
 

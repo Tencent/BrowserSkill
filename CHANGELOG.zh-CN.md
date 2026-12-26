@@ -20,6 +20,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - 修复扩展 `WSTransport` 鉴权退避期间的重连处理（`apps/extension/src/transport/ws-transport.ts`）：改用单调时钟（`performance.now()`，不可用时回退至 `Date.now()`）计算 `authBackoffUntil`，避免系统时钟回调后持续以 `local_auth_backoff` 拒绝重连；在定时器提前唤醒时重新按剩余退避时间调度重连；调用 `resetAuthenticationBackoff()` 时取消并缩短未到期的长退避定时器，且在显式断开后不重新触发重连（#843）。
 - 修复 `bsk view` 与 MCP `bsk_inspect(action="view")` 在保存的观察文件缺失、不可读或格式错误时误报为守护进程故障（提示 `is the daemon running?`，退出码 2）的问题——即便 `bsk view` 从不连接守护进程。文件与格式错误现在使用调用方侧的 `local_file_error` 契约（退出码 1；文件缺失为 `not_found`，其余为 `invalid_params`）并给出指向保存文件的提示；空的 `--find` 按 `invalid_params` 拒绝。
 - 将 `bsk navigate` 缺少 URL 的情况报告为参数错误（#684）。
+- `navigate`、`tab new --url` 和 `record start --url` 拒绝缺少协议的 URL（如 `example.com` 或 `localhost:3000`），返回 `invalid_params`。此前 Chrome 打开标签页或导航无法通过 CDP 驱动的页面时，会相对扩展解析 `example.com`，打开 `chrome-extension://<id>/example.com`；通过 CDP 时请求则以 `cdp_failed: Invalid URL` 失败（#580）。
 
 ## [0.7.1] - 2026-12-18
 
