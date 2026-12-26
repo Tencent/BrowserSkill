@@ -792,6 +792,208 @@
           "value": null
         }
       ]
+    },
+    {
+      "name": "pressed_and_current",
+      "scene": {
+        "viewport": {
+          "width": 1280,
+          "height": 720
+        },
+        "nodes": [
+          {
+            "id": 1,
+            "parentId": null,
+            "tag": "main",
+            "role": "main"
+          },
+          {
+            "id": 2,
+            "parentId": 1,
+            "tag": "nav",
+            "role": "navigation",
+            "name": "Sections"
+          },
+          {
+            "id": 3,
+            "parentId": 2,
+            "tag": "a",
+            "role": "link",
+            "name": "Home",
+            "attrs": {
+              "aria-current": "page"
+            }
+          },
+          {
+            "id": 4,
+            "parentId": 2,
+            "tag": "a",
+            "role": "link",
+            "name": "Pricing"
+          },
+          {
+            "id": 5,
+            "parentId": 1,
+            "tag": "button",
+            "role": "button",
+            "name": "Mute",
+            "attrs": {
+              "aria-pressed": "true"
+            }
+          },
+          {
+            "id": 6,
+            "parentId": 1,
+            "tag": "button",
+            "role": "button",
+            "name": "Subtitles",
+            "attrs": {
+              "aria-pressed": "false"
+            }
+          },
+          {
+            "id": 7,
+            "parentId": 1,
+            "tag": "button",
+            "role": "button",
+            "name": "Bold",
+            "attrs": {
+              "aria-pressed": "mixed"
+            }
+          },
+          {
+            "id": 8,
+            "parentId": 1,
+            "tag": "tr",
+            "role": "row",
+            "name": "ORD-1"
+          },
+          {
+            "id": 9,
+            "parentId": 8,
+            "tag": "button",
+            "role": "button",
+            "name": "Star",
+            "attrs": {
+              "aria-pressed": "true"
+            }
+          },
+          {
+            "id": 10,
+            "parentId": 1,
+            "tag": "tr",
+            "role": "row",
+            "name": "ORD-2"
+          },
+          {
+            "id": 11,
+            "parentId": 10,
+            "tag": "button",
+            "role": "button",
+            "name": "Star",
+            "attrs": {
+              "aria-pressed": "false"
+            }
+          },
+          {
+            "id": 12,
+            "parentId": 1,
+            "tag": "li",
+            "role": "listitem",
+            "name": "Shipping",
+            "attrs": {
+              "aria-current": "step"
+            }
+          }
+        ]
+      },
+      "text": "@vom 1\n@view 1280x720\n@layers 1 focus=L1\nL1 page\n  main\n    navigation \"Sections\"\n      @e1 link \"Home\" [current:page]\n      @e2 link \"Pricing\"\n    @e3 button \"Mute\" [pressed]\n    @e4 button \"Subtitles\" [unpressed]\n    @e5 button \"Bold\" [pressed:mixed]\n    row \"ORD-1\"\n      @e6 button \"Star\" [ctx: ORD-1] [pressed]\n    row \"ORD-2\"\n      @e7 button \"Star\" [ctx: ORD-2] [unpressed]\n    listitem \"Shipping\" [current:step]",
+      "lines": [
+        {
+          "ref": null,
+          "role": "main",
+          "name": null,
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "navigation",
+          "name": "Sections",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e1",
+          "role": "link",
+          "name": "Home",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e2",
+          "role": "link",
+          "name": "Pricing",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e3",
+          "role": "button",
+          "name": "Mute",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e4",
+          "role": "button",
+          "name": "Subtitles",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e5",
+          "role": "button",
+          "name": "Bold",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "row",
+          "name": "ORD-1",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e6",
+          "role": "button",
+          "name": "Star",
+          "ctx": "ORD-1",
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "row",
+          "name": "ORD-2",
+          "ctx": null,
+          "value": null
+        },
+        {
+          "ref": "e7",
+          "role": "button",
+          "name": "Star",
+          "ctx": "ORD-2",
+          "value": null
+        },
+        {
+          "ref": null,
+          "role": "listitem",
+          "name": "Shipping",
+          "ctx": null,
+          "value": null
+        }
+      ]
     }
   ]
 }

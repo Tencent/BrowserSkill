@@ -9,6 +9,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 - CLI 和 MCP 录制可选采集 HTTP 请求，将脱敏后的 URL 和关联步骤 ID 写入 `trace.json`（#140）。
 - `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
+- VOM 快照现在会显示开关按钮和“当前项”的状态：带 `aria-pressed` 的按钮标为 `[pressed]`、`[unpressed]` 或 `[pressed:mixed]`，带 `aria-current` 的元素标为 `[current]`，或 `[current:page]`（`step`、`location`、`date`、`time` 同理）。此前静音、字幕这类按钮无论开还是关，在快照里都一样，导航栏里当前所在的页签也无法和其他页签区分（#844）。
 
 ### 修复
 
