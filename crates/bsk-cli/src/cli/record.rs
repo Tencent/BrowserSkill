@@ -23,6 +23,7 @@ use crate::cli::record_state;
 use crate::cli::session::{
     SessionStartOptions, start_session_with_context, stop_record_session_with_context,
 };
+use crate::daemon::queue::RECORD_START_TIMEOUT_MS;
 use export::{ExportMeta, export_with_recovery, trace_json_path, validate_record_output};
 
 /// Max wait for the user to click 结束 in the browser (24 hours).
@@ -138,7 +139,7 @@ fn dispatch_start(
         "record-start",
         Method::ToolRecordStart,
         Some(start_params),
-        TOOL_IPC_TIMEOUT,
+        ipc_timeout(RECORD_START_TIMEOUT_MS),
     );
 
     let start_result = match start_result {

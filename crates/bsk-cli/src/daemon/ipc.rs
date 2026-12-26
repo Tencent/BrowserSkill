@@ -515,7 +515,7 @@ mod tests {
     use crate::daemon::DaemonConfig;
     use crate::daemon::inflight::ToolInflightRegistry;
     use crate::daemon::ipc_sessions::{DEFAULT_RPC_TIMEOUT, DEFAULT_SESSION_STOP_TIMEOUT};
-    use crate::daemon::queue::DEFAULT_TOOL_TIMEOUT;
+    use crate::daemon::queue::{DEFAULT_TOOL_TIMEOUT, RECORD_START_TIMEOUT_MS};
     use crate::daemon::tool_pipeline::{
         EXTENSION_RESPONSE_GRACE, handle_wait_ms, tool_dispatch_timeout,
         tool_dispatch_transport_timeout,
@@ -640,6 +640,22 @@ mod tests {
         });
         let got = tool_dispatch_timeout(&params).expect("timeout parses");
         assert_eq!(got, std::time::Duration::from_millis(300_000));
+    }
+
+    #[test]
+    fn record_start_deadline_covers_its_navigate_and_first_capture() {
+        let deadline = tool_dispatch_transport_timeout(
+            &Method::ToolRecordStart,
+            &serde_json::json!({"session_id": "abcd", "url": "https://example.com/"}),
+        )
+        .unwrap();
+        assert_eq!(
+            deadline,
+            Duration::from_millis(u64::from(RECORD_START_TIMEOUT_MS))
+        );
+        // The start navigate alone may take the whole 30s default, then the
+        // tab-ready wait adds up to 10s more.
+        assert!(deadline > DEFAULT_TOOL_TIMEOUT + Duration::from_secs(10));
     }
 
     #[test]

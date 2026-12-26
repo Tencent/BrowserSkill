@@ -27,7 +27,7 @@ use super::abort::AbortRegistry;
 use super::audit::{AuditStore, Ticket as AuditTicket};
 use super::browsers::{BrowserClient, SendError};
 use super::inflight::{PromoteOutcome, ToolInflightRegistry};
-use super::queue::{DEFAULT_TOOL_TIMEOUT, DispatchError};
+use super::queue::{DEFAULT_TOOL_TIMEOUT, DispatchError, RECORD_START_TIMEOUT_MS};
 use super::sessions::{SessionActivityGuard, SessionId};
 use super::state::DaemonState;
 
@@ -2092,6 +2092,8 @@ pub(super) fn tool_dispatch_transport_timeout(
         && params.get("timeout_ms").is_none()
     {
         Ok(Duration::from_secs(120))
+    } else if *method == Method::ToolRecordStart && params.get("timeout_ms").is_none() {
+        Ok(Duration::from_millis(u64::from(RECORD_START_TIMEOUT_MS)))
     } else {
         tool_dispatch_timeout(params)
     };
