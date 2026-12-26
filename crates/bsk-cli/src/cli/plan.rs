@@ -534,11 +534,28 @@ pub(crate) fn run_with_meta(
         bool,
     ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
 ) -> (Value, u8) {
-    run_with_output(plan, |m, p, t, meta| call(m, p, t, meta.return_scope_meta))
+    run_with_output(plan, step::ErrorStyle::Cli, |m, p, t, meta| {
+        call(m, p, t, meta.return_scope_meta)
+    })
+}
+
+pub(crate) fn run_mcp_with_meta(
+    plan: &Plan,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        bool,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
+    run_with_output(plan, step::ErrorStyle::Mcp, |m, p, t, meta| {
+        call(m, p, t, meta.return_scope_meta)
+    })
 }
 
 fn run_with_output(
     plan: &Plan,
+    error_style: step::ErrorStyle,
     mut call: impl FnMut(
         Method,
         Value,
@@ -616,7 +633,7 @@ fn run_with_output(
                 stopped = Some((
                     index,
                     json!({"index":index,"action":step.action,"effect_state":effect_state(&error),
-                        "error":step::failure(&error)}),
+                        "error":error_style.render(&error)}),
                 ));
                 break;
             }
@@ -638,10 +655,13 @@ fn run_with_output(
             call(method, params, timeout, Default::default()).map(|(val, _)| val)
         };
         if step::await_ready(
-            final_session,
-            tab,
-            selector,
-            plan.wait_timeout_ms,
+            step::AwaitReadyOptions {
+                session: final_session,
+                tab,
+                selector,
+                wait_timeout_ms: plan.wait_timeout_ms,
+                error_style,
+            },
             &mut reply,
             &mut exit,
             &mut plain_call,
@@ -659,6 +679,7 @@ fn run_with_output(
                 hydrate_cache: plan.hydrate_cache,
                 compact: plan.compact,
                 publish_baseline: plan.publish_baseline,
+                error_style,
             },
             &mut reply,
             &mut exit,
@@ -746,26 +767,30 @@ pub fn dispatch(
     check_protocol(&protocol)?;
     let mut resolved_session: Option<String> = None;
     let mut incremental_diff = None;
-    let (reply, exit) = run_with_output(&plan, |method, params, timeout, meta| {
-        let is_cooperate = method == Method::ToolCooperate;
-        let (val, resp_meta) = op_ctx.call_envelope(
-            daemon.sock_path.clone(),
-            "plan",
-            method,
-            Some(params),
-            meta.for_daemon(&daemon),
-            timeout,
-        )?;
-        if let Some(ref sm) = resp_meta.scope_meta {
-            if !sm.session_id.is_empty() {
-                resolved_session = Some(sm.session_id.clone());
+    let (reply, exit) = run_with_output(
+        &plan,
+        step::ErrorStyle::Cli,
+        |method, params, timeout, meta| {
+            let is_cooperate = method == Method::ToolCooperate;
+            let (val, resp_meta) = op_ctx.call_envelope(
+                daemon.sock_path.clone(),
+                "plan",
+                method,
+                Some(params),
+                meta.for_daemon(&daemon),
+                timeout,
+            )?;
+            if let Some(ref sm) = resp_meta.scope_meta {
+                if !sm.session_id.is_empty() {
+                    resolved_session = Some(sm.session_id.clone());
+                }
+                if is_cooperate {
+                    incremental_diff = sm.incremental_diff.clone();
+                }
             }
-            if is_cooperate {
-                incremental_diff = sm.incremental_diff.clone();
-            }
-        }
-        Ok((val, resp_meta.scope_meta))
-    });
+            Ok((val, resp_meta.scope_meta))
+        },
+    );
     output
         .with_resolved_session(resolved_session.as_deref())
         .with_incremental_diff(incremental_diff)
@@ -1285,5 +1310,25 @@ mod tests {
             })),
         });
         assert_eq!(effect_state(&err), json!("none"));
+    }
+
+    #[test]
+    fn mcp_plan_preserves_mcp_hint_on_stopped_step_error() {
+        let plan = prepared(json!([{"action": "click", "ref": "@e1"}]));
+        let (reply, exit) = run_mcp_with_meta(&plan, |_, _, _, _| {
+            Err(CliError::from_rpc(RpcError {
+                code: ErrorCode::PermissionDenied,
+                message: "moved".into(),
+                data: Some(json!({
+                    "reason": "target_moved",
+                    "effect_state": "unknown",
+                    "press_sent": false,
+                    "context_valid": true
+                })),
+            }))
+        });
+        assert_ne!(exit, 0);
+        let hint = reply["stopped"]["error"]["hint"].as_str().unwrap();
+        assert!(hint.contains("bsk_session(action='sync')"), "{hint}");
     }
 }
