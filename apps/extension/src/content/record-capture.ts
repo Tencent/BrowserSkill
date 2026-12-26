@@ -49,6 +49,7 @@ interface FillSession {
   target: CaptureTargetDescriptor;
   baselineValue: string;
   lastValue: string;
+  changedAt?: number;
   startedAsPassword: boolean;
   pendingCommit?: "enter" | "suggestion" | "blur";
 }
@@ -595,6 +596,7 @@ export function startRecordCapture(
       geometry: captureGeometry(session.element),
       value,
       commit: session.pendingCommit ?? "blur",
+      captured_at_ms: session.changedAt,
       ...(isPassword ? { redacted: true } : {}),
     });
   };
@@ -629,7 +631,11 @@ export function startRecordCapture(
 
   const syncFillSessionValue = (el: FillableElement) => {
     if (!fillSession || fillSession.element !== el) return;
-    fillSession.lastValue = fillableValue(el);
+    const value = fillableValue(el);
+    if (fillSession.lastValue !== value) {
+      fillSession.changedAt = performance.timeOrigin + performance.now();
+    }
+    fillSession.lastValue = value;
   };
 
   /**
@@ -834,6 +840,7 @@ export function startRecordCapture(
     if (emittedHoverElements.has(hover.element)) return;
     emitStep({
       op: "hover",
+      captured_at_ms: hover.recordedAt,
       target: hover.target,
       geometry: captureGeometry(hover.element),
     });
@@ -889,6 +896,7 @@ export function startRecordCapture(
     if (!target) return null;
     return {
       op: "click",
+      captured_at_ms: performance.timeOrigin + event.timeStamp,
       target,
       geometry: geometryForEventTarget(rawTarget),
       expects_navigation: true,
@@ -1075,7 +1083,7 @@ export function startRecordCapture(
     // A native <select> in a shadow root fires a non-composed `change` that
     // never reaches the document; its composed `input` does.
     if (rawTarget instanceof HTMLSelectElement && rawTarget.getRootNode() instanceof ShadowRoot) {
-      recordSelect(rawTarget);
+      recordSelect(rawTarget, event);
       return;
     }
     const target = fillableFromTarget(rawTarget);
@@ -1100,7 +1108,7 @@ export function startRecordCapture(
     }
   };
 
-  const recordSelect = (target: HTMLSelectElement) => {
+  const recordSelect = (target: HTMLSelectElement, event: Event) => {
     commitFillSession();
     emitHoverCandidateBeforeAction(target);
     const values = Array.from(target.selectedOptions).map((opt) => opt.value);
@@ -1110,6 +1118,7 @@ export function startRecordCapture(
     const desc = describeTarget(target);
     emitStep({
       op: "select",
+      captured_at_ms: performance.timeOrigin + event.timeStamp,
       target: desc,
       geometry: captureGeometry(target),
       values,
@@ -1122,7 +1131,7 @@ export function startRecordCapture(
     if (isExtensionOverlayEvent(event)) return;
     const target = resolveClosedShadowEditTarget(primaryEventTarget(event));
     if (target instanceof HTMLSelectElement) {
-      recordSelect(target);
+      recordSelect(target, event);
     } else {
       // Tab is not a recorded key, so a Tab pick arrives here, before the blur.
       const changed = fillableFromTarget(target);
@@ -1166,6 +1175,7 @@ export function startRecordCapture(
     const desc = describeEventTarget(target);
     const press: RecordStepPayload = {
       op: "press",
+      captured_at_ms: performance.timeOrigin + event.timeStamp,
       key: event.key,
       ...(desc ? { target: desc, geometry: geometryForEventTarget(target) } : {}),
       ...(modifiers.length ? { modifiers } : {}),

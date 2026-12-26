@@ -83,6 +83,13 @@ async fn handshake(ws: &mut Ws) {
 
 fn sample_trace() -> TraceV3 {
     TraceV3 {
+        requests: Some(vec![bsk_protocol::tools::TraceRequest {
+            step_id: None,
+            method: "GET".into(),
+            url: "https://example.com/api".into(),
+            status: Some(200),
+        }]),
+        requests_dropped: Some(1),
         version: 3,
         purpose: Some("export recovery".into()),
         started_at: Some("2026-08-12T10:00:00Z".into()),
@@ -322,7 +329,13 @@ async fn failed_bundle_export_can_be_recovered() {
         1,
         "recovery must not call the extension again"
     );
-    assert!(output.join("trace.json").exists());
+    let trace: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(output.join("trace.json")).unwrap()).unwrap();
+    assert_eq!(
+        trace["requests"],
+        serde_json::to_value(sample_trace().requests).unwrap()
+    );
+    assert_eq!(trace["requests_dropped"], 1);
     assert!(output.join("states/s1.txt").exists());
     assert!(
         !home.join("record-recovery.json").exists(),

@@ -175,7 +175,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
           for (const selector of ["#container", "#same"]) {
             const before = presses;
             expect(await click({ selector })).toMatchObject({
-              message: "The pointer target is covered or unavailable; synchronize before clicking",
+              message: "The pointer target is covered or unavailable; synchronize before acting",
               data: { effect_state: "none" },
             });
             expect(presses).toBe(before);
@@ -216,7 +216,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
             const before = presses;
             await evaluate("document.querySelector('#cover').style.display='block'");
             expect(await click({ ref })).toMatchObject({
-              message: "The pointer target is covered or unavailable; synchronize before clicking",
+              message: "The pointer target is covered or unavailable; synchronize before acting",
               data: { effect_state: "none" },
             });
             expect(presses).toBe(before);
@@ -383,7 +383,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
           );
           const before = presses;
           expect(await click("covered", "document.getElementById('covered')")).toMatchObject({
-            message: "The pointer target is covered or unavailable; synchronize before clicking",
+            message: "The pointer target is covered or unavailable; synchronize before acting",
           });
           expect(presses).toBe(before);
           expect(await evaluate("clicks.covered")).toBeUndefined();
