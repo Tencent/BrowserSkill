@@ -90,6 +90,8 @@ async fn handshake(ws: &mut Ws) {
 
 fn sample_trace() -> TraceV3 {
     TraceV3 {
+        requests: None,
+        requests_dropped: None,
         version: 3,
         purpose: Some("retry record stop".into()),
         started_at: Some("2026-08-12T10:00:00Z".into()),

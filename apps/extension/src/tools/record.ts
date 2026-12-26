@@ -23,6 +23,7 @@ import {
   type RecordingCaptureScope,
   recordFrameCoordinator,
 } from "@/lib/recording/frame-coordinator";
+import { RecordingNetworkCapture } from "@/lib/recording/network-capture";
 import { RecordingObservationRuntime } from "@/lib/recording/recording-runtime";
 import {
   appendRecordedPayload,
@@ -76,6 +77,7 @@ interface ActiveRecording {
   settled: boolean;
   finishAttempt: Promise<FinishOutcome> | null;
   observation: RecordingObservationRuntime | null;
+  network?: RecordingNetworkCapture;
   stoppedBy: StopReason;
   /** Navigation callbacks tracked from event receipt through action enqueue. */
   navigationCallbacks: Set<Promise<void>>;
@@ -244,6 +246,8 @@ function buildTrace(recording: ActiveRecording): TraceV3 {
     stoppedBy: recording.stoppedBy,
     bskVersion: BSK_TRACE_VERSION,
     includeTabSwitches: true,
+    requests: recording.network?.snapshot(),
+    droppedRequests: recording.network?.droppedRequests,
   });
 }
 
@@ -427,6 +431,21 @@ export function attachRecordStepListener(deps: RecordDeps = getDefaultDeps()): (
         );
         if (draftIndex !== null) {
           await processRecordedStep(recording, draftIndex, sourceTabId, source?.producerId);
+          const capturedAt = message.step.captured_at_ms;
+          if (recording.network && typeof capturedAt === "number") {
+            const frameId =
+              recording.observation?.frameForAction(sourceTabId, source?.producerId) ??
+              ((source?.browserFrameId ?? sender.frameId) === 0
+                ? recording.observation?.frameForAction(sourceTabId)
+                : undefined);
+            if (frameId) {
+              recording.network.noteAction(sourceTabId, frameId, {
+                draftId: draftIndex + 1,
+                capturedAt,
+                pageUrl: message.step.page_url,
+              });
+            }
+          }
         }
       });
       sendResponse({ ok: true, sequence: message.sequence });
@@ -590,6 +609,7 @@ async function rearmRecording(
       startedAtMs: recording.startedAtMs,
     };
     try {
+      await recording.network?.armTab(targetTabId);
       if (deps.frameCoordinator) {
         const frameStarted = await deps.frameCoordinator.armTab(recording.requestId, targetTabId);
         if (!frameStarted) throw new Error("recording document did not start");
@@ -879,6 +899,7 @@ async function finishRecordingAttempt(
   }
 
   recording.settled = true;
+  recording.network?.dispose();
   if (recordings.get(sessionId) === recording) recordings.delete(sessionId);
   releaseBrowserObservationListenersIfIdle();
   await notifyActiveRecordingsChanged();
@@ -955,6 +976,10 @@ export async function handleRecordStart(
     rejectFinish,
     settled: false,
     finishAttempt: null,
+    network:
+      params.capture_network && sessionCdp
+        ? new RecordingNetworkCapture(sessionCdp, isTabAllowed)
+        : undefined,
     observation: sessionCdp
       ? new RecordingObservationRuntime({
           cdp: sessionCdp,
@@ -998,6 +1023,7 @@ export async function handleRecordStart(
       recordingEntry.rejectFinish(new Error("record_start aborted"));
     }
     recordingEntry.observation?.cancel();
+    recordingEntry.network?.dispose();
     deps.frameCoordinator?.cancel(requestId);
     if (recordings.get(params.session_id) === recordingEntry) {
       recordings.delete(params.session_id);
@@ -1049,6 +1075,12 @@ export async function handleRecordStart(
   }
 
   if (sessionCdp) {
+    try {
+      await recordings.get(params.session_id)?.network?.armTab(target.tabId);
+    } catch {
+      await abortPending(false);
+      return { code: "protocol_error", message: "failed to enable network capture for recording" };
+    }
     const nav = await handleNavigate(
       manager,
       {
@@ -1264,6 +1296,7 @@ export function clearRecordingForSession(
   if (!recording.settled) {
     effectiveDeps.frameCoordinator?.cancel(recording.requestId);
     recording.observation?.cancel();
+    recording.network?.dispose();
     recording.settled = true;
     recording.rejectFinish(new Error("recording cleared"));
   }
