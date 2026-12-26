@@ -117,8 +117,8 @@ function replaceText(
   if (old === next) return [];
   if (!old) return "text_outside_observation";
   if (!next) return "structure_changed";
-  const rawOld = before.replace(/\s+/g, " ").trim();
-  const rawNext = after.replace(/\s+/g, " ").trim();
+  const rawOld = JSON.parse(`"${old}"`) as string;
+  const rawNext = JSON.parse(`"${next}"`) as string;
   const inActiveScope = activeScopeBodyMask(meta);
   const hits: number[] = [];
   for (let index = 0; index < lines.length; index += 1) {

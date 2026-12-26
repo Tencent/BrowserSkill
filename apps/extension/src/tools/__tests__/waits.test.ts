@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createFrameDocumentInfo,
   rootEventSource,
+  StaleFrameHandleError,
   type TabEventSource,
 } from "@/browser-driver/frame-handles";
 import { SessionManager } from "@/session-manager/manager";
@@ -1266,6 +1267,86 @@ describe("wait-for-element regression coverage", () => {
       attached: null,
       visible: null,
       elapsed_ms: 500,
+    });
+  });
+
+  it.each([
+    { phase: "query", error: () => new Error("Execution context was destroyed.") },
+    { phase: "resolve", error: () => new StaleFrameHandleError(4, "") },
+    { phase: "probe", error: () => new Error("Could not find object with given id: h-1") },
+  ] as const)("retries selector polls across main-frame navigation errors during $phase", async ({
+    phase,
+    error,
+  }) => {
+    const manager = await sessionWithRef();
+    let attempts = 0;
+    const fake = makeFakeCdp({
+      handlers: {
+        "DOM.getDocument": () => ({ root: { nodeId: ++attempts } }),
+        "DOM.querySelector": () => {
+          if (attempts === 1 && phase === "query") throw error();
+          return { nodeId: 10 + attempts };
+        },
+        "DOM.describeNode": () => ({ node: { backendNodeId: 500 + attempts } }),
+        "DOM.resolveNode": () => {
+          if (attempts === 1 && phase === "resolve") throw error();
+          return { object: { objectId: `obj-${attempts}` } };
+        },
+        "Runtime.callFunctionOn": () => {
+          if (attempts === 1 && phase === "probe") throw error();
+          return { result: { value: { attached: true, visible: true } } };
+        },
+      },
+    });
+    const pending = handleWaitForElement(
+      manager,
+      { session_id: "aa11", selector: ".react-code-lines", state: "visible", timeout_ms: 300 },
+      fake,
+    );
+    await vi.advanceTimersByTimeAsync(150);
+    expect(await pending).toMatchObject({
+      satisfied: true,
+      attached: true,
+      visible: true,
+      used_selector: ".react-code-lines",
+    });
+    expect(attempts).toBe(2);
+  });
+
+  it("still fails immediately on main-frame Target closed for selectors", async () => {
+    const manager = await sessionWithRef();
+    const fake = makeFakeCdp({
+      handlers: {
+        "DOM.getDocument": () => ({ root: { nodeId: 1 } }),
+        "DOM.querySelector": () => ({ nodeId: 2 }),
+        "DOM.describeNode": () => ({ node: { backendNodeId: 555 } }),
+        "DOM.resolveNode": () => {
+          throw new Error("Target closed");
+        },
+      },
+    });
+    expect(
+      await handleWaitForElement(
+        manager,
+        { session_id: "aa11", selector: ".react-code-lines", state: "visible", timeout_ms: 300 },
+        fake,
+      ),
+    ).toMatchObject({ code: "cdp_failed", message: "Target closed" });
+  });
+
+  it("still fails immediately on main-frame navigation error for ref targets", async () => {
+    const manager = await sessionWithRef();
+    const fake = makeFakeCdp({
+      handlers: {
+        "DOM.resolveNode": () => ({ object: { objectId: "obj-1" } }),
+        "Runtime.callFunctionOn": () => {
+          throw new Error("Execution context was destroyed.");
+        },
+      },
+    });
+    expect(await handleWaitForElement(manager, params, fake)).toMatchObject({
+      code: "cdp_failed",
+      message: "Execution context was destroyed.",
     });
   });
 

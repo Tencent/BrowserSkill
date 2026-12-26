@@ -19,7 +19,14 @@ export interface VideoHostReply {
   error?: RpcError;
 }
 
+export interface VideoHostEvent {
+  recording_id: string;
+  failed?: boolean;
+}
+
 export interface VideoHost {
   request<T = unknown>(command: VideoHostCommand): Promise<T>;
   closeWhenIdle(): Promise<void>;
+  /** In-process event subscription used by hosts running inside the background page (Firefox MV3). */
+  onEvent?(listener: (event: VideoHostEvent) => void): () => void;
 }

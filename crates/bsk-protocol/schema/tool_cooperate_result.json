@@ -666,6 +666,18 @@
               "type": "null"
             }
           ]
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "url": {
+          "type": [
+            "string",
+            "null"
+          ]
         }
       },
       "required": [

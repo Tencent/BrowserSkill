@@ -4484,4 +4484,155 @@ describe("tool.record_start cooperation guard", () => {
       (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
     ).toBe(10);
   });
+
+  it("forwards default 8s frame reply budget for sync and non-navigation actions when timeout_ms is omitted", async () => {
+    const f = await fixture();
+    f.readFrames.mockClear();
+    const synced = (await f.controller.command(
+      { session_id: "shared", tab_id: 7, action: "sync" },
+      f.cdp,
+      f.abort.signal,
+    )) as { context_id?: string };
+    const syncCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(syncCall?.[5]).toBeGreaterThanOrEqual(7500);
+    expect(syncCall?.[5]).toBeLessThanOrEqual(8000);
+
+    f.readFrames.mockClear();
+    const res = await f.controller.run(
+      {
+        id: "default-action-budget",
+        method: "tool.click",
+        params: {
+          session_id: "shared",
+          tab_id: 7,
+          context_id: synced.context_id,
+          selector: "#btn",
+        },
+      },
+      f.cdp,
+      f.abort.signal,
+      async (cdp) => {
+        await cdp.send(7, "Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 });
+        return { clicked: true, tab_id: 7 };
+      },
+    );
+    expect(res).toMatchObject({ clicked: true });
+    const actionCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(actionCall?.[5]).toBe(8000);
+  });
+
+  it("reports isUserHeld across hold, resume, stopSession, and session release", async () => {
+    const f = await fixture();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    const rev = f.controller.view(7)!.revision;
+    await f.controller.control(7, rev, "hold");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    const heldRev = f.controller.view(7)!.revision;
+    await f.controller.control(7, heldRev, "resume");
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+
+    f.controller.stopSession("unknown");
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    f.controller.stopSession("shared");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    // Closing the stopped controlled tab keeps the session marked user-held until release or syncSessions.
+    f.controller.releaseTab(7);
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    f.sessions.release("shared");
+    f.controller.syncSessions();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+  });
+
+  it("populates live url and title on cooperate sync and status state views", async () => {
+    const f = await fixture({ url: "https://shop.test/shoes", sync: false });
+    const tab = {
+      id: 7,
+      windowId: 100,
+      active: true,
+      url: "https://shop.test/shoes",
+      title: "Shoes — OneStopShop",
+      pendingUrl: undefined as string | undefined,
+    };
+    vi.stubGlobal("chrome", { tabs: { get: async () => tab, query: async () => [tab] } });
+    f.change({ url: "https://shop.test/shoes?page=2" });
+
+    const synced = await f.command("sync");
+    expect(validateToolResult("tool.cooperate", synced)).toBeUndefined();
+    expect(synced.state).toMatchObject({
+      mode: "ready",
+      url: "https://shop.test/shoes?page=2",
+      title: "Shoes — OneStopShop",
+    });
+
+    const status = await f.command("status");
+    expect(validateToolResult("tool.cooperate", status)).toBeUndefined();
+    expect(status.state).toMatchObject({
+      url: "https://shop.test/shoes?page=2",
+      title: "Shoes — OneStopShop",
+    });
+  });
+
+  it("refuses unowned user tabs with agent_window_scope instead of cooperation_sync_required", async () => {
+    const f = await fixture();
+    const userTab = { id: 99, windowId: 1, active: true, url: "https://user.test/" };
+    vi.stubGlobal("chrome", {
+      tabs: {
+        get: async (id: number) => (id === 99 ? userTab : f.tab),
+        query: async () => [f.tab, userTab],
+      },
+    });
+
+    const syncRes = await f.controller.command(
+      { session_id: "shared", action: "sync", tab_id: 99 },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(syncRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const selectRes = await f.controller.run(
+      { id: "sel", method: "tool.tab_select", params: { session_id: "shared", tab_id: 99 } },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ tab_id: 99 }),
+    );
+    expect(selectRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const clickRes = await f.controller.run(
+      { id: "clk", method: "tool.click", params: { session_id: "shared", tab_id: 99 } },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ tab_id: 99 }),
+    );
+    expect(clickRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const helpRes = await f.controller.run(
+      {
+        id: "hlp",
+        method: "tool.request_help",
+        params: { session_id: "shared", tab_id: 99, prompt: "Help" },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ outcome: "continued" }),
+    );
+    expect(helpRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+  });
 });

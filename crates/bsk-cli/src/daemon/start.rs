@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use bsk_protocol::StatusResult;
 use tracing::{debug, error, info, warn};
 
-use crate::cli::daemon::StartArgs;
+use crate::cli::daemon::{DISABLED_DAEMON_IDLE, StartArgs};
 use crate::cli::ensure_daemon::SPAWN_DEADLINE;
 use crate::cli::update::state::UpdateRecord;
 use crate::daemon::{
@@ -299,13 +299,38 @@ pub fn run_stop() -> Result<()> {
     stop_if_running().map(|_| ())
 }
 
+/// `bsk daemon restart` entrypoint.
+///
+/// Preserves the running daemon's bound WebSocket port when `--port` is not
+/// explicitly specified on the restart command, so daemons started on a custom
+/// or ephemeral port restart on the same port instead of falling back to the
+/// default `52800`.
+pub fn run_restart(args: StartArgs) -> Result<()> {
+    args.server_config()?;
+    args.with_env_idle()?;
+    let stopped_port = stop_running_and_port().context("restart failed during stop phase")?;
+    let restart_args = resolve_cli_restart_args(args, stopped_port);
+    run_start(restart_args)
+}
+
+fn resolve_cli_restart_args(mut args: StartArgs, previous_ws_port: Option<u16>) -> StartArgs {
+    if args.port.is_none() {
+        args.port = previous_ws_port.filter(|&port| port != 0);
+    }
+    args
+}
+
 /// Stop with the same checks for explicit management and CLI self-update.
 /// The return value tells the updater whether it should restart a daemon.
 /// Observed replacement instances are errors, so update/restart must abort.
 pub(crate) fn stop_if_running() -> Result<bool> {
+    stop_running_and_port().map(|port| port.is_some())
+}
+
+fn stop_running_and_port() -> Result<Option<u16>> {
     let daemon = match probe::probe(Duration::from_secs(2))? {
         Probe::Ready(daemon) => daemon,
-        Probe::Absent(None) => return Ok(false),
+        Probe::Absent(None) => return Ok(None),
         Probe::Absent(Some(expected)) => {
             // A missing PID cannot authorize cleanup across namespaces. The
             // lock excludes a live daemon, including one still starting up.
@@ -324,14 +349,15 @@ pub(crate) fn stop_if_running() -> Result<bool> {
                 Probe::Absent(Some(current)) if current == expected => daemon_info::remove()?,
                 _ => anyhow::bail!("daemon became reachable during cleanup; retry stop"),
             }
-            return Ok(false);
+            return Ok(None);
         }
     };
+    let ws_port = daemon.status.ws_port;
     let pid = daemon.require_local_pid()?;
     send_term(pid)?;
     if wait_for_stopped(&daemon.info, Duration::from_secs(5))? {
         info!(pid, "daemon stopped");
-        return Ok(true);
+        return Ok(Some(ws_port));
     }
 
     // Revalidate before escalation: a PID may have been reused, or a
@@ -348,7 +374,7 @@ pub(crate) fn stop_if_running() -> Result<bool> {
         wait_for_stopped(&daemon.info, Duration::from_secs(5))?,
         "daemon did not release its lock after KILL"
     );
-    Ok(true)
+    Ok(Some(ws_port))
 }
 
 fn wait_for_stopped(expected: &daemon_info::DaemonInfo, timeout: Duration) -> Result<bool> {
@@ -613,7 +639,7 @@ fn serve(
             Arc::clone(&stopping),
         );
 
-        let info = daemon_info::DaemonInfo::now(
+        let mut info = daemon_info::DaemonInfo::now(
             std::process::id(),
             sock_path.clone(),
             ws_port,
@@ -622,6 +648,8 @@ fn serve(
         .with_host_managed(!cfg.detached)
         .with_protocol_version(crate::daemon::state::PROTOCOL_VERSION)
         .with_ipc_envelope(true);
+        info.compact_vom = true;
+        info.publish_baseline = true;
         daemon_info::write(&info).context("write daemon.json")?;
         info!(
             pid = info.pid,
@@ -724,7 +752,7 @@ fn serve(
             let state = Arc::clone(&state);
             let daemon_idle = cfg.daemon_idle;
             tokio::spawn(async move {
-                if state.config.server.is_some() {
+                if state.config.server.is_some() || daemon_idle == DISABLED_DAEMON_IDLE {
                     return std::future::pending::<Option<()>>().await;
                 }
                 let tick = (daemon_idle / 4).max(Duration::from_millis(250));
@@ -925,6 +953,7 @@ pub(crate) fn spawn_session_idle_reaper(state: Arc<DaemonState>) -> tokio::task:
                 {
                     continue;
                 }
+                let owner_browser = state.sessions.get(&session_id).map(|s| s.browser_id);
                 let idle_reason = bsk_protocol::RpcErrorReason::SessionIdleTimeout.as_str();
                 match state
                     .stop_session_with_reason(
@@ -937,12 +966,24 @@ pub(crate) fn spawn_session_idle_reaper(state: Arc<DaemonState>) -> tokio::task:
                 {
                     Ok(_) => {
                         info!(session = %session_id, "idle session stopped");
+                        if let Some(browser_id) = owner_browser {
+                            super::enhance::EnhanceCoordinator::on_session_ended(
+                                Arc::clone(&state),
+                                &browser_id,
+                            );
+                        }
                     }
                     Err(StopSessionError::SessionBusy | StopSessionError::Stopping) => {
                         debug!(session = %session_id, "idle session still active; retrying later");
                     }
                     Err(StopSessionError::NotFound | StopSessionError::BrowserGone) => {
                         state.teardown_session(&session_id, idle_reason);
+                        if let Some(browser_id) = owner_browser {
+                            super::enhance::EnhanceCoordinator::on_session_ended(
+                                Arc::clone(&state),
+                                &browser_id,
+                            );
+                        }
                     }
                     Err(err) => {
                         warn!(session = %session_id, error = %err, "failed to stop idle session");
@@ -1424,7 +1465,7 @@ fn record_ipc_close(activity: &Arc<Mutex<IpcActivityState>>) {
 /// Maximum number of daily rotated `daemon.log.YYYY-MM-DD` files retained.
 const MAX_DAEMON_LOG_FILES: usize = 14;
 
-fn is_daily_daemon_log_name(name: &str) -> bool {
+pub(crate) fn is_daily_daemon_log_name(name: &str) -> bool {
     let Some(date) = name.strip_prefix("daemon.log.") else {
         return false;
     };
@@ -1673,7 +1714,12 @@ fn apply_start_args(cmd: &mut std::process::Command, args: &StartArgs) {
         cmd.arg("--session-idle").arg(format_duration(d));
     }
     if let Some(d) = args.daemon_idle {
-        cmd.arg("--daemon-idle").arg(format_duration(d));
+        let value = if d == DISABLED_DAEMON_IDLE {
+            "never".to_string()
+        } else {
+            format_duration(d)
+        };
+        cmd.arg("--daemon-idle").arg(value);
     }
 }
 
@@ -2093,6 +2139,33 @@ mod tests {
         assert!(!args.foreground);
         assert_eq!(args.session_idle, Some(Duration::from_secs(11)));
         assert_eq!(args.daemon_idle, Some(Duration::from_secs(22)));
+    }
+
+    #[test]
+    fn cli_restart_args_preserve_previous_port_unless_overridden() {
+        // Without `--port`, restart preserves the previously bound port (e.g. custom admin lane).
+        let preserved = resolve_cli_restart_args(StartArgs::default(), Some(52203));
+        assert_eq!(preserved.port, Some(52203));
+        assert_eq!(preserved.resolved_port(), 52203);
+
+        // Explicit `--port` on `bsk daemon restart --port ...` takes precedence.
+        let overridden = resolve_cli_restart_args(
+            StartArgs {
+                port: Some(53000),
+                ..Default::default()
+            },
+            Some(52203),
+        );
+        assert_eq!(overridden.port, Some(53000));
+
+        // When no daemon was running (or port was 0), fall back to the default port.
+        let absent = resolve_cli_restart_args(StartArgs::default(), None);
+        assert_eq!(absent.port, None);
+        assert_eq!(absent.resolved_port(), bsk_protocol::DEFAULT_DAEMON_PORT);
+
+        let zero = resolve_cli_restart_args(StartArgs::default(), Some(0));
+        assert_eq!(zero.port, None);
+        assert_eq!(zero.resolved_port(), bsk_protocol::DEFAULT_DAEMON_PORT);
     }
 
     #[test]

@@ -130,7 +130,7 @@ if (process.env.BSK_TEST_CHROME) {
 }
 
 interface RecordingHarness {
-  evaluate<T = unknown>(expression: string): Promise<T>;
+  evaluate<T = unknown>(expression: string, awaitPromise?: boolean): Promise<T>;
   clickPoint(point: { x: number; y: number }): Promise<void>;
   clickSelector(selector: string): Promise<void>;
   insertText(text: string): Promise<void>;
@@ -145,6 +145,7 @@ async function withRecordingHarness(
   route: string,
   html: string,
   run: (h: RecordingHarness) => Promise<void>,
+  captureNetwork?: boolean,
 ): Promise<void> {
   pages.set(route, html);
   const url = `${baseUrl}${route}`;
@@ -494,6 +495,9 @@ async function withRecordingHarness(
           loaderId: frameTree.frame.loaderId ?? "",
         });
       },
+      ensureNetworkCapture: async () => {
+        await send("Network.enable", {}, sessionId);
+      },
       onEvent: (_tabId, listener) => {
         tabCdpListeners.add(listener);
         return {
@@ -547,7 +551,12 @@ async function withRecordingHarness(
 
     const started = await handleRecordStart(
       manager,
-      { session_id: SESSION_ID, url, purpose: "password redaction e2e" },
+      {
+        session_id: SESSION_ID,
+        url,
+        purpose: "password redaction e2e",
+        capture_network: captureNetwork,
+      },
       deps,
     );
     expect(started).toEqual({ tab_id: TAB_ID, recording: true });
@@ -613,8 +622,37 @@ async function withRecordingHarness(
 }
 
 describe.skipIf(!process.env.BSK_TEST_CHROME)(
-  "record password redaction lifecycle (real Chrome)",
+  "record network capture and password redaction lifecycle (real Chrome)",
   () => {
+    it("associates a redacted HTTP request after a same-document route change", async () => {
+      const html = `<!doctype html>
+        <button id="show">Show results</button>
+        <script>
+          document.querySelector("#show").addEventListener("click", () => {
+            history.pushState(null, "", "/network-results");
+            window.requestDone = fetch("/network-api?token=recording-secret").then(r => r.text());
+          });
+        </script>`;
+      await withRecordingHarness(
+        "/network-start",
+        html,
+        async (h) => {
+          await h.clickSelector("#show");
+          await h.evaluate("window.requestDone", true);
+
+          const trace = await h.stop();
+          const click = trace.steps.find((step) => step.op === "click");
+          const request = trace.requests?.find(
+            (entry) => new URL(entry.url).pathname === "/network-api",
+          );
+          expect(click).toBeDefined();
+          expect(request).toMatchObject({ method: "GET", status: 200, step_id: click?.id });
+          expect(request?.url).not.toContain("recording-secret");
+        },
+        true,
+      );
+    }, 20_000);
+
     it("redacts revealed light-DOM password (including unlabelled input) in trailing VOM and cleans up DOM markers after stop", async () => {
       const secret = "SECRET_PASS_123";
       const unlabelledSecret = "SECRET_UNLABELLED_456";
@@ -974,6 +1012,53 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)(
             ),
           )
           .toBe(false);
+      });
+    }, 30_000);
+
+    it("redacts a password that was already shown, or whose toggle swaps the input, before any type change is seen", async () => {
+      const shown = "SECRET_SHOWN_321";
+      const swapped = "SECRET_SWAPPED_654";
+      // #shown is text from page load. The toggle replaces #confirm with a new
+      // text input, as a framework re-render does, instead of changing its type.
+      const html = `<!doctype html><html><head><title>Sign up</title></head><body>
+      <form>
+        <label for="user">Username</label>
+        <input id="user" type="text" autocomplete="off" />
+        <label for="shown">Password</label>
+        <input id="shown" name="password" type="text" autocomplete="off" />
+        <span id="slot"><input id="confirm" name="confirm_password" type="password" aria-label="Confirm" autocomplete="off" /></span>
+        <button id="toggle" type="button">Show password</button>
+      </form>
+      <script>
+        document.getElementById('toggle').addEventListener('click', () => {
+          document.getElementById('slot').innerHTML =
+            '<input id="confirm" name="confirm_password" type="text" aria-label="Confirm" autocomplete="off" />';
+        });
+      </script>
+    </body></html>`;
+
+      await withRecordingHarness("/shown-before-record", html, async (h) => {
+        await h.clickSelector("#user");
+        await h.insertText("alice");
+        await h.clickSelector("#shown");
+        await h.insertText(shown);
+        await h.clickSelector("#toggle");
+        expect(await h.evaluate<string>("document.querySelector('#confirm').type")).toBe("text");
+        await h.clickSelector("#confirm");
+        await h.insertText(swapped);
+        await h.clickSelector("#user");
+
+        const trace = await h.stop();
+
+        const fills = trace.steps.filter((step) => step.op === "fill");
+        expect(fills).toHaveLength(3);
+        expect(fills[0]).toMatchObject({ target: { name: "Username" }, value: "alice" });
+        expect(fills[1]).toMatchObject({ value: "***", redacted: true });
+        expect(fills[2]).toMatchObject({ value: "***", redacted: true });
+        const serialized = JSON.stringify(trace);
+        expect(serialized).toContain("alice");
+        expect(serialized).not.toContain(shown);
+        expect(serialized).not.toContain(swapped);
       });
     }, 30_000);
   },

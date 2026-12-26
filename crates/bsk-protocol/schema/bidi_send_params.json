@@ -1,0 +1,28 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "properties": {
+    "method": {
+      "type": "string"
+    },
+    "params": {
+      "additionalProperties": true,
+      "default": {},
+      "type": "object"
+    },
+    "session_id": {
+      "type": "string"
+    },
+    "tab_id": {
+      "format": "int64",
+      "type": "integer"
+    }
+  },
+  "required": [
+    "session_id",
+    "tab_id",
+    "method"
+  ],
+  "title": "BidiSendParams",
+  "type": "object"
+}

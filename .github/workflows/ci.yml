@@ -138,6 +138,7 @@ jobs:
           cli::plan::
           cli::recipe::
           cli::mcp::tools::tests
+          cli::diagnostics::
           daemon::remote::authorization::tests
           daemon::lockfile::tests
           skill_install
@@ -148,6 +149,7 @@ jobs:
           cargo test -p bsk --test integration --locked --
           cli_usage_errors::
           cli_parse::
+          diagnostics::
           audit_ws::
           interaction_preferences::
           remote_server::
@@ -166,6 +168,9 @@ jobs:
 
       - name: Verify background startup refusal inside the runner Job
         run: cargo test -p bsk --test windows_daemon_start --locked restrictive_job_refuses_explicit_and_automatic_start_without_a_daemon -- --exact
+
+      - name: Verify supervised daemon idle policy on Windows
+        run: cargo test -p bsk --test process_env --locked idle_env
 
       - name: Run Windows cancellation process tests
         run: cargo test -p bsk --test parent_cancel --locked
@@ -277,8 +282,14 @@ jobs:
       - name: Validate browser evaluation corpus and harness tests
         run: pnpm eval:browser:check
 
+      - name: Verify Firefox precompiled page-code registry
+        run: pnpm firefox:registry:check
+
       - name: Build extension
         run: pnpm ext:build
+
+      - name: Build Firefox extension
+        run: pnpm ext:build:firefox
 
   browser-download:
     name: Browser download cancellation regression
@@ -482,6 +493,8 @@ jobs:
         run: node scripts/run-browser-tests.mjs src/tools/__tests__/window.browser.test.ts
       - name: Validate MCP cancellation, synchronization and navigating inputs
         run: node scripts/run-browser-tests.mjs src/cooperation/settlement.browser.test.ts
+      - name: Validate multi-session concurrency stress and cancellation cleanup
+        run: node scripts/run-browser-tests.mjs src/cooperation/concurrency-stress.browser.test.ts
       - name: Validate task termination on tab detachment
         env:
           BSK_TAB_DETACH_REPORT: ${{ env.BSK_VIDEO_ARTIFACTS }}/tab-detachment.json

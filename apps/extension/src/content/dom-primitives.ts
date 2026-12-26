@@ -1,6 +1,7 @@
 import {
   OVERLAY_HOST_LEGACY_ATTR,
   RECORD_PASSWORD_ATTRIBUTE,
+  revealedPasswordInput,
   sensitiveAutocomplete,
 } from "@/lib/dom-predicates";
 import { isOverlayHostElementName, OVERLAY_HOST_MARKER_ATTR } from "@/lib/overlay-bridge";
@@ -194,7 +195,15 @@ export function isSensitiveFormField(
     target.hasAttribute(RECORD_PASSWORD_ATTRIBUTE) ||
     Boolean(formerPasswords?.has(target)) ||
     sharedFormerPasswords().has(target) ||
-    sensitiveAutocomplete(target.getAttribute("autocomplete"))
+    sensitiveAutocomplete(target.getAttribute("autocomplete")) ||
+    // The sets above only know a type change they watched happen. This also
+    // covers a password shown before capture began and a toggle that swaps in
+    // a new text input.
+    revealedPasswordInput(target.tagName, {
+      type: target.getAttribute("type") ?? undefined,
+      name: target.getAttribute("name") ?? undefined,
+      id: target.id || undefined,
+    })
   );
 }
 
@@ -319,4 +328,34 @@ export function claimIdempotentContentScript(
       delete win[mountedSymbol];
     }
   };
+}
+
+const SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL = Symbol.for("bsk.cooperation.syntheticAgentInputDepth");
+
+/**
+ * Marks synchronous extension-owned synthetic DOM input (e.g. Firefox CDP shim
+ * mouse/key/insertText/drag dispatch) in the isolated-world global scope so the
+ * cooperation capture content script attributes browser-generated trusted side
+ * effects (such as checkbox/radio activation `input`/`change`, `<label>` click
+ * forwarding, or `execCommand("insertText")` on `contenteditable`) to the agent
+ * rather than to a human user. Main-world page JS cannot observe or forge this
+ * isolated-world symbol.
+ */
+export function withSyntheticAgentInput<T>(fn: () => T): T {
+  const scope = globalThis as Record<symbol, number | undefined>;
+  scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) + 1;
+  try {
+    return fn();
+  } finally {
+    const next = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 1) - 1;
+    if (next <= 0) delete scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL];
+    else scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = next;
+  }
+}
+
+export function isSyntheticAgentInputActive(): boolean {
+  return (
+    ((globalThis as Record<symbol, number | undefined>)[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) >
+    0
+  );
 }

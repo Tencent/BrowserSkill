@@ -9,7 +9,13 @@ use crate::cli::error::CliError;
 /// containing directory are checked: whether an existing regular file may be
 /// replaced is the command's own `--overwrite` decision.
 pub(crate) fn preflight_destination(out: &Path) -> Result<(), CliError> {
-    let hint = "choose an --out file path inside an existing directory";
+    preflight_destination_with_hint(
+        out,
+        "choose an --out file path inside an existing directory",
+    )
+}
+
+pub(super) fn preflight_destination_with_hint(out: &Path, hint: &str) -> Result<(), CliError> {
     let reject = |error: std::io::Error| CliError::file_validation(error.into(), hint);
     if out.as_os_str().is_empty() {
         return Err(reject(std::io::Error::new(
@@ -49,6 +55,56 @@ pub(crate) fn preflight_destination(out: &Path) -> Result<(), CliError> {
             ),
         ))),
     }
+}
+
+/// Like [`preflight_destination`], and also fails before any browser RPC when
+/// the destination path already exists so no-clobber `--out` commands never
+/// overwrite an existing file or perform side effects before failing to write.
+pub(crate) fn preflight_new_destination(out: &Path) -> Result<(), CliError> {
+    preflight_destination(out)?;
+    match std::fs::symlink_metadata(out) {
+        Ok(_) => Err(CliError::file_validation(
+            std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                format!("output file already exists: {}", out.display()),
+            )
+            .into(),
+            "choose a new --out path that does not already exist",
+        )),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(CliError::file_validation(
+            error.into(),
+            "choose a writable --out file path inside an existing directory",
+        )),
+    }
+}
+
+/// Stage `bytes` in a same-directory temporary file, sync to disk, and publish
+/// atomically without replacing an existing destination.
+pub(crate) fn write_new_bytes(out: &Path, bytes: &[u8]) -> Result<(), CliError> {
+    use anyhow::Context;
+    use std::io::Write;
+
+    let parent = out
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut temp = tempfile::NamedTempFile::new_in(parent)
+        .with_context(|| format!("stage output next to {}", out.display()))
+        .map_err(CliError::Local)?;
+    temp.write_all(bytes)
+        .with_context(|| format!("write staged output for {}", out.display()))
+        .map_err(CliError::Local)?;
+    temp.as_file()
+        .sync_all()
+        .with_context(|| format!("sync staged output for {}", out.display()))
+        .map_err(CliError::Local)?;
+    let temp_path = temp.into_temp_path();
+    commit(&temp_path, out, false)
+        .with_context(|| format!("publish output without overwriting {}", out.display()))
+        .map_err(CliError::Local)?;
+    let _ = temp_path.close();
+    Ok(())
 }
 
 pub fn commit(temp: &Path, out: &Path, overwrite: bool) -> std::io::Result<()> {

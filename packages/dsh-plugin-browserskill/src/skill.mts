@@ -7,16 +7,16 @@
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { Context } from "@deepseek-ai/cordis";
-import { resolveBskExecutable } from "./env.mjs";
 import {
   BSK_SKILL_DESCRIPTION,
   BSK_SKILL_MARKDOWN,
   BSK_SKILL_NAME,
 } from "./skill-content.generated.mjs";
+import { inspectBskInstallation } from "./version.mjs";
 
 const PACKAGE_ROOT = fileURLToPath(new URL("../", import.meta.url));
 const SKILL_DIRECTORY = join(PACKAGE_ROOT, "skill");
-const INSTALLER_SCRIPT = join(PACKAGE_ROOT, "bin", "install-bsk.mjs");
+export const INSTALLER_SCRIPT = join(PACKAGE_ROOT, "bin", "install-bsk.mjs");
 const AGENT_INSTALL_GUIDE = join(PACKAGE_ROOT, "AGENT_INSTALL.md");
 
 /** Structural view of the DSH skill registry seam (`@deepseek-ai/dsh-skill`). */
@@ -40,22 +40,34 @@ interface AgentsLike {
 }
 
 /**
- * Render the skill markdown for DSH. When `bsk` is already installed, returns
- * the canonical `SKILL.md` body unchanged (zero extra token overhead). When
- * `bsk` is missing, prepends concise on-demand setup instructions pointing to
- * the bundled local installer and `AGENT_INSTALL.md`.
+ * Render the skill markdown for DSH. When `bsk` is already installed and up to
+ * date, returns the canonical `SKILL.md` body unchanged (zero extra token
+ * overhead). When `bsk` is missing or older than this plugin's release,
+ * prepends concise setup/upgrade instructions pointing to the bundled local
+ * installer and `AGENT_INSTALL.md`.
  */
 export function buildDshSkillContent(bskPath?: string): string {
-  if (resolveBskExecutable(bskPath) !== null) {
-    return BSK_SKILL_MARKDOWN;
+  const inspection = inspectBskInstallation(bskPath);
+  if (inspection.status === "missing") {
+    return (
+      "## First-time setup (`bsk` CLI not detected)\n\n" +
+      "`bsk` was not found on this machine. Complete on-demand setup before running browser commands:\n\n" +
+      `1. Install the \`bsk\` CLI (never use \`sudo\`): \`node ${JSON.stringify(INSTALLER_SCRIPT)}\`\n` +
+      `2. Follow \`${AGENT_INSTALL_GUIDE}\` (Steps 3-5): run \`bsk doctor\`, ask the user to install and enable the Chrome, Edge, or Firefox extension if \`extension connected\` fails, re-run \`bsk doctor\`, then proceed with the task.\n\n` +
+      BSK_SKILL_MARKDOWN
+    );
   }
-  return (
-    "## First-time setup (`bsk` CLI not detected)\n\n" +
-    "`bsk` was not found on this machine. Complete on-demand setup before running browser commands:\n\n" +
-    `1. Install the \`bsk\` CLI (never use \`sudo\`): \`node ${JSON.stringify(INSTALLER_SCRIPT)}\`\n` +
-    `2. Follow \`${AGENT_INSTALL_GUIDE}\` (Steps 3-5): run \`bsk doctor\`, ask the user to install and enable the Chrome or Edge extension if \`extension connected\` fails, re-run \`bsk doctor\`, then proceed with the task.\n\n` +
-    BSK_SKILL_MARKDOWN
-  );
+  if (inspection.status === "outdated") {
+    return (
+      `## Update required (\`bsk\` CLI ${inspection.installedVersion} is older than plugin ${inspection.expectedVersion})\n\n` +
+      `The installed \`bsk\` CLI (\`${inspection.installedVersion}\`) is older than this BrowserSkill plugin (\`${inspection.expectedVersion}\`). ` +
+      "Older CLIs may lack commands documented below or reject connections from a newer browser extension. Upgrade before running browser commands:\n\n" +
+      `1. Upgrade the \`bsk\` CLI (never use \`sudo\`): \`node ${JSON.stringify(INSTALLER_SCRIPT)}\` (or \`bsk update -y\`)\n` +
+      "2. Restart the `bsk` daemon so the upgraded binary takes effect (`bsk daemon restart`, or restart DSH if the plugin manages the foreground daemon on Windows), then run `bsk doctor` to verify the browser extension connects cleanly.\n\n" +
+      BSK_SKILL_MARKDOWN
+    );
+  }
+  return BSK_SKILL_MARKDOWN;
 }
 
 /**

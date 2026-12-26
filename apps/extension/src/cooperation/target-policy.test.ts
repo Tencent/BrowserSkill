@@ -11,6 +11,7 @@ import {
   actionError,
   checkActionTarget,
   checkExpectations,
+  checkTargetRow,
 } from "./action-checks";
 import { CooperationController, type CooperationDeps } from "./controller";
 import type { FrameState } from "./types";
@@ -27,6 +28,7 @@ vi.mock("./action-checks", async (original) => ({
   ...(await original<typeof import("./action-checks")>()),
   checkActionTarget: vi.fn(async () => undefined),
   checkExpectations: vi.fn(async () => undefined),
+  checkTargetRow: vi.fn(async () => undefined),
 }));
 
 async function fixture(policy: "strict" | "target" = "target") {
@@ -146,6 +148,113 @@ beforeEach(() => {
 });
 afterEach(() => {
   vi.unstubAllGlobals();
+});
+
+describe("recycled virtual rows", () => {
+  afterEach(() => {
+    vi.mocked(checkTargetRow).mockImplementation(async () => undefined);
+  });
+
+  it("checks the target's row again before the pointer input it scrolled for", async () => {
+    const f = await fixture();
+    // The decision check passed; the target's scroll into view then re-bound its slot.
+    vi.mocked(checkTargetRow).mockResolvedValueOnce({
+      code: "permission_denied",
+      message: "row",
+      data: { reason: "virtual_row_recycled", effect_state: "none" },
+    });
+    expect(await f.run()).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled", effect_state: "none" },
+    });
+    expect(checkActionTarget).toHaveBeenCalled();
+    expect(checkTargetRow).toHaveBeenCalled();
+    expect(f.send).not.toHaveBeenCalled();
+  });
+
+  const recycled = {
+    code: "permission_denied",
+    message: "row",
+    data: { reason: "virtual_row_recycled" },
+  } as const;
+  const sent = (f: Awaited<ReturnType<typeof fixture>>, method: string) =>
+    f.send.mock.calls.filter((call: unknown[]) => call[1] === method).length;
+
+  it("checks the row again before a select changes the control it scrolled to", async () => {
+    const f = await fixture();
+    let scrolled = false;
+    vi.mocked(checkTargetRow).mockImplementation(async () => (scrolled ? recycled : undefined));
+    const result = await f.run({ ref: "e1" }, "tool.select", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.send(7, "DOM.focus", { backendNodeId: 4 });
+      scrolled = true;
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: "function() { this.value = 'held'; }",
+      });
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled" },
+    });
+    expect(sent(f, "Runtime.callFunctionOn")).toBe(0);
+  });
+
+  it("checks the row again before a fill types into the field its own step scrolled to", async () => {
+    const f = await fixture();
+    let scrolled = false;
+    vi.mocked(checkTargetRow).mockImplementation(async () => (scrolled ? recycled : undefined));
+    const result = await f.run({ ref: "e1" }, "tool.fill", async (runner) => {
+      // Fill marks its DOM mutation first; the step that follows scrolls and focuses.
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: "function() { this.scrollIntoView(); this.focus(); }",
+      });
+      scrolled = true;
+      await runner.send(7, "Input.insertText", { text: "held" });
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled" },
+    });
+    expect(sent(f, "Runtime.callFunctionOn")).toBe(1);
+    expect(sent(f, "Input.insertText")).toBe(0);
+  });
+
+  it("checks the row again before a fill assigns a value after its scroll", async () => {
+    const f = await fixture();
+    let scrolled = false;
+    vi.mocked(checkTargetRow).mockImplementation(async () => (scrolled ? recycled : undefined));
+    const assign = "function(expected) { this.value = expected; }";
+    const result = await f.run({ ref: "e1" }, "tool.fill", async (runner) => {
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: "function() { this.scrollIntoView(); this.focus(); }",
+      });
+      scrolled = true;
+      await runner.beginDomMutation?.();
+      await runner.send(7, "Runtime.callFunctionOn", {
+        objectId: "obj-1",
+        functionDeclaration: assign,
+      });
+      return { tab_id: 7 };
+    });
+    expect(result).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "virtual_row_recycled" },
+    });
+    expect(
+      f.send.mock.calls.some(
+        (call: unknown[]) =>
+          (call[2] as { functionDeclaration?: string })?.functionDeclaration === assign,
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("action cancellation diagnostics", () => {
@@ -511,6 +620,48 @@ describe.each(["strict", "target"] as const)("completed action receipts (%s)", (
 });
 
 describe("negotiated target control", () => {
+  it("reuses identical sampled text overflow only while the entire frame is unchanged", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    const first = await f.sync();
+    expect(first).toMatchObject({ kind: "baseline", baseline_reason: "fields_incomplete" });
+    const second = await f.sync();
+    expect(second).toMatchObject({
+      kind: "unchanged",
+      previous_observation_id: first.observation_id,
+      changes: [],
+    });
+    expect(second.observation_id).not.toBe(first.observation_id);
+    expect(handleSnapshot).toHaveBeenCalledTimes(2);
+    f.change({ overflowSample: 2, revision: 1 });
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({});
+    expect((await f.sync()).kind).toBe("baseline");
+    f.change({ fieldsComplete: true, overflowSample: undefined, revision: 2 });
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it.each([
+    "target",
+    "strict",
+  ] as const)("does not reuse unsupported incomplete fields in %s", async (policy) => {
+    const f = await fixture(policy);
+    f.change({ fieldsComplete: false, overflowSample: policy === "strict" ? 1 : undefined });
+    await f.sync();
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
+  it("does not publish an unchanged receipt if text overflow changes during the second read", async () => {
+    const f = await fixture();
+    f.change({ fieldsComplete: false, overflowSample: 1 });
+    await f.sync();
+    const { frames } = await f.readFrames.mock.results.at(-1)!.value;
+    f.readFrames.mockResolvedValueOnce({ frames, gaps: [] });
+    f.change({}, false);
+    expect((await f.sync()).message).toContain("Page changed while synchronizing");
+    expect((await f.sync()).kind).toBe("baseline");
+  });
+
   it("allows repeated actions beside live fields without any private VOM captures", async () => {
     const f = await fixture();
     for (let tick = 1; tick <= 3; tick++) {
@@ -951,6 +1102,56 @@ describe("negotiated target control", () => {
     expect(f.readFrames).toHaveBeenCalledTimes(2);
   });
 
+  it("caps pre-action target readiness waiting at 5s for default 30s and long transfer timeouts", async () => {
+    const f = await fixture();
+    let now = 1_000_000;
+    const nowSpy = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      const disabled = {
+        code: "permission_denied" as const,
+        message: "Target is disabled",
+        data: { reason: "target_disabled" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return disabled;
+        })
+        .mockImplementationOnce(async () => {
+          // Past the capped 5s readiness budget (far below the 120s download timeout).
+          now += 100;
+          return disabled;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 120_000 }, "tool.download")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_disabled", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+
+      const readonly = {
+        code: "permission_denied" as const,
+        message: "The fill target is read-only",
+        data: { reason: "target_readonly" as const, effect_state: "none" as const },
+      };
+      vi.mocked(checkActionTarget)
+        .mockImplementationOnce(async () => {
+          now += 4_950;
+          return readonly;
+        })
+        .mockImplementationOnce(async () => {
+          now += 100;
+          return readonly;
+        });
+      expect(await f.run({ ref: "e1", timeout_ms: 30_000 }, "tool.fill")).toMatchObject({
+        code: "timeout",
+        data: { reason: "target_readonly", effect_state: "none" },
+      });
+      expect(f.send).not.toHaveBeenCalled();
+    } finally {
+      nowSpy.mockRestore();
+    }
+  });
+
   it("blocks entry preconditions before running any scroll fallback", async () => {
     const f = await fixture();
     f.send.mockResolvedValue({ object: { objectId: "button" } });
@@ -1215,6 +1416,10 @@ describe("whether a click was pressed", () => {
     expect(result).toMatchObject({
       data: { reason: "target_covered", effect_state: "unknown", press_sent: false },
     });
+    expect(String((result as { data: { recovery?: string } }).data.recovery)).toContain(
+      "control context is still valid",
+    );
+    expect(await f.run()).toEqual({});
   });
 
   it("makes no such claim once the press was sent", async () => {
@@ -1273,6 +1478,51 @@ describe("whether a click was pressed", () => {
         dispatched: false,
       });
       expect(result.data).not.toHaveProperty("press_sent");
+    }
+  });
+
+  it("requires a fresh observation after an untargeted action fails before dispatch with an unknown effect", async () => {
+    for (const [method, params] of [
+      ["tool.press", { key: "PageDown" }],
+      ["tool.wheel", { delta_y: 400 }],
+    ] as const) {
+      const f = await fixture();
+      const failed = (await f.run(
+        { ...params, observation_id: f.first.observation_id },
+        method,
+        async (runner) => {
+          await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+          throw covered();
+        },
+      )) as { data: Record<string, unknown> };
+      expect(failed.data).toMatchObject({
+        reason: "target_covered",
+        effect_state: "unknown",
+        dispatched: false,
+        context_valid: true,
+        observation_valid: false,
+      });
+      expect(String(failed.data.recovery)).toContain("control context is still valid");
+      expect(String(failed.data.recovery)).toContain("fresh observation");
+      expect(
+        await f.run({ ...params, observation_id: f.first.observation_id }, method, async () => ({
+          tab_id: 7,
+        })),
+      ).toMatchObject({ data: { reason: "observation_required" } });
+      const next = await f.sync();
+      expect(next.context_id).toBe(f.first.context_id);
+      expect(next.observation_id).not.toBe(f.first.observation_id);
+      expect(
+        await f.run(
+          {
+            ...params,
+            context_id: next.context_id,
+            observation_id: next.observation_id,
+          },
+          method,
+          async () => ({ tab_id: 7 }),
+        ),
+      ).toEqual({ tab_id: 7 });
     }
   });
 
@@ -2400,5 +2650,472 @@ describe("same-document routes, concurrent background observation, and handler f
       code: "permission_denied",
       data: { reason: "control_context_invalid", effect_state: "none" },
     });
+  });
+
+  it("allows context-only navigation and DOM-anchored delta drag on unshared agent tabs while keeping borrowed tabs strict", async () => {
+    const f = await fixture();
+    // Publish a main-document scene so mainDocumentRef recognizes @e1 as root-frame.
+    vi.mocked(handleSnapshot).mockImplementationOnce(async (_sessions, _params, deps) => {
+      deps?.onScene?.({ nodes: [], viewport: { width: 800, height: 600 }, rootFrameId: "root" });
+      return { text: "@e1 button Continue", tab_id: 7 } as never;
+    });
+    f.change({ structure: 1 });
+    const synced = await f.sync();
+    f.session.refStore.set("e1", 4, { tabId: 7, frameId: "root" });
+    f.session.refStore.set("e2", 5, { tabId: 7, frameId: "child" });
+    // An explicit stale observation_id is still validated strictly even on an unshared agent tab.
+    expect(
+      await f.run(
+        {
+          context_id: synced.context_id,
+          url: "https://example.test/next",
+          observation_id: "stale-obs",
+        },
+        "tool.navigate",
+        async (runner) => {
+          await runner.send(7, "Page.navigate", { url: "https://example.test/next" });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toMatchObject({ data: { reason: "observation_required", effect_state: "none" } });
+
+    // An unrelated child iframe navigation bumps frameEpoch, which must not
+    // spuriously block main-document delta drags or explicit navigations,
+    // while iframe-sourced delta drags still require a fresh sync.
+    f.controller.invalidateChildFrames(7);
+    expect(
+      await f.run(
+        { context_id: synced.context_id, source: { ref: "e2" }, delta: { x: 40, y: 0 } },
+        "tool.drag",
+      ),
+    ).toMatchObject({ data: { reason: "document_changed", effect_state: "none" } });
+    expect(
+      await f.run(
+        { context_id: synced.context_id, source: { ref: "e1" }, delta: { x: 40, y: 0 } },
+        "tool.drag",
+        async (runner) => {
+          await runner.send(7, "Input.dispatchMouseEvent", {
+            type: "mousePressed",
+            button: "left",
+            x: 10,
+            y: 10,
+          });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toEqual({ tab_id: 7 });
+
+    expect(
+      await f.run(
+        { context_id: synced.context_id, url: "https://example.test/next" },
+        "tool.navigate",
+        async (runner) => {
+          await runner.send(7, "Page.navigate", { url: "https://example.test/next" });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toEqual({ tab_id: 7 });
+
+    // Consecutive chained navigations (e.g. back && forward && reload) reuse the
+    // prior completed agent navigation's context on an unshared target-policy tab
+    // without an intermediate sync, while non-navigation actions or wrong contexts fail.
+    f.controller.invalidate(7);
+    // Simulate navigation completing after its onBeforeNavigate invalidation.
+    const chained = await fixture();
+    expect(
+      await chained.run({ url: "https://example.test/step1" }, "tool.navigate", async (runner) => {
+        await runner.send(7, "Page.navigate", { url: "https://example.test/step1" });
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+    chained.change({ document: "doc-step1", url: "https://example.test/step1" }, false);
+    // Wrong context_id is still rejected even during a navigation chain.
+    expect(await chained.run({ context_id: "wrong-ctx" }, "tool.navigate_back")).toMatchObject({
+      data: { reason: "control_context_invalid", effect_state: "none" },
+    });
+    // Non-navigation DOM click still requires sync after navigation.
+    expect(await chained.run({ ref: "e1" }, "tool.click")).toMatchObject({
+      data: { reason: "control_context_invalid", effect_state: "none" },
+    });
+    // Matching context_id or omitted context_id (daemon clears implicit tab context
+    // after navigation) chains navigate_back -> navigate_forward -> reload cleanly.
+    expect(
+      await chained.run({ context_id: undefined }, "tool.navigate_back", async (runner) => {
+        await runner.send(7, "Page.navigateToHistoryEntry", { entryId: 1 });
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+    chained.change({ document: "doc-back", url: "https://fixture.test" }, false);
+    expect(
+      await chained.run({ context_id: undefined }, "tool.navigate_forward", async (runner) => {
+        await runner.send(7, "Page.navigateToHistoryEntry", { entryId: 2 });
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+    chained.change({ document: "doc-fwd", url: "https://example.test/step1" }, false);
+    expect(
+      await chained.run({}, "tool.reload", async (runner) => {
+        await runner.send(7, "Page.reload", {});
+        chained.controller.invalidate(7);
+        return { tab_id: 7 };
+      }),
+    ).toEqual({ tab_id: 7 });
+
+    // Opening a new tab right after the agent navigated/reloaded its own unshared tab
+    // reconciles the new document cleanly instead of failing with a false takeover error.
+    chained.change({ document: "doc-after-reload", url: "https://example.test/step1" }, false);
+    expect(
+      await chained.controller.run(
+        {
+          id: "tab-create-after-nav",
+          method: "tool.tab_create",
+          params: { session_id: "s", url: "https://example.test/tab2" },
+        },
+        chained.cdp,
+        chained.abort.signal,
+        async () => ({ tab_id: 8, window_id: 100 }),
+      ),
+    ).toEqual({ tab_id: 8, window_id: 100 });
+
+    // Private unshared Agent Window tab_close authorizes with active context (no --observation),
+    // even if an unrelated child iframe navigated since sync.
+    const closer = await fixture();
+    closer.controller.invalidateChildFrames(7);
+    expect(
+      await closer.run({}, "tool.tab_close", async () => ({ tab_id: 7, closed: true })),
+    ).toEqual({ tab_id: 7, closed: true });
+
+    // A human address-bar navigation invalidates the root document without a completed
+    // agent navigation, so manageTabs and chained navigations must both reject.
+    const humanNav = await fixture();
+    humanNav.controller.invalidate(7);
+    humanNav.change({ document: "doc-address-bar", url: "https://other.test" }, false);
+    expect(await humanNav.run({}, "tool.reload")).toMatchObject({
+      data: { reason: "control_context_invalid", effect_state: "none" },
+    });
+    const humanNavTab = await fixture();
+    humanNavTab.controller.invalidate(7);
+    humanNavTab.change({ document: "doc-address-bar", url: "https://other.test" }, false);
+    expect(
+      await humanNavTab.controller.run(
+        {
+          id: "tab-create-after-human-address-bar-nav",
+          method: "tool.tab_create",
+          params: { session_id: "s", url: "https://example.test/tab2" },
+        },
+        humanNavTab.cdp,
+        humanNavTab.abort.signal,
+        async () => ({ tab_id: 8, window_id: 100 }),
+      ),
+    ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
+
+    // Borrowed (non-agent-created) tabs still require an explicit observation_id
+    // and still reject tab changes when an unsynced document transition occurred.
+    const borrowed = await fixture();
+    borrowed.session.agentCreatedTabs.delete(7);
+    borrowed.session.borrowedTabs.set(7, { tabId: 7, originalWindowId: 1, originalIndex: 0 });
+    expect(await borrowed.run({ url: "https://example.test/next" }, "tool.navigate")).toMatchObject(
+      { data: { reason: "observation_required", effect_state: "none" } },
+    );
+    expect(await borrowed.run({}, "tool.tab_close")).toMatchObject({
+      data: { reason: "observation_required", effect_state: "none" },
+    });
+    expect(
+      await borrowed.run({ source: { ref: "e1" }, delta: { x: 40, y: 0 } }, "tool.drag"),
+    ).toMatchObject({ data: { reason: "observation_required", effect_state: "none" } });
+    borrowed.change({ document: "doc-external-nav" }, false);
+    expect(
+      await borrowed.controller.run(
+        {
+          id: "tab-create-borrowed-nav",
+          method: "tool.tab_create",
+          params: { session_id: "s", url: "https://example.test/tab2" },
+        },
+        borrowed.cdp,
+        borrowed.abort.signal,
+        async () => ({ tab_id: 8, window_id: 100 }),
+      ),
+    ).toMatchObject({ data: { reason: "cooperation_sync_required", effect_state: "none" } });
+  });
+
+  it("keeps the control context when target_moved happens before the click is sent", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        press_sent: false,
+      },
+    });
+    expect(String(movedResult.data.recovery)).toContain("not sent");
+    expect(String(movedResult.data.recovery)).toContain("same control context");
+    expect(String(movedResult.data.recovery)).not.toContain("click");
+    expect(String(movedResult.data.recovery)).not.toContain("href");
+    expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
+    expect(String(movedResult.data.recovery)).not.toContain("invalidated the control context");
+    expect(await f.run()).toEqual({});
+  });
+
+  it("requires a fresh sync when target_moved happens before input and the control context is already invalid", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+      await runner.detach?.(7, "stub-attachment");
+      return {
+        code: "permission_denied",
+        message: "The pointer target moved or disappeared",
+        data: { reason: "target_moved", phase: "target", effect_state: "unknown" },
+      };
+    })) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        press_sent: false,
+        context_valid: false,
+      },
+    });
+    expect(String(movedResult.data.recovery)).toMatch(/synchronize/i);
+    expect(String(movedResult.data.recovery)).not.toContain("control context is still valid");
+    expect(String(movedResult.data.recovery)).not.toContain("same control context");
+    expect(await f.run()).toMatchObject({ data: { reason: "control_context_invalid" } });
+    const next = await f.sync();
+    expect(next.context_id).not.toBe(f.first.context_id);
+    expect(await f.run({ context_id: next.context_id })).toEqual({});
+  });
+
+  it("keeps action-neutral recovery when a drag is refused as target_moved before dispatch", async () => {
+    const f = await fixture();
+    const moved = new ActionCheckError(
+      actionError(
+        "target_moved",
+        "The pointer target moved or disappeared; synchronize before acting",
+        "target",
+        "The action was not sent. Inspect the target's current position and retry with the same control context, or synchronize for a fresh observation.",
+      ),
+    );
+    const movedResult = (await f.run(
+      { source: { ref: "e1" }, target: { ref: "e2" } },
+      "tool.drag",
+      async (runner) => {
+        await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+        throw moved;
+      },
+    )) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        dispatched: false,
+      },
+    });
+    expect(String(movedResult.data.recovery)).toContain("The action was not sent");
+    expect(String(movedResult.data.recovery)).toContain("same control context");
+    expect(String(movedResult.data.recovery)).not.toContain("click");
+    expect(String(movedResult.data.recovery)).not.toContain("href");
+    expect(await f.run()).toEqual({});
+  });
+
+  it("keeps control context and action-neutral recovery when hover is refused as target_moved after scrolling", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({ ref: "e1" }, "tool.hover", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { code: string; data: Record<string, unknown> };
+    expect(movedResult).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "target_moved",
+        effect_state: "unknown",
+        dispatched: false,
+        context_valid: true,
+      },
+    });
+    expect(movedResult.data).not.toHaveProperty("observation_valid");
+    expect(String(movedResult.data.recovery)).toContain("The action was not sent");
+    expect(String(movedResult.data.recovery)).toContain("same control context");
+    expect(String(movedResult.data.recovery)).not.toContain("click");
+    expect(String(movedResult.data.recovery)).not.toContain("Never replay an uncertain submission");
+    expect(await f.run()).toEqual({});
+  });
+
+  it("omits dispatched: false when strict-policy hover fails or cancels after mouseMoved", async () => {
+    const f = await fixture("strict");
+    const afterMove = (await f.run({ ref: "e1" }, "tool.hover", async (runner) => {
+      await runner.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 10, y: 20 });
+      f.abort.abort();
+      throw new DOMException("hover aborted", "AbortError");
+    })) as { code: string; data: Record<string, unknown> };
+    expect(afterMove.code).toBe("cancelled");
+    expect(afterMove.data.effect_state).toBe("unknown");
+    expect(afterMove.data).not.toHaveProperty("dispatched");
+  });
+
+  it("does not report observation_valid: false or clobber target recovery on targeted clicks after hover or wheel", async () => {
+    // 1. After a hover clears state.baseline, a targeted click refused as target_covered
+    //    before press must keep its covering-layer recovery and reusable context.
+    const fAfterHover = await fixture();
+    expect(await fAfterHover.run({ ref: "e1" }, "tool.hover")).toEqual({});
+    const coveredAfterHover = (await fAfterHover.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      throw new ActionCheckError(
+        actionError(
+          "target_covered",
+          "The pointer target is covered or unavailable; synchronize before acting",
+          "target",
+          "Inspect or dismiss the covering layer before choosing another action.",
+        ),
+      );
+    })) as { data: Record<string, unknown> };
+    expect(coveredAfterHover.data).toMatchObject({
+      reason: "target_covered",
+      effect_state: "unknown",
+      press_sent: false,
+      context_valid: true,
+    });
+    expect(coveredAfterHover.data).not.toHaveProperty("observation_valid");
+    expect(String(coveredAfterHover.data.recovery)).toContain("covering layer");
+    expect(String(coveredAfterHover.data.recovery)).toContain("control context is still valid");
+    expect(String(coveredAfterHover.data.recovery)).not.toContain("fresh observation");
+    expect(await fAfterHover.run()).toEqual({});
+
+    // 2. After an untargeted wheel consumes state.baseline, a targeted click refused as
+    //    target_moved before press still keeps its targeted position recovery.
+    const fAfterWheel = await fixture();
+    expect(
+      await fAfterWheel.run(
+        { delta_y: 400, observation_id: fAfterWheel.first.observation_id },
+        "tool.wheel",
+      ),
+    ).toEqual({});
+    const movedAfterWheel = (await fAfterWheel.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { data: Record<string, unknown> };
+    expect(movedAfterWheel.data).toMatchObject({
+      reason: "target_moved",
+      effect_state: "unknown",
+      press_sent: false,
+      context_valid: true,
+    });
+    expect(movedAfterWheel.data).not.toHaveProperty("observation_valid");
+    expect(String(movedAfterWheel.data.recovery)).toContain("target's current position");
+    expect(String(movedAfterWheel.data.recovery)).toContain("same control context");
+    expect(await fAfterWheel.run()).toEqual({});
+  });
+
+  it("marks context_valid: false when a same-document route changes before an unsubmitted target_moved refusal", async () => {
+    const f = await fixture();
+    const movedResult = (await f.run({}, "tool.click", async (runner) => {
+      await runner.send(7, "DOM.scrollIntoViewIfNeeded", { backendNodeId: 4 });
+      f.controller.invalidateRoute(7, "https://fixture.test/other-route");
+      await runner.verifyPointerTarget?.(
+        { handle: { tabId: 7, frameId: "frame", loaderId: "loader-1", backendNodeId: 4 } },
+        { x: 10, y: 20 },
+      );
+      return { tab_id: 7 };
+    })) as { data: Record<string, unknown> };
+    expect(movedResult.data).toMatchObject({
+      reason: "target_moved",
+      effect_state: "unknown",
+      press_sent: false,
+      context_valid: false,
+    });
+    expect(String(movedResult.data.recovery)).not.toContain("control context is still valid");
+    expect(await f.run()).toMatchObject({ data: { reason: "control_context_invalid" } });
+  });
+
+  it("marks observation_changed and media changes on unshared Agent Window navigation when observation_id is passed", async () => {
+    const f = await fixture();
+    const media = {
+      id: "hero-video",
+      src: null,
+      currentSrc: "one.webm",
+      srcObject: null,
+      sources: [{ id: "source", src: "one.webm", type: "video/webm", media: "" }],
+    };
+    f.change({ media: [media] }, false);
+    const synced = await f.sync();
+
+    // Passing stale observation_id on an unshared agent tab marks observation optional.
+    expect(
+      await f.run(
+        {
+          context_id: synced.context_id,
+          url: "https://example.test/next",
+          observation_id: "stale-obs",
+        },
+        "tool.navigate",
+      ),
+    ).toMatchObject({
+      data: {
+        reason: "observation_required",
+        agent_navigation_observation_optional: true,
+        effect_state: "none",
+      },
+    });
+
+    // Media source churn on a strict navigation observation reports observation_changed,
+    // not control_context_invalid, and advises omitting observation_id.
+    const rev = f.readFrames.mock.results.at(-1)!.value;
+    const { frames } = await rev;
+    f.change(
+      { media: [{ ...media, currentSrc: "two.webm" }], revision: frames.get(0)!.revision },
+      false,
+    );
+    const mediaRefusal = (await f.run(
+      {
+        context_id: synced.context_id,
+        url: "https://example.test/next",
+        observation_id: synced.observation_id,
+      },
+      "tool.navigate",
+    )) as { data: Record<string, unknown> };
+    expect(mediaRefusal).toMatchObject({
+      data: {
+        reason: "observation_changed",
+        agent_navigation_observation_optional: true,
+        effect_state: "none",
+      },
+    });
+    expect(String(mediaRefusal.data.recovery)).toContain("omit observation_id");
+
+    // Retrying the same navigation on the unshared Agent Window tab with context_id only succeeds.
+    expect(
+      await f.run(
+        {
+          context_id: synced.context_id,
+          url: "https://example.test/next",
+          observation_id: undefined,
+        },
+        "tool.navigate",
+        async (runner) => {
+          await runner.send(7, "Page.navigate", { url: "https://example.test/next" });
+          return { tab_id: 7 };
+        },
+      ),
+    ).toEqual({ tab_id: 7 });
   });
 });

@@ -29,6 +29,14 @@ pub enum Action {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct StepCommand {
+    #[command(flatten)]
+    pub args: StepArgs,
+    #[command(flatten)]
+    pub output: super::PageOutput,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct StepArgs {
     #[arg(long)]
     pub session: Option<String>,
@@ -54,7 +62,7 @@ pub struct StepArgs {
     /// Readiness budget in milliseconds, independent of the action timeout.
     #[arg(long, default_value_t = 5000, value_parser = clap::value_parser!(u32).range(1..=25000))]
     pub wait_timeout_ms: u32,
-    /// Token budget for the post-action VOM observation. Keep the same budget across syncs, steps, and plans to preserve cache reuse.
+    /// Token budget for the post-action VOM observation (0 = unbounded, disables compact preview). Keep the same budget across syncs, steps, and plans to preserve cache reuse.
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
     /// Save the unfiltered combined result, atomically, without overwriting.
@@ -155,6 +163,24 @@ pub(crate) fn prepare(args: &StepArgs) -> anyhow::Result<(Method, Value)> {
         params,
     )
 }
+fn action_shape_hint(action: Action) -> &'static str {
+    match action {
+        Action::Click => r#"click expects {"ref":"eN"} or {"selector":"..."}"#,
+        Action::Press => {
+            r#"press expects {"key":"Enter","ref":"eN"} (ref/selector optional; untargeted needs --observation)"#
+        }
+        Action::Fill => r#"fill expects {"ref":"eN","value":"..."}"#,
+        Action::Hover => r#"hover expects {"ref":"eN"} or {"selector":"..."}"#,
+        Action::Select => r#"select expects {"ref":"eN","values":["..."]}"#,
+        Action::Drag => {
+            r#"drag expects {"source":{"ref":"e1"},"target":{"ref":"e2"}} or {"source":{...},"delta":{"x":0,"y":100}}"#
+        }
+        Action::ScrollTo => r#"scroll-to expects {"ref":"eN"} or {"selector":"..."}"#,
+        Action::Wheel => r#"wheel expects {"delta_y":600,"ref":"eN"} (ref optional)"#,
+        Action::Navigate => r#"navigate expects {"url":"https://..."}"#,
+    }
+}
+
 /// Validate one action's protocol fields against its protocol type.
 pub(crate) fn action_params(
     session: &str,
@@ -186,21 +212,48 @@ pub(crate) fn action_params(
     }
     let result = match action {
         Action::Click => {
-            let parsed: ClickParams =
-                serde_json::from_value(v.clone()).context("invalid action parameters")?;
+            let parsed: ClickParams = serde_json::from_value(v.clone())
+                .context("invalid action parameters")
+                .with_context(|| action_shape_hint(action))?;
             let normalized = serde_json::to_value(&parsed)?;
-            known_keys(&v, &normalized)?;
-            super::orchestration::validate_click_params(&parsed).map_err(anyhow::Error::msg)?;
+            known_keys(&v, &normalized).with_context(|| action_shape_hint(action))?;
+            super::orchestration::validate_click_params(&parsed)
+                .map_err(anyhow::Error::msg)
+                .with_context(|| action_shape_hint(action))?;
             (Method::ToolClick, normalized)
         }
-        Action::Press => (Method::ToolPress, typed::<PressParams>(&v)?),
-        Action::Fill => (Method::ToolFill, typed::<FillParams>(&v)?),
-        Action::Hover => (Method::ToolHover, typed::<HoverParams>(&v)?),
-        Action::Select => (Method::ToolSelect, typed::<SelectParams>(&v)?),
-        Action::Drag => (Method::ToolDrag, typed::<DragParams>(&v)?),
-        Action::ScrollTo => (Method::ToolScrollTo, typed::<ScrollToParams>(&v)?),
-        Action::Wheel => (Method::ToolWheel, typed::<WheelParams>(&v)?),
-        Action::Navigate => (Method::ToolNavigate, typed::<NavigateParams>(&v)?),
+        Action::Press => (
+            Method::ToolPress,
+            typed::<PressParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Fill => (
+            Method::ToolFill,
+            typed::<FillParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Hover => (
+            Method::ToolHover,
+            typed::<HoverParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Select => (
+            Method::ToolSelect,
+            typed::<SelectParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Drag => (
+            Method::ToolDrag,
+            typed::<DragParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::ScrollTo => (
+            Method::ToolScrollTo,
+            typed::<ScrollToParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Wheel => (
+            Method::ToolWheel,
+            typed::<WheelParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
+        Action::Navigate => (
+            Method::ToolNavigate,
+            typed::<NavigateParams>(&v).with_context(|| action_shape_hint(action))?,
+        ),
     };
     match action {
         Action::Navigate | Action::Click => {}
@@ -219,6 +272,22 @@ pub(crate) fn action_params(
     }
     Ok(result)
 }
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum ErrorStyle {
+    #[default]
+    Cli,
+    Mcp,
+}
+
+impl ErrorStyle {
+    pub(crate) fn render(self, error: &CliError) -> Value {
+        match self {
+            Self::Cli => failure(error),
+            Self::Mcp => crate::cli::error::mcp_json_error_value(error),
+        }
+    }
+}
+
 pub(crate) fn failure(error: &CliError) -> Value {
     json!({"message":error.to_string(),"code":error.code(),"data":error.data(),"exit_code":error.exit_code()})
 }
@@ -229,22 +298,27 @@ pub(crate) fn interrupted(error: &CliError) -> bool {
     )
 }
 
+pub(crate) struct AwaitReadyOptions<'a> {
+    pub(crate) session: &'a str,
+    pub(crate) tab: Option<i64>,
+    pub(crate) selector: &'a str,
+    pub(crate) wait_timeout_ms: u32,
+    pub(crate) error_style: ErrorStyle,
+}
+
 /// Wait for a known selector on the action's tab. Returns whether the wait was
 /// interrupted, which ends the operation without a follow-up sync.
 pub(crate) fn await_ready(
-    session: &str,
-    tab: Option<i64>,
-    selector: &str,
-    wait_timeout_ms: u32,
+    opts: AwaitReadyOptions<'_>,
     result: &mut Value,
     exit: &mut u8,
     call: &mut impl FnMut(Method, Value, Duration) -> Result<Value, CliError>,
 ) -> bool {
     let wait = call(
         Method::ToolWaitForElement,
-        json!({"session_id":session,"tab_id":tab,
-        "selector":selector,"state":"visible","timeout_ms":wait_timeout_ms,"poll_ms":100}),
-        business_rpc::ipc_timeout(wait_timeout_ms),
+        json!({"session_id":opts.session,"tab_id":opts.tab,
+        "selector":opts.selector,"state":"visible","timeout_ms":opts.wait_timeout_ms,"poll_ms":100}),
+        business_rpc::ipc_timeout(opts.wait_timeout_ms),
     );
     match wait {
         Ok(wait) => {
@@ -255,7 +329,7 @@ pub(crate) fn await_ready(
             false
         }
         Err(error) => {
-            result["readiness"] = json!({"error":failure(&error)});
+            result["readiness"] = json!({"error":opts.error_style.render(&error)});
             *exit = (*exit).max(error.exit_code());
             interrupted(&error)
         }
@@ -268,6 +342,9 @@ pub(crate) struct PostSyncOptions<'a> {
     pub(crate) tab: Option<i64>,
     pub(crate) max_tokens: Option<u32>,
     pub(crate) hydrate_cache: bool,
+    pub(crate) compact: bool,
+    pub(crate) publish_baseline: bool,
+    pub(crate) error_style: ErrorStyle,
 }
 
 /// The read-only sync that ends an operation, stored as `post` or `post_error`.
@@ -281,7 +358,7 @@ pub(crate) fn post_sync_with_meta(
         Method,
         Value,
         Duration,
-        bool,
+        crate::ipc_client::IpcRequestMeta,
     ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
 ) {
     let mut latest_meta = None;
@@ -300,7 +377,11 @@ pub(crate) fn post_sync_with_meta(
             Method::ToolCooperate,
             serde_json::to_value(params).expect("serializable sync"),
             ipc_timeout,
-            is_sync,
+            crate::ipc_client::IpcRequestMeta {
+                compact_vom: is_sync && opts.hydrate_cache && opts.compact && *exit == 0,
+                publish_baseline: is_sync && opts.publish_baseline,
+                ..crate::ipc_client::IpcRequestMeta::scope(is_sync)
+            },
         )?;
         if is_sync {
             latest_meta = scope_meta;
@@ -316,14 +397,38 @@ pub(crate) fn post_sync_with_meta(
             if value["context_id"].as_str().is_none() {
                 *exit = (*exit).max(1);
             }
+            if opts.compact
+                && value.pointer("/settle/outcome").and_then(Value::as_str) == Some("synchronized")
+                && let Some(obj) = value.as_object_mut()
+            {
+                obj.remove("settle");
+            }
+            if let Some(meta) = latest_meta.as_ref() {
+                if value.get("obs").is_none()
+                    && let Some(obs) = meta.short_obs.as_deref().filter(|s| !s.is_empty())
+                {
+                    value["obs"] = obs.into();
+                }
+                if value.get("ctx").is_none()
+                    && let Some(ctx) = meta.short_ctx.as_deref().filter(|s| !s.is_empty())
+                {
+                    value["ctx"] = ctx.into();
+                }
+            }
             if opts.hydrate_cache {
-                orchestration::hydrate_cached_observation(&mut value, latest_meta.as_ref());
+                let meta = latest_meta.as_ref();
+                let compact = opts.compact && *exit == 0;
+                if compact && orchestration::can_omit_cached_vom(&value, meta) {
+                    value["vom_omitted"] = true.into();
+                } else if !compact || !orchestration::can_return_text_patch(&value, meta) {
+                    orchestration::hydrate_cached_observation(&mut value, meta);
+                }
             }
             result["post"] = value;
         }
         Err(error) => {
             *exit = (*exit).max(error.exit_code());
-            result["post_error"] = failure(&error);
+            result["post_error"] = opts.error_style.render(&error);
         }
     }
 }
@@ -340,6 +445,7 @@ pub(crate) fn run(
     })
 }
 
+#[cfg(test)]
 pub(crate) fn run_with_meta(
     args: &StepArgs,
     method: Method,
@@ -352,6 +458,58 @@ pub(crate) fn run_with_meta(
         bool,
     ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
 ) -> (Value, u8) {
+    run_with_output(
+        args,
+        method,
+        params,
+        hydrate_cache,
+        false,
+        ErrorStyle::Cli,
+        |m, p, t, meta| call(m, p, t, meta.return_scope_meta),
+    )
+}
+
+pub(crate) fn run_mcp_with_meta(
+    args: &StepArgs,
+    method: Method,
+    params: Value,
+    hydrate_cache: bool,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        bool,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
+    run_with_output(
+        args,
+        method,
+        params,
+        hydrate_cache,
+        false,
+        ErrorStyle::Mcp,
+        |m, p, t, meta| call(m, p, t, meta.return_scope_meta),
+    )
+}
+
+fn compact_post(args: &StepArgs, compact: bool) -> bool {
+    compact && args.save_full.is_none() && args.baseline.is_none() && args.match_text.is_empty()
+}
+
+fn run_with_output(
+    args: &StepArgs,
+    method: Method,
+    params: Value,
+    hydrate_cache: bool,
+    compact: bool,
+    error_style: ErrorStyle,
+    mut call: impl FnMut(
+        Method,
+        Value,
+        Duration,
+        crate::ipc_client::IpcRequestMeta,
+    ) -> Result<(Value, Option<crate::ipc_client::ScopeResultMeta>), CliError>,
+) -> (Value, u8) {
     let start = Instant::now();
     let mut pinned_session = args
         .session
@@ -360,12 +518,16 @@ pub(crate) fn run_with_meta(
         .filter(|s| !s.is_empty())
         .map(str::to_owned);
     let action_timeout = orchestration::tool_ipc_timeout(&method, &params);
-    let (action, action_meta) = match call(method, params, action_timeout, pinned_session.is_none())
-    {
+    let (action, action_meta) = match call(
+        method,
+        params,
+        action_timeout,
+        crate::ipc_client::IpcRequestMeta::scope(pinned_session.is_none()),
+    ) {
         Ok((value, meta)) => (value, meta),
         Err(error) => {
             return (
-                json!({"ok":false,"phase":"action","action":{"error":failure(&error)},
+                json!({"ok":false,"phase":"action","action":{"error":error_style.render(&error)},
                 "action_replayed":false,"rpc_calls":1,"elapsed_ms":start.elapsed().as_millis()}),
                 error.exit_code(),
             );
@@ -387,20 +549,23 @@ pub(crate) fn run_with_meta(
     };
     let mut result = json!({"ok":false,"action":{"result":action},"action_replayed":false});
     let mut rpc_calls = 1;
-    let mut counted_call = |method, params, timeout, want_meta| {
+    let mut counted_call = |method, params, timeout, meta| {
         rpc_calls += 1;
-        call(method, params, timeout, want_meta)
+        call(method, params, timeout, meta)
     };
     let session = pinned_session.as_deref().unwrap_or_default();
     if let Some(selector) = &args.until_visible {
         let mut plain_call = |method, params, timeout| {
-            counted_call(method, params, timeout, false).map(|(val, _)| val)
+            counted_call(method, params, timeout, Default::default()).map(|(val, _)| val)
         };
         if await_ready(
-            session,
-            tab,
-            selector,
-            args.wait_timeout_ms,
+            AwaitReadyOptions {
+                session,
+                tab,
+                selector,
+                wait_timeout_ms: args.wait_timeout_ms,
+                error_style,
+            },
             &mut result,
             &mut exit,
             &mut plain_call,
@@ -419,8 +584,11 @@ pub(crate) fn run_with_meta(
             session,
             policy: args.policy,
             tab,
-            max_tokens: args.max_tokens,
+            max_tokens: super::effective_max_tokens(args.max_tokens),
             hydrate_cache,
+            compact: compact_post(args, compact),
+            publish_baseline: hydrate_cache && args.match_text.is_empty(),
+            error_style,
         },
         &mut result,
         &mut exit,
@@ -447,6 +615,7 @@ pub(crate) struct Output<'a> {
     save_full: Option<&'a Path>,
     match_text: &'a [String],
     context_lines: u32,
+    incremental_diff: Option<cooperate::presentation::IncrementalDiff>,
 }
 
 impl<'a> Output<'a> {
@@ -481,6 +650,7 @@ impl<'a> Output<'a> {
             save_full,
             match_text,
             context_lines,
+            incremental_diff: None,
         })
     }
 
@@ -493,7 +663,21 @@ impl<'a> Output<'a> {
         self
     }
 
-    pub(crate) fn finish(self, mut reply: Value, mut exit: u8) -> Result<(), CliError> {
+    pub(crate) fn with_incremental_diff(
+        mut self,
+        diff: Option<cooperate::presentation::IncrementalDiff>,
+    ) -> Self {
+        self.incremental_diff = diff;
+        self
+    }
+
+    pub(crate) fn finish(
+        self,
+        mut reply: Value,
+        mut exit: u8,
+        compact: bool,
+        preview: bool,
+    ) -> Result<(), CliError> {
         if business_rpc::cancel_requested() {
             reply["ok"] = false.into();
             reply["cancelled"] = true.into();
@@ -525,15 +709,25 @@ impl<'a> Output<'a> {
                 }
             }
         }
-        if let Some(post) = reply.get_mut("post")
-            && !self.match_text.is_empty()
-        {
-            cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
+        if let Some(post) = reply.get_mut("post") {
+            if !self.match_text.is_empty() {
+                cooperate::presentation::filter(post, self.match_text, self.context_lines as usize);
+            } else if preview {
+                let diffed = exit == 0
+                    && self.incremental_diff.is_some_and(|diff| {
+                        cooperate::presentation::apply_incremental_diff(post, diff)
+                    });
+                if !diffed {
+                    cooperate::presentation::preview_post(post);
+                }
+            }
         }
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&reply).context("render step result")?
-        );
+        let rendered = if compact {
+            serde_json::to_string(&reply)
+        } else {
+            serde_json::to_string_pretty(&reply)
+        };
+        println!("{}", rendered.context("render step result")?);
         if exit == 0 {
             Ok(())
         } else {
@@ -543,10 +737,13 @@ impl<'a> Output<'a> {
 }
 
 pub fn dispatch(
-    args: StepArgs,
+    command: StepCommand,
     ctx: &business_rpc::ClientContext,
-    _format: Format,
+    format: Format,
 ) -> Result<(), CliError> {
+    let args = command.args;
+    let unbounded = args.max_tokens == Some(0);
+    let compact = command.output.is_compact() && !unbounded;
     let (method, params) = prepare(&args).map_err(CliError::invalid_params)?;
     let session = args.session.as_deref().unwrap_or_default();
     let output = Output::prepare(
@@ -562,40 +759,52 @@ pub fn dispatch(
     let daemon = ensure_daemon().context("ensure daemon is running")?;
     let hydrate_cache = args.baseline.is_none();
     let mut resolved_session: Option<String> = None;
-    let (reply, exit) = run_with_meta(
+    let mut incremental_diff = None;
+    let (reply, exit) = run_with_output(
         &args,
         method,
         params,
         hydrate_cache,
-        |method, params, timeout, want_meta| {
+        compact,
+        ErrorStyle::Cli,
+        |method, params, timeout, meta| {
+            let is_cooperate = method == Method::ToolCooperate;
             let rpc_ctx = if std::mem::take(&mut first_rpc) {
                 &op_ctx
             } else {
                 &aux_ctx
-            };
-            let meta = crate::ipc_client::IpcRequestMeta {
-                return_scope_meta: want_meta,
-                ..Default::default()
             };
             let (val, resp_meta) = rpc_ctx.call_envelope(
                 daemon.sock_path.clone(),
                 "step",
                 method,
                 Some(params),
-                meta,
+                meta.for_daemon(&daemon),
                 timeout,
             )?;
-            if let Some(ref sm) = resp_meta.scope_meta
-                && !sm.session_id.is_empty()
-            {
-                resolved_session = Some(sm.session_id.clone());
+            if let Some(ref sm) = resp_meta.scope_meta {
+                if !sm.session_id.is_empty() {
+                    resolved_session = Some(sm.session_id.clone());
+                }
+                if is_cooperate {
+                    incremental_diff = sm.incremental_diff.clone();
+                }
             }
             Ok((val, resp_meta.scope_meta))
         },
     );
     output
         .with_resolved_session(resolved_session.as_deref())
-        .finish(reply, exit)
+        .with_incremental_diff(incremental_diff)
+        .finish(
+            reply,
+            exit,
+            compact,
+            matches!(format, Format::Human)
+                && compact
+                && args.max_tokens.is_none()
+                && args.baseline.is_none(),
+        )
 }
 
 #[cfg(test)]
@@ -619,7 +828,7 @@ mod tests {
         let super::super::Command::Step(args) = cli.command else {
             panic!()
         };
-        args
+        args.args
     }
     fn err(code: ErrorCode, effect: &str) -> CliError {
         CliError::from_rpc(RpcError {
@@ -628,6 +837,61 @@ mod tests {
             data: Some(json!({"reason":"cooperation_sync_required","effect_state":effect})),
         })
     }
+    #[test]
+    fn compact_post_reuses_complete_pages_after_waits_and_hydrates_for_saves() {
+        use crate::ipc_client::ScopeResultMeta;
+        let run = |args: &StepArgs, truncated: bool, compact: bool, ready: bool| {
+            let (method, params) = prepare(args).unwrap();
+            let (reply, exit) = run_with_output(
+                args,
+                method,
+                params,
+                true,
+                compact,
+                ErrorStyle::Cli,
+                |m, _, _, _| match m {
+                    Method::ToolClick => Ok((json!({"tab_id":7}), None)),
+                    Method::ToolWaitForElement => Ok((json!({"satisfied":ready}), None)),
+                    Method::ToolCooperate => Ok((
+                        json!({
+                            "tab_id":7, "control_policy":"target", "kind":"unchanged",
+                            "context_id":"c", "previous_context_id":"c",
+                            "observation_id":"second", "previous_observation_id":"first",
+                            "history_complete":true, "changes":[]
+                        }),
+                        Some(ScopeResultMeta {
+                            cached_vom: Some("@vom 1".into()),
+                            cache_reusable: true,
+                            cached_vom_truncated: truncated,
+                            ..Default::default()
+                        }),
+                    )),
+                    _ => panic!("unexpected RPC"),
+                },
+            );
+            assert_eq!(exit, u8::from(args.until_visible.is_some() && !ready));
+            reply["post"].clone()
+        };
+        let mut a = args();
+        a.until_visible = None;
+        assert_eq!(run(&a, false, false, true)["observation"]["text"], "@vom 1");
+        let post = run(&a, false, true, true);
+        assert_eq!(post["vom_omitted"], true);
+        assert!(post.get("observation").is_none());
+        assert_eq!(post["previous_observation_id"], "first");
+        assert_eq!(post["observation_id"], "second");
+        assert_eq!(run(&a, true, true, true)["observation"]["text"], "@vom 1");
+        a.match_text.push("Ready".into());
+        assert_eq!(run(&a, false, true, true)["observation"]["text"], "@vom 1");
+        a.match_text.clear();
+        a.save_full = Some("save.json".into());
+        assert_eq!(run(&a, false, true, true)["observation"]["text"], "@vom 1");
+        a.save_full = None;
+        a.until_visible = Some("#ready".into());
+        assert_eq!(run(&a, false, true, true)["vom_omitted"], true);
+        assert_eq!(run(&a, false, true, false)["observation"]["text"], "@vom 1");
+    }
+
     #[test]
     fn one_action_wait_and_sync_are_serial_and_pin_the_actual_tab() {
         let a = args();
@@ -834,7 +1098,17 @@ mod tests {
         std::fs::write(&p, "keep").unwrap();
         let mut a = args();
         a.save_full = Some(p.clone());
-        assert!(dispatch(a, &business_rpc::ClientContext::default(), Format::Json).is_err());
+        assert!(
+            dispatch(
+                StepCommand {
+                    args: a,
+                    output: Default::default()
+                },
+                &business_rpc::ClientContext::default(),
+                Format::Json
+            )
+            .is_err()
+        );
         assert_eq!(std::fs::read_to_string(p).unwrap(), "keep");
     }
     #[test]
@@ -848,6 +1122,10 @@ mod tests {
             (
                 Action::Drag,
                 r#"{"source":{"ref":"e1"},"target":{"ref":"e2"},"mode":"click-move-click"}"#,
+            ),
+            (
+                Action::Drag,
+                r#"{"source":{"ref":"e1"},"delta":{"x":0,"y":100}}"#,
             ),
             (Action::ScrollTo, r#"{"ref":"e1"}"#),
             (Action::Wheel, r#"{"delta_y":100,"delta_x":0}"#),
@@ -969,6 +1247,89 @@ mod tests {
                 (Method::ToolWaitForElement, "sess-a".into(), false),
                 (Method::ToolCooperate, "sess-a".into(), true),
             ]
+        );
+    }
+
+    #[test]
+    fn mcp_step_preserves_mcp_hint_on_action_readiness_and_post_sync_failures() {
+        let mut a1 = args();
+        a1.until_visible = None;
+        let (action_fail, exit1) =
+            run_mcp_with_meta(&a1, Method::ToolClick, json!({}), true, |_, _, _, _| {
+                Err(CliError::from_rpc(RpcError {
+                    code: ErrorCode::PermissionDenied,
+                    message: "moved".into(),
+                    data: Some(json!({
+                        "reason": "target_moved",
+                        "effect_state": "unknown",
+                        "press_sent": false,
+                        "context_valid": true
+                    })),
+                }))
+            });
+        assert_ne!(exit1, 0);
+        assert_eq!(action_fail["phase"], "action");
+        let action_hint = action_fail["action"]["error"]["hint"].as_str().unwrap();
+        assert!(
+            action_hint.contains("bsk_session(action='sync')"),
+            "{action_hint}"
+        );
+        assert!(
+            action_hint.contains("no pointer input was sent"),
+            "{action_hint}"
+        );
+
+        let a2 = args();
+        let (readiness_fail, exit2) = run_mcp_with_meta(
+            &a2,
+            Method::ToolClick,
+            json!({}),
+            true,
+            |method, _, _, _| {
+                if method == Method::ToolWaitForElement {
+                    Err(CliError::from_rpc(RpcError {
+                        code: ErrorCode::PermissionDenied,
+                        message: "tab is not owned".into(),
+                        data: Some(json!({"reason": "agent_window_scope", "effect_state": "none"})),
+                    }))
+                } else {
+                    Ok((json!({"tab_id": 7}), None))
+                }
+            },
+        );
+        assert_ne!(exit2, 0);
+        let ready_hint = readiness_fail["readiness"]["error"]["hint"]
+            .as_str()
+            .unwrap();
+        assert!(
+            ready_hint.contains("bsk_tabs(action='borrow'"),
+            "{ready_hint}"
+        );
+
+        let mut a3 = args();
+        a3.until_visible = None;
+        let (post_fail, exit3) = run_mcp_with_meta(
+            &a3,
+            Method::ToolClick,
+            json!({}),
+            true,
+            |method, _, _, _| {
+                if method == Method::ToolCooperate {
+                    Err(CliError::from_rpc(RpcError {
+                        code: ErrorCode::PermissionDenied,
+                        message: "Cooperation requires an owned tab".into(),
+                        data: Some(json!({"reason": "agent_window_scope", "effect_state": "none"})),
+                    }))
+                } else {
+                    Ok((json!({"tab_id": 7}), None))
+                }
+            },
+        );
+        assert_ne!(exit3, 0);
+        let post_hint = post_fail["post_error"]["hint"].as_str().unwrap();
+        assert!(
+            post_hint.contains("bsk_tabs(action='list', scope='agent')"),
+            "{post_hint}"
         );
     }
 }

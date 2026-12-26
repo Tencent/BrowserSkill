@@ -1,6 +1,7 @@
 import { type CdpRunner, type ChromeTabsApi, delegateCdpRunner } from "@/tools/shared";
 import type { StopReason, TraceV3 } from "@/transport/types";
 import { type DocumentSettleScope, waitForDocumentSettled } from "./document-settle";
+import type { DraftRequest } from "./network-capture";
 import type { RegisteredObservation } from "./observation-capture";
 import { RecordingObservationSession } from "./observation-session";
 import { inferMissingPostStates, SettleController } from "./settle-controller";
@@ -65,9 +66,11 @@ export class RecordingObservationRuntime {
             check(tabId);
             return input.cdp.getMainFrameHandle(tabId, signal);
           },
-          ensureAttachedToUrl: async (tabId, url) => {
+          ensureAttachedToUrl: async (tabId, url, sig) => {
             check(tabId);
-            return input.cdp.ensureAttachedToUrl(tabId, url);
+            return sig !== undefined
+              ? input.cdp.ensureAttachedToUrl(tabId, url, sig)
+              : input.cdp.ensureAttachedToUrl(tabId, url);
           },
         })
       : input.cdp;
@@ -232,6 +235,13 @@ export class RecordingObservationRuntime {
     context.settle.schedule(drafts, draftIndex, scope);
   }
 
+  frameForAction(tabId: number, producerId?: string): string | undefined {
+    const observation = this.#contexts.get(tabId)?.session.cursor.lastSettled;
+    return producerId
+      ? observation?.index.documentScope(producerId)?.frameId
+      : observation?.rootFrameId;
+  }
+
   scheduleSettle(
     tabId: number,
     drafts: RecordingDraftStep[],
@@ -295,6 +305,8 @@ export class RecordingObservationRuntime {
     stoppedBy: StopReason;
     bskVersion: string;
     includeTabSwitches?: boolean;
+    requests?: DraftRequest[];
+    droppedRequests?: number;
   }): TraceV3 {
     return buildTraceV3({
       registry: this.#registry,
@@ -307,6 +319,8 @@ export class RecordingObservationRuntime {
       bskVersion: input.bskVersion,
       redactValues: this.#redactValues,
       includeTabSwitches: input.includeTabSwitches,
+      requests: input.requests,
+      droppedRequests: input.droppedRequests,
     });
   }
 }

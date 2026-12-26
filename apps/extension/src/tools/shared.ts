@@ -62,6 +62,7 @@ export interface ResolvedTargetTab {
   active: boolean;
   url?: string;
   pendingUrl?: string;
+  title?: string;
 }
 
 export type { DialogCursor, FrameDocumentGraphOptions };
@@ -119,9 +120,19 @@ export interface CdpRunner {
     documentElementBackendNodeId: number,
   ): void;
   detach(tabId: number, expectedAttachmentId?: string): Promise<void>;
+  /**
+   * Optional driver-native agent tab close (e.g. Firefox BiDi `browsingContext.close`
+   * with `promptUnload: false`) so `session.stop` does not hang on armed `beforeunload`
+   * dialogs. Returns `true` when the tab was closed by the driver.
+   */
+  closeAgentTab?(sessionId: string, tabId: number): Promise<boolean>;
   getAttachmentId(tabId: number): string | undefined;
   retainTabAttachment(tabId: number): () => void;
-  ensureAttachedToUrl(tabId: number, expectedUrl: string | undefined): Promise<void>;
+  ensureAttachedToUrl(
+    tabId: number,
+    expectedUrl: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void>;
   acquireBackgroundExecution?(sessionId: string, tabId: number): Promise<void>;
   /** Whether this session requests the persistent override, regardless of applied CDP state. */
   ownsBackgroundExecution?(sessionId: string, tabId: number): boolean;
@@ -152,6 +163,7 @@ export interface CdpRunner {
       reason?: "decision_timeout",
     ) => void,
   ): { dispose(): void };
+  ensureNetworkCapture(tabId: number): Promise<void>;
   ensureConsoleCapture(tabId: number, signal?: AbortSignal): Promise<void>;
   consoleEntriesSince(
     tabId: number,
@@ -494,6 +506,7 @@ export function createStubCdpRunner<T extends CdpRunnerStubOverrides>(
       throw new Error("No pending JavaScript dialog");
     },
     onDialogChanged: () => ({ dispose: () => {} }),
+    ensureNetworkCapture: async () => {},
     ensureConsoleCapture: async () => {},
     consoleEntriesSince: (tabId) => ({
       tab_id: tabId,
@@ -915,7 +928,10 @@ export async function resolveTargetTab(
 
 function isExcludedImplicitTarget(ctx: SessionContext, tabId: number): boolean {
   return (
-    ((ctx.pendingRoutingTabs?.has(tabId) ?? false) && !isAgentControlledTab(ctx, tabId)) ||
+    (((ctx.pendingRoutingTabs?.has(tabId) ?? false) ||
+      (ctx.userAddedTabs?.has(tabId) ?? false) ||
+      Boolean(ctx.remote)) &&
+      !isAgentControlledTab(ctx, tabId)) ||
     (ctx.temporaryInputTabs?.has(tabId) ?? false)
   );
 }
@@ -961,6 +977,7 @@ async function resolveVisibleTargetTab(
       active: tab.active === true,
       url: tab.url,
       pendingUrl: tab.pendingUrl,
+      title: tab.title,
     };
   }
   const tabs = await api.query({ active: true, windowId: ctx.agentWindowId });
@@ -997,6 +1014,7 @@ async function resolveVisibleTargetTab(
     active: first.active === true,
     url: first.url,
     pendingUrl: first.pendingUrl,
+    title: first.title,
   };
 }
 
@@ -1066,6 +1084,7 @@ function resolvedTargetFromChromeTab(
     windowId: typeof tab.windowId === "number" ? tab.windowId : fallbackWindowId,
     active: tab.active === true,
     url: tab.url,
+    title: tab.title,
   };
 }
 

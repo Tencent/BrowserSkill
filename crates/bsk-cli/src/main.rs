@@ -54,6 +54,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<(), CliError> {
         Command::Recipe(cmd) => cli::recipe::dispatch(cmd, &cli.flags, &step_ctx, format),
         Command::View(args) => cli::observation_view::dispatch(args, format),
         Command::Daemon(cmd) => cli::daemon::dispatch(cmd).map_err(CliError::Local),
+        Command::Diagnostics(cmd) => cli::diagnostics::dispatch(cmd, format),
         Command::Status => {
             let output = if cli.flags.json {
                 Output::Json
@@ -92,6 +93,7 @@ fn dispatch(cli: Cli, format: Format) -> Result<(), CliError> {
         Command::Mcp(args) => cli::mcp::dispatch(args),
         Command::Session(cmd) => cli::session::dispatch(cmd, &base_ctx, format),
         Command::Browsers => cli::browsers::dispatch(format),
+        Command::Browser(cmd) => cli::browser::dispatch(cmd, format),
         Command::Tab(cmd) => cli::tab::dispatch(cmd, &base_ctx, format),
         Command::Window(cmd) => cli::window::dispatch(cmd, &base_ctx, format),
         Command::Emulate(args) => cli::emulate::dispatch(args, &base_ctx, format),
