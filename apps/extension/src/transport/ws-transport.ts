@@ -1,14 +1,24 @@
 import type { ConnectionStateHandler, Disposable, FrameHandler, Transport } from "./transport";
 import type { ConnectionState, ProtocolFrame } from "./types";
+import { isProtocolFrame } from "./types";
 
 const DEFAULT_INITIAL_DELAY_MS = 1_000;
 const DEFAULT_MAX_DELAY_MS = 5_000;
+// A socket can sit in CONNECTING forever when the daemon never finishes the
+// HTTP upgrade (sleep/wake, half-open proxy). Without a bound the transport
+// stays "connecting", callers skip reconnects, and the extension is silent.
+const DEFAULT_CONNECT_TIMEOUT_MS = 10_000;
 
 export type WebSocketFactory = (url: string) => WebSocket;
 
 export interface ReconnectOptions {
   initialDelayMs?: number;
   maxDelayMs?: number;
+  /**
+   * Upper bound on the physical handshake. A socket still in CONNECTING when
+   * it expires is closed so the normal backoff reconnect can run.
+   */
+  connectTimeoutMs?: number;
 }
 
 export interface WSTransportOptions {
@@ -49,15 +59,17 @@ export class WSTransport implements Transport {
   private authentication: AbortController | null = null;
   private authenticationTimer: ReturnType<typeof setTimeout> | null = null;
   private authFailures = 0;
-  private authBackoffUntil = 0;
+  private authBackoffUntil: number | null = null;
   private readonly initialDelayMs: number;
   private readonly maxDelayMs: number;
+  private readonly connectTimeoutMs: number;
 
   private socket: WebSocket | null = null;
   private currentState: ConnectionState = "disconnected";
   private explicitlyClosed = false;
   private reconnectAttempt = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private connectTimer: ReturnType<typeof setTimeout> | null = null;
   private socketGeneration = 0;
   private connectingPromise: Promise<void> | null = null;
   private resolveConnect: ((value: void) => void) | null = null;
@@ -73,6 +85,7 @@ export class WSTransport implements Transport {
     this.factory = options.webSocketFactory ?? ((url: string) => new WebSocket(url));
     this.initialDelayMs = options.reconnect?.initialDelayMs ?? DEFAULT_INITIAL_DELAY_MS;
     this.maxDelayMs = options.reconnect?.maxDelayMs ?? DEFAULT_MAX_DELAY_MS;
+    this.connectTimeoutMs = options.reconnect?.connectTimeoutMs ?? DEFAULT_CONNECT_TIMEOUT_MS;
   }
 
   get state(): ConnectionState {
@@ -83,18 +96,27 @@ export class WSTransport implements Transport {
   setUrl(url: string): boolean {
     if (url === this.url) return false;
     this.url = url;
+    this.resetAuthenticationBackoff();
+    this.reconnectAttempt = 0;
     return true;
   }
 
   resetAuthenticationBackoff(): void {
-    this.authBackoffUntil = 0;
+    const hadAuthBackoff = this.authBackoffUntil !== null;
+    this.authBackoffUntil = null;
     this.authFailures = 0;
+    if (hadAuthBackoff && this.reconnectTimer && !this.explicitlyClosed) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+      this.reconnectAttempt = 0;
+      this.scheduleReconnect();
+    }
   }
 
   connect(): Promise<void> {
     if (this.currentState === "connected") return Promise.resolve();
 
-    if (Date.now() < this.authBackoffUntil) return Promise.reject(new Error("local_auth_backoff"));
+    if (this.remainingAuthBackoffMs() > 0) return Promise.reject(new Error("local_auth_backoff"));
     this.explicitlyClosed = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -120,6 +142,8 @@ export class WSTransport implements Transport {
 
   async disconnect(): Promise<void> {
     this.explicitlyClosed = true;
+    this.resetAuthenticationBackoff();
+    this.clearConnectTimer();
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -198,13 +222,16 @@ export class WSTransport implements Transport {
     this.setState("connecting");
     const generation = ++this.socketGeneration;
     this.socket = socket;
+    this.startConnectTimer(socket, generation);
 
     socket.addEventListener("open", () => {
+      this.clearConnectTimer();
       if (!this.isCurrentSocket(socket, generation)) return;
       const connected = () => {
         if (!this.isCurrentSocket(socket, generation)) return;
         if (socket.readyState !== 1) {
-          failed(new Error("Connection closed during authentication"));
+          this.endAuthentication();
+          this.handleClose(socket, generation, {});
           return;
         }
         this.endAuthentication();
@@ -220,7 +247,8 @@ export class WSTransport implements Transport {
       const failed = (error: unknown) => {
         if (!this.isCurrentSocket(socket, generation)) return;
         this.onAuthenticationError?.();
-        this.authBackoffUntil = Date.now() + Math.min(30_000 * 2 ** this.authFailures++, 300_000);
+        this.authBackoffUntil =
+          monotonicNow() + Math.min(30_000 * 2 ** this.authFailures++, 300_000);
         this.endAuthentication();
         const reject = this.rejectConnect;
         this.resolveConnect = null;
@@ -264,9 +292,9 @@ export class WSTransport implements Transport {
 
   private handleInbound(data: unknown): void {
     if (typeof data !== "string") return;
-    let parsed: ProtocolFrame;
+    let parsed: unknown;
     try {
-      parsed = JSON.parse(data) as ProtocolFrame;
+      parsed = JSON.parse(data);
     } catch {
       return;
     }
@@ -280,10 +308,11 @@ export class WSTransport implements Transport {
     ) {
       this.onAuthenticationError?.();
       this.authFailures += 1;
-      this.authBackoffUntil = Date.now() + 30_000;
+      this.authBackoffUntil = monotonicNow() + 30_000;
       this.socket?.close();
       return;
     }
+    if (!isProtocolFrame(parsed)) return;
     for (const h of this.messageHandlers) {
       try {
         h(parsed);
@@ -294,6 +323,7 @@ export class WSTransport implements Transport {
   }
 
   private handleClose(socket: WebSocket, generation: number, _ev: CloseLikeEvent): void {
+    this.clearConnectTimer();
     if (!this.isCurrentSocket(socket, generation)) return;
     // Let the authenticator observe close and settle its failure before
     // reconnecting. Its total timeout bounds an unresponsive hook.
@@ -308,20 +338,66 @@ export class WSTransport implements Transport {
     this.scheduleReconnect();
   }
 
+  private remainingAuthBackoffMs(): number {
+    if (this.authBackoffUntil === null) return 0;
+    const remaining = this.authBackoffUntil - monotonicNow();
+    if (remaining <= 0) {
+      this.authBackoffUntil = null;
+      return 0;
+    }
+    return remaining;
+  }
+
   private scheduleReconnect(): void {
     if (this.reconnectTimer) return;
     const delay = Math.max(
-      this.authBackoffUntil - Date.now(),
+      this.remainingAuthBackoffMs(),
       Math.min(this.initialDelayMs * 2 ** this.reconnectAttempt, this.maxDelayMs),
     );
     this.reconnectAttempt += 1;
-    this.reconnectTimer = setTimeout(() => {
-      this.reconnectTimer = null;
-      if (this.explicitlyClosed) return;
-      void this.connect().catch((err) => {
-        console.debug("[WSTransport] reconnect attempt failed", err);
-      });
-    }, delay);
+    this.armReconnectTimer(delay);
+  }
+
+  private armReconnectTimer(delay: number): void {
+    this.reconnectTimer = setTimeout(
+      () => {
+        this.reconnectTimer = null;
+        if (this.explicitlyClosed) return;
+        const remainingAuthBackoff = this.remainingAuthBackoffMs();
+        if (remainingAuthBackoff > 0) {
+          // OS/browser timer coalescing can fire slightly early; wait out the
+          // remaining backoff instead of letting connect() reject and stall.
+          this.armReconnectTimer(Math.ceil(remainingAuthBackoff));
+          return;
+        }
+        void this.connect().catch((err) => {
+          console.debug("[WSTransport] reconnect attempt failed", err);
+        });
+      },
+      Math.max(0, Math.ceil(delay)),
+    );
+  }
+
+  private startConnectTimer(socket: WebSocket, generation: number): void {
+    this.clearConnectTimer();
+    this.connectTimer = setTimeout(() => {
+      this.connectTimer = null;
+      if (!this.isCurrentSocket(socket, generation)) return;
+      if (socket.readyState === 1 /* OPEN */) return;
+      // Still CONNECTING (or already CLOSING): drop the socket and let the
+      // regular close path schedule the next attempt.
+      try {
+        socket.close();
+      } catch {
+        // ignore
+      }
+      this.handleClose(socket, generation, {});
+    }, this.connectTimeoutMs);
+  }
+
+  private clearConnectTimer(): void {
+    if (this.connectTimer) clearTimeout(this.connectTimer);
+    this.connectTimer = null;
   }
 
   private endAuthentication(): void {
@@ -346,6 +422,12 @@ export class WSTransport implements Transport {
       }
     }
   }
+}
+
+function monotonicNow(): number {
+  return typeof performance !== "undefined" && typeof performance.now === "function"
+    ? performance.now()
+    : Date.now();
 }
 
 function wellFormed(_key: string, value: unknown): unknown {

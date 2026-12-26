@@ -26,6 +26,21 @@ optional `expect`. Actions are `click`, `fill`, `select`, `press`, `hover`, `scr
 for a condition that later steps need. `_` and `-` are interchangeable in these names.
 A plan holds 1 to 20 steps.
 
+`bsk plan` and `bsk_plan` are available by default. In MCP, call `bsk_plan` directly:
+
+```json
+{"session":"abcd","context":"CURRENT","steps":[
+  {"action":"fill","ref":"@e3","value":"Ada"},
+  {"action":"select","ref":"@e4","values":["CN"]}
+]}
+```
+
+Use `context` and, for an untargeted first step, `observation` on the outer `bsk_plan`
+call. Steps use protocol names such as `ref` and `timeout_ms`; put `expect` on the
+step it protects. `until_visible`, `wait_timeout_ms`, and `max_tokens` (`--max-tokens`
+on CLI) work on `bsk_plan` as with `bsk_interact`; `--save-full` and `--baseline` are
+CLI options on `bsk plan`.
+
 ## Reply
 
 ```json
@@ -57,7 +72,7 @@ belongs in its own call after reading the state, unless `expect` protects its fa
 
 ## Limits
 
-- Steps share one control context, which requires target policy and daemon protocol 1.8.
+- Steps share one control context, which requires target policy (supported by protocol 2.0 peers).
   Under strict policy a context authorizes one action, so a plan stops after its first step.
 - A strict observation authorizes one action on the page as observed, so only the first
   step may be untargeted, and it needs `--observation`.

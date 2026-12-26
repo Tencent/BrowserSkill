@@ -156,4 +156,108 @@ describe("matchObservationTarget", () => {
     });
     expect(target.ref).toBe("e2");
   });
+
+  it("prefers the only ref with the captured name over a rect match that another element now fills", () => {
+    // Typing "bob" into a live filter left Bob's row where Alice's row was observed.
+    const rows = observation(
+      [node(41, "root"), { ...node(42, "root"), rect: { x: 10, y: 60, w: 100, h: 30 } }],
+      [
+        {
+          ref: "e1",
+          backendNodeId: 41,
+          role: "checkbox",
+          name: "Select Alice",
+          ctx: "Alice",
+          line: 1,
+        },
+        { ref: "e2", backendNodeId: 42, role: "checkbox", name: "Select Bob", ctx: "Bob", line: 2 },
+      ],
+    );
+    const target = matchObservationTarget({
+      observation: rows,
+      hint: { geometry: { rect: { x: 10, y: 20, w: 100, h: 30 }, tag: "button" } },
+      fallback: { tag: "button", role: "checkbox", name: "Select Bob" },
+    });
+    expect(target).toEqual({ ref: "e2", role: "checkbox", name: "Select Bob", ctx: "Bob" });
+  });
+
+  it("keeps a rect match whose name differs when no other ref carries the captured name", () => {
+    // The capture path prefers `title`, the snapshot uses the content: one element, two names.
+    const target = matchObservationTarget({
+      observation: observation(
+        [node(42, "root")],
+        [{ ref: "e1", backendNodeId: 42, role: "link", name: "Cart (2)", line: 1 }],
+      ),
+      hint: { geometry: { rect: { x: 10, y: 20, w: 100, h: 30 }, tag: "button" } },
+      fallback: { tag: "button", role: "link", name: "View your shopping cart" },
+    });
+    expect(target).toEqual({ ref: "e1", role: "link", name: "Cart (2)" });
+  });
+
+  // The page scrolled, or the field changed size while it was typed in, after the observation.
+  const moved = { rect: { x: 10, y: 400, w: 100, h: 30 }, tag: "button" };
+
+  it("matches the only same-tag ref with the target's role and name when no rect matches", () => {
+    const target = matchObservationTarget({
+      observation: observation(
+        [node(41, "root"), node(42, "root", 200)],
+        [
+          { ref: "e1", backendNodeId: 41, role: "button", name: "保存", line: 1 },
+          { ref: "e2", backendNodeId: 42, role: "button", name: "取消", line: 2 },
+        ],
+      ),
+      hint: { geometry: moved },
+      fallback: { tag: "button", role: "button", name: "取消" },
+    });
+    expect(target).toEqual({ ref: "e2", role: "button", name: "取消" });
+  });
+
+  it("stays unmatched when no rect matches and the name is shared or missing", () => {
+    const twoSaves = observation(
+      [node(41, "root"), node(42, "root", 200)],
+      [
+        { ref: "e1", backendNodeId: 41, role: "button", name: "保存", line: 1 },
+        { ref: "e2", backendNodeId: 42, role: "button", name: "保存", line: 2 },
+      ],
+    );
+    expect(
+      matchObservationTarget({
+        observation: twoSaves,
+        hint: { geometry: moved },
+        fallback: { tag: "button", role: "button", name: "保存" },
+      }).unmatched,
+    ).toBe(true);
+
+    const oneButton = observation(
+      [node(41, "root")],
+      [{ ref: "e1", backendNodeId: 41, role: "button", line: 1 }],
+    );
+    expect(
+      matchObservationTarget({
+        observation: oneButton,
+        hint: { geometry: moved },
+        fallback: { tag: "button", role: "button" },
+      }).unmatched,
+    ).toBe(true);
+  });
+
+  it("does not use a name match from another frame or another tag when no rect matches", () => {
+    const refs = [
+      { ref: "e1", backendNodeId: 41, frameId: "child", role: "link", name: "保存", line: 1 },
+    ];
+    expect(
+      matchObservationTarget({
+        observation: observation([node(41, "child")], refs),
+        hint: { geometry: moved },
+        fallback: { tag: "button", role: "link", name: "保存" },
+      }).unmatched,
+    ).toBe(true);
+    expect(
+      matchObservationTarget({
+        observation: observation([node(41, "child")], refs),
+        hint: { frameId: "child", geometry: { ...moved, tag: "a" } },
+        fallback: { tag: "a", role: "link", name: "保存" },
+      }).unmatched,
+    ).toBe(true);
+  });
 });

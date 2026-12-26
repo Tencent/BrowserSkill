@@ -1,10 +1,10 @@
 // @vitest-environment node
-// Opt in with BSK_CLICK_CHROME. Owns its browser, profile and local fixture server.
+// Opt in with BSK_TEST_CHROME. Owns its browser, profile and local fixture server.
 
 import { writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { describe, expect, it, vi } from "vitest";
-import { type CdpDebuggee, type CdpDebuggerApi, ChromiumCdp } from "@/browser-driver/chromium-cdp";
+import { type CdpDebuggerApi, ChromiumCdp } from "@/browser-driver/chromium-cdp";
 import { SessionManager } from "@/session-manager/manager";
 import { handleClick } from "@/tools/interaction";
 import { DebugManager } from "../manager";
@@ -15,9 +15,9 @@ type Send = <T = Record<string, unknown>>(
   sessionId?: string,
 ) => Promise<T>;
 type Event = { sessionId?: string; method: string; params?: Record<string, unknown> };
-type Listener = (source: CdpDebuggee, method: string, params: unknown) => void;
+type Listener = Parameters<CdpDebuggerApi["onEvent"]["addListener"]>[0];
 
-describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging", () => {
+describe.skipIf(!process.env.BSK_TEST_CHROME)("real browser website debugging", () => {
   it("captures and verifies an HTTP 200 business failure, redirects, iframe requests and cleanup", async () => {
     let fixed = false;
     const server = createServer((request, response) => {
@@ -65,7 +65,7 @@ describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging",
         return;
       }
       response.setHeader("Content-Type", "text/html");
-      response.end(`<!doctype html><title>Debug fixture</title><label for="name">Nickname</label><input id="name" name="name" value="Alice"><input id="password" type="password" value="manual-private"><button id="save">Save</button><p role="status" id="result">Ready</p><iframe src="http://localhost:${(server.address() as { port: number }).port}/frame"></iframe><script>
+      response.end(`<!doctype html><title>Debug fixture</title><label for="name">Nickname</label><input id="name" name="name" value="Alice"><input id="password" type="password" value="manual-private"><textarea name="private_key"></textarea><input name="passphrase"><input name="public_key"><button id="save">Save</button><p role="status" id="result">Ready</p><iframe src="http://localhost:${(server.address() as { port: number }).port}/frame"></iframe><script>
         if(performance.getEntriesByType('navigation')[0]?.type==='reload') { document.querySelector('#name').value=''; setTimeout(()=>{document.querySelector('#name').value='Alice'},800); }
         document.querySelector('#save').onclick=async()=>{
           if(document.querySelector('#name').value==='Bob') {
@@ -91,7 +91,7 @@ describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging",
       let onEvent: ((event: Event) => void) | undefined;
       await withChrome(
         {
-          executable: process.env.BSK_CLICK_CHROME,
+          executable: process.env.BSK_TEST_CHROME,
           deviceScale: 1,
           zoom: 1,
           startupTimeout: 30000,
@@ -107,6 +107,7 @@ describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging",
           });
           const listeners = new Set<Listener>();
           const children = new Set<string>();
+          const observed: unknown[] = [];
           onEvent = (event) => {
             if (
               event.sessionId !== sessionId &&
@@ -115,6 +116,7 @@ describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging",
               return;
             if (event.method === "Target.attachedToTarget")
               children.add(event.params?.sessionId as string);
+            if (event.method === "Runtime.bindingCalled") observed.push(event.params?.payload);
             const source = {
               tabId: 7,
               ...(event.sessionId !== sessionId ? { sessionId: event.sessionId } : {}),
@@ -385,6 +387,10 @@ describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging",
                 (item) => item.source === "human" && item.method === "tool.reload",
               ),
             ).toBe(true);
+            for (const name of ["private_key", "passphrase", "public_key"]) {
+              await evaluate(`document.querySelector('[name=${name}]').focus();true`);
+              await send("Input.insertText", { text: `typed ${name}` }, sessionId);
+            }
             await evaluate(
               "document.querySelector('#name').focus();document.querySelector('#name').select();true",
             );
@@ -422,6 +428,12 @@ describe.skipIf(!process.env.BSK_CLICK_CHROME)("real browser website debugging",
               finalRecord.operations.at(-1)?.after?.fields?.find((field) => field.name === "name")
                 ?.value,
             ).toBe("Pending edit");
+            // The page filters typed values first and storage filters them again; check both.
+            for (const evidence of [observed.join("\n"), JSON.stringify(finalRecord)]) {
+              expect(evidence).not.toContain("typed private_key");
+              expect(evidence).not.toContain("typed passphrase");
+              expect(evidence).toContain("typed public_key");
+            }
             if (process.env.BSK_DEBUG_RECORD_PATH) {
               const details = await Promise.all(
                 finalRecord.operations.map((operation) =>

@@ -1,6 +1,7 @@
-import type { CdpRunner, ChromeTabsApi } from "@/tools/shared";
+import { type CdpRunner, type ChromeTabsApi, delegateCdpRunner } from "@/tools/shared";
 import type { StopReason, TraceV3 } from "@/transport/types";
 import { type DocumentSettleScope, waitForDocumentSettled } from "./document-settle";
+import type { DraftRequest } from "./network-capture";
 import type { RegisteredObservation } from "./observation-capture";
 import { RecordingObservationSession } from "./observation-session";
 import { inferMissingPostStates, SettleController } from "./settle-controller";
@@ -46,32 +47,32 @@ export class RecordingObservationRuntime {
     // Wrap only the operations used by observation capture. Cleanup still uses
     // the original CDP connection, so cancellation cannot prevent detaching.
     this.#cdp = input.isTabAllowed
-      ? {
-          send: async (tabId, method, params) => {
+      ? delegateCdpRunner(input.cdp, {
+          send: async (tabId, method, params, signal) => {
             check(tabId);
-            return input.cdp.send(tabId, method, params);
+            return input.cdp.send(tabId, method, params, signal);
           },
-          sendToTarget: input.cdp.sendToTarget
-            ? async (target, method, params) => {
-                check(target.tabId);
-                return input.cdp.sendToTarget!(target, method, params);
-              }
-            : undefined,
-          getFrameGraph: input.cdp.getFrameGraph
-            ? async (tabId) => {
-                check(tabId);
-                return input.cdp.getFrameGraph!(tabId);
-              }
-            : undefined,
-          getAttachmentId: input.cdp.getAttachmentId?.bind(input.cdp),
-          ensureAttachedToUrl: input.cdp.ensureAttachedToUrl
-            ? async (tabId, url) => {
-                check(tabId);
-                return input.cdp.ensureAttachedToUrl!(tabId, url);
-              }
-            : undefined,
-          onEvent: input.cdp.onEvent?.bind(input.cdp),
-        }
+          sendToFrame: async (handle, method, params, options) => {
+            check(handle.tabId);
+            return input.cdp.sendToFrame(handle, method, params, options);
+          },
+          getFrameDocuments: async (tabId, signal, options) => {
+            check(tabId);
+            return options !== undefined
+              ? input.cdp.getFrameDocuments(tabId, signal, options)
+              : input.cdp.getFrameDocuments(tabId, signal);
+          },
+          getMainFrameHandle: async (tabId, signal) => {
+            check(tabId);
+            return input.cdp.getMainFrameHandle(tabId, signal);
+          },
+          ensureAttachedToUrl: async (tabId, url, sig) => {
+            check(tabId);
+            return sig !== undefined
+              ? input.cdp.ensureAttachedToUrl(tabId, url, sig)
+              : input.cdp.ensureAttachedToUrl(tabId, url);
+          },
+        })
       : input.cdp;
     this.#tabsApi = input.tabsApi;
     this.#maxTokens = input.maxTokens;
@@ -234,6 +235,13 @@ export class RecordingObservationRuntime {
     context.settle.schedule(drafts, draftIndex, scope);
   }
 
+  frameForAction(tabId: number, producerId?: string): string | undefined {
+    const observation = this.#contexts.get(tabId)?.session.cursor.lastSettled;
+    return producerId
+      ? observation?.index.documentScope(producerId)?.frameId
+      : observation?.rootFrameId;
+  }
+
   scheduleSettle(
     tabId: number,
     drafts: RecordingDraftStep[],
@@ -297,6 +305,8 @@ export class RecordingObservationRuntime {
     stoppedBy: StopReason;
     bskVersion: string;
     includeTabSwitches?: boolean;
+    requests?: DraftRequest[];
+    droppedRequests?: number;
   }): TraceV3 {
     return buildTraceV3({
       registry: this.#registry,
@@ -309,6 +319,8 @@ export class RecordingObservationRuntime {
       bskVersion: input.bskVersion,
       redactValues: this.#redactValues,
       includeTabSwitches: input.includeTabSwitches,
+      requests: input.requests,
+      droppedRequests: input.droppedRequests,
     });
   }
 }

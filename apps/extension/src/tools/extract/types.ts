@@ -91,6 +91,9 @@ export interface CollectorOptions {
   max_columns: number;
   max_bytes: number;
   timeout_ms: number;
+  /** Set by validateExtract: the collector is serialised into the page and cannot import the selector. */
+  sensitive: string;
+  overlaySelector?: string;
 }
 export interface RawCell {
   text: string | null;

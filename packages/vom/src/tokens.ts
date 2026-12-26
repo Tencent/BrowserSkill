@@ -58,7 +58,7 @@ const TRADITIONAL_ONLY = new Set(
  * curves (which would treat `navigation` on a non-English page as foreign).
  */
 const VOM_WORDS = new Map<string, number>();
-for (const word of "alert article banner button canvas cell checkbox checked complementary ctx definition dialog directory disabled document empty feed figure filled first focus form generic grid group heading hover iframe img layers link list main menu mixed more navigation nodes none option page paragraph placeholder presentation radio region row scrollbar search section separator slider status switch tab table term textarea textbox toolbar tooltip tree unchecked view vom".split(
+for (const word of "alert article banner button canvas cell checkbox checked complementary ctx definition dialog directory disabled document empty feed figure filled first focus form generic grid group heading hover iframe img layers link list main menu mixed more navigation nodes none option page paragraph placeholder presentation radio readonly region row scrollbar search section separator slider status switch tab table term textarea textbox toolbar tooltip tree unchecked view vom".split(
   " ",
 ))
   VOM_WORDS.set(word, 1);
@@ -255,9 +255,10 @@ function pieceCost(piece: string, english: boolean, traditional: boolean): numbe
       continue;
     }
     const start = i;
-    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < piece.length) {
-      cp = ((cp - 0xd800) << 10) + (piece.charCodeAt(++i) - 0xdc00) + 0x10000;
-    }
+    // codePointAt combines only valid pairs; a lone surrogate must not consume
+    // the next symbol or produce a value outside the Unicode range.
+    cp = piece.codePointAt(i)!;
+    if (cp > 0xffff) i++;
     if (isHan(cp)) han++;
     else if (isKana(cp)) kana++;
     else if (isHangul(cp)) hangul++;

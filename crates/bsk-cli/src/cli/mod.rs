@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 mod atomic_output;
+pub mod browser;
 pub mod browser_wait;
 pub mod browsers;
 pub mod business_rpc;
@@ -10,6 +11,7 @@ pub mod console;
 pub mod cooperate;
 pub mod daemon;
 pub mod debug;
+pub mod diagnostics;
 pub mod dialog_control;
 pub mod dialogs;
 pub mod doctor;
@@ -25,14 +27,16 @@ pub mod human_loop;
 pub mod install_skill;
 pub mod interaction;
 pub(crate) mod interaction_policy;
+pub mod ledger;
+pub mod lifecycle;
 pub mod logs;
 pub mod mcp;
 pub mod navigate;
 pub mod network;
 pub mod observation_view;
 pub mod observe;
+pub mod orchestration;
 pub mod plan;
-pub(crate) mod protocol;
 pub mod read;
 pub mod recipe;
 pub mod record;
@@ -86,9 +90,36 @@ use crate::cli::window::WindowCmd;
 /// IPC connection first.
 pub const TOOL_IPC_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// Output policy for CLI commands that return a page observation.
+#[derive(Debug, Clone, Args, Default)]
+pub struct PageOutput {
+    /// Use compact output (default). Keep the preceding page for unchanged and text patch replies.
+    #[arg(long, conflicts_with = "full")]
+    pub compact: bool,
+
+    /// Disable compaction and restore expanded JSON. Human open/sync index pages over 8 KiB.
+    #[arg(long, visible_alias = "no-compact")]
+    pub full: bool,
+}
+
+impl PageOutput {
+    pub fn is_compact(&self) -> bool {
+        self.compact || !self.full
+    }
+}
+
+/// Normalize CLI `--max-tokens`: `Some(0)` requests an unbounded observation
+/// (omits `max_tokens` from protocol params). Human output limits still apply.
+pub(crate) fn effective_max_tokens(raw: Option<u32>) -> Option<u32> {
+    raw.filter(|&n| n > 0)
+}
+
 /// Global flags shared by every subcommand.
 #[derive(Debug, Clone, Args, Default)]
 pub struct GlobalFlags {
+    /// Explicit caller scope name for multi-agent session isolation.
+    #[arg(long)]
+    pub scope: Option<String>,
     /// Control context returned by cooperate sync. Required for shared-tab actions.
     #[arg(long, global = true)]
     pub context: Option<String>,
@@ -136,6 +167,14 @@ pub struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub enum Command {
+    /// Start or reuse a scoped session, navigate to a URL, and return a settled VOM snapshot.
+    Open(lifecycle::OpenArgs),
+    /// Synchronize the active tab's VOM snapshot and refresh its short context alias.
+    Sync(lifecycle::SyncArgs),
+    /// Stop the active session, return borrowed tabs, and detach the debugger immediately.
+    Close(lifecycle::CloseArgs),
+    /// Inspect or manually reconcile pending `UNKNOWN` actions in the Intent WAL.
+    Ledger(ledger::LedgerCmd),
     /// Decide native JavaScript dialogs (alert, confirm, prompt, beforeunload).
     Dialog(dialog_control::DialogCmd),
     /// Retrieve or cancel the original operation suspended by a native dialog.
@@ -143,11 +182,10 @@ pub enum Command {
     /// Cooperate with a person on the same browser tab.
     Cooperate(cooperate::CooperateArgs),
     /// Execute one action, await a known condition, and return synchronized state.
-    Step(step::StepArgs),
+    Step(step::StepCommand),
     /// Run several decided actions in order, stop at the first failure, and return synchronized state.
     Plan(plan::PlanArgs),
-    /// Replay a saved flow without a model turn per step (experimental: BSK_RECIPES=1).
-    #[command(hide = true)]
+    /// Replay a saved, reviewed flow without a model turn per step.
     Recipe(recipe::RecipeCmd),
     /// Read a saved observation locally, without refreshing refs or contacting the browser.
     View(observation_view::ViewArgs),
@@ -160,6 +198,10 @@ pub enum Command {
 
     /// Run diagnostics + repair hints.
     Doctor,
+
+    /// Collect local CLI and daemon diagnostics, even when disconnected.
+    #[command(subcommand)]
+    Diagnostics(diagnostics::DiagnosticsCmd),
 
     /// Install the browser-skill agent skill into local agent harnesses.
     #[command(name = "install-skill")]
@@ -179,6 +221,9 @@ pub enum Command {
 
     /// List connected browsers.
     Browsers,
+
+    /// Manage Firefox enhanced mode (enable, status, restore normal mode).
+    Browser(browser::BrowserCmd),
 
     /// Tab management commands.
     Tab(TabCmd),
@@ -216,14 +261,15 @@ pub enum Command {
     Extract(extract::ExtractArgs),
 
     /// Navigate the Agent Window's tab to a URL.
+    #[command(alias = "goto")]
     Navigate(NavigateCommand),
 
     /// Step back in history one entry.
-    #[command(name = "navigate-back")]
+    #[command(name = "navigate-back", alias = "back")]
     NavigateBack(NavigateHistoryArgs),
 
     /// Step forward in history one entry.
-    #[command(name = "navigate-forward")]
+    #[command(name = "navigate-forward", alias = "forward")]
     NavigateForward(NavigateHistoryArgs),
 
     /// Reload the current tab.
@@ -242,7 +288,7 @@ pub enum Command {
     Drag(drag::DragArgs),
 
     /// Scroll a snapshot ref or CSS selector into the visible viewport.
-    #[command(name = "scroll-to")]
+    #[command(name = "scroll-to", alias = "scroll")]
     ScrollTo(ScrollToArgs),
 
     /// Focus a snapshot ref or CSS selector.
@@ -267,6 +313,7 @@ pub enum Command {
     Download(DownloadArgs),
 
     /// Execute arbitrary JavaScript (strict observation required). For passive DOM data use read/extract.
+    #[command(aliases = ["eval", "js"])]
     Evaluate(EvaluateArgs),
 
     /// Wait for a page-lifecycle event.
@@ -274,7 +321,7 @@ pub enum Command {
     WaitForNavigation(WaitForNavigationArgs),
 
     /// Wait until an element becomes visible / hidden / attached / detached.
-    #[command(name = "wait-for-element")]
+    #[command(name = "wait-for-element", alias = "wait")]
     WaitForElement(WaitForElementArgs),
 
     /// Sleep for a duration on the daemon side.
@@ -300,6 +347,118 @@ pub struct LogsCmd {
     /// Number of trailing lines to print before following (default 200).
     #[arg(short = 'n', long, default_value_t = 200)]
     pub lines: usize,
+}
+
+impl GlobalFlags {
+    pub fn has_any_evidence(&self) -> bool {
+        self.context.is_some()
+            || !self.depends_on.is_empty()
+            || self.observation.is_some()
+            || self.expect.is_some()
+    }
+}
+
+fn command_caller_action_metadata_policy(command: &Command) -> bsk_protocol::ActionMetadataPolicy {
+    use bsk_protocol::{ActionMetadataPolicy, Method};
+    let (method, params) = match command {
+        // `open` and `step` wrap a guarded browser action (`tool.navigate` / inner step action).
+        Command::Open(_) | Command::Step(_) => (Method::ToolNavigate, None),
+        Command::Upload(_) => (Method::ToolUpload, None),
+        Command::Download(_) => (Method::ToolDownload, None),
+        Command::Screenshot(args) => (
+            if args.full_page {
+                Method::ToolScreenshotFullPage
+            } else {
+                Method::ToolScreenshot
+            },
+            None,
+        ),
+        Command::Navigate(_) => (Method::ToolNavigate, None),
+        Command::NavigateBack(_) => (Method::ToolNavigateBack, None),
+        Command::NavigateForward(_) => (Method::ToolNavigateForward, None),
+        Command::Reload(_) => (Method::ToolReload, None),
+        Command::Click(_) => (Method::ToolClick, None),
+        Command::Hover(_) => (Method::ToolHover, None),
+        Command::Drag(_) => (Method::ToolDrag, None),
+        Command::Wheel(_) => (Method::ToolWheel, None),
+        Command::ScrollTo(_) => (Method::ToolScrollTo, None),
+        Command::Focus(_) => (Method::ToolFocus, None),
+        Command::Blur(_) => (Method::ToolBlur, None),
+        Command::Fill(_) => (Method::ToolFill, None),
+        Command::Press(_) => (Method::ToolPress, None),
+        Command::Select(_) => (Method::ToolSelect, None),
+        Command::Evaluate(_) => (Method::ToolEvaluate, None),
+        Command::Emulate(_) => (Method::ToolEmulate, None),
+        Command::Window(WindowCmd {
+            sub: window::WindowSub::Resize(_),
+        }) => (Method::ToolWindowResize, None),
+        Command::Tab(TabCmd {
+            sub: tab::TabSub::Close(_),
+        }) => (Method::ToolTabClose, None),
+        Command::Observe(args) => (
+            Method::ToolObserve,
+            Some(serde_json::json!({ "probe_hover": args.probe_hover })),
+        ),
+        Command::Debug(args) => (
+            Method::ToolDebug,
+            Some(serde_json::json!({ "action": args.action })),
+        ),
+        Command::Read(_) => (Method::ToolRead, None),
+        Command::Snapshot(_) => (Method::ToolSnapshot, None),
+        Command::Console(_) => (Method::ToolConsole, None),
+        Command::Network(_) => (Method::ToolNetwork, None),
+        Command::GetHtml(_) => (Method::ToolGetHtml, None),
+        Command::Extract(_) => (Method::ToolExtract, None),
+        Command::WaitForNavigation(_) => (Method::ToolWaitForNavigation, None),
+        Command::WaitForElement(_) => (Method::ToolWaitForElement, None),
+        Command::WaitMs(_) => (Method::ToolWaitMs, None),
+        Command::RequestHelp(_) => (Method::ToolRequestHelp, None),
+        _ => return ActionMetadataPolicy::None,
+    };
+    method.caller_action_metadata_policy_with_params(params.as_ref())
+}
+
+/// Fail closed when caller action conditions are supplied to commands that never verify them.
+pub fn validate_command_evidence(
+    command: &Command,
+    flags: &GlobalFlags,
+) -> Result<(), error::CliError> {
+    if matches!(command, Command::Plan(_) | Command::Recipe(_)) {
+        return Ok(());
+    }
+    if matches!(command, Command::Evaluate(args) if args.unverified)
+        && (!flags.depends_on.is_empty() || flags.observation.is_some() || flags.expect.is_some())
+    {
+        return Ok(());
+    }
+    match command_caller_action_metadata_policy(command) {
+        bsk_protocol::ActionMetadataPolicy::Full => {
+            if !flags.depends_on.is_empty() && flags.context.is_none() {
+                return Err(error::CliError::invalid_params(anyhow::anyhow!(
+                    "--depends-on requires --context"
+                )));
+            }
+            Ok(())
+        }
+        bsk_protocol::ActionMetadataPolicy::ContextOnly => {
+            if !flags.depends_on.is_empty() || flags.observation.is_some() || flags.expect.is_some()
+            {
+                return Err(error::CliError::invalid_params(anyhow::anyhow!(
+                    "--observation, --expect and --depends-on apply only to guarded browser actions; read accepts --context only"
+                )));
+            }
+            Ok(())
+        }
+        bsk_protocol::ActionMetadataPolicy::None
+        | bsk_protocol::ActionMetadataPolicy::TabBindingContext => {
+            if flags.has_any_evidence() {
+                return Err(error::CliError::invalid_params(anyhow::anyhow!(
+                    "action conditions (--context, --depends-on, --observation, --expect) apply only to guarded browser actions and read (--context)"
+                )));
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]

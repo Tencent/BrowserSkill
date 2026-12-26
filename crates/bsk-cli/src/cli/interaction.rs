@@ -18,7 +18,7 @@ use clap::{Args, ValueEnum};
 
 use crate::cli::business_rpc::ipc_timeout;
 use crate::cli::dialogs::print_dialog_summaries;
-use crate::cli::ensure_daemon::ensure_daemon;
+use crate::cli::ensure_daemon::ensure_daemon_optimistic as ensure_daemon;
 use crate::cli::error::{CliError, Format};
 use crate::cli::navigate::parse_timeout_ms;
 
@@ -79,7 +79,7 @@ pub(crate) fn split_target(
     explicit_selector: Option<String>,
 ) -> Result<(Option<String>, Option<String>), CliError> {
     match (positional, explicit_ref, explicit_selector) {
-        (None, None, None) => Err(CliError::Local(anyhow::anyhow!(
+        (None, None, None) => Err(CliError::invalid_params(anyhow::anyhow!(
             "missing target: pass <ref-or-selector>, --ref @eN, or --selector <css>"
         ))),
         (None, Some(r), None) => Ok((Some(r), None)),
@@ -91,7 +91,7 @@ pub(crate) fn split_target(
                 Ok((None, Some(t)))
             }
         }
-        _ => Err(CliError::Local(anyhow::anyhow!(
+        _ => Err(CliError::invalid_params(anyhow::anyhow!(
             "pass exactly one of: <target>, --ref, or --selector"
         ))),
     }
@@ -103,6 +103,10 @@ pub(crate) fn split_target(
 
 #[derive(Debug, Clone, Args)]
 pub struct ClickArgs {
+    /// Skip the popup observation wait for in-page input. New tabs will not be claimed.
+    #[arg(long)]
+    pub no_popup_tracking: bool,
+
     /// Bind a Canvas point click to the image returned by screenshot --ref.
     #[arg(long = "capture", requires_all = ["image_x", "image_y"], conflicts_with = "selector")]
     pub capture_id: Option<String>,
@@ -124,7 +128,10 @@ pub struct ClickArgs {
     pub selector: Option<String>,
 
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -147,10 +154,17 @@ pub struct ClickArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
-pub fn dispatch_click(args: ClickArgs, format: Format) -> Result<(), CliError> {
-    let info = ensure_daemon().context("ensure daemon is running")?;
+pub fn dispatch_click(
+    args: ClickArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
     let (ref_, selector) = split_target(
         args.target.clone(),
         args.ref_.clone(),
@@ -158,11 +172,13 @@ pub fn dispatch_click(args: ClickArgs, format: Format) -> Result<(), CliError> {
     )?;
     let modifiers = parse_modifiers(&args.modifiers)
         .map_err(|e| CliError::Local(anyhow::anyhow!("--modifiers: {e}")))?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let params = ClickParams {
+        no_popup_tracking: args.no_popup_tracking.then_some(true),
         capture_id: args.capture_id.clone(),
         image_x: args.image_x,
         image_y: args.image_y,
-        session_id: args.session.clone(),
+        session_id: args.session.clone().unwrap_or_default(),
         ref_,
         selector,
         tab_id: args.tab_id,
@@ -174,9 +190,18 @@ pub fn dispatch_click(args: ClickArgs, format: Format) -> Result<(), CliError> {
             Some(modifiers)
         },
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+        trusted: args.trusted.then_some(true),
     };
+    crate::cli::orchestration::validate_click_params(&params)
+        .map_err(|msg| CliError::invalid_params(anyhow::anyhow!(msg)))?;
+    let info = ensure_daemon().context("ensure daemon is running")?;
     let reply: ClickResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolClick,
         params,
         "click-1",
@@ -193,8 +218,9 @@ pub fn dispatch_click(args: ClickArgs, format: Format) -> Result<(), CliError> {
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "click ok tab={} target={target} at=({}, {})",
+                "click ok tab={} target={target} at=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y
             );
             print_dialog_summaries(&reply.dialogs);
@@ -221,7 +247,10 @@ pub struct HoverArgs {
     pub selector: Option<String>,
 
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -236,10 +265,17 @@ pub struct HoverArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
-pub fn dispatch_hover(args: HoverArgs, format: Format) -> Result<(), CliError> {
-    let info = ensure_daemon().context("ensure daemon is running")?;
+pub fn dispatch_hover(
+    args: HoverArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
     let (ref_, selector) = split_target(
         args.target.clone(),
         args.ref_.clone(),
@@ -247,8 +283,10 @@ pub fn dispatch_hover(args: HoverArgs, format: Format) -> Result<(), CliError> {
     )?;
     let modifiers = parse_modifiers(&args.modifiers)
         .map_err(|e| CliError::Local(anyhow::anyhow!("--modifiers: {e}")))?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
+    let info = ensure_daemon().context("ensure daemon is running")?;
     let params = HoverParams {
-        session_id: args.session.clone(),
+        session_id: args.session.clone().unwrap_or_default(),
         ref_,
         selector,
         tab_id: args.tab_id,
@@ -259,9 +297,15 @@ pub fn dispatch_hover(args: HoverArgs, format: Format) -> Result<(), CliError> {
         },
         settle_ms: Some(args.settle),
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: HoverResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolHover,
         params,
         "hover-1",
@@ -278,8 +322,9 @@ pub fn dispatch_hover(args: HoverArgs, format: Format) -> Result<(), CliError> {
         Format::Human => {
             let target =
                 format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "hover ok tab={} target={target} at=({}, {})",
+                "hover ok tab={} target={target} at=({}, {}){fidelity}",
                 reply.tab_id, reply.x, reply.y
             );
             print_dialog_summaries(&reply.dialogs);
@@ -304,7 +349,10 @@ pub struct FocusArgs {
     pub selector: Option<String>,
 
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -313,18 +361,28 @@ pub struct FocusArgs {
     pub timeout: u32,
 }
 
-pub fn dispatch_focus(args: FocusArgs, format: Format) -> Result<(), CliError> {
-    let info = ensure_daemon().context("ensure daemon is running")?;
+pub fn dispatch_focus(
+    args: FocusArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
     let (ref_, selector) = split_target(args.target, args.ref_, args.selector)?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
+    let info = ensure_daemon().context("ensure daemon is running")?;
     let params = FocusParams {
-        session_id: args.session,
+        session_id: args.session.unwrap_or_default(),
         ref_,
         selector,
         tab_id: args.tab_id,
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
     };
     let reply: FocusResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolFocus,
         params,
         "focus-1",
@@ -361,7 +419,10 @@ pub struct BlurArgs {
     pub selector: Option<String>,
 
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -370,18 +431,28 @@ pub struct BlurArgs {
     pub timeout: u32,
 }
 
-pub fn dispatch_blur(args: BlurArgs, format: Format) -> Result<(), CliError> {
-    let info = ensure_daemon().context("ensure daemon is running")?;
+pub fn dispatch_blur(
+    args: BlurArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
     let (ref_, selector) = split_target(args.target, args.ref_, args.selector)?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
+    let info = ensure_daemon().context("ensure daemon is running")?;
     let params = BlurParams {
-        session_id: args.session,
+        session_id: args.session.unwrap_or_default(),
         ref_,
         selector,
         tab_id: args.tab_id,
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
     };
     let reply: BlurResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolBlur,
         params,
         "blur-1",
@@ -416,9 +487,13 @@ pub struct FillArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
 
+    /// Text to type into the element (positional shortcut for `--value`).
+    #[arg(value_name = "VALUE", conflicts_with = "value")]
+    pub value_pos: Option<String>,
+
     /// Text to type into the element.
-    #[arg(long)]
-    pub value: String,
+    #[arg(long, required_unless_present_any = ["value_pos", "ref_", "selector"])]
+    pub value: Option<String>,
 
     #[arg(long = "ref")]
     pub ref_: Option<String>,
@@ -427,7 +502,10 @@ pub struct FillArgs {
     pub selector: Option<String>,
 
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -438,26 +516,57 @@ pub struct FillArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
-pub fn dispatch_fill(args: FillArgs, format: Format) -> Result<(), CliError> {
+fn resolve_fill_target_and_value(
+    args: &FillArgs,
+) -> Result<(Option<String>, Option<String>, String), CliError> {
+    let explicit_target = args.ref_.is_some() || args.selector.is_some();
+    let (positional_target, value) = match (&args.value, &args.value_pos) {
+        (Some(v), _) | (None, Some(v)) => (args.target.clone(), v.clone()),
+        (None, None) if explicit_target && args.target.is_some() => {
+            (None, args.target.clone().expect("checked is_some"))
+        }
+        (None, None) => {
+            return Err(CliError::invalid_params(anyhow::anyhow!(
+                "missing value: pass `bsk fill <target> <value>` or `--value <value>`"
+            )));
+        }
+    };
+    let (ref_, selector) =
+        split_target(positional_target, args.ref_.clone(), args.selector.clone())?;
+    Ok((ref_, selector, value))
+}
+
+pub fn dispatch_fill(
+    args: FillArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
+    let (ref_, selector, value) = resolve_fill_target_and_value(&args)?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
-    let (ref_, selector) = split_target(
-        args.target.clone(),
-        args.ref_.clone(),
-        args.selector.clone(),
-    )?;
     let params = FillParams {
-        session_id: args.session.clone(),
-        value: args.value.clone(),
+        session_id: args.session.clone().unwrap_or_default(),
+        value,
         ref_,
         selector,
         tab_id: args.tab_id,
         clear_before: if args.no_clear { Some(false) } else { None },
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: FillResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolFill,
         params,
         "fill-1",
@@ -472,12 +581,8 @@ pub fn dispatch_fill(args: FillArgs, format: Format) -> Result<(), CliError> {
             );
         }
         Format::Human => {
-            let target =
-                format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
-            println!(
-                "fill ok tab={} target={target} length={}",
-                reply.tab_id, reply.value_length
-            );
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
+            println!("{}{fidelity}", fill_summary(&reply));
             print_dialog_summaries(&reply.dialogs);
         }
     }
@@ -490,11 +595,23 @@ pub fn dispatch_fill(args: FillArgs, format: Format) -> Result<(), CliError> {
 
 #[derive(Debug, Clone, Args)]
 pub struct PressArgs {
-    /// Key spec (`Enter`, `Ctrl+A`, `ArrowLeft`, `a`).
+    /// Skip the popup observation wait for in-page input. New tabs will not be claimed.
+    #[arg(long)]
+    pub no_popup_tracking: bool,
+
+    /// Key spec (`Enter`, `Ctrl+A`, `ArrowLeft`, `a`). When a second positional target
+    /// is supplied, `bsk press @e3 Enter` is also accepted.
     pub key: String,
 
+    /// Optional snapshot ref (`@e3`) or CSS selector to focus before dispatching the key.
+    #[arg(value_name = "TARGET", conflicts_with_all = ["ref_", "selector"])]
+    pub target: Option<String>,
+
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -517,28 +634,58 @@ pub struct PressArgs {
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
-pub fn dispatch_press(args: PressArgs, format: Format) -> Result<(), CliError> {
-    let info = ensure_daemon().context("ensure daemon is running")?;
+fn resolve_press_key_and_target(
+    args: &PressArgs,
+) -> Result<(String, Option<String>, Option<String>), CliError> {
+    if let Some(second) = &args.target {
+        if looks_like_ref(&args.key) && !looks_like_ref(second) {
+            return Ok((second.clone(), Some(args.key.clone()), None));
+        }
+        let (ref_, selector) = split_target(Some(second.clone()), None, None)?;
+        return Ok((args.key.clone(), ref_, selector));
+    }
+    Ok((args.key.clone(), args.ref_.clone(), args.selector.clone()))
+}
+
+pub fn dispatch_press(
+    args: PressArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
+    let (key, ref_, selector) = resolve_press_key_and_target(&args)?;
     let modifiers = parse_modifiers(&args.modifiers)
         .map_err(|e| CliError::Local(anyhow::anyhow!("--modifiers: {e}")))?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
+    let info = ensure_daemon().context("ensure daemon is running")?;
     let params = PressParams {
-        session_id: args.session.clone(),
-        key: args.key.clone(),
+        no_popup_tracking: args.no_popup_tracking.then_some(true),
+        session_id: args.session.clone().unwrap_or_default(),
+        key,
         modifiers: if modifiers.is_empty() {
             None
         } else {
             Some(modifiers)
         },
-        ref_: args.ref_.clone(),
-        selector: args.selector.clone(),
+        ref_,
+        selector,
         tab_id: args.tab_id,
         hold_ms: args.hold_ms,
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let reply: PressResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolPress,
         params,
         "press-1",
@@ -566,8 +713,9 @@ pub fn dispatch_press(args: PressArgs, format: Format) -> Result<(), CliError> {
                         .join(",")
                 )
             };
+            let fidelity = synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "press ok tab={} key={} code={}{mods}",
+                "press ok tab={} key={} code={}{mods}{fidelity}",
                 reply.tab_id, reply.key, reply.code
             );
             print_dialog_summaries(&reply.dialogs);
@@ -586,8 +734,12 @@ pub struct SelectArgs {
     #[arg(value_name = "TARGET")]
     pub target: Option<String>,
 
+    /// Option `value` to select (positional shortcut for `--value`). Repeat for multi-select.
+    #[arg(value_name = "VALUE", conflicts_with = "values")]
+    pub values_pos: Vec<String>,
+
     /// Option `value` to select. Repeat for multi-select (`--value a --value b`).
-    #[arg(long = "value", required = true)]
+    #[arg(long = "value", required_unless_present_any = ["values_pos", "ref_", "selector"])]
     pub values: Vec<String>,
 
     #[arg(long = "ref")]
@@ -597,7 +749,10 @@ pub struct SelectArgs {
     pub selector: Option<String>,
 
     #[arg(long)]
-    pub session: String,
+    pub session: Option<String>,
+
+    #[arg(long)]
+    pub scope: Option<String>,
 
     #[arg(long = "tab-id")]
     pub tab_id: Option<i64>,
@@ -606,23 +761,52 @@ pub struct SelectArgs {
     pub timeout: u32,
 }
 
-pub fn dispatch_select(args: SelectArgs, format: Format) -> Result<(), CliError> {
+type ResolvedSelectTarget = (Option<String>, Option<String>, Vec<String>);
+
+fn resolve_select_target_and_values(args: &SelectArgs) -> Result<ResolvedSelectTarget, CliError> {
+    let explicit_target = args.ref_.is_some() || args.selector.is_some();
+    let (positional_target, values) = if !args.values.is_empty() {
+        (args.target.clone(), args.values.clone())
+    } else if explicit_target && args.target.is_some() {
+        let mut combined = Vec::with_capacity(1 + args.values_pos.len());
+        combined.push(args.target.clone().expect("checked is_some"));
+        combined.extend(args.values_pos.iter().cloned());
+        (None, combined)
+    } else if !args.values_pos.is_empty() {
+        (args.target.clone(), args.values_pos.clone())
+    } else {
+        return Err(CliError::invalid_params(anyhow::anyhow!(
+            "missing value: pass `bsk select <target> <value>` or `--value <value>`"
+        )));
+    };
+    let (ref_, selector) =
+        split_target(positional_target, args.ref_.clone(), args.selector.clone())?;
+    Ok((ref_, selector, values))
+}
+
+pub fn dispatch_select(
+    args: SelectArgs,
+    ctx: &crate::cli::business_rpc::ClientContext,
+    format: Format,
+) -> Result<(), CliError> {
+    let (ref_, selector, values) = resolve_select_target_and_values(&args)?;
+    let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
-    let (ref_, selector) = split_target(
-        args.target.clone(),
-        args.ref_.clone(),
-        args.selector.clone(),
-    )?;
     let params = SelectParams {
-        session_id: args.session.clone(),
-        values: args.values.clone(),
+        session_id: args.session.clone().unwrap_or_default(),
+        values,
         ref_,
         selector,
         tab_id: args.tab_id,
         timeout_ms: Some(args.timeout),
+        context_id: None,
+        observation_id: None,
+        depends_on: None,
+        expect: None,
     };
     let reply: SelectResult = call(
         info.sock_path,
+        &op_ctx,
         Method::ToolSelect,
         params,
         "select-1",
@@ -651,6 +835,32 @@ pub fn dispatch_select(args: SelectArgs, format: Format) -> Result<(), CliError>
     Ok(())
 }
 
+pub(crate) fn synthetic_fidelity_suffix(
+    input_fidelity: Option<bsk_protocol::InputFidelity>,
+) -> &'static str {
+    if matches!(input_fidelity, Some(bsk_protocol::InputFidelity::Synthetic)) {
+        " input_fidelity=synthetic (pass --trusted for browser-trusted input)"
+    } else {
+        ""
+    }
+}
+
+/// Human fill receipt. A sensitive control reports `formatted` without its value.
+fn fill_summary(reply: &FillResult) -> String {
+    let target = format_used_target(reply.used_ref.as_deref(), reply.used_selector.as_deref());
+    let mut line = format!(
+        "fill ok tab={} target={target} length={}",
+        reply.tab_id, reply.value_length
+    );
+    if reply.formatted == Some(true) {
+        match reply.actual_value.as_deref() {
+            Some(actual) => line.push_str(&format!(" actual_value={actual:?}")),
+            None => line.push_str(" formatted=true"),
+        }
+    }
+    line
+}
+
 fn format_used_target(used_ref: Option<&str>, used_selector: Option<&str>) -> String {
     used_ref
         .map(|r| format!("@{r}"))
@@ -669,6 +879,7 @@ fn modifier_label(m: &KeyModifier) -> &'static str {
 
 fn call<P, R>(
     sock: PathBuf,
+    ctx: &crate::cli::business_rpc::ClientContext,
     method: Method,
     params: P,
     id: &'static str,
@@ -678,12 +889,39 @@ where
     P: serde::Serialize + Send + 'static,
     R: serde::de::DeserializeOwned + Send + 'static,
 {
-    crate::cli::business_rpc::call::<P, R>(sock, id, method, Some(params), ipc_timeout(timeout_ms))
+    ctx.call::<P, R>(sock, id, method, Some(params), ipc_timeout(timeout_ms))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fill_summary_reports_formatting_without_a_sensitive_value() {
+        let reply = |actual_value: Option<&str>, formatted: Option<bool>| FillResult {
+            tab_id: 4,
+            used_ref: Some("e1".into()),
+            used_selector: None,
+            value_length: 6,
+            actual_value: actual_value.map(Into::into),
+            formatted,
+            dialogs: Vec::new(),
+            input_fidelity: None,
+        };
+        assert_eq!(
+            fill_summary(&reply(None, None)),
+            "fill ok tab=4 target=@e1 length=6"
+        );
+        assert_eq!(
+            fill_summary(&reply(Some("(555)"), Some(true))),
+            "fill ok tab=4 target=@e1 length=6 actual_value=\"(555)\""
+        );
+        // Password and card fields omit the value but still report the change.
+        assert_eq!(
+            fill_summary(&reply(None, Some(true))),
+            "fill ok tab=4 target=@e1 length=6 formatted=true"
+        );
+    }
 
     #[test]
     fn looks_like_ref_handles_both_forms() {
@@ -736,22 +974,44 @@ mod tests {
             Wrapper::try_parse_from(["fill", "@e138", "--value", "deepseek", "--session", "ohli"])
                 .expect("fill args should parse");
         assert_eq!(parsed.args.target.as_deref(), Some("@e138"));
-        assert_eq!(parsed.args.value, "deepseek");
-        assert_eq!(parsed.args.session, "ohli");
+        assert_eq!(parsed.args.value.as_deref(), Some("deepseek"));
+        assert_eq!(parsed.args.session.as_deref(), Some("ohli"));
+        let (r, s, v) = resolve_fill_target_and_value(&parsed.args).unwrap();
+        assert_eq!(r.as_deref(), Some("@e138"));
+        assert!(s.is_none());
+        assert_eq!(v, "deepseek");
+
+        let positional = Wrapper::try_parse_from(["fill", "@e138", "deepseek"]).unwrap();
+        assert_eq!(
+            resolve_fill_target_and_value(&positional.args).unwrap(),
+            (Some("@e138".into()), None, "deepseek".into())
+        );
+
+        let ref_pos = Wrapper::try_parse_from(["fill", "--ref", "@e138", "deepseek"]).unwrap();
+        assert_eq!(
+            resolve_fill_target_and_value(&ref_pos.args).unwrap(),
+            (Some("@e138".into()), None, "deepseek".into())
+        );
+
+        let missing = Wrapper::try_parse_from(["fill", "@e138"]);
+        assert!(missing.is_err());
+
+        let missing_with_ref = Wrapper::try_parse_from(["fill", "--ref", "@e138"]).unwrap();
+        assert!(resolve_fill_target_and_value(&missing_with_ref.args).is_err());
     }
 
     #[test]
-    fn select_clap_accepts_target_positional_with_repeated_value_flags() {
+    fn select_and_press_accept_positional_shortcuts_alongside_flags() {
         use clap::Parser;
 
         #[derive(Parser)]
         #[command(name = "select")]
-        struct Wrapper {
+        struct SelectWrapper {
             #[command(flatten)]
             args: SelectArgs,
         }
 
-        let parsed = Wrapper::try_parse_from([
+        let parsed = SelectWrapper::try_parse_from([
             "select",
             "@e138",
             "--value",
@@ -764,6 +1024,36 @@ mod tests {
         .expect("select args should parse");
         assert_eq!(parsed.args.target.as_deref(), Some("@e138"));
         assert_eq!(parsed.args.values, vec!["us", "ca"]);
-        assert_eq!(parsed.args.session, "ohli");
+        assert_eq!(parsed.args.session.as_deref(), Some("ohli"));
+
+        let pos = SelectWrapper::try_parse_from(["select", "@e138", "us", "ca"]).unwrap();
+        assert_eq!(
+            resolve_select_target_and_values(&pos.args).unwrap(),
+            (Some("@e138".into()), None, vec!["us".into(), "ca".into()])
+        );
+
+        let ref_pos = SelectWrapper::try_parse_from(["select", "--ref", "@e138", "us"]).unwrap();
+        assert_eq!(
+            resolve_select_target_and_values(&ref_pos.args).unwrap(),
+            (Some("@e138".into()), None, vec!["us".into()])
+        );
+
+        #[derive(Parser)]
+        #[command(name = "press")]
+        struct PressWrapper {
+            #[command(flatten)]
+            args: PressArgs,
+        }
+
+        let key_first = PressWrapper::try_parse_from(["press", "Enter", "@e5"]).unwrap();
+        assert_eq!(
+            resolve_press_key_and_target(&key_first.args).unwrap(),
+            ("Enter".into(), Some("@e5".into()), None)
+        );
+        let ref_first = PressWrapper::try_parse_from(["press", "@e5", "Enter"]).unwrap();
+        assert_eq!(
+            resolve_press_key_and_target(&ref_first.args).unwrap(),
+            ("Enter".into(), Some("@e5".into()), None)
+        );
     }
 }

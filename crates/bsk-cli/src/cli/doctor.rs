@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use bsk_protocol::StatusResult;
 use console::style;
 use serde::Serialize;
@@ -111,7 +111,13 @@ impl CheckResult {
 
 pub fn run(output: Output) -> Result<Vec<CheckResult>> {
     let state = resolve_daemon_state(output);
-    let checks = collect_checks(state);
+    let checks = collect_checks(
+        &state,
+        check_home_writable(),
+        check_skill_up_to_date(),
+        Ok(update::state::current()),
+        Ok(trust_local(state.status()).unwrap_or(false)),
+    );
     match output {
         Output::Human => render_human(&checks),
         Output::Json => render_json(&checks)?,
@@ -199,29 +205,92 @@ impl DaemonState {
     }
 }
 
-fn collect_checks(state: DaemonState) -> Vec<CheckResult> {
+/// Snapshot for export. Keep startup, the browser wait, filesystem preparation
+/// and skill synchronization exclusively on the interactive doctor path.
+pub(super) fn passive_snapshot() -> (Vec<CheckResult>, Option<Box<StatusResult>>) {
+    let state = current_state(Duration::ZERO);
+    let home = paths::bsk_home().and_then(|path| {
+        let metadata = path
+            .metadata()
+            .with_context(|| format!("inspect {}", path.display()))?;
+        anyhow::ensure!(metadata.is_dir(), "{} is not a directory", path.display());
+        Ok(path)
+    });
+    let home_check = match home {
+        Ok(path) => CheckResult::na(
+            "bsk home writable",
+            format!("{} exists; write access was not tested", path.display()),
+        ),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == std::io::ErrorKind::NotFound) =>
+        {
+            CheckResult::na(
+                "bsk home writable",
+                format!("bsk home is missing; write access was not tested ({err:#})"),
+            )
+        }
+        Err(err) => CheckResult::fail(
+            "bsk home writable",
+            format!("bsk home unavailable: {err:#}"),
+            paths::BSK_HOME_HINT,
+        ),
+    };
+    let checks = collect_checks(
+        &state,
+        home_check,
+        CheckResult::na(
+            "agent skill matches bundled CLI",
+            "skill synchronization skipped during export",
+        ),
+        paths::update_state_path().and_then(|path| update::state::read(&path)),
+        trust_local(state.status()),
+    );
+    let status = match state {
+        DaemonState::Verified { status, .. } => Some(status),
+        _ => None,
+    };
+    (checks, status)
+}
+
+fn collect_checks(
+    state: &DaemonState,
+    home: CheckResult,
+    skill: CheckResult,
+    update_record: Result<Option<UpdateRecord>>,
+    trust_local: Result<bool>,
+) -> Vec<CheckResult> {
     vec![
-        check_home_writable(),
-        check_skill_up_to_date(),
-        check_daemon_running(&state),
-        check_daemon_management(&state),
+        home,
+        skill,
+        check_daemon_running(state),
+        check_daemon_management(state),
         check_version_compatible(state.status()),
-        check_auto_update(state.status(), state.host_managed()),
-        check_extension_connected(state.status()),
-        check_local_auth(state.status()),
-        check_browsers_protocol_compatible(state.status()),
+        check_auto_update(
+            state.status(),
+            state.host_managed(),
+            update_record.as_ref().map(Option::as_ref),
+        ),
+        check_extension_connected(state.status(), state.host_managed()),
+        check_local_auth(trust_local),
+        check_browsers_protocol_compatible(state.status(), state.host_managed()),
     ]
 }
 
 /// An attempt still `in_progress` after this long was interrupted.
 const UPDATE_STALLED_AFTER_SECS: u64 = 10 * 60;
 
-fn check_auto_update(status: Option<&StatusResult>, host_managed: bool) -> CheckResult {
+fn check_auto_update(
+    status: Option<&StatusResult>,
+    host_managed: bool,
+    record: Result<Option<&UpdateRecord>, &anyhow::Error>,
+) -> CheckResult {
     let leftovers = std::env::current_exe()
         .map(|exe| update::update_leftovers(&exe))
         .unwrap_or_default();
     auto_update_check(
-        update::state::current().as_ref(),
+        record,
         status.map(|status| (status.daemon_version.as_str(), host_managed)),
         env!("CARGO_PKG_VERSION"),
         &leftovers,
@@ -233,7 +302,7 @@ fn check_auto_update(status: Option<&StatusResult>, host_managed: bool) -> Check
 /// it from which versions exist. `daemon` is the running daemon's version and
 /// whether its terminal or supervisor owns it.
 fn auto_update_check(
-    record: Option<&UpdateRecord>,
+    record: Result<Option<&UpdateRecord>, &anyhow::Error>,
     daemon: Option<(&str, bool)>,
     installed_version: &str,
     leftovers: &[update::Leftover],
@@ -256,8 +325,11 @@ fn auto_update_check(
         });
     }
     match record {
-        None => details.push("no update attempt recorded".to_string()),
-        Some(record) => describe_update(record, installed_version, now, &mut details, &mut hints),
+        Ok(None) => details.push("no update attempt recorded".to_string()),
+        Ok(Some(record)) => {
+            describe_update(record, installed_version, now, &mut details, &mut hints)
+        }
+        Err(err) => details.push(format!("update state unavailable: {err:#}")),
     }
     if !leftovers.is_empty() {
         let names = leftovers
@@ -270,10 +342,12 @@ fn auto_update_check(
         ));
     }
     let detail = details.join("; ");
-    if hints.is_empty() {
-        CheckResult::ok(name, detail)
-    } else {
+    if !hints.is_empty() {
         CheckResult::warn(name, detail, hints.join("; "))
+    } else if record.is_err() {
+        CheckResult::na(name, detail)
+    } else {
+        CheckResult::ok(name, detail)
     }
 }
 
@@ -486,6 +560,9 @@ fn skill_check_from_report(report: &crate::skill_install::sync::SyncReport) -> C
     if !details.is_empty() {
         details.insert(0, format!("bundled bsk v{}", env!("CARGO_PKG_VERSION")));
     }
+    if !report.updated.is_empty() {
+        details.push("reload the updated BrowserSkill skill in the agent, or start a new agent conversation; an existing conversation may retain old instructions".into());
+    }
     let detail = details.join("; ");
 
     if !report.errors.is_empty() {
@@ -570,24 +647,35 @@ fn check_version_compatible(status: Option<&StatusResult>) -> CheckResult {
     let Some(status) = status else {
         return CheckResult::fail(name, "daemon status unavailable", "start the daemon first");
     };
-    let ok = status.protocol_version == PROTOCOL_VERSION;
-    if ok {
-        CheckResult::ok(
+    match bsk_protocol::evaluate_handshake_compat(
+        &status.protocol_version,
+        None,
+        PROTOCOL_VERSION,
+        bsk_protocol::catalog::MIN_COMPATIBLE_PROTOCOL,
+    ) {
+        bsk_protocol::HandshakeCompat::Ok => CheckResult::ok(
             name,
             format!(
                 "daemon protocol {} (app {})",
                 status.protocol_version, status.daemon_version
             ),
-        )
-    } else {
-        CheckResult::fail(
+        ),
+        bsk_protocol::HandshakeCompat::Skew => CheckResult::warn(
+            name,
+            format!(
+                "daemon protocol {} and CLI protocol {} differ within compatible minor range",
+                status.protocol_version, PROTOCOL_VERSION
+            ),
+            "upgrade and restart the older component if any newer option is unavailable",
+        ),
+        bsk_protocol::HandshakeCompat::Reject { reason } => CheckResult::fail(
             name,
             format!(
                 "daemon protocol {} (expected {}), app {}",
                 status.protocol_version, PROTOCOL_VERSION, status.daemon_version
             ),
-            "upgrade or restart bsk so CLI and daemon speak the same protocol version",
-        )
+            format!("{reason}; update bsk and restart its daemon (`bsk daemon stop`)"),
+        ),
     }
 }
 
@@ -600,7 +688,10 @@ fn check_version_compatible(status: Option<&StatusResult>) -> CheckResult {
 /// check has nothing to compare against, so it now reports
 /// [`CheckStatus::NotApplicable`] ("N/A") instead of falsely turning
 /// green.
-fn check_browsers_protocol_compatible(status: Option<&StatusResult>) -> CheckResult {
+fn check_browsers_protocol_compatible(
+    status: Option<&StatusResult>,
+    host_managed: bool,
+) -> CheckResult {
     let name = "browser protocol compatible";
     let Some(status) = status else {
         return CheckResult::fail(
@@ -609,6 +700,18 @@ fn check_browsers_protocol_compatible(status: Option<&StatusResult>) -> CheckRes
             "start the daemon and load the extension first",
         );
     };
+    if let Some(mismatch) = status.last_protocol_mismatch.as_ref() {
+        let detail = format!(
+            "rejected extension handshake: {} (ext v{}, daemon v{})",
+            mismatch.reason, mismatch.peer_version, mismatch.daemon_version
+        );
+        let hint = protocol_mismatch_hint(mismatch, host_managed);
+        return if status.browsers.is_empty() {
+            CheckResult::fail(name, detail, hint)
+        } else {
+            CheckResult::warn(name, detail, hint)
+        };
+    }
     if status.browsers.is_empty() {
         return CheckResult::na(name, "no browsers online, nothing to compare");
     }
@@ -649,32 +752,57 @@ fn display_protocol(value: &str) -> &str {
     if value.is_empty() { "unknown" } else { value }
 }
 
-fn check_local_auth(status: Option<&StatusResult>) -> CheckResult {
-    let mode = status
-        .and_then(|s| s.local_auth.as_ref())
-        .map(|s| s.mode.clone())
-        .or_else(|| {
-            paths::bsk_home()
-                .ok()
-                .and_then(|home| crate::daemon::local_auth::read_mode(&home).ok())
-                .and_then(|mode| serde_json::to_value(mode).ok())
-                .and_then(|value| value.as_str().map(str::to_owned))
-        });
-    if mode.as_deref() == Some("trust_local") {
-        CheckResult::warn(
+fn trust_local(status: Option<&StatusResult>) -> Result<bool> {
+    if let Some(auth) = status.and_then(|s| s.local_auth.as_ref()) {
+        return Ok(auth.mode == "trust_local");
+    }
+    use crate::daemon::local_auth::{LocalAuthMode, read_mode};
+    Ok(read_mode(&paths::bsk_home()?)? == LocalAuthMode::TrustLocal)
+}
+
+fn check_local_auth(trust_local: Result<bool>) -> CheckResult {
+    match trust_local {
+        Ok(true) => CheckResult::warn(
             "local connection verification",
             "unverified local connections are allowed",
             "run `bsk daemon trust-local off` and turn off skipping in the extension to restore verification",
-        )
-    } else {
-        CheckResult::ok(
+        ),
+        Ok(false) => CheckResult::ok(
             "local connection verification",
             "local pairing verification is available",
-        )
+        ),
+        Err(err) => CheckResult::na(
+            "local connection verification",
+            format!("settings.json unavailable: {err:#}"),
+        ),
     }
 }
 
-fn check_extension_connected(status: Option<&StatusResult>) -> CheckResult {
+fn protocol_mismatch_hint(
+    mismatch: &bsk_protocol::RejectedHandshake,
+    host_managed: bool,
+) -> String {
+    match bsk_protocol::compare_protocol(
+        &mismatch.peer_protocol_version,
+        &mismatch.daemon_protocol_version,
+    ) {
+        Some(std::cmp::Ordering::Greater) => {
+            if host_managed {
+                "the browser extension is newer than bsk; run `bsk update -y`, then restart the daemon in its host app or terminal".to_string()
+            } else {
+                "the browser extension is newer than bsk; run `bsk update -y` and restart the daemon (`bsk daemon restart`)".to_string()
+            }
+        }
+        Some(std::cmp::Ordering::Less) => {
+            "the browser extension is older than bsk; update the BrowserSkill extension in your browser (or reload it if unpacked)".to_string()
+        }
+        _ => {
+            "update both bsk (`bsk update -y`) and the browser extension to matching releases, then restart the daemon".to_string()
+        }
+    }
+}
+
+fn check_extension_connected(status: Option<&StatusResult>, host_managed: bool) -> CheckResult {
     let name = "extension connected";
     let Some(status) = status else {
         return CheckResult::fail(
@@ -693,6 +821,18 @@ fn check_extension_connected(status: Option<&StatusResult>) -> CheckResult {
             name,
             "extension is waiting for local pairing",
             "run `bsk daemon pair`, then paste the link into the extension's connection settings",
+        );
+    }
+    if status.browsers.is_empty()
+        && let Some(mismatch) = status.last_protocol_mismatch.as_ref()
+    {
+        return CheckResult::fail(
+            name,
+            format!(
+                "extension rejected due to protocol mismatch: {} (ext v{}, daemon v{})",
+                mismatch.reason, mismatch.peer_version, mismatch.daemon_version
+            ),
+            protocol_mismatch_hint(mismatch, host_managed),
         );
     }
     let browsers = status.browsers.len();
@@ -824,7 +964,7 @@ mod m2_tests {
         StatusResult {
             local_auth: None,
             daemon_version: env!("CARGO_PKG_VERSION").into(),
-            protocol_version: "1.0".into(),
+            protocol_version: "2.0".into(),
             pid: 1,
             uptime_secs: 0,
             ws_port: 0,
@@ -832,6 +972,8 @@ mod m2_tests {
             browsers,
             sessions: Vec::new(),
             version_skew_browsers: skew,
+            last_protocol_mismatch: None,
+            ipc_envelope: true,
         }
     }
 
@@ -850,7 +992,7 @@ mod m2_tests {
     }
 
     fn update_check(record: Option<&UpdateRecord>, daemon: Option<&str>) -> CheckResult {
-        auto_update_check(record, daemon.map(|v| (v, false)), "0.3.1", &[], 1_120)
+        auto_update_check(Ok(record), daemon.map(|v| (v, false)), "0.3.1", &[], 1_120)
     }
 
     #[test]
@@ -876,7 +1018,7 @@ mod m2_tests {
         assert!(!has_failures(&[update_check(None, Some("0.3.0"))]));
 
         // A daemon its terminal or supervisor owns is restarted there.
-        let host = auto_update_check(None, Some(("0.3.0", true)), "0.3.1", &[], 0);
+        let host = auto_update_check(Ok(None), Some(("0.3.0", true)), "0.3.1", &[], 0);
         let hint = host.hint.unwrap();
         assert!(hint.contains("its terminal or supervisor"), "{hint}");
         assert!(!hint.contains("bsk daemon restart"), "{hint}");
@@ -913,10 +1055,10 @@ mod m2_tests {
 
         // Nothing is left to do once that version is installed.
         let superseded = auto_update_check(
-            Some(&UpdateRecord {
+            Ok(Some(&UpdateRecord {
                 recovery: Some(Recovery::Unchanged),
                 ..failed.clone()
-            }),
+            })),
             Some(("0.4.0", false)),
             "0.4.0",
             &[],
@@ -929,12 +1071,12 @@ mod m2_tests {
     fn auto_update_check_flags_an_interrupted_attempt() {
         let mut interrupted = attempt(UpdateResult::InProgress);
         interrupted.stage = Some(UpdateStage::Install);
-        let running = auto_update_check(Some(&interrupted), None, "0.3.1", &[], 1_060);
+        let running = auto_update_check(Ok(Some(&interrupted)), None, "0.3.1", &[], 1_060);
         assert_eq!(running.status, CheckStatus::Ok);
         assert!(running.detail.contains("in progress while installing"));
 
         let stalled = auto_update_check(
-            Some(&interrupted),
+            Ok(Some(&interrupted)),
             None,
             "0.3.1",
             &[],
@@ -986,7 +1128,7 @@ mod m2_tests {
             owner: Some(1),
             expired: true,
         }];
-        let check = auto_update_check(None, None, "0.3.1", &leftovers, 0);
+        let check = auto_update_check(Ok(None), None, "0.3.1", &leftovers, 0);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("/bin/.bsk.old-1-1"));
     }
@@ -1186,7 +1328,7 @@ mod m2_tests {
     #[test]
     fn extension_check_includes_store_url_when_no_browser_connected() {
         let status = fake_status(Vec::new(), Vec::new());
-        let check = check_extension_connected(Some(&status));
+        let check = check_extension_connected(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Fail);
         assert!(check.detail.contains("0 browsers connected"));
         let hint = check
@@ -1211,7 +1353,7 @@ mod m2_tests {
 
     #[test]
     fn style_hint_preserves_every_store_url() {
-        let hint = check_extension_connected(Some(&fake_status(Vec::new(), Vec::new())))
+        let hint = check_extension_connected(Some(&fake_status(Vec::new(), Vec::new())), false)
             .hint
             .expect("extension disconnected should include a hint");
         let styled = style_hint(&hint);
@@ -1251,17 +1393,21 @@ mod m2_tests {
             session_count: 1,
             connected_at_ms: 1,
             version_skew: false,
-            extension_protocol_version: "1.0".into(),
+            extension_protocol_version: "2.0".into(),
             unresponsive: true,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         };
         let status = fake_status(vec![entry.clone()], Vec::new());
-        let check = check_extension_connected(Some(&status));
+        let check = check_extension_connected(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Warning);
         assert!(check.detail.contains("not responding"));
         assert!(check.ok);
 
         entry.unresponsive = false;
-        let healthy = check_extension_connected(Some(&fake_status(vec![entry], Vec::new())));
+        let healthy = check_extension_connected(Some(&fake_status(vec![entry], Vec::new())), false);
         assert_eq!(healthy.status, CheckStatus::Ok);
     }
 
@@ -1271,7 +1417,7 @@ mod m2_tests {
         // against; the check must surface `N/A`, not a false-positive
         // green.
         let status = fake_status(Vec::new(), Vec::new());
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::NotApplicable);
         assert!(check.detail.contains("no browsers online"));
         assert!(check.hint.is_none(), "N/A checks should not surface a hint");
@@ -1289,12 +1435,16 @@ mod m2_tests {
                 session_count: 0,
                 connected_at_ms: 1,
                 version_skew: false,
-                extension_protocol_version: "1.0".into(),
+                extension_protocol_version: "2.0".into(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             Vec::new(),
         );
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("compatible with the daemon"));
     }
@@ -1311,8 +1461,12 @@ mod m2_tests {
                 session_count: 0,
                 connected_at_ms: 1,
                 version_skew: true,
-                extension_protocol_version: "1.1".into(),
+                extension_protocol_version: "2.1".into(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             vec![VersionSkewEntry {
                 instance_id: "alpha".into(),
@@ -1320,11 +1474,11 @@ mod m2_tests {
                 label: "Personal".into(),
                 server_version: env!("CARGO_PKG_VERSION").into(),
                 client_version: "0.0.9".into(),
-                server_protocol_version: "1.0".into(),
-                client_protocol_version: "1.1".into(),
+                server_protocol_version: "2.0".into(),
+                client_protocol_version: "2.1".into(),
             }],
         );
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.contains("alpha"));
         assert!(
@@ -1352,6 +1506,10 @@ mod m2_tests {
                 version_skew: true,
                 extension_protocol_version: String::new(),
                 unresponsive: false,
+                engine: None,
+                enhanced: false,
+                bidi_mode: None,
+                enhance_state: None,
             }],
             vec![VersionSkewEntry {
                 instance_id: "legacy".into(),
@@ -1363,7 +1521,7 @@ mod m2_tests {
                 client_protocol_version: String::new(),
             }],
         );
-        let check = check_browsers_protocol_compatible(Some(&status));
+        let check = check_browsers_protocol_compatible(Some(&status), false);
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(
             check
@@ -1391,5 +1549,53 @@ mod m2_tests {
         assert_eq!(json["status"], serde_json::json!("fail"));
         assert_eq!(json["ok"], serde_json::json!(false));
         assert_eq!(json["hint"], serde_json::json!("please fix"));
+    }
+
+    #[test]
+    fn doctor_surfaces_rejected_protocol_mismatch_instead_of_generic_not_connected() {
+        let mut status = fake_status(Vec::new(), Vec::new());
+        status.last_protocol_mismatch = Some(bsk_protocol::RejectedHandshake {
+            at: "2026-12-14T00:00:00Z".into(),
+            reason: "protocol major mismatch (peer=3.0, local=2.1)".into(),
+            peer_protocol_version: "3.0".into(),
+            peer_version: "1.0.0".into(),
+            daemon_protocol_version: "2.1".into(),
+            daemon_version: "0.7.0".into(),
+        });
+
+        let ext = check_extension_connected(Some(&status), false);
+        assert_eq!(ext.status, CheckStatus::Fail);
+        assert!(ext.detail.contains("protocol major mismatch"));
+        let hint = ext
+            .hint
+            .expect("protocol mismatch must provide upgrade hint");
+        assert!(hint.contains("bsk update -y"), "{hint}");
+        assert!(hint.contains("bsk daemon restart"), "{hint}");
+
+        let ext_host = check_extension_connected(Some(&status), true);
+        let host_hint = ext_host.hint.expect("host-managed mismatch hint");
+        assert!(host_hint.contains("bsk update -y"), "{host_hint}");
+        assert!(host_hint.contains("host app"), "{host_hint}");
+
+        let proto = check_browsers_protocol_compatible(Some(&status), false);
+        assert_eq!(proto.status, CheckStatus::Fail);
+        assert!(proto.detail.contains("protocol major mismatch"));
+
+        // Older extension rejected by newer daemon points to updating the extension.
+        status.last_protocol_mismatch = Some(bsk_protocol::RejectedHandshake {
+            at: "2026-12-14T00:00:00Z".into(),
+            reason: "protocol major mismatch (peer=1.8, local=2.1)".into(),
+            peer_protocol_version: "1.8".into(),
+            peer_version: "0.4.2".into(),
+            daemon_protocol_version: "2.1".into(),
+            daemon_version: "0.7.0".into(),
+        });
+        let older_ext = check_extension_connected(Some(&status), false);
+        assert_eq!(older_ext.status, CheckStatus::Fail);
+        let older_hint = older_ext.hint.expect("older extension hint");
+        assert!(
+            older_hint.contains("update the BrowserSkill extension"),
+            "{older_hint}"
+        );
     }
 }

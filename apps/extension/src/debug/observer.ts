@@ -1,3 +1,4 @@
+import { rootEventSource } from "@/browser-driver/frame-handles";
 import type { DebugCdp } from "./manager";
 import { installPerformance } from "./performance-observer";
 import { redactText } from "./redact";
@@ -24,7 +25,7 @@ function installObserver(
   let changedTimer: ReturnType<typeof setTimeout> | undefined;
   let original: { target: Element; snapshot: ReturnType<typeof snapshot> } | undefined;
   const secret =
-    /password|passwd|pwd|secret|token|credential|api.?key|session|credit|card.?number|cc-|one-time-code/i;
+    /password|passwd|pwd|pass.?phrase|secret|token|credential|api.?key|private.?key|session|credit|card.?number|cc-|one-time-code/i;
   const controls = "input:not([type=hidden]):not([type=submit]):not([type=button]),textarea,select";
   function snapshot() {
     const fields: DebugField[] = [];
@@ -254,7 +255,7 @@ export function sanitizeFields(value: unknown): FieldSnapshot {
     ? data.fields.slice(0, 16).flatMap((field) => {
         if (!field || typeof field.key !== "string" || typeof field.label !== "string") return [];
         const sensitive =
-          /password|passwd|pwd|secret|token|credential|api.?key|session|credit|card.?number|cc-|one-time-code/i.test(
+          /password|passwd|pwd|pass.?phrase|secret|token|credential|api.?key|private.?key|session|credit|card.?number|cc-|one-time-code/i.test(
             `${field.key} ${field.name} ${field.label}`,
           );
         const state =
@@ -342,7 +343,7 @@ export class DebugObserver {
     return !!frameId && frameId === this.rootFrame;
   }
   private send<T>(method: string, params?: object): Promise<T> {
-    return this.cdp.sendAttached<T>({ tabId: this.tabId }, method, params);
+    return this.cdp.sendToEventSource<T>(rootEventSource(this.tabId), method, params);
   }
   async start(): Promise<void> {
     const tree = await this.send<{ frameTree: { frame: { id: string } } }>("Page.getFrameTree");

@@ -1,0 +1,7 @@
+[env]
+# Pin C/C++ dependencies (such as aws-lc-sys and ring) built for static Linux
+# x86_64 musl releases to baseline x86-64 so host toolchains with higher ISA
+# defaults (e.g. Ubuntu 26.04 amd64v3 defaulting to -march=x86-64-v3) do not
+# emit unguarded AVX2/BMI2 instructions that SIGILL on pre-Haswell CPUs.
+CFLAGS_x86_64_unknown_linux_musl = "-march=x86-64 -mtune=generic"
+CXXFLAGS_x86_64_unknown_linux_musl = "-march=x86-64 -mtune=generic"

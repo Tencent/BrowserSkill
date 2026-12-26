@@ -107,65 +107,40 @@ function initialParentId(
   return graph.frames.get(node.frameId)?.ownerNodeId;
 }
 
-function orderedNodes(graph: ResolvedSemanticGraph): ResolvedSemanticNode[] {
-  return [...graph.frames.values()]
-    .sort((a, b) => a.order - b.order)
-    .flatMap((frame) =>
-      (graph.nodeIdsByFrame.get(frame.frameId) ?? [])
-        .map((id) => graph.nodes.get(id))
-        .filter((node): node is ResolvedSemanticNode => node !== undefined)
-        .sort((a, b) => a.sourceOrder - b.sourceOrder),
-    );
-}
-
-function recoveredNodes(
-  graph: ResolvedSemanticGraph,
-  nodes: ResolvedSemanticNode[],
-): Map<SemanticNodeId, VomNode> {
-  const numericId = new Map(nodes.map((node, index) => [node.id, index + 1]));
-  const semanticId = new Map([...numericId].map(([id, numeric]) => [numeric, id]));
-  const provisional = nodes.map((node) => ({
-    ...node.vom,
-    id: numericId.get(node.id) as number,
-    parentId: (() => {
-      const parent = initialParentId(graph, node);
-      return parent ? (numericId.get(parent) ?? null) : null;
-    })(),
-    ...(node.backendNodeId !== undefined ? { backendNodeId: node.backendNodeId } : {}),
-    frameId: node.frameId,
-    contextScopeId: graph.frames.get(node.frameId)?.contextScopeId ?? node.frameId,
-    referenceable: node.referenceable,
-  }));
-  return new Map(
-    applyVomInteractionRecovery(provisional).flatMap((node) => {
-      const id = semanticId.get(node.id);
-      return id ? [[id, node] as const] : [];
-    }),
-  );
-}
-
 function redundantSourceNodes(
-  graph: ResolvedSemanticGraph,
   nodes: ResolvedSemanticNode[],
-  recovered: ReadonlyMap<SemanticNodeId, VomNode>,
+  recoveredList: readonly VomNode[],
 ): Set<SemanticNodeId> {
+  // A duplicate pair requires a named, referenceable DOM-only node.
+  if (
+    !nodes.some(
+      (node, i) =>
+        node.dom && !node.ax && recoveredList[i].name && isVomReferenceNode(recoveredList[i]),
+    )
+  )
+    return new Set();
   const byKey = new Map<string, ResolvedSemanticNode[]>();
-  for (const node of nodes) {
-    const output = recovered.get(node.id) as VomNode;
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
+    const output = recoveredList[i];
     const name = output.name?.trim().toLowerCase() ?? "";
-    if (!name || !isVomReferenceNode({ ...output, referenceable: true })) continue;
-    const key = `${node.frameId}\u0000${initialParentId(graph, node) ?? ""}\u0000${output.role?.toLowerCase() ?? ""}\u0000${name}\u0000${output.sensitive === true}`;
-    const matches = byKey.get(key) ?? [];
+    if (!name) continue;
+    const refCheck = output.referenceable ? output : { ...output, referenceable: true };
+    if (!isVomReferenceNode(refCheck)) continue;
+    const key = `${node.frameId}\u0000${output.parentId ?? ""}\u0000${output.role?.toLowerCase() ?? ""}\u0000${name}\u0000${output.sensitive === true}`;
+    let matches = byKey.get(key);
+    if (!matches) {
+      matches = [];
+      byKey.set(key, matches);
+    }
     matches.push(node);
-    byKey.set(key, matches);
   }
   const redundant = new Set<SemanticNodeId>();
   for (const matches of byKey.values()) {
-    const axOnly = matches.filter((node) => node.ax && !node.dom);
-    const domOnly = matches.filter((node) => node.dom && !node.ax);
-    if (matches.length === 2 && axOnly.length === 1 && domOnly.length === 1) {
-      redundant.add(domOnly[0].id);
-    }
+    if (matches.length !== 2) continue;
+    const [a, b] = matches;
+    if (a.ax && !a.dom && b.dom && !b.ax) redundant.add(b.id);
+    else if (b.ax && !b.dom && a.dom && !a.ax) redundant.add(a.id);
   }
   return redundant;
 }
@@ -178,7 +153,7 @@ function baseDecision(
   redundant: ReadonlySet<SemanticNodeId>,
   blockedFallbacks: ReadonlySet<SemanticNodeId>,
 ): StructureDecision {
-  if (node.excluded) return { kind: "excluded", reason: "excluded" };
+  if (node.excluded || node.dom?.clippedOut) return { kind: "excluded", reason: "excluded" };
   if (redundant.has(node.id)) return { kind: "excluded", reason: "redundant-source" };
   // Live AX semantics remain authoritative, including modal dialogs escaping inert ancestors.
   if (!hasUsableAxSemantics(node) && !isRenderedDomFallback(node, blockedFallbacks)) {
@@ -207,21 +182,6 @@ function baseDecision(
   return { kind: "transparent", reason: "wrapper" };
 }
 
-function buildChildren(
-  nodes: ResolvedSemanticNode[],
-  relation: "axParentId" | "domParentId",
-): Map<SemanticNodeId, SemanticNodeId[]> {
-  const children = new Map<SemanticNodeId, SemanticNodeId[]>();
-  for (const node of nodes) {
-    const parentId = node[relation];
-    if (!parentId) continue;
-    const siblings = children.get(parentId) ?? [];
-    siblings.push(node.id);
-    children.set(parentId, siblings);
-  }
-  return children;
-}
-
 function explicitDomAncestors(
   graph: ResolvedSemanticGraph,
   nodes: ResolvedSemanticNode[],
@@ -248,10 +208,22 @@ function explicitDomAncestors(
 function reliableGroupCandidates(
   graph: ResolvedSemanticGraph,
   nodes: ResolvedSemanticNode[],
-  recovered: ReadonlyMap<SemanticNodeId, VomNode>,
+  recoveredList: readonly VomNode[],
   decisions: ReadonlyMap<SemanticNodeId, StructureDecision>,
   domChildren: ReadonlyMap<SemanticNodeId, SemanticNodeId[]>,
 ): Set<SemanticNodeId> {
+  // Only DIVs with at least two distinct branches can form an inferred group.
+  const candidates = new Set<SemanticNodeId>();
+  if (
+    !nodes.some(
+      (node) =>
+        node.dom?.tag.toLowerCase() === "div" &&
+        (domChildren.get(node.id)?.length ?? 0) >= 2 &&
+        decisions.get(node.id)?.kind !== "excluded",
+    )
+  )
+    return candidates;
+  const recovered = new Map(recoveredList.map((node) => [node.id, node]));
   const insideExplicitStructure = explicitDomAncestors(graph, nodes, domChildren);
   const remainingChildren = new Map(
     nodes.map((node) => [node.id, domChildren.get(node.id)?.length ?? 0]),
@@ -292,7 +264,6 @@ function reliableGroupCandidates(
     if (remaining === 0) queue.push(parentId);
   }
 
-  const candidates = new Set<SemanticNodeId>();
   for (const node of nodes) {
     const output = recovered.get(node.id) as VomNode;
     const role = output.role?.toLowerCase() ?? "";
@@ -330,6 +301,7 @@ function leafCandidates(
   candidates: ReadonlySet<SemanticNodeId>,
   domChildren: ReadonlyMap<SemanticNodeId, SemanticNodeId[]>,
 ): Set<SemanticNodeId> {
+  if (candidates.size === 0) return new Set();
   const parentById = new Map(
     nodes.flatMap((node) => (node.domParentId ? ([[node.id, node.domParentId]] as const) : [])),
   );
@@ -357,7 +329,10 @@ function nearestKept(
   kept: ReadonlySet<SemanticNodeId>,
   memo: Map<SemanticNodeId, SemanticNodeId | undefined>,
 ): SemanticNodeId | undefined {
-  let currentId = startId;
+  if (!startId) return undefined;
+  if (kept.has(startId)) return startId;
+  if (memo.has(startId)) return memo.get(startId);
+  let currentId: SemanticNodeId | undefined = startId;
   const path: SemanticNodeId[] = [];
   const seen = new Set<SemanticNodeId>();
   let result: SemanticNodeId | undefined;
@@ -404,46 +379,48 @@ function finalParentId(
   return graph.frames.get(node.frameId)?.ownerNodeId;
 }
 
-function recoveredVom(node: VomNode, inferredGroup: boolean): ResolvedSemanticNode["vom"] {
-  const {
-    id: _id,
-    parentId: _parentId,
-    backendNodeId: _backendNodeId,
-    frameId: _frameId,
-    contextScopeId: _contextScopeId,
-    referenceable: _referenceable,
-    ...vom
-  } = node;
-  if (!inferredGroup) return vom;
-  const { name: _name, text: _text, nearbyText: _nearbyText, ...groupVom } = vom;
-  return { ...groupVom, role: "group" };
+function inferredGroupNode(node: VomNode): VomNode {
+  const { name: _name, text: _text, nearbyText: _nearbyText, ...group } = node;
+  return { ...group, role: "group" };
 }
 
 export function normalizeSemanticStructure(graph: ResolvedSemanticGraph): StructuredSemanticGraph {
-  const nodes = orderedNodes(graph);
-  const recovered = recoveredNodes(graph, nodes);
-  const redundant = redundantSourceNodes(graph, nodes, recovered);
+  const nodes = [...graph.nodes.values()];
+  // Most initial edges already agree. Only conflicting parents and child
+  // document roots need a new VOM node before interaction recovery.
+  const provisional = nodes.map((node) => {
+    const parentId = initialParentId(graph, node) ?? null;
+    return parentId === node.vom.parentId ? node.vom : { ...node.vom, parentId };
+  });
+  const recoveredList = applyVomInteractionRecovery(provisional);
+  const redundant = redundantSourceNodes(nodes, recoveredList);
   const frameOwnerIds = new Set(
     [...graph.frames.values()].flatMap((frame) => frame.ownerNodeId ?? []),
   );
-  const domChildren = buildChildren(nodes, "domParentId");
+  const { domChildren, axChildren } = graph;
+  const clippedAxOnlyIds = new Set<SemanticNodeId>();
+  const clippedQueue = nodes.filter((node) => node.dom?.clippedOut).map((node) => node.id);
+  for (let index = 0; index < clippedQueue.length; index += 1) {
+    for (const childId of axChildren.get(clippedQueue[index]) ?? []) {
+      const child = graph.nodes.get(childId);
+      if (!child || child.dom !== undefined || clippedAxOnlyIds.has(childId)) continue;
+      clippedAxOnlyIds.add(childId);
+      clippedQueue.push(childId);
+    }
+  }
   const blockedFallbacks = blockedDomFallbacks(nodes, domChildren);
   const decisions = new Map<SemanticNodeId, StructureDecision>();
-  for (const node of nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
     decisions.set(
       node.id,
-      baseDecision(
-        graph,
-        node,
-        recovered.get(node.id) as VomNode,
-        frameOwnerIds,
-        redundant,
-        blockedFallbacks,
-      ),
+      clippedAxOnlyIds.has(node.id)
+        ? { kind: "excluded", reason: "excluded" }
+        : baseDecision(graph, node, recoveredList[i], frameOwnerIds, redundant, blockedFallbacks),
     );
   }
 
-  const candidates = reliableGroupCandidates(graph, nodes, recovered, decisions, domChildren);
+  const candidates = reliableGroupCandidates(graph, nodes, recoveredList, decisions, domChildren);
   for (const nodeId of leafCandidates(nodes, candidates, domChildren)) {
     decisions.set(nodeId, {
       kind: "inferred-group",
@@ -451,37 +428,34 @@ export function normalizeSemanticStructure(graph: ResolvedSemanticGraph): Struct
     });
   }
 
-  const kept = new Set(
-    nodes
-      .filter((node) => {
-        const kind = decisions.get(node.id)?.kind;
-        return kind === "keep" || kind === "inferred-group";
-      })
-      .map((node) => node.id),
-  );
+  const kept = new Set<SemanticNodeId>();
+  for (const node of nodes) {
+    const kind = decisions.get(node.id)?.kind;
+    if (kind === "keep" || kind === "inferred-group") kept.add(node.id);
+  }
   const axParentMemo = new Map<SemanticNodeId, SemanticNodeId | undefined>();
   const domParentMemo = new Map<SemanticNodeId, SemanticNodeId | undefined>();
   const structuredNodes = new Map<SemanticNodeId, StructuredSemanticNode>();
-  for (const node of nodes) {
+  for (let i = 0; i < nodes.length; i++) {
+    const node = nodes[i];
     const structure = decisions.get(node.id) as StructureDecision;
-    const inferredGroup = structure.kind === "inferred-group";
-    structuredNodes.set(node.id, {
+    const output = recoveredList[i];
+    const structured: StructuredSemanticNode = {
       ...node,
-      vom: recoveredVom(recovered.get(node.id) as VomNode, inferredGroup),
+      vom: structure.kind === "inferred-group" ? inferredGroupNode(output) : output,
       structure,
-      ...(kept.has(node.id)
-        ? {
-            semanticParentId: finalParentId(
-              graph,
-              node,
-              kept,
-              decisions,
-              axParentMemo,
-              domParentMemo,
-            ),
-          }
-        : {}),
-    });
+    };
+    if (kept.has(node.id)) {
+      structured.semanticParentId = finalParentId(
+        graph,
+        node,
+        kept,
+        decisions,
+        axParentMemo,
+        domParentMemo,
+      );
+    }
+    structuredNodes.set(node.id, structured);
   }
   return { ...graph, nodes: structuredNodes };
 }

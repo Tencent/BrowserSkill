@@ -28,7 +28,7 @@
   <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-**BrowserSkill connects your AI agent to Chrome or Microsoft Edge, using your existing logins.** Give it a task to read, click, fill, or investigate. Work stays visible in a separate **Agent Window**, and you can take over when needed. Existing tabs can be explicitly borrowed and returned when the task ends.
+**BrowserSkill connects your AI agent to Chrome, Microsoft Edge, or Firefox, using your existing logins.** Give it a task to read, click, fill, or investigate. Work stays visible in a separate **Agent Window**, and you can take over when needed. Existing tabs can be explicitly borrowed and returned when the task ends.
 
 ## See it in action
 
@@ -61,7 +61,9 @@ https://github.com/user-attachments/assets/6111d978-baa6-4a76-92c4-4f51d47ae617
   </tr>
 </table>
 
-These and other agents that can run shell commands use the same **`bsk` CLI**. **[DeepSeek Harness](#deepseek-harness-plugin)** has a dedicated plugin with native browser tools and task previews. You choose the agent and model; BrowserSkill connects it to your browser.
+Qoder, Qoder CN, and DeepSeek Harness are also supported as skill targets (`bsk install-skill --harness qoder`, `--harness qoder-cn`, and `--harness dsh`), and **[DeepSeek Harness](#deepseek-harness-plugin)** also provides a lightweight plugin (`@wxg-prc-cpg/browser-skill-dsh-plugin`) with bundled skill registration and on-demand `bsk` CLI setup.
+
+These and other agents that can run shell commands use the same **`bsk` CLI**, and MCP clients can also connect through **`bsk mcp`** ([MCP setup](docs/mcp.md)). You choose the agent and model; BrowserSkill connects it to your browser.
 
 ## What you can do
 
@@ -85,8 +87,8 @@ For local automation, you need **an AI agent + the `bsk` CLI + the browser exten
 | Component | Supported environments |
 | --- | --- |
 | CLI / daemon | macOS: Apple Silicon and Intel · Linux: x64 and ARM64 · Windows: x64 |
-| Extension | Chrome and Microsoft Edge, based on Chromium 125 or later. Other Chromium browsers may work; compatibility is not guaranteed. |
-| Agent integration | A shell-capable agent with the BrowserSkill skill, or DeepSeek Harness with the [DSH plugin](#deepseek-harness-plugin). |
+| Extension | Chrome and Microsoft Edge (Chromium 125+), and Firefox 153+ ([Firefox guide](docs/firefox.md)). Other Chromium browsers may work; compatibility is not guaranteed. |
+| Agent integration | A shell-capable or MCP-capable agent with the BrowserSkill skill ([MCP setup](docs/mcp.md)). |
 
 ### Let your agent set it up
 
@@ -96,9 +98,9 @@ Send this to your agent:
 Set up browser-skill on this machine by following https://raw.githubusercontent.com/Tencent/BrowserSkill/main/AGENT_INSTALL.md
 ```
 
-The guide covers CLI installation, the correct skill or DSH plugin, connection checks, and a first browser task. You will still need to install the extension in the browser you want to use:
+The guide covers CLI installation, skill setup, connection checks, and a first browser task. You will still need to install the extension in the browser you want to use:
 
-**[Install for Chrome](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)** · **[Install for Edge](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)**
+**[Install for Chrome](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)** · **[Install for Edge](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)** · **[Firefox guide & builds](docs/firefox.md)**
 
 <details>
 <summary><b>Manual setup</b></summary>
@@ -128,7 +130,7 @@ If an already-running agent cannot find `bsk`, restart it to pick up the new PAT
 
 #### 2. Connect the extension
 
-Install it from the [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi) or [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg), enable the connection and start using it. Local pairing is optional: an unpaired connection stays usable and shows an identity warning. To verify the connection, run `bsk daemon pair` and paste its link into **Connection settings → Pairing link**. Pairing is remembered across restarts and upgrades; a paired connection never automatically skips verification after a failure. See [local pairing](docs/local-pairing.md).
+Install it from the [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi), [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg), or the Firefox MV3 package on [GitHub Releases](https://github.com/Tencent/BrowserSkill/releases) (see [Firefox guide](docs/firefox.md)), enable the connection and start using it. Local pairing is optional: an unpaired connection stays usable and shows an identity warning. To verify the connection, run `bsk daemon pair` and paste its link into **Connection settings → Pairing link**. Pairing is remembered across restarts and upgrades; a paired connection never automatically skips verification after a failure. See [local pairing](docs/local-pairing.md).
 
 #### 3. Install the skill for your agent
 
@@ -148,8 +150,6 @@ For MCP clients, `bsk install-skill --harness codex --mcp` also configures the
 local stdio server (`claude-code` and `cursor` are supported too). See the
 [MCP setup and workflow](docs/mcp.md).
 
-DSH users should install the [plugin](#deepseek-harness-plugin) instead; it includes the skill.
-
 #### 4. Check the connection
 
 ```sh
@@ -157,6 +157,8 @@ bsk doctor
 ```
 
 Resolve any failed checks and confirm that the extension shows **Connected**. Start a new agent session and check that it can discover `browser-skill`; a successful doctor check alone does not confirm skill discovery.
+
+If the connection fails, capture the CLI and daemon state before attempting repairs with `bsk diagnostics export --output diagnostics.zip`. See [BrowserSkill diagnostics](docs/diagnostics.md).
 
 </details>
 
@@ -168,7 +170,9 @@ Once connected, ask your agent:
 Use browser-skill to open https://example.com, summarize the page, and end the browser session when finished.
 ```
 
-The agent opens its own window in the background, reads the page, returns the summary, and stops its task. External links or manually created tabs that land in the task window are moved to your most recently used normal window; a user window is created if none remain. Routing happens after tab creation, so a tab may briefly appear in the task window. Page-opened tabs and human assistance or recording are preserved. Harnesses that support skill slash commands can also use `/browser-skill`.
+The agent opens its own window in the background, reads the page, returns the summary, and stops its task. Harnesses that support skill slash commands can also use `/browser-skill`.
+
+Links opened by external apps may briefly appear in the task window before moving to your most recently used normal window. If none remains, BrowserSkill creates one. New tabs you open with **+**, **Ctrl+T** or **Cmd+T** stay in the task window as you navigate. Tabs opened by pages or added while you hold control, help or record also stay there. Keeping a tab in the window does not grant the agent control of it.
 
 Moving any controlled tab out of its original Agent Window ends the entire browser session, preserves every page in place, and removes its control indicators. Borrowed tabs also stay where they are. Moving a tab back does not resume the task; starting again requires a user decision. Reordering tabs within the same window is unaffected. Normal session stop still returns borrowed tabs and cleans up task pages.
 
@@ -198,20 +202,31 @@ Use `bsk --help` or `bsk <command> --help` for command options. Always stop your
 
 In WorkBuddy/CodeBuddy, or hosts that reap command children, the agent should reuse an existing daemon or run `bsk daemon start --foreground` in a managed background task, then verify it from a separate tool call. Follow the [host setup guide](docs/sandboxed-agents.md) for shared `BSK_HOME`, `BSK_AUTO_START=0`, and the independent-terminal fallback when the host cannot keep a task alive.
 
+For a supervisor that starts the local daemon once at sign-in, use `bsk daemon start --foreground --daemon-idle never` to keep it available even when no browser is connected. The supervisor owns startup and restart, and `bsk daemon stop` still stops the daemon.
+
+### Close an unused Agent Window
+
+Ask your agent to end its browser session when the task finishes. If a task was interrupted and its Agent Window is still open, list sessions from the same daemon:
+
+```sh
+bsk session list
+bsk session stop SESSION_ID
+```
+
+Use the `BROWSER`, `AGENT WINDOW`, and `CONTROLLER / PROJECT` columns to identify the unused task, then replace `SESSION_ID` with the value in the `SESSION` column. When cleanup succeeds, BrowserSkill returns borrowed tabs and closes the task window if no user tabs remain. For a recording you want to save, finish it with `bsk record stop`.
+
+If the window is absent from the list, confirm you're using the `BSK_HOME` from that task. If the window is no longer associated with a session, save any work in it and close it in the browser.
+
 ## DeepSeek Harness plugin
 
-The [DSH plugin](packages/dsh-plugin-browserskill/README.md) adds native `bsk_*` tools, browser task previews, and screenshot results to the DeepSeek Harness Web UI. It uses the same `bsk` CLI and extension and includes its own BrowserSkill skill.
-
-**Upgrading to 0.4.1:** update the CLI and running daemon first, then the extension and plugin. Restart the DSH profile and invoke `/browser-skill` again so existing conversations load the new target-policy control and observation instructions. See the [0.4.1 upgrade guide](packages/dsh-plugin-browserskill/README.md#upgrading-to-041); installations older than 0.3.3 also need the [tool-name migration](packages/dsh-plugin-browserskill/README.md#breaking-tool-api-migration-033).
-
-With DeepSeek Harness, pnpm, and `bsk` installed and the extension connected, add the plugin to your profile:
+The lightweight [DSH plugin](packages/dsh-plugin-browserskill/README.md) (`@wxg-prc-cpg/browser-skill-dsh-plugin`) packages the canonical `browser-skill` CLI skill for DeepSeek Harness profiles, automatically adds `~/.local/bin` (or a configured `bskPath`) to the host `PATH`, and bundles an on-demand `bsk` CLI + extension setup flow when `bsk` is not yet installed. Under the hood, it shares the exact same `bsk` CLI, daemon (`DSH_SESSION_ID` implicit scoping), and Agent Window runtime as every other agent.
 
 ```sh
 dsh plugin --profile web add @wxg-prc-cpg/browser-skill-dsh-plugin
 dsh --profile web
 ```
 
-Replace `web` with your profile name. Make sure `bsk` is available on the PATH used to start DSH, or set the plugin's `bskPath`. In a conversation, invoke `/browser-skill` and describe the task. A separate `bsk install-skill` step is not needed.
+Replace `web` with your profile name. Invoke `/browser-skill` in a conversation — if `bsk` is missing, the agent runs the bundled installer and guides browser extension connection automatically. No separate `bsk install-skill` step is needed.
 
 [Plugin usage and configuration](packages/dsh-plugin-browserskill/README.md) · [npm package](https://www.npmjs.com/package/@wxg-prc-cpg/browser-skill-dsh-plugin)
 
@@ -292,7 +307,7 @@ BrowserSkill does not operate a mandatory cloud service or collect product telem
 | **Website debugging** | The current browser profile, including in remote mode | Retains captured evidence, including available bodies and field values. Stopped records expire after 30 days, with a 50-record / 50 MiB retention budget and earlier eviction when necessary. Stop capture before deleting a record. |
 | **Operation audit** | The daemon's host, under `BSK_HOME/audit` | Off by default. Records task and operation metadata, excluding input values, page bodies, screenshots, and file contents. Ended tasks expire after 30 days. |
 | **Task video** | The current browser profile; exported copies at the chosen destination | Opt-in, silent capture of one authorized tab, limited to 10 minutes / 256 MiB per video. Recordings expire 24 hours after creation; the temporary video budget is 1 GiB. The library supports preview, export and deletion. |
-| **Saved observations and step results** | An explicitly chosen JSON path on the CLI machine, including a remote server | `--save-full` / DSH `saveFull` saves the complete reply before display filtering. Files have no automatic expiry; delete them on that machine. `view` reads historical evidence without refreshing the browser state. |
+| **Saved observations and step results** | An explicitly chosen JSON path on the CLI machine, including a remote server | `--save-full` saves the complete reply before display filtering. Files have no automatic expiry; delete them on that machine. `view` reads historical evidence without refreshing the browser state. |
 
 These features offer export and deletion. Stopping a task or disconnecting does not delete retained history or videos; expiration is applied during access or cleanup. Exported copies and copies already received by an agent or gateway must be managed separately. Known secrets are filtered from debugging evidence, but redaction cannot guarantee that all sensitive data is removed. Video frames are not automatically redacted; review visible content before sharing.
 
@@ -300,9 +315,9 @@ These features offer export and deletion. Stopping a task or disconnecting does 
 
 ## Updating
 
-**For 0.4.1, update the CLI and restart its running daemon before updating the extension; update DSH last.** CLI/daemon and extension 0.4.1 use protocol 1.8, which the new default target policy requires on both peers. Updating only the binary leaves a foreground or externally managed daemon on its old version until its host restarts it. Use matching 0.4.1 components for the new workflow.
+**Keep the CLI, running daemon, and browser extension on matching protocol 2.x releases (current `2.1`, compatible with `2.0`).** Updating only the binary leaves a foreground or externally managed daemon on its previous version until its host restarts it.
 
-Existing scripts must follow the [shared-control workflow](crates/bsk-cli/skill/references/cooperation.md): after initial navigation, synchronize with `bsk cooperate sync` and pass its `context_id` as `--context`. Target-policy DOM actions can reuse that context across actions and supplementary reads; use `--expect` to protect decision facts. Scripts, untargeted keys and visual actions also require the sync's `observation_id` as `--observation`. Synchronize again after human intervention or navigation. Select `--policy strict` on the first sync to retain one action per context. Reload the updated skill before continuing.
+Scripts and agents should follow the [shared-control workflow](crates/bsk-cli/skill/references/cooperation.md): after initial navigation, synchronize with `bsk cooperate sync` and pass its `context_id` as `--context`. Target-policy DOM actions can reuse that context across actions and supplementary reads; use `--expect` to protect decision facts. Scripts, untargeted keys and visual actions also require the sync's `observation_id` as `--observation`. Synchronize again after human intervention or navigation. Select `--policy strict` on the first sync to retain one action per context. Reload the updated skill before continuing.
 
 Finish active browser tasks, then update the CLI:
 
@@ -318,13 +333,7 @@ A daemon that `bsk` started in the background also checks for a new release ever
 
 `bsk doctor` shows the last update attempt; `update-state.json` in the bsk home keeps its stage, result and error. Updates of one executable run one at a time, even from different bsk homes, through `.bsk.update.lock` (`.bsk.exe.update.lock` on Windows), which stays next to it. Until an update is confirmed, the previous executable stays next to the new one as `.bsk.old-*` (`.bsk.exe.old-*` on Windows); one that is still running remains until its process exits, and a later daemon start removes it. On Windows, self-update renames the running executable, which NTFS supports; where the file system refuses, the update fails and leaves the installation unchanged. bsk supports Windows 10 and Windows Server 2016 or later.
 
-Update the extension through its browser store. Update the DSH plugin separately, then restart its profile:
-
-```sh
-dsh plugin --profile web update @wxg-prc-cpg/browser-skill-dsh-plugin --latest
-```
-
-Check `bsk --version`, `bsk status`, and `bsk doctor`. Keep the CLI, running daemon, extension, and optional DSH plugin on matching releases for new features. This README describes the current repository; store builds can lag during review. Check the [changelog](CHANGELOG.md) and [releases](https://github.com/Tencent/BrowserSkill/releases) for availability.
+Update the extension through its browser store. If you use the DeepSeek Harness plugin, update it in your profile (`dsh plugin --profile web update @wxg-prc-cpg/browser-skill-dsh-plugin --latest`) and restart that profile. Check `bsk --version`, `bsk status`, and `bsk doctor`. Keep the CLI, running daemon, extension, and optional DSH plugin on matching releases for new features. This README describes the current repository; store builds can lag during review. Check the [changelog](CHANGELOG.md) and [releases](https://github.com/Tencent/BrowserSkill/releases) for availability.
 
 Managed CLI skills update on daemon startup, `session start`, or `doctor` while their files remain unchanged. Local edits and custom skills are preserved. Start a new agent session to load updated instructions; doctor reports any paused skill updates.
 
@@ -344,12 +353,17 @@ Stop the daemon in its owning host or supervisor, update with `bsk update --yes 
 | Capture long pages | [Full-page screenshots](docs/long-screenshot.md) |
 | Record and save a task video | [Task video recording](docs/video-recording.md) |
 | Export tables or lists | [Structured extraction](docs/structured-extraction.md) |
+| Read live DOM fields during animation | [Dynamic reading](docs/dynamic-reading.md) |
 | Wait for an element condition | [Element waits](docs/wait-for-element.md) |
+| Run several decided actions together | [Plans](docs/plan.md) |
+| Save and replay a reviewed flow | [Recipes](docs/recipes.md) |
 | Use a specific account or profile | [Browser profiles](docs/browser-profiles.md) |
+| Run on Firefox (Standard & Enhanced Mode) | [Firefox guide](docs/firefox.md) |
 | Connect a server-side agent | [Remote browser connections](docs/remote-extension-connection.md) |
 | Run in a sandbox | [Sandboxed agents](docs/sandboxed-agents.md) |
 | Review recorded task metadata | [Operation audit](docs/operation-audit.md) |
 | Integrate with DeepSeek Harness | [DSH plugin](packages/dsh-plugin-browserskill/README.md) |
+| Connect over MCP | [MCP server](docs/mcp.md) |
 | Understand the implementation | [Architecture](docs/architecture.md) · [Protocol](crates/bsk-protocol/README.md) |
 
 ## For Developers
@@ -362,14 +376,14 @@ cargo build --release --locked
 pnpm ext:build
 ```
 
-The CLI is built under `target/release/`; load `apps/extension/dist/chrome-mv3/` as an unpacked extension. For extension development, use `pnpm ext:dev`.
+The CLI is built under `target/release/`; load `apps/extension/dist/chrome-mv3/` as an unpacked Chrome/Edge extension (or build Firefox with `pnpm ext:build:firefox` to `apps/extension/dist/firefox-mv3/`). For extension development, use `pnpm ext:dev` or `pnpm ext:dev:firefox`.
 
 | Directory | Component |
 | --- | --- |
 | `crates/bsk-cli` | CLI, daemon, and bundled agent skill |
 | `crates/bsk-protocol` | Wire types and JSON schemas |
 | `apps/extension` | Browser automation, debugging workspace, and extension UI |
-| `packages/dsh-plugin-browserskill` | DeepSeek Harness integration |
+| `packages/dsh-plugin-browserskill` | Lightweight DeepSeek Harness skill and on-demand setup plugin |
 | `packages/ui`, `packages/i18n`, `packages/vom` | Shared UI, localization, and page observation |
 | `evals/browser` | Local test pages and browser capability evaluations |
 
@@ -429,6 +443,35 @@ Thank you to everyone who contributes code, documentation, translations, and fee
   <a href="https://github.com/KennyMcSimpson"><img src="https://avatars.githubusercontent.com/u/70093673?s=96&amp;v=4" width="48" height="48" alt="KennyMcSimpson" title="KennyMcSimpson" /></a>
   <a href="https://github.com/MakerFlyFly"><img src="https://avatars.githubusercontent.com/u/223868679?s=96&amp;v=4" width="48" height="48" alt="MakerFlyFly" title="MakerFlyFly" /></a>
   <a href="https://github.com/claude"><img src="https://avatars.githubusercontent.com/u/81847?s=96&amp;v=4" width="48" height="48" alt="claude" title="claude" /></a>
+  <br />
+  <a href="https://github.com/gadzan"><img src="https://avatars.githubusercontent.com/u/1629308?s=96&amp;v=4" width="48" height="48" alt="gadzan" title="gadzan" /></a>
+  <a href="https://github.com/guuguo"><img src="https://avatars.githubusercontent.com/u/12984352?s=96&amp;v=4" width="48" height="48" alt="guuguo" title="guuguo" /></a>
+  <a href="https://github.com/yaou-li"><img src="https://avatars.githubusercontent.com/u/15572298?s=96&amp;v=4" width="48" height="48" alt="yaou-li" title="yaou-li" /></a>
+  <a href="https://github.com/anhtahaylove"><img src="https://avatars.githubusercontent.com/u/37265396?s=96&amp;v=4" width="48" height="48" alt="anhtahaylove" title="anhtahaylove" /></a>
+  <a href="https://github.com/LilMGenius"><img src="https://avatars.githubusercontent.com/u/97161055?s=96&amp;v=4" width="48" height="48" alt="LilMGenius" title="LilMGenius" /></a>
+  <a href="https://github.com/shengzhaowei"><img src="https://avatars.githubusercontent.com/u/104672881?s=96&amp;v=4" width="48" height="48" alt="shengzhaowei" title="shengzhaowei" /></a>
+  <a href="https://github.com/kesmeey"><img src="https://avatars.githubusercontent.com/u/107767849?s=96&amp;v=4" width="48" height="48" alt="kesmeey" title="kesmeey" /></a>
+  <a href="https://github.com/Kidz0419"><img src="https://avatars.githubusercontent.com/u/112308498?s=96&amp;v=4" width="48" height="48" alt="Kidz0419" title="Kidz0419" /></a>
+  <a href="https://github.com/TheeCoderAhmed"><img src="https://avatars.githubusercontent.com/u/151373555?s=96&amp;v=4" width="48" height="48" alt="TheeCoderAhmed" title="TheeCoderAhmed" /></a>
+  <a href="https://github.com/Winoren"><img src="https://avatars.githubusercontent.com/u/158550716?s=96&amp;v=4" width="48" height="48" alt="Winoren" title="Winoren" /></a>
+  <br />
+  <a href="https://github.com/tlysanhuo"><img src="https://avatars.githubusercontent.com/u/166924864?s=96&amp;v=4" width="48" height="48" alt="tlysanhuo" title="tlysanhuo" /></a>
+  <a href="https://github.com/REI-330"><img src="https://avatars.githubusercontent.com/u/173389910?s=96&amp;v=4" width="48" height="48" alt="REI-330" title="REI-330" /></a>
+  <a href="https://github.com/CuSO41108"><img src="https://avatars.githubusercontent.com/u/177388097?s=96&amp;v=4" width="48" height="48" alt="CuSO41108" title="CuSO41108" /></a>
+  <a href="https://github.com/wzxsdf"><img src="https://avatars.githubusercontent.com/u/178989639?s=96&amp;v=4" width="48" height="48" alt="wzxsdf" title="wzxsdf" /></a>
+  <a href="https://github.com/wannT-1"><img src="https://avatars.githubusercontent.com/u/200890097?s=96&amp;v=4" width="48" height="48" alt="wannT-1" title="wannT-1" /></a>
+  <a href="https://github.com/AriaLEntropy"><img src="https://avatars.githubusercontent.com/u/222311930?s=96&amp;v=4" width="48" height="48" alt="AriaLEntropy" title="AriaLEntropy" /></a>
+  <a href="https://github.com/shunxinyi-ljs"><img src="https://avatars.githubusercontent.com/u/225855512?s=96&amp;v=4" width="48" height="48" alt="shunxinyi-ljs" title="shunxinyi-ljs" /></a>
+  <a href="https://github.com/ZombossHarry"><img src="https://avatars.githubusercontent.com/u/228429270?s=96&amp;v=4" width="48" height="48" alt="ZombossHarry" title="ZombossHarry" /></a>
+  <a href="https://github.com/Zhl0906"><img src="https://avatars.githubusercontent.com/u/247363795?s=96&amp;v=4" width="48" height="48" alt="Zhl0906" title="Zhl0906" /></a>
+  <a href="https://github.com/columbia11"><img src="https://avatars.githubusercontent.com/u/247627690?s=96&amp;v=4" width="48" height="48" alt="columbia11" title="columbia11" /></a>
+  <br />
+  <a href="https://github.com/yuanfengxixi"><img src="https://avatars.githubusercontent.com/u/273913168?s=96&amp;v=4" width="48" height="48" alt="yuanfengxixi" title="yuanfengxixi" /></a>
+  <a href="https://github.com/Yzzz88"><img src="https://avatars.githubusercontent.com/u/312846427?s=96&amp;v=4" width="48" height="48" alt="Yzzz88" title="Yzzz88" /></a>
+  <a href="https://github.com/cv9970"><img src="https://avatars.githubusercontent.com/u/350187221?s=96&amp;v=4" width="48" height="48" alt="cv9970" title="cv9970" /></a>
+  <a href="https://github.com/openviking-superagent"><img src="https://avatars.githubusercontent.com/u/353249164?s=96&amp;v=4" width="48" height="48" alt="openviking-superagent" title="openviking-superagent" /></a>
+  <a href="https://github.com/luo6667"><img src="https://avatars.githubusercontent.com/u/269608594?s=96&amp;v=4" width="48" height="48" alt="luo6667" title="luo6667" /></a>
+  <a href="https://github.com/yan-debuger"><img src="https://avatars.githubusercontent.com/u/365588777?s=96&amp;v=4" width="48" height="48" alt="yan-debuger" title="yan-debuger" /></a>
 </p>
 <!-- CONTRIBUTORS:END -->
 
@@ -440,11 +483,3 @@ Thank you to everyone who contributes code, documentation, translations, and fee
 ## License
 
 [MIT](LICENSE)
-
-### Reading dynamic pages (unreleased, protocol 1.9)
-
-Use `bsk read` for current DOM fields during animation, and `extract` for tables/
-lists. MCP and DSH expose it as `bsk_inspect(action=read)`. Arbitrary evaluate still
-requires a strict observation. Read results never renew action authority: protect
-business facts with expect. See [dynamic reading](docs/dynamic-reading.md) for
-query fields, safety boundaries, compatibility and reproducible browser tests.
