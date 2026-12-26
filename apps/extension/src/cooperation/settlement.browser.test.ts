@@ -1549,7 +1549,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
 );
 
 it.skipIf(!process.env.BSK_TEST_CHROME)(
-  "keeps scripted evaluate edits/clicks out of human intervention, reports hidden targets before RPC timeout, and lets tab management escape failed-load agent tabs",
+  "keeps scripted evaluate edits/clicks out of human intervention, reports hidden targets before RPC timeout, lets tab management escape failed-load agent tabs, and completes slow links in a minimized Agent Window",
   async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "bsk-eval-coop-"));
     const executable = path.resolve(process.env.BSK_TEST_CLI ?? defaultCli);
@@ -1592,6 +1592,22 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
       response.setHeader("Content-Type", "text/html; charset=utf-8");
       if (request.url?.startsWith("/healthy")) {
         response.end("<!doctype html><title>Healthy</title><h1>Healthy Recovery Tab</h1>");
+        return;
+      }
+      if (request.url?.startsWith("/links")) {
+        response.end(
+          '<!doctype html><title>Links</title><a id="slow" href="/slow">Open report</a>',
+        );
+        return;
+      }
+      if (request.url?.startsWith("/slow")) {
+        setTimeout(
+          () =>
+            response.end(
+              `<!doctype html><title>Report</title><button id="next" onclick="this.textContent='Opened'">Open</button>`,
+            ),
+          2000,
+        );
         return;
       }
       response.end(`<!doctype html>
@@ -1911,6 +1927,67 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
 
             const closedFailed = await runCli("tab", "close", String(failedTabId), ...scope);
             expect(closedFailed.exitCode, JSON.stringify(closedFailed)).toBe(0);
+
+            // 5. Chrome answers page commands only once a pending navigation commits. In a
+            // hidden Agent Window that delays the command that turns focus emulation off,
+            // which must not turn a delivered click or Enter into `input_cleanup_failed`.
+            const evaluateIn = async <T>(expression: string, sessionId: string) => {
+              const reply = await send<{ result: { value: T }; exceptionDetails?: unknown }>(
+                "Runtime.evaluate",
+                { expression, returnByValue: true, awaitPromise: true },
+                sessionId,
+              );
+              expect(reply.exceptionDetails).toBeUndefined();
+              return reply.result.value;
+            };
+            const succeed = async (...args: string[]) => {
+              const reply = await runCli(...args, ...scope);
+              expect(reply.exitCode, JSON.stringify({ args, reply })).toBe(0);
+              return reply;
+            };
+            await evaluateIn(
+              `chrome.tabs.get(${healthyTabId}).then(tab =>
+                chrome.windows.update(tab.windowId, { state: "minimized" })).then(() => true)`,
+              worker.sessionId,
+            );
+            for (const action of [
+              ["click", "#slow"],
+              ["press", "Enter", "--selector", "#slow"],
+            ]) {
+              await succeed("sync");
+              await succeed("navigate", `${baseUrl}/links`);
+              await succeed("sync");
+              const { targetInfos: pages } = await send<{
+                targetInfos: { targetId: string; url: string }[];
+              }>("Target.getTargets");
+              const page = pages.find((target) => target.url === `${baseUrl}/links`);
+              expect(page).toBeDefined();
+              const { sessionId: observer } = await send<{ sessionId: string }>(
+                "Target.attachToTarget",
+                { targetId: page!.targetId, flatten: true },
+              );
+              // Focus emulation makes a hidden page report "visible", so this shows a leak.
+              const pageState = () =>
+                evaluateIn(
+                  "({ path: location.pathname, visibility: document.visibilityState })",
+                  observer,
+                );
+              try {
+                expect(await pageState()).toEqual({ path: "/links", visibility: "hidden" });
+                await succeed(...action);
+                expect((await succeed("ledger", "status")).body.frozen).toBe(false);
+
+                // The delayed command still reaches the next page before any later action.
+                await succeed("sync");
+                expect(await pageState()).toEqual({ path: "/slow", visibility: "hidden" });
+                await succeed("click", "#next");
+                expect(
+                  await evaluateIn("document.querySelector('#next').textContent", observer),
+                ).toBe("Opened");
+              } finally {
+                await send("Target.detachFromTarget", { sessionId: observer });
+              }
+            }
           } finally {
             await runCli("session", "stop", session).catch(() => {});
           }
