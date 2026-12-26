@@ -61,7 +61,7 @@ https://github.com/user-attachments/assets/959cb520-80ba-4b9e-b6d8-d94523b03693
   </tr>
 </table>
 
-Qoder、Qoder CN 与 DeepSeek Harness 同样作为 skill 安装目标支持（`bsk install-skill --harness qoder`、`--harness qoder-cn` 和 `--harness dsh`）；**[DeepSeek Harness](#deepseek-harness-插件)** 同时提供轻量插件（`@wxg-prc-cpg/browser-skill-dsh-plugin`），自带 skill 注册与按需 `bsk` 安装引导。
+Qoder、Qoder CN、AtomCode 与 DeepSeek Harness 同样作为 skill 安装目标支持（`bsk install-skill --harness qoder`、`--harness qoder-cn`、`--harness atomcode` 和 `--harness dsh`）；**[DeepSeek Harness](#deepseek-harness-插件)** 同时提供轻量插件（`@wxg-prc-cpg/browser-skill-dsh-plugin`），自带 skill 注册与按需 `bsk` 安装引导。
 
 这些 Agent，以及其他能调用 Shell 的 Agent，都可以通过同一套 **`bsk` CLI** 使用；支持 MCP 的客户端也可通过 **`bsk mcp`** 接入（[MCP 配置](docs/mcp.md)）。Agent 和模型由你选择，BrowserSkill 负责连接浏览器。
 
