@@ -712,6 +712,32 @@ pub struct DebugAnalysis {
     pub semantics: String,
 }
 
+/// Bounded local retention statistics included in debug run metadata.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DebugStorage {
+    pub requests: u64,
+    pub bytes: u64,
+    pub dropped: u64,
+    pub pins: u64,
+}
+
+/// Reports how the requested output budget affected a debug response.
+#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
+pub struct DebugOutput {
+    pub budget: u64,
+    pub truncated: bool,
+    pub omitted: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum DebugOperationState {
+    Running,
+    Completed,
+    Error,
+    Interrupted,
+}
+
 #[cfg(test)]
 mod fidelity_tests {
     use super::DebugRequest;
@@ -755,30 +781,4 @@ mod fidelity_tests {
         assert!(legacy.request_body.replay_safe.is_none());
         assert_eq!(to_value(legacy).unwrap(), value);
     }
-}
-
-/// Bounded local retention statistics included in debug run metadata.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct DebugStorage {
-    pub requests: u64,
-    pub bytes: u64,
-    pub dropped: u64,
-    pub pins: u64,
-}
-
-/// Reports how the requested output budget affected a debug response.
-#[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
-pub struct DebugOutput {
-    pub budget: u64,
-    pub truncated: bool,
-    pub omitted: Vec<String>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum DebugOperationState {
-    Running,
-    Completed,
-    Error,
-    Interrupted,
 }
