@@ -1127,20 +1127,20 @@ pub fn reason_info_for_error(
         (ErrorCode::InvalidParams, RpcErrorReason::OptionNotFound) => info(
             "option value not found in <select>",
             Some(
-                "check the inline `[options: ...]` candidates in the VOM observation or rerun `bsk snapshot`, then pass a valid value or unique option label via `--value`",
+                "pass a value or unique option label from the `available` list in the details via `--value`; the closest options come first",
             ),
             Some(
-                "check the inline `[options: ...]` candidates in the VOM observation or call bsk_inspect(action='snapshot'), then pass a valid value or unique option label in `values`",
+                "pass a value or unique option label from the `available` list in `values`; the closest options come first",
             ),
             base.exit_code,
         ),
         (ErrorCode::InvalidParams, RpcErrorReason::OptionAmbiguous) => info(
             "option label matches multiple <select> options",
             Some(
-                "multiple <option> elements share that visible label; pass the exact unambiguous option value via `--value`",
+                "multiple <option> elements share that visible label; pass the exact unambiguous option value from the `available` list in the details via `--value`",
             ),
             Some(
-                "multiple <option> elements share that visible label; pass the exact unambiguous option value in `values`",
+                "multiple <option> elements share that visible label; pass the exact unambiguous option value from the `available` list in `values`",
             ),
             base.exit_code,
         ),

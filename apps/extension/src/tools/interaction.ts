@@ -934,6 +934,8 @@ type SelectMutationResult =
       disabled?: string;
       count?: number;
       available?: string[];
+      /** Enabled options left out of `available`. */
+      omitted?: number;
     };
 
 // ---------------------------------------------------------------------------
@@ -2395,7 +2397,13 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
     if (!lbl || o.value === lbl) return JSON.stringify(o.value);
     return (o.value === '' ? '""' : o.value) + '=' + JSON.stringify(lbl);
   };
-  const available = opts.filter((o) => !isDisabledOption(o)).slice(0, 12).map(formatCandidate);
+  const enabled = opts.filter((o) => !isDisabledOption(o));
+  const listCandidates = (first) => {
+    const seen = new Set(first);
+    return first.concat(enabled.filter((o) => !seen.has(o))).slice(0, 12).map(formatCandidate);
+  };
+  const available = listCandidates([]);
+  const omitted = enabled.length - available.length;
   const selectedIndices = new Set();
   for (const v of values) {
     const byValue = [];
@@ -2408,7 +2416,7 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
         for (const idx of enabledByValue) selectedIndices.add(idx);
         continue;
       }
-      return { ok: false, reason: 'target_disabled', disabled: v, available };
+      return { ok: false, reason: 'target_disabled', disabled: v, available, omitted };
     }
     const vTrim = norm(v);
     if (vTrim) {
@@ -2432,10 +2440,11 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
             reason: 'option_ambiguous',
             ambiguous: v,
             count: enabledByExactLabel.length,
-            available,
+            available: listCandidates(enabledByExactLabel.map((idx) => opts[idx])),
+            omitted,
           };
         }
-        return { ok: false, reason: 'target_disabled', disabled: v, available };
+        return { ok: false, reason: 'target_disabled', disabled: v, available, omitted };
       }
       const vLower = vTrim.toLowerCase();
       const byLowerLabel = [];
@@ -2458,13 +2467,27 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
             reason: 'option_ambiguous',
             ambiguous: v,
             count: enabledByLowerLabel.length,
-            available,
+            available: listCandidates(enabledByLowerLabel.map((idx) => opts[idx])),
+            omitted,
           };
         }
-        return { ok: false, reason: 'target_disabled', disabled: v, available };
+        return { ok: false, reason: 'target_disabled', disabled: v, available, omitted };
       }
     }
-    return { ok: false, reason: 'option_not_found', missing: v, available };
+    // A long list rarely shows the wanted option first; list matching values or labels first.
+    const wanted = vTrim.toLowerCase();
+    const similar = (o) =>
+      norm(o.value).toLowerCase().includes(wanted) ||
+      norm(o.getAttribute('label')).toLowerCase().includes(wanted) ||
+      norm(o.text).toLowerCase().includes(wanted);
+    const closest = wanted ? enabled.filter(similar) : [];
+    return {
+      ok: false,
+      reason: 'option_not_found',
+      missing: v,
+      available: listCandidates(closest),
+      omitted,
+    };
   }
   // Validation only: report the outcome without changing options or dispatching events.
   if (!commit) return { ok: true, multiple };
@@ -2635,10 +2658,11 @@ function selectFailure(
   preWrite: boolean,
 ): RpcError {
   const effect = preWrite ? PRE_WRITE_FAILURE : {};
+  const more = mutation?.omitted ? ` | +${mutation.omitted} more` : "";
+  const suffix = mutation?.available?.length
+    ? ` (available: ${mutation.available.join(" | ")}${more})`
+    : "";
   if (mutation?.reason === "target_disabled") {
-    const suffix = mutation.available?.length
-      ? ` (available: ${mutation.available.join(" | ")})`
-      : "";
     return {
       code: "invalid_params",
       message:
@@ -2654,9 +2678,6 @@ function selectFailure(
     };
   }
   if (mutation?.reason === "option_ambiguous") {
-    const suffix = mutation.available?.length
-      ? ` (available: ${mutation.available.join(" | ")})`
-      : "";
     return rpcError(
       "invalid_params",
       "option_ambiguous",
@@ -2670,9 +2691,6 @@ function selectFailure(
     );
   }
   if (mutation?.reason === "option_not_found") {
-    const suffix = mutation.available?.length
-      ? ` (available: ${mutation.available.join(" | ")})`
-      : "";
     return rpcError(
       "invalid_params",
       "option_not_found",
