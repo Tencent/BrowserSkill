@@ -10,6 +10,10 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 - CLI 和 MCP 录制可选采集 HTTP 请求，将脱敏后的 URL 和关联步骤 ID 写入 `trace.json`（#140）。
 - `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
 
+### 变更
+
+- 内置 skill 的动作链改以 `; bsk sync` 结尾，动作失败时也能拿到当前页面，并给出一条命令读取多个页面的写法。
+
 ### 修复
 
 - 在 `target` 策略下，指针动作在主输入发出前因 `target_moved` 或 `target_covered` 被拒绝时（`click` 带 `press_sent: false`，`hover`/`drag` 带 `dispatched: false`），扩展与守护进程隐式上下文缓存均保留可复用的控制上下文，并上报 `context_valid`（对依赖严格观察的无目标动作同时上报 `observation_valid`），后续动作不再被误报为 `control_context_invalid`。recovery 与 CLI/MCP hint 会明确区分可复用上下文、已失效上下文以及已消耗的严格观察；人工介入、文档/路由变化以及已发出的输入仍会撤销控制权（#940、#944）。

@@ -16,9 +16,9 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 
 1. **Open & Navigate**: `bsk open "<url>"` syncs (`goto`, `navigate-back`/`back`, `forward`, `reload`). Unshared Agent Window navigations (`back && forward && reload`), `tab close` & delta drags need no `--observation`; `eval`, visual clicks, untargeted `press`/`wheel` & borrowed tabs need `--observation oN`.
 2. **Chain First** (1-line receipts + `[state ... obs=oN url="..."]` + automatic `@vom-diff 1` on same-page updates):
-   - **Default (JSON-free `&&` chain)**: `bsk fill @e1 'Ada' && bsk select @e2 'CN' && bsk click @e3 && bsk sync` (1 action+sync: `bsk click @e3 && bsk sync`). Shortcuts: `click|hover|scroll @eN`, `fill|select @eN 'v'`, `press Key @eN`, `wheel @eN 600`, `drag @e1 @e2`.
+   - **Default (JSON-free `&&` chain)**: `bsk fill @e1 'Ada' && bsk select @e2 'CN' && bsk click @e3; bsk sync` (`;` always syncs). Shortcuts: `click|hover|scroll @eN`, `fill|select @eN 'v'`, `press Key @eN`, `wheel @eN 600`, `drag @e1 @e2`.
    - **Batch (`bsk plan`)** for `--until-visible '<css>'`, `--stdin <<'EOF'`, or [`bsk plan --steps` JSON](references/step-and-cache.md) (`expect`/multi-select): `bsk plan --until-visible '#ok' -- fill @e1 'Ada' click @e3`. Use `bsk step` only for `--expect`/`--save-full`.
-3. **Read & Extract** (prefer default human `bsk read`/`extract` over `--full --json`):
+3. **Read & Extract** (default human output; many pages: loop `open`+`read` in one command):
    - `bsk extract discover`, then `bsk extract table|list --target <id>` (compact; `--full`/`--out`).
    - `bsk read --selector '<css>' --fields-json '[{"key":"t","read":"text"},{"key":"href","read":"attribute","attribute":"href"}]'` (`--ref @eN`; `text|attribute|value|checked|exists`, attr key `"attribute"`; `--full`/`--out`). Fallback: compact `bsk eval '<expr>' --observation oN`.
 4. **Tabs, Media & Diagnostics**:
