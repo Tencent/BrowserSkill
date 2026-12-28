@@ -63,6 +63,7 @@ BrowserSkill 让用户指定的 AI 助手通过 `bsk` 命令行工具操作 Chro
 - **`tabs`** —— 在代理窗口内查询、创建、关闭标签页；读取标签页元数据。
 - **`tabGroups`** —— 组织并保留受控代理窗口内的标签页分组状态。
 - **`windows`** *（Chromium）* —— 创建并管理独立的代理窗口，将助手的活动与用户的日常浏览隔离开。
+- **`background`** *（Chromium，可选）* —— 仅在用户开启**关闭窗口后保持可用**时申请，使浏览器在最后一个窗口关闭后继续运行，以便 Agent 仍可连接。关闭该设置会移除此权限。
 - **`sessions`** *（Firefox）* —— 在用户确认执行 Firefox 增强模式重启（`bsk browser enhance` / `restore-normal`）后，核对并恢复受控标签页与代理窗口。
 - **`webRequest`、`webRequestBlocking`、`webRequestFilterResponse`** *（Firefox）* —— 在缺少 Chrome `debugger` API 的 Firefox 上，为受控标签页提供按标签页隔离的网络捕获、响应正文读取以及明确配置的任务内 HTTP 拦截/修改/模拟规则。
 - **`alarms`** —— 周期性唤醒后台 worker / 事件页，保持所选 WebSocket 连接并续期远程授权。

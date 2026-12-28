@@ -63,6 +63,7 @@ The Extension requests the following browser permissions (with Chromium-specific
 - **`tabs`** — Inspect, create, and close tabs in the Agent Window; query tab metadata.
 - **`tabGroups`** — Organize and preserve tab-group membership for tabs inside controlled Agent Windows.
 - **`windows`** *(Chromium)* — Create and manage the dedicated Agent Window that isolates agent activity from the user's normal browsing.
+- **`background`** *(Chromium, optional)* — Requested only when the user turns on **Stay available without windows**. It keeps the browser running after its last window closes so agents can still connect. Turning the setting off removes the permission.
 - **`sessions`** *(Firefox)* — Reconcile and recover controlled tabs and Agent Windows across user-confirmed Firefox Enhanced Mode restarts (`bsk browser enhance` / `restore-normal`).
 - **`webRequest`**, **`webRequestBlocking`**, **`webRequestFilterResponse`** *(Firefox)* — Provide tab-scoped network capture, response-body inspection, and explicitly configured task-local HTTP block/modify/mock rules for controlled tabs during website debugging on Firefox, where Chrome's `debugger` API is unavailable.
 - **`alarms`** — Periodically wake the background worker/event page to keep the selected connection alive and renew remote device authorization.

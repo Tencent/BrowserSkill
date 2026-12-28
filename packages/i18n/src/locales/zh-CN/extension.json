@@ -51,6 +51,12 @@
     "controlHintsToggleTitle": "控制提示",
     "controlHintsToggleHint": "Agent 控制页面时显示提示条和橙色闪光。",
     "controlHintsInfoLabel": "控制提示说明",
+    "background": {
+      "title": "关闭窗口后保持可用",
+      "infoLabel": "关闭窗口后保持可用说明",
+      "hint": "关闭最后一个窗口后让浏览器继续运行，Agent 仍可使用。浏览器会占用内存，并可能在登录系统时启动。还需开启浏览器自身的“关闭浏览器后继续运行后台应用”设置。",
+      "failed": "无法更改此设置，请重试。"
+    },
     "daemonPortLabel": "本机端口",
     "daemonPortHint": "通过此端口连接本机 daemon，请先启动 daemon 并让其监听此端口。此设置仅更改扩展的连接地址，不会修改本地 CLI 配置。保存修改会结束当前会话，并在连接开关开启时重新连接。",
     "daemonPortInfoLabel": "本机端口说明",

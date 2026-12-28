@@ -13,6 +13,7 @@ determines which versions can connect.
 
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
+- Added an opt-in **Stay available without windows** popup setting that keeps Chromium browsers on Windows and Linux running after their last window closes, so `bsk` stays connected. The browser's own background apps setting must also be on (#945).
 
 ### Fixed
 

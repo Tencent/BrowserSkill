@@ -128,6 +128,8 @@ export default defineConfig({
         "webNavigation",
         "windows",
       ],
+      // Requested from the popup: it keeps the whole browser running without windows.
+      optional_permissions: ["background"],
     };
   },
   vite: (env) => ({

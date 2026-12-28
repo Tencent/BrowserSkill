@@ -51,6 +51,12 @@
     "controlHintsToggleTitle": "Steuerungshinweise",
     "controlHintsToggleHint": "Zeigt die Statusanzeige und das orangefarbene Leuchten, während der Agent eine Seite steuert.",
     "controlHintsInfoLabel": "Über Steuerungshinweise",
+    "background": {
+      "title": "Ohne Fenster verfügbar bleiben",
+      "infoLabel": "Über die Verfügbarkeit ohne Fenster",
+      "hint": "Lässt den Browser nach dem Schließen des letzten Fensters weiterlaufen, damit Agenten ihn weiter nutzen können. Das belegt Speicher, und der Browser startet eventuell bei der Anmeldung. Auch die Browsereinstellung zum Weiterausführen von Hintergrund-Apps muss aktiviert sein.",
+      "failed": "Die Einstellung konnte nicht geändert werden. Bitte versuchen Sie es erneut."
+    },
     "daemonPortLabel": "Lokaler Port",
     "daemonPortHint": "Verbindung zum lokalen Daemon über diesen Port. Starten Sie zuerst den Daemon und lassen Sie ihn auf diesem Port lauschen. Diese Einstellung ändert nur die Verbindungsadresse der Erweiterung, nicht die lokale CLI-Konfiguration. Das Speichern einer Änderung beendet laufende Sitzungen und stellt die Verbindung neu her, sofern sie aktiviert ist.",
     "daemonPortInfoLabel": "Über den lokalen Port",

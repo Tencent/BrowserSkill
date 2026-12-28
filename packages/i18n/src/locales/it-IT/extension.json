@@ -51,6 +51,12 @@
     "controlHintsToggleTitle": "Indicatori di controllo",
     "controlHintsToggleHint": "Mostra l'indicatore di stato e il bagliore arancione mentre l'agente controlla una pagina.",
     "controlHintsInfoLabel": "Informazioni sugli indicatori di controllo",
+    "background": {
+      "title": "Resta disponibile senza finestre",
+      "infoLabel": "Informazioni sulla disponibilità senza finestre",
+      "hint": "Mantiene il browser in esecuzione dopo la chiusura dell'ultima finestra, così gli agenti possono ancora usarlo. Occupa memoria e può avviarsi all'accesso al sistema. Deve essere attiva anche l'impostazione del browser per continuare a eseguire le app in background.",
+      "failed": "Impossibile modificare questa impostazione. Riprova."
+    },
     "daemonPortLabel": "Porta locale",
     "daemonPortHint": "Connettiti al daemon locale su questa porta. Avvia prima il daemon e fallo restare in ascolto su questa porta. Questa impostazione modifica solo l'indirizzo di connessione dell'estensione, non la configurazione locale della CLI. Salvare una modifica termina le sessioni correnti e si riconnette se la connessione è attivata.",
     "daemonPortInfoLabel": "Informazioni sulla porta locale",

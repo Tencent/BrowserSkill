@@ -117,6 +117,15 @@ describe("App", () => {
     expect(create).toHaveBeenCalledWith({ url: "chrome-extension://own/debug.html?session=s1" });
   });
 
+  it("offers the background setting on the home view", async () => {
+    vi.stubGlobal("chrome", { permissions: { contains: vi.fn().mockResolvedValue(true) } });
+    vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Windows NT 10.0)");
+    render(<App />);
+    const toggle = screen.getByRole("switch", { name: "关闭窗口后保持可用" });
+    await waitFor(() => expect(toggle.getAttribute("aria-checked")).toBe("true"));
+    vi.restoreAllMocks();
+  });
+
   it("shows status label without helper subtitle", () => {
     render(<App />);
 

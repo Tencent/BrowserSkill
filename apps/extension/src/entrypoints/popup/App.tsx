@@ -5,6 +5,7 @@ import { type ChangeEvent, useEffect, useState } from "react";
 import { AuditPanel } from "@/components/audit-panel";
 import { PROTOCOL_VERSION } from "@/transport/handshake";
 import functionIconUrl from "../../../assets/function.svg";
+import { BackgroundSetting } from "./background-setting";
 import { BrowserProfile } from "./browser-profile";
 import { ConnectionSettings } from "./connection-settings";
 import { ConnectionStatusIndicator } from "./connection-status-indicator";
@@ -315,6 +316,8 @@ export function App() {
           </section>
 
           <InteractionSettings />
+
+          <BackgroundSetting />
 
           <CurrentTasks enabled={connectionLive} />
 
