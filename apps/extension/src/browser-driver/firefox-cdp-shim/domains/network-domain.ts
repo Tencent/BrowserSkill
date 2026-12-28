@@ -263,6 +263,9 @@ export class FirefoxNetworkDomain {
 
   disableFetch(tabId: number): void {
     this.fetchTabs.delete(tabId);
+    for (const reqId of this.inflightRequestsByTab.get(tabId) ?? []) {
+      this.pendingRequestHeaders.delete(reqId);
+    }
     for (const [reqId, pending] of this.pendingFetch) {
       if (pending.tabId === tabId) {
         this.pendingFetch.delete(reqId);
