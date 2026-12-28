@@ -228,7 +228,10 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("select disabled state in Chrome",
         {
           expression: `document.body.innerHTML = '<select>' +
             Array.from({ length: 40 }, (_, i) => '<option value="c' + i + '">Country ' + i + '</option>').join('') +
-            '<option value="KR">Korea, Republic of</option></select>'`,
+            '<option value="KR">Korea, Republic of</option>' +
+            '<option value="us-east-1">N. Virginia</option>' +
+            '<option value="dup1">Other</option>' +
+            '<option value="dup2">Other</option></select>'`,
         },
         sessionId,
       );
@@ -264,12 +267,32 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("select disabled state in Chrome",
       expect(data.available).toHaveLength(12);
       expect(data.available[0]).toBe('KR="Korea, Republic of"');
       expect(message).toContain('(available: KR="Korea, Republic of" | c0="Country 0" | ');
-      expect(message).toContain(" | +29 more)");
+      expect(message).toContain(" | +32 more)");
+      // Matching by option value prefix also surfaces options past the first 12.
+      const byValue = await select("us-east");
+      expect(byValue).toMatchObject({
+        data: { reason: "option_not_found", effect_state: "none" },
+      });
+      expect((byValue as unknown as { data: { available: string[] } }).data.available[0]).toBe(
+        'us-east-1="N. Virginia"',
+      );
+      // Ambiguous labels past the first 12 list the conflicting options first with explicit values.
+      for (const query of ["Other", "other"]) {
+        const ambiguous = await select(query);
+        expect(ambiguous).toMatchObject({
+          data: { reason: "option_ambiguous", effect_state: "none", count: 2 },
+        });
+        const amb = ambiguous as unknown as { message: string; data: { available: string[] } };
+        expect(amb.data.available.slice(0, 2)).toEqual(['dup1="Other"', 'dup2="Other"']);
+        expect(amb.message).toContain('(available: dup1="Other" | dup2="Other" | ');
+        expect(amb.message).toContain(" | +32 more)");
+      }
       // Without a similar option the list keeps the page's own order.
       expect(await select("Atlantis")).toMatchObject({
         data: { available: expect.arrayContaining(['c0="Country 0"', 'c11="Country 11"']) },
       });
       expect(await select("KR")).toMatchObject({ selected_values: ["KR"] });
+      expect(await select("dup2")).toMatchObject({ selected_values: ["dup2"] });
     } finally {
       await send("Target.closeTarget", { targetId });
     }

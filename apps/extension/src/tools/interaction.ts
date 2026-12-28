@@ -2398,7 +2398,11 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
     return (o.value === '' ? '""' : o.value) + '=' + JSON.stringify(lbl);
   };
   const enabled = opts.filter((o) => !isDisabledOption(o));
-  const available = enabled.slice(0, 12).map(formatCandidate);
+  const listCandidates = (first) => {
+    const seen = new Set(first);
+    return first.concat(enabled.filter((o) => !seen.has(o))).slice(0, 12).map(formatCandidate);
+  };
+  const available = listCandidates([]);
   const omitted = enabled.length - available.length;
   const selectedIndices = new Set();
   for (const v of values) {
@@ -2436,7 +2440,7 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
             reason: 'option_ambiguous',
             ambiguous: v,
             count: enabledByExactLabel.length,
-            available,
+            available: listCandidates(enabledByExactLabel.map((idx) => opts[idx])),
             omitted,
           };
         }
@@ -2463,25 +2467,25 @@ const SELECT_OPTIONS_FUNCTION = `function(values, commit) {
             reason: 'option_ambiguous',
             ambiguous: v,
             count: enabledByLowerLabel.length,
-            available,
+            available: listCandidates(enabledByLowerLabel.map((idx) => opts[idx])),
             omitted,
           };
         }
         return { ok: false, reason: 'target_disabled', disabled: v, available, omitted };
       }
     }
-    // A long list rarely shows the wanted option first; list labels containing the request first.
+    // A long list rarely shows the wanted option first; list matching values or labels first.
     const wanted = vTrim.toLowerCase();
     const similar = (o) =>
+      norm(o.value).toLowerCase().includes(wanted) ||
       norm(o.getAttribute('label')).toLowerCase().includes(wanted) ||
       norm(o.text).toLowerCase().includes(wanted);
     const closest = wanted ? enabled.filter(similar) : [];
-    const listed = closest.concat(enabled.filter((o) => !closest.includes(o))).slice(0, 12);
     return {
       ok: false,
       reason: 'option_not_found',
       missing: v,
-      available: listed.map(formatCandidate),
+      available: listCandidates(closest),
       omitted,
     };
   }
