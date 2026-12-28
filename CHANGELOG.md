@@ -13,6 +13,7 @@ determines which versions can connect.
 
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
+- VOM snapshots now show toggle and current-item state: a button with `aria-pressed` is marked `[pressed]`, `[unpressed]` or `[pressed:mixed]`, and an element with `aria-current` is marked `[current]`, or `[current:page]` and likewise for `step`, `location`, `date` and `time`. Before, a mute or subtitles button read the same whether it was on or off, and the current tab of a navigation bar could not be told from the others (#844).
 
 ### Fixed
 

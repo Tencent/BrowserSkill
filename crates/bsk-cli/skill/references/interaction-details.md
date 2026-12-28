@@ -93,6 +93,11 @@ Do not infer the first-selected cell or range direction from a static highlight.
 Verify the final displayed range/form and, when requested, the eventual business
 success message separately.
 
+VOM reports `[pressed]`/`[unpressed]` for a toggle button's `aria-pressed`, and
+`[current]` or `[current:page]` for the item that declares `aria-current`, such
+as the active navigation tab. A button without either marker declares no toggle
+state.
+
 ### Filling fields
 
 `fill` supports enabled, editable text inputs, textareas, and contenteditable
