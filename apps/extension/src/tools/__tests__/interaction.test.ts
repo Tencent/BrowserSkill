@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   rootEventSource,
   StaleFrameHandleError,
@@ -777,7 +777,8 @@ describe("click input readiness", () => {
       visibility?: () => string;
       rendered?: () => boolean | Promise<boolean>;
       defaultTimeoutMs?: number;
-      onCommand?: (method: string, params: Record<string, unknown>) => void;
+      /** Return a promise to hold that command's reply. */
+      onCommand?: (method: string, params: Record<string, unknown>) => unknown;
       ownsBackgroundExecution?: boolean;
       restoreBackgroundExecution?: () => void | Promise<void>;
     } = {},
@@ -785,10 +786,8 @@ describe("click input readiness", () => {
     const manager = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     const ctx = await manager.start("aa11");
     ctx.refStore.set("e1", 1234, { tabId: 4 });
-    const handler = (method: string, value: object) => (params: unknown) => {
-      options.onCommand?.(method, params as Record<string, unknown>);
-      return value;
-    };
+    const handler = (method: string, value: object) => (params: unknown) =>
+      options.onCommand?.(method, params as Record<string, unknown>) ?? value;
     const fake = makeFakeCdp(
       {
         "DOM.scrollIntoViewIfNeeded": handler("scroll", {}),
@@ -1155,6 +1154,79 @@ describe("click input readiness", () => {
       data: { effect_state: "unknown", cleanup_error: "cleanup failed" },
     });
     expect(f.mouseCommands()).toHaveLength(3);
+  });
+
+  describe("when the focus cleanup reply takes longer than a second", () => {
+    /** Click a hidden page and hold the reply that turns focus emulation off. */
+    async function clickWithHeldCleanup(status: "loading" | "complete", rendered = true) {
+      let resolve!: (reply: object) => void;
+      let reject!: (error: Error) => void;
+      const f = await fixture({
+        rendered: () => rendered,
+        onCommand: (method, params) =>
+          method === "focus" && !params.enabled
+            ? new Promise((...settle) => {
+                [resolve, reject] = settle;
+              })
+            : undefined,
+      });
+      f.tabsApi.get.mockImplementation(
+        async (id) => ({ id, windowId: 100, active: true, status }) as chrome.tabs.Tab,
+      );
+      const detach = vi.fn(async () => {});
+      f.cdp.detach = detach;
+      const click = f.click();
+      await vi.advanceTimersByTimeAsync(1000);
+      return { ...f, result: await click, detach, resolve, reject };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("keeps a click whose navigation is still waiting for a response", async () => {
+      const f = await clickWithHeldCleanup("loading");
+      expect(f.result).not.toHaveProperty("code");
+      expect(f.mouseCommands()).toHaveLength(3);
+      f.resolve({});
+      await vi.runAllTimersAsync();
+      expect(f.detach).not.toHaveBeenCalled();
+    });
+
+    it("fences the attachment if the late reply is an error", async () => {
+      const f = await clickWithHeldCleanup("loading");
+      expect(f.result).not.toHaveProperty("code");
+      f.reject(new Error("command lost"));
+      await vi.runAllTimersAsync();
+      expect(f.detach).toHaveBeenCalledExactlyOnceWith(4, "original");
+    });
+
+    it("keeps the primary error of input that a loading page never received", async () => {
+      const f = await clickWithHeldCleanup("loading", false);
+      expect(f.result).toMatchObject({
+        code: "cdp_failed",
+        data: { reason: "input_not_ready", effect_state: "none" },
+      });
+      expect(f.result).not.toHaveProperty("data.cleanup_error");
+      expect(f.mouseCommands()).toEqual([]);
+      expect(f.detach).not.toHaveBeenCalled();
+    });
+
+    it("still reports and fences a page that is not loading", async () => {
+      const f = await clickWithHeldCleanup("complete");
+      expect(f.result).toMatchObject({
+        code: "cdp_failed",
+        data: {
+          reason: "input_cleanup_failed",
+          effect_state: "unknown",
+          cleanup_error: "Timed out disabling focus emulation after input",
+        },
+      });
+      expect(f.detach).toHaveBeenCalledExactlyOnceWith(4, "original");
+    });
   });
 
   it("does not classify an exception from a ready action as renderer unreadiness", async () => {

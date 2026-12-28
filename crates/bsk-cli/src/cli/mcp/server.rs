@@ -271,7 +271,8 @@ async fn read_message<R: AsyncBufRead + Unpin>(reader: &mut R) -> std::io::Resul
         if !too_long {
             if line.len() + end > MAX_MESSAGE_BYTES {
                 too_long = true;
-                line = Vec::new();
+                // Free the buffer. `clear()` would keep an oversized allocation.
+                drop(std::mem::take(&mut line));
             } else {
                 line.extend_from_slice(&available[..end]);
             }

@@ -112,17 +112,20 @@ fn base_definitions() -> Vec<Value> {
             "bsk_session",
             "Browser session",
             "Start, open, stop and synchronize BrowserSkill sessions in the user's browser. open \
-             reuses or opens an Agent Window, navigates to url and waits for the page to settle \
-             in one call. start opens a separate Agent Window and returns session_id (pass browser \
-             when several browsers are connected). sync returns the current page as VOM text with \
-             @eN refs, plus context_id for bsk_interact, bsk_page and bsk_tabs, and observation_id. \
-             wait waits for the user to hand back control; status reports ownership. Always stop \
-             the session when the task ends, also after a failure. browsers lists connected \
-             browser profiles (with engine and enhanced status). On Firefox, browser_enhance \
-             (with optional wait=true) requests user-confirmed restart into WebDriver BiDi enhanced \
-             mode, browser_enhance_status inspects enhanced state/BiDi port, and \
-             browser_restore_normal prompts to restart back to normal mode. A tracked start can be \
-             prepared, inspected, claimed or cancelled using request_id.",
+             reuses or opens an Agent Window, navigates to url, waits for the page to settle, \
+             and already returns session_id, context_id, observation_id and the initial VOM (do \
+             not call sync immediately after open; for dynamic/SPA pages that render results \
+             after load, pass wait_for or wait_until='networkidle'). start opens a separate Agent \
+             Window and returns session_id (pass browser when several browsers are connected). \
+             sync returns the current page as VOM text with @eN refs, plus context_id for \
+             bsk_interact, bsk_page and bsk_tabs, and observation_id. wait waits for the user to \
+             hand back control; status reports ownership. Always stop the session when the task \
+             ends, also after a failure. browsers lists connected browser profiles (with engine \
+             and enhanced status). On Firefox, browser_enhance (with optional wait=true) requests \
+             user-confirmed restart into WebDriver BiDi enhanced mode, browser_enhance_status \
+             inspects enhanced state/BiDi port, and browser_restore_normal prompts to restart \
+             back to normal mode. A tracked start can be prepared, inspected, claimed or \
+             cancelled using request_id.",
             Hints {
                 destructive: true,
                 ..Hints::default()
@@ -132,11 +135,15 @@ fn base_definitions() -> Vec<Value> {
             "bsk_page",
             "Navigation and waits",
             "Navigate the session's task tab and wait for conditions. navigate requires url; \
-             navigate, back, forward and reload accept wait_until and timeout_ms. wait_for_element \
-             needs ref or selector; satisfied=false means the wait timed out, not success. wait_ms \
-             pauses for duration_ms. A navigation timeout may still have changed the page; inspect \
-             it before retrying. Sync again after navigation: refs from the previous document are \
-             no longer valid.",
+             navigate, back, forward and reload accept context (on unshared Agent Window tabs, \
+             pass context only and omit observation unless enforcing a strict whole-page check; \
+             borrowed user tabs require both context and observation), wait_until and timeout_ms. \
+             wait_for_element needs ref or selector and does not accept context, observation, \
+             expect, or depends_on; wait_for_navigation likewise accepts no action metadata; \
+             satisfied=false means the wait timed out, not success. wait_ms pauses for \
+             duration_ms. A navigation timeout may still have changed \
+             the page; inspect it before retrying. Sync again after navigation: refs from the \
+             previous document are no longer valid.",
             Hints {
                 destructive: true,
                 ..Hints::default()
@@ -145,7 +152,7 @@ fn base_definitions() -> Vec<Value> {
         tool::<InspectArgs>(
             "bsk_inspect",
             "Read the page",
-            "Inspect the page. read safely samples current DOM fields (read_fields: key/read/optional selector/attribute; reads text, attribute, value, checked, exists; optionally guarded with context) in a fixed synchronous isolated-world collector, tolerating unrelated animation. Use read for title/DOM data, extract for tables/lists, and explicit expect facts before input. No JavaScript, callbacks or delayed effects. Reads never renew control or observations. observe returns semantic VOM text (continue with \
+            "Inspect the page. read safely samples current DOM fields (read_fields: key/read/optional selector/attribute; reads text, attribute, value, checked, exists; optionally guarded with context) in a fixed synchronous isolated-world collector, tolerating unrelated animation. Use read for title/DOM data, extract for tables/lists, and explicit expect facts before input. Never guess CSS selectors for extract(table/list): call extract_action='discover' first (or pass a ref/selector observed on the page), or use read with read_fields. No JavaScript, callbacks or delayed effects. Reads never renew control or observations. observe returns semantic VOM text (continue with \
              cursor when truncated), snapshot an accessibility tree, html markup (optionally one \
              ref), screenshot a PNG image (optionally cropped to a ref, saved to out, or full_page \
              scrolled stitch), console and network the captured entries after since, extract reads \
@@ -157,21 +164,24 @@ fn base_definitions() -> Vec<Value> {
         tool::<InteractArgs>(
             "bsk_interact",
             "Act on the page",
-            "Perform one input action on the task tab. Put the target and values in params using \
-             protocol fields: click, hover, focus, blur, scroll_to {ref or selector}; fill \
-             {ref or selector, value}; select {ref or selector, values}; press {key, optional ref \
-             or selector}; wheel {delta_x, delta_y}; drag {source, target or delta, mode}; upload \
-             {ref or selector, files, optional mode}; download {ref or selector, out, optional \
-             overwrite}. Pass the latest context_id as context and protect decision facts with \
-             expect. Set sync_after (optionally with until_visible) to get the synchronized state \
-             in the same call. Never repeat an action whose effect_state is unknown or that \
-             reported dialog_pending. For reading use bsk_inspect action=read or extract, not \
-             evaluate/sync retries on dynamic pages. On Firefox, interactions return \
+            "Perform one input action on the task tab. Put action parameters (including optional \
+             params.timeout_ms; never top-level timeout_ms) in params using protocol fields: \
+             click, hover, focus, blur, scroll_to {ref or selector}; fill {ref or selector, \
+             value}; select {ref or selector, values}; press {key, optional ref or selector}; \
+             wheel {delta_x, delta_y}; drag {source, target or delta, mode}; upload {ref or \
+             selector, files, optional mode}; download {ref or selector, out, optional overwrite}. \
+             Pass the latest context_id as context and protect decision facts with expect. \
+             observation is a single-use token (consumed on use and invalidated by page loads; \
+             forbidden when params.unverified=true). Set sync_after (optionally with \
+             until_visible and wait_timeout_ms) to get the synchronized state in the same call. \
+             Never repeat an action whose effect_state is unknown or that reported \
+             dialog_pending. Do NOT use evaluate to read or scrape dynamic page data: always use \
+             bsk_inspect(action='read'|'extract') instead. On Firefox, interactions return \
              input_fidelity (synthetic by default; pass params.trusted=true to require \
              browser-level BiDi input in enhanced mode). evaluate {expression} executes \
              JavaScript in the page and may change it (requires Firefox enhanced mode). Under \
              shared target control it needs context plus expect, observation, or \
-             params.unverified=true.",
+             params.unverified=true (never observation + unverified).",
             Hints {
                 destructive: true,
                 ..Hints::default()
@@ -740,12 +750,35 @@ fn parse<T: DeserializeOwned>(arguments: &Value) -> Result<T, CliError> {
         .map_err(|err| invalid(format!("invalid arguments: {err}")))
 }
 
+fn format_only_error(mut invalid_keys: Vec<&str>, action: &str, allowed: &[&str]) -> CliError {
+    invalid_keys.sort_unstable();
+    let subject = invalid_keys.join(", ");
+    let verb = if invalid_keys.len() == 1 {
+        "does"
+    } else {
+        "do"
+    };
+    let allowed_note = if allowed.is_empty() {
+        format!("{action} accepts no extra parameters beyond action")
+    } else {
+        format!("allowed parameters for {action}: {}", allowed.join(", "))
+    };
+    invalid(format!(
+        "{subject} {verb} not apply to {action}; {allowed_note}"
+    ))
+}
+
 /// Reject arguments that the selected action would otherwise ignore.
 fn only(arguments: &Value, action: &str, allowed: &[&str]) -> Result<(), CliError> {
-    for key in arguments.as_object().into_iter().flat_map(Map::keys) {
-        if key != "action" && !allowed.contains(&key.as_str()) {
-            return Err(invalid(format!("{key} does not apply to {action}")));
-        }
+    let invalid_keys: Vec<&str> = arguments
+        .as_object()
+        .into_iter()
+        .flat_map(Map::keys)
+        .map(String::as_str)
+        .filter(|key| *key != "action" && !allowed.contains(key))
+        .collect();
+    if !invalid_keys.is_empty() {
+        return Err(format_only_error(invalid_keys, action, allowed));
     }
     Ok(())
 }
@@ -889,6 +922,7 @@ struct SessionArgs {
     /// sync, wait, status: task tab to use instead of the session's current task tab.
     tab_id: Option<i64>,
     /// sync: control policy. auto (default) keeps the negotiated policy or starts target control.
+    /// Can only be set on the first sync and remains fixed for the rest of the session.
     policy: Option<Policy>,
     /// open, sync: approximate token cap for the returned observation.
     max_tokens: Option<u32>,
@@ -908,8 +942,8 @@ struct SessionArgs {
     match_text: Option<Vec<String>>,
     /// sync: context lines around each match_text hit (default 12).
     context_lines: Option<usize>,
-    /// wait: how long to wait for the user to hand back control, 0-25000 ms.
-    /// open, sync with wait_for/wait_not: bounded wait budget in ms (1-120000 ms).
+    /// wait, or sync without wait_for/wait_not: bounded timeout in ms, 0-25000 ms.
+    /// open, or sync with wait_for/wait_not: bounded wait budget in ms (1-120000 ms).
     /// browser_enhance with wait=true: wait budget in ms (1-180000 ms).
     timeout_ms: Option<u64>,
     /// browser_enhance: wait until consent + Firefox restart + recovery completes.
@@ -922,7 +956,10 @@ struct SessionArgs {
     reason: Option<String>,
     /// open: context_id from the latest sync when navigating an already-synchronized session.
     context: Option<String>,
-    /// open: observation_id from the latest sync when navigating an already-synchronized session.
+    /// open: observation_id from the latest sync when navigating an already-synchronized session
+    /// (target policy only). Omit on unshared Agent Window tabs (pass context only unless
+    /// enforcing a strict whole-page check); required on borrowed or human-intervened user tabs
+    /// under target policy; strict policy uses context only.
     observation: Option<String>,
     /// open: literal facts checked immediately before navigation, at most 16.
     expect: Option<Vec<ActionExpectation>>,
@@ -1628,7 +1665,8 @@ enum PageAction {
 )]
 struct PageArgs {
     action: PageAction,
-    /// Session id; omit to use this caller scope's active session.
+    /// Session id; omit to use this caller scope's active session. Forbidden when action="wait_ms"
+    /// (wait_ms accepts only duration_ms and optional scope).
     session: Option<String>,
     /// Explicit caller scope name for multi-agent isolation.
     scope: Option<String>,
@@ -1636,7 +1674,10 @@ struct PageArgs {
     tab_id: Option<i64>,
     /// navigate: destination URL.
     url: Option<String>,
-    /// Lifecycle point that completes navigation. Default load.
+    /// Lifecycle point that completes navigation (load, domcontentloaded, networkidle, commit).
+    /// Default load. On dynamic pages, keep default load and wait for layout stability before
+    /// clicking; acting immediately after domcontentloaded often triggers target_moved or
+    /// observation_required.
     wait_until: Option<WaitUntil>,
     /// Timeout in ms. Defaults: navigate and wait_for_navigation 30000, back, forward and reload
     /// 15000, wait_for_element 10000.
@@ -1654,9 +1695,15 @@ struct PageArgs {
     poll_ms: Option<u32>,
     /// wait_ms: duration to wait in milliseconds (max 300000 ms enforced by daemon).
     duration_ms: Option<u64>,
-    /// context_id from the latest sync, when the tab is under shared control.
+    /// context_id from the latest sync. Required on an already-synchronized session for
+    /// navigate, back, forward and reload (pass context only on unshared Agent Window tabs);
+    /// never valid on wait_for_element, wait_for_navigation or wait_ms.
     context: Option<String>,
-    /// observation_id from the latest sync, when the action requires it.
+    /// observation_id from the latest sync (target policy only). Omit for navigate, back, forward
+    /// and reload on unshared Agent Window tabs (passing observation forces a strict whole-page
+    /// check that fails on dynamic pages). Required on borrowed or human-intervened user tabs
+    /// under target policy; strict policy uses context only; never valid on wait_for_element,
+    /// wait_for_navigation or wait_ms.
     observation: Option<String>,
     /// Literal facts checked immediately before navigation/reload, at most 16.
     expect: Option<Vec<ActionExpectation>>,
@@ -1833,13 +1880,21 @@ struct InspectArgs {
     include_stack: Option<bool>,
     /// console: include browser-level messages (Firefox enhanced mode).
     include_browser: Option<bool>,
-    /// extract: discover, table, or list. Discover first and use a returned target_id.
+    /// extract: discover, table, or list. Call discover first and pass a returned target_id (or a
+    /// unique container selector/ref); table and list cannot pass item_selector alone. If discover
+    /// finds no container (such as div cards), use action="read" with read_fields instead of
+    /// evaluate.
     extract_action: Option<ExtractAction>,
-    /// extract: root selector, target_id or ref; choose at most one.
+    /// read: optional CSS selector scoping nodes to read. extract: root container CSS selector
+    /// (choose at most one of selector, target_id, or ref).
     selector: Option<String>,
+    /// extract: container target_id returned by extract_action="discover" (choose at most one of
+    /// selector, target_id, or ref).
     target_id: Option<String>,
-    /// extract list: item selector and optional named field definitions.
+    /// extract list: item selector within the selected container (cannot be used without a
+    /// container target_id, selector, or ref).
     item_selector: Option<String>,
+    /// extract list: optional named field definitions extracted from each item.
     fields: Option<Vec<ExtractField>>,
     /// read: bounded declarative fields (key/read/optional selector/attribute); no scripts.
     #[schemars(length(min = 1, max = 32))]
@@ -1847,8 +1902,11 @@ struct InspectArgs {
     /// read: maximum nodes, 1..1000 (default 100).
     #[schemars(range(min = 1, max = 1000))]
     max_nodes: Option<u32>,
+    /// extract table/list: maximum rows to return.
     max_rows: Option<u32>,
+    /// extract table: maximum columns to return.
     max_columns: Option<u32>,
+    /// read, extract, snapshot, html, screenshot, observe: operation timeout in ms.
     timeout_ms: Option<u32>,
     /// screenshot: scroll and stitch a full-page PNG (incompatible with ref).
     full_page: Option<bool>,
@@ -2371,13 +2429,15 @@ struct InteractArgs {
     /// ref of the visible upload button/trigger, or target input[type=file] directly via selector
     /// even when hidden). download: out path, optional overwrite. For in-page clicks and
     /// key presses, no_popup_tracking=true skips waiting for and claiming new tabs.
-    /// All accept timeout_ms.
+    /// All accept params.timeout_ms (never pass timeout_ms at top level; top-level wait_timeout_ms
+    /// applies only to until_visible with sync_after).
     #[serde(default)]
     params: Map<String, Value>,
     /// context_id from the latest sync. Required for actions on tabs under shared control.
     context: Option<String>,
-    /// observation_id from the latest sync. Required for untargeted actions, such as press
-    /// without a target or wheel, under target policy.
+    /// observation_id from the latest sync. Single-use token: consumed after one action and
+    /// invalidated by page loads. Required for untargeted actions, such as press without a target
+    /// or wheel, under target policy. Forbidden when params.unverified=true.
     observation: Option<String>,
     /// Literal facts checked immediately before input, at most 16. field is text (exact
     /// textContent), value, checked, exists, or attribute (with attribute; equals null means
@@ -2664,7 +2724,7 @@ async fn interact(link: &Link, prepared: Prepared) -> Result<Reply, CliError> {
             let aux_ctx = ctx.without_action_metadata();
             let (value, exit) = link
                 .blocking_envelope(move |rpc| {
-                    step::run_with_meta(
+                    step::run_mcp_with_meta(
                         &args,
                         method,
                         params,
@@ -2902,10 +2962,12 @@ impl RecipeArgs {
             ("description", self.description.is_some()),
             ("recipe", self.recipe.is_some()),
         ];
-        for (key, set) in present {
-            if set && !allowed.contains(&key) {
-                return Err(invalid(format!("{key} does not apply to {action}")));
-            }
+        let invalid_keys: Vec<&str> = present
+            .into_iter()
+            .filter_map(|(key, set)| (set && !allowed.contains(&key)).then_some(key))
+            .collect();
+        if !invalid_keys.is_empty() {
+            return Err(format_only_error(invalid_keys, action, allowed));
         }
         Ok(())
     }
@@ -3072,7 +3134,7 @@ async fn run_plan(
 ) -> Result<Reply, CliError> {
     let (value, exit) = link
         .blocking_envelope(move |rpc| {
-            plan::run_with_meta(&prepared, |m, p, t, want_meta| {
+            plan::run_mcp_with_meta(&prepared, |m, p, t, want_meta| {
                 let meta = crate::ipc_client::IpcRequestMeta {
                     return_scope_meta: want_meta,
                     ..Default::default()
@@ -3116,7 +3178,9 @@ struct TabsArgs {
     /// Explicit caller scope name for multi-agent isolation (named caller_scope so list keeps
     /// tab scope).
     caller_scope: Option<String>,
-    /// select, close, borrow, return: tab id from list or create.
+    /// select, close, borrow, return: tab id from list or create. select, close and return accept
+    /// only tabs already owned by this session; user-window tabs must be borrowed first with borrow
+    /// (call list with scope="agent" to see owned tabs).
     tab_id: Option<i64>,
     /// list: user (the person's windows), agent (the Agent Window) or all. Default all.
     scope: Option<TabScope>,
@@ -3128,13 +3192,17 @@ struct TabsArgs {
     index: Option<i32>,
     /// borrow: how long to wait for the user's confirmation, in ms. Default 60000.
     confirmation_timeout_ms: Option<u32>,
-    /// close: context_id from the latest sync, when the tab is under shared control.
+    /// close only (forbidden on list, create, select, borrow, return): context_id from the
+    /// latest sync, when the tab is under shared control.
     context: Option<String>,
-    /// close: observation_id from the latest sync, when the action requires it.
+    /// close only (forbidden on list, create, select, borrow, return): observation_id from the
+    /// latest sync, when the action requires it.
     observation: Option<String>,
-    /// close: literal facts checked immediately before closing the tab, at most 16.
+    /// close only (forbidden on list, create, select, borrow, return): literal facts checked
+    /// immediately before closing the tab, at most 16.
     expect: Option<Vec<ActionExpectation>>,
-    /// close: strict-policy dependency targets (requires context).
+    /// close only (forbidden on list, create, select, borrow, return): strict-policy dependency
+    /// targets (requires context).
     depends_on: Option<Vec<String>>,
 }
 
@@ -5251,6 +5319,10 @@ pub(crate) mod tests {
                 json!({"action":"wait_for_element","session":"s","selector":"#ready","observation":"obs-1"}),
             ),
             (
+                "bsk_page",
+                json!({"action":"wait_for_element","session":"s","selector":"#ready","context":"ctx-1"}),
+            ),
+            (
                 "bsk_tabs",
                 json!({"action":"list","session":"s","context":"ctx-1"}),
             ),
@@ -5513,6 +5585,199 @@ pub(crate) mod tests {
                 .as_str()
                 .unwrap()
                 .contains("wait_until does not apply to sync")
+        );
+    }
+
+    #[test]
+    fn issue_940_tool_schemas_document_constraints_and_hints() {
+        let defs: std::collections::HashMap<String, Value> = definitions()
+            .into_iter()
+            .map(|d| (d["name"].as_str().unwrap().to_owned(), d))
+            .collect();
+
+        let inspect_props = &defs["bsk_inspect"]["inputSchema"]["properties"];
+        assert!(
+            inspect_props["target_id"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("discover"))
+        );
+        assert!(
+            inspect_props["selector"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("read:") && s.contains("extract:"))
+        );
+        assert!(
+            inspect_props["extract_action"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("item_selector") && s.contains("read"))
+        );
+
+        let interact_props = &defs["bsk_interact"]["inputSchema"]["properties"];
+        assert!(
+            interact_props["params"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("params.timeout_ms") && s.contains("wait_timeout_ms"))
+        );
+        assert!(
+            interact_props["observation"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("Single-use") && s.contains("unverified"))
+        );
+
+        let page_props = &defs["bsk_page"]["inputSchema"]["properties"];
+        assert!(
+            page_props["session"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("wait_ms"))
+        );
+        assert!(
+            page_props["wait_until"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("target_moved"))
+        );
+
+        let tabs_props = &defs["bsk_tabs"]["inputSchema"]["properties"];
+        for field in ["context", "observation", "expect", "depends_on"] {
+            assert!(
+                tabs_props[field]["description"]
+                    .as_str()
+                    .is_some_and(|s| s.contains("close only")),
+                "bsk_tabs.{field} must document close-only constraint"
+            );
+        }
+        assert!(
+            tabs_props["tab_id"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("borrow") && s.contains("scope=\"agent\""))
+        );
+
+        let session_desc = defs["bsk_session"]["description"].as_str().unwrap();
+        assert!(session_desc.contains("do not call sync immediately after open"));
+        assert!(
+            defs["bsk_session"]["inputSchema"]["properties"]["policy"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("first sync") && s.contains("fixed"))
+        );
+        assert!(
+            defs["bsk_session"]["inputSchema"]["properties"]["timeout_ms"]["description"]
+                .as_str()
+                .is_some_and(
+                    |s| s.contains("sync without wait_for/wait_not") && s.contains("0-25000")
+                )
+        );
+        assert!(
+            page_props["observation"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("Omit for navigate")
+                    && s.contains("unshared Agent Window")
+                    && s.contains("strict policy uses context only"))
+        );
+        assert!(
+            defs["bsk_session"]["inputSchema"]["properties"]["observation"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("Omit on unshared Agent Window")
+                    && s.contains("strict policy uses context only"))
+        );
+        assert!(
+            defs["bsk_page"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("omit observation"))
+        );
+        assert!(defs["bsk_page"]["description"].as_str().is_some_and(|s| {
+            s.contains("wait_for_element needs ref or selector and does not accept context")
+                && s.contains("wait_for_navigation likewise accepts no action metadata")
+                && !s.contains("accepts optional context only")
+        }));
+        assert!(
+            page_props["context"]["description"]
+                .as_str()
+                .is_some_and(|s| {
+                    s.contains("never valid on wait_for_element, wait_for_navigation or wait_ms")
+                        && !s.contains("optional on wait_for_element")
+                })
+        );
+        assert!(
+            defs["bsk_inspect"]["description"]
+                .as_str()
+                .is_some_and(|s| s.contains("Never guess CSS selectors"))
+        );
+    }
+
+    #[tokio::test]
+    async fn only_reports_all_disallowed_parameters_and_lists_allowed_parameters() {
+        let daemon = Daemon::Fixed {
+            sock: PathBuf::from("/nonexistent/bsk-mcp-only-validation.sock"),
+            protocol: bsk_protocol::PROTOCOL_VERSION.into(),
+        };
+        let control = Arc::new(CallControl::default());
+
+        let open_reply = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({
+                "action": "open",
+                "url": "https://example.test",
+                "name": "task-1",
+                "project": "proj-1"
+            }),
+        )
+        .await;
+        assert_eq!(open_reply["isError"], true);
+        let open_text = open_reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            open_text.contains("name, project do not apply to open"),
+            "{open_text}"
+        );
+        assert!(
+            open_text.contains("allowed parameters for open: url, browser"),
+            "{open_text}"
+        );
+
+        let browsers_reply = call(
+            &daemon,
+            &control,
+            None,
+            "bsk_session",
+            json!({
+                "action": "browsers",
+                "session": "s1"
+            }),
+        )
+        .await;
+        assert_eq!(browsers_reply["isError"], true);
+        let browsers_text = browsers_reply["content"][0]["text"].as_str().unwrap();
+        assert!(
+            browsers_text.contains("session does not apply to browsers"),
+            "{browsers_text}"
+        );
+        assert!(
+            browsers_text.contains("browsers accepts no extra parameters beyond action"),
+            "{browsers_text}"
+        );
+
+        let recipe_err = RecipeArgs {
+            action: RecipeAction::List,
+            name: Some("r1".into()),
+            params: None,
+            session: Some("s1".into()),
+            scope: None,
+            tab_id: None,
+            browser: None,
+            keep_session: None,
+            checked: None,
+            site: None,
+            description: None,
+            recipe: None,
+        }
+        .only("list", &["site"])
+        .unwrap_err()
+        .to_string();
+        assert!(
+            recipe_err.contains("name, session do not apply to list")
+                && recipe_err.contains("allowed parameters for list: site"),
+            "{recipe_err}"
         );
     }
 }

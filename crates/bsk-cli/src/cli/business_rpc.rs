@@ -66,6 +66,64 @@ pub(crate) fn method_accepts_action_metadata_with_params(
     method.caller_action_metadata_policy_with_params(params) == ActionMetadataPolicy::Full
 }
 
+/// Surface that originated the request, used to format validation errors with surface-appropriate field names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum CallerSurface {
+    #[default]
+    Cli,
+    Mcp,
+}
+
+fn mcp_method_label(
+    method: &Method,
+    params: Option<&serde_json::Value>,
+) -> std::borrow::Cow<'static, str> {
+    match method {
+        Method::ToolCooperate => "bsk_session".into(),
+        Method::ToolTabList => "bsk_tabs(action='list')".into(),
+        Method::ToolTabCreate => "bsk_tabs(action='create')".into(),
+        Method::ToolTabSelect => "bsk_tabs(action='select')".into(),
+        Method::ToolTabBorrow => "bsk_tabs(action='borrow')".into(),
+        Method::ToolTabReturn => "bsk_tabs(action='return')".into(),
+        Method::ToolTabClose => "bsk_tabs(action='close')".into(),
+        Method::ToolNavigate => "bsk_page(action='navigate')".into(),
+        Method::ToolNavigateBack => "bsk_page(action='back')".into(),
+        Method::ToolNavigateForward => "bsk_page(action='forward')".into(),
+        Method::ToolReload => "bsk_page(action='reload')".into(),
+        Method::ToolWaitForElement => "bsk_page(action='wait_for_element')".into(),
+        Method::ToolWaitForNavigation => "bsk_page(action='wait_for_navigation')".into(),
+        Method::ToolWaitMs => "bsk_page(action='wait_ms')".into(),
+        Method::ToolObserve => "bsk_inspect(action='observe')".into(),
+        Method::ToolSnapshot => "bsk_inspect(action='snapshot')".into(),
+        Method::ToolGetHtml => "bsk_inspect(action='html')".into(),
+        Method::ToolScreenshot => "bsk_inspect(action='screenshot')".into(),
+        Method::ToolScreenshotFullPage => "bsk_inspect(action='screenshot', full_page=true)".into(),
+        Method::ToolExtract => "bsk_inspect(action='extract')".into(),
+        Method::ToolRead => "bsk_inspect(action='read')".into(),
+        Method::ToolConsole => "bsk_inspect(action='console')".into(),
+        Method::ToolNetwork => "bsk_inspect(action='network')".into(),
+        Method::ToolDialogStatus => "bsk_assist(action='dialog_status')".into(),
+        Method::ToolDialogAccept => "bsk_assist(action='dialog_accept')".into(),
+        Method::ToolDialogDismiss => "bsk_assist(action='dialog_dismiss')".into(),
+        Method::ToolRequestHelp => "bsk_assist(action='request_help')".into(),
+        Method::ToolOperationAwait => "bsk_assist(action='operation_await')".into(),
+        Method::ToolOperationCancel => "bsk_assist(action='operation_cancel')".into(),
+        Method::ToolWindowResize => "bsk_assist(action='resize')".into(),
+        Method::ToolEmulate => "bsk_assist(action='emulate')".into(),
+        Method::ToolRecordStart => "bsk_record(action='start')".into(),
+        Method::ToolRecordStop => "bsk_record(action='stop')".into(),
+        Method::ToolRecordAwait => "bsk_record(action='await')".into(),
+        Method::ToolDebug => match params
+            .and_then(|p| p.get("action"))
+            .and_then(|v| v.as_str())
+        {
+            Some(action) => format!("bsk_debug(action='{action}')").into(),
+            None => "bsk_debug".into(),
+        },
+        _ => method.wire_name().into(),
+    }
+}
+
 /// Request-scoped context replacing process-wide global action metadata and caller scope state.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ClientContext {
@@ -75,6 +133,7 @@ pub struct ClientContext {
     pub depends_on: Vec<String>,
     pub observation_id: Option<String>,
     pub expect: Option<serde_json::Value>,
+    pub caller_surface: CallerSurface,
 }
 
 impl ClientContext {
@@ -87,6 +146,7 @@ impl ClientContext {
             depends_on: flags.depends_on.clone(),
             observation_id: flags.observation.clone(),
             expect: flags.expect.clone(),
+            caller_surface: CallerSurface::Cli,
         }
     }
 
@@ -106,6 +166,7 @@ impl ClientContext {
             depends_on,
             observation_id,
             expect,
+            caller_surface: CallerSurface::Mcp,
         }
     }
 
@@ -132,6 +193,7 @@ impl ClientContext {
         Self {
             scope: self.scope.clone(),
             mcp_scope: self.mcp_scope.clone(),
+            caller_surface: self.caller_surface,
             ..Self::default()
         }
     }
@@ -161,20 +223,30 @@ impl ClientContext {
         params: Option<&serde_json::Value>,
     ) -> Result<ActionMetadataPolicy, CliError> {
         let caller_policy = caller_action_metadata_policy(method, params);
+        let is_mcp = self.caller_surface == CallerSurface::Mcp;
         match caller_policy {
             ActionMetadataPolicy::None | ActionMetadataPolicy::TabBindingContext => {
                 if self.has_any_action_metadata() {
-                    return Err(CliError::invalid_params(anyhow::anyhow!(
-                        "action conditions (--context, --depends-on, --observation, --expect) do not apply to {}",
-                        method.wire_name()
-                    )));
+                    return Err(CliError::invalid_params(if is_mcp {
+                        anyhow::anyhow!(
+                            "action conditions (context, depends_on, observation, expect) do not apply to {}",
+                            mcp_method_label(method, params)
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "action conditions (--context, --depends-on, --observation, --expect) do not apply to {}",
+                            method.wire_name()
+                        )
+                    }));
                 }
             }
             ActionMetadataPolicy::ContextOnly => {
                 if self.verification_requested() {
-                    return Err(CliError::invalid_params(anyhow::anyhow!(
+                    return Err(CliError::invalid_params(anyhow::anyhow!(if is_mcp {
+                        "observation, expect and depends_on apply only to guarded browser actions; read accepts context only"
+                    } else {
                         "--observation, --expect and --depends-on apply only to guarded browser actions; read accepts --context only"
-                    )));
+                    })));
                 }
             }
             ActionMetadataPolicy::Full => {
@@ -198,6 +270,7 @@ impl ClientContext {
             .map(|p| serde_json::to_value(p).map_err(|err| CliError::invalid_params(err.into())))
             .transpose()?;
         let caller_policy = self.validate_action_metadata(method, value.as_ref())?;
+        let is_mcp = self.caller_surface == CallerSurface::Mcp;
         let wire_policy = if matches!(method, Method::ToolObserve | Method::ToolDebug) {
             caller_policy
         } else {
@@ -214,10 +287,20 @@ impl ClientContext {
                     .iter()
                     .any(|key| object.get(*key).is_some_and(|v| !v.is_null()))
                 {
-                    return Err(CliError::invalid_params(anyhow::anyhow!(
-                        "{} does not accept action metadata (context_id, depends_on, observation_id, expect)",
-                        method.wire_name()
-                    )));
+                    return Err(CliError::invalid_params(if is_mcp {
+                        anyhow::anyhow!(
+                            "{} does not accept action metadata (context, depends_on, observation, expect)",
+                            mcp_method_label(
+                                method,
+                                Some(&serde_json::Value::Object(object.clone()))
+                            )
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "{} does not accept action metadata (context_id, depends_on, observation_id, expect)",
+                            method.wire_name()
+                        )
+                    }));
                 }
             }
             ActionMetadataPolicy::ContextOnly | ActionMetadataPolicy::TabBindingContext => {
@@ -225,19 +308,31 @@ impl ClientContext {
                     .iter()
                     .any(|key| object.get(*key).is_some_and(|v| !v.is_null()))
                 {
-                    return Err(CliError::invalid_params(anyhow::anyhow!(
-                        "{} does not accept depends_on, observation_id, or expect",
-                        method.wire_name()
-                    )));
+                    return Err(CliError::invalid_params(if is_mcp {
+                        anyhow::anyhow!(
+                            "{} does not accept depends_on, observation, or expect",
+                            mcp_method_label(
+                                method,
+                                Some(&serde_json::Value::Object(object.clone()))
+                            )
+                        )
+                    } else {
+                        anyhow::anyhow!(
+                            "{} does not accept depends_on, observation_id, or expect",
+                            method.wire_name()
+                        )
+                    }));
                 }
                 if caller_policy == ActionMetadataPolicy::ContextOnly
                     && let Some(context) = &self.context_id
                 {
                     if let Some(existing) = object.get("context_id").filter(|v| !v.is_null()) {
                         if existing.as_str() != Some(context.as_str()) {
-                            return Err(CliError::invalid_params(anyhow::anyhow!(
+                            return Err(CliError::invalid_params(anyhow::anyhow!(if is_mcp {
+                                "context conflicts with the action's context_id"
+                            } else {
                                 "--context conflicts with the action's context_id"
-                            )));
+                            })));
                         }
                     } else {
                         object.insert("context_id".into(), context.clone().into());
@@ -248,9 +343,11 @@ impl ClientContext {
                 if let Some(context) = &self.context_id {
                     if let Some(existing) = object.get("context_id").filter(|v| !v.is_null()) {
                         if existing.as_str() != Some(context.as_str()) {
-                            return Err(CliError::invalid_params(anyhow::anyhow!(
+                            return Err(CliError::invalid_params(anyhow::anyhow!(if is_mcp {
+                                "context conflicts with the action's context_id"
+                            } else {
                                 "--context conflicts with the action's context_id"
-                            )));
+                            })));
                         }
                     } else {
                         object.insert("context_id".into(), context.clone().into());
@@ -267,9 +364,11 @@ impl ClientContext {
                     if let Some(existing) = object.get("observation_id").filter(|v| !v.is_null())
                         && existing.as_str() != Some(observation.as_str())
                     {
-                        return Err(CliError::invalid_params(anyhow::anyhow!(
+                        return Err(CliError::invalid_params(anyhow::anyhow!(if is_mcp {
+                            "observation conflicts with the action's observation_id"
+                        } else {
                             "--observation conflicts with the action's observation_id"
-                        )));
+                        })));
                     }
                     object.insert("observation_id".into(), observation.clone().into());
                 }
@@ -1107,5 +1206,39 @@ mod tests {
         unsafe {
             std::env::remove_var(BSK_HOME_ENV);
         }
+    }
+
+    #[test]
+    fn mcp_client_context_validation_errors_use_mcp_field_and_tool_names() {
+        let ctx = ClientContext::for_mcp(
+            None,
+            None,
+            Some("ctx-1".into()),
+            vec![],
+            Some("obs-1".into()),
+            None,
+        );
+        let tab_err = ctx
+            .validate_action_metadata(&Method::ToolTabCreate, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            tab_err.contains("context, depends_on, observation, expect")
+                && tab_err.contains("bsk_tabs(action='create')"),
+            "{tab_err}"
+        );
+        assert!(!tab_err.contains("--context"), "{tab_err}");
+        assert!(!tab_err.contains("tool.tab_create"), "{tab_err}");
+
+        let read_err = ctx
+            .validate_action_metadata(&Method::ToolRead, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            read_err.contains("observation, expect and depends_on")
+                && read_err.contains("read accepts context only"),
+            "{read_err}"
+        );
+        assert!(!read_err.contains("--observation"), "{read_err}");
     }
 }

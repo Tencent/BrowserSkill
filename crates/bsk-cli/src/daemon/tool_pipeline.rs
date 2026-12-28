@@ -300,13 +300,19 @@ async fn reconcile_completed_tool_rpc(
                         .as_ref()
                         .and_then(|d| d.get("reason"))
                         .and_then(Value::as_str);
+                    let context_still_valid = err
+                        .data
+                        .as_ref()
+                        .and_then(|d| d.get("context_valid"))
+                        .and_then(Value::as_bool)
+                        == Some(true);
                     let tid = err
                         .data
                         .as_ref()
                         .and_then(|d| d.get("tab_id"))
                         .and_then(Value::as_i64)
                         .or(req_tab_id);
-                    if effect == Some("unknown")
+                    if (effect == Some("unknown") && !context_still_valid)
                         || matches!(reason, Some("page_load_failed" | "frame_unobservable"))
                     {
                         state
@@ -2329,6 +2335,208 @@ mod tests {
             }
             other => panic!("expected DialogPending, got {other:?}"),
         }
+
+        ext_task.abort();
+    }
+
+    #[tokio::test]
+    async fn unsubmitted_target_failure_with_valid_context_preserves_implicit_tab_context() {
+        use std::sync::Mutex;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use tokio::sync::mpsc;
+
+        let state = Arc::new(DaemonState::new(crate::daemon::start::DaemonConfig::new(0)));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let browser = Arc::new(crate::daemon::browsers::BrowserClient {
+            id: crate::daemon::browsers::BrowserId("chrome-ctx-reuse".into()),
+            origin: "chrome-extension://11111111-2222-3333-4444-555555555555".into(),
+            engine: bsk_protocol::BrowserEngine::Chromium,
+            browser_name: "Chrome".into(),
+            browser_version: "140.0".into(),
+            extension_version: "0.7.1".into(),
+            extension_protocol_version: bsk_protocol::PROTOCOL_VERSION.into(),
+            label: "Chrome".into(),
+            sink: crate::daemon::browsers::BrowserSink { tx },
+            pending: Mutex::new(crate::daemon::browsers::Pending::default()),
+            generation: crate::daemon::browsers::next_browser_generation(),
+            connected_at_ms: 0,
+            version_skew: false,
+            liveness: crate::daemon::browsers::Liveness::default(),
+            heavy_permits: crate::daemon::browsers::default_heavy_permits(),
+            enhance: Mutex::new(crate::daemon::browsers::BrowserEnhanceRuntime::default()),
+        });
+        state.browsers.insert(Arc::clone(&browser));
+        let sid = SessionId("sess-ctx-reuse".into());
+        state.sessions.insert(crate::daemon::sessions::Session {
+            controller: None,
+            interaction: None,
+            id: sid.clone(),
+            browser_id: browser.id.clone(),
+            agent_window_id: Some(1),
+            created_at_ms: 0,
+        });
+        state.tool_queues.spawn(sid.clone());
+
+        let click_seen = Arc::new(Mutex::new(Vec::<Option<String>>::new()));
+        let click_calls = Arc::new(AtomicUsize::new(0));
+        let browser_for_ext = Arc::clone(&browser);
+        let click_seen_ext = Arc::clone(&click_seen);
+        let click_calls_ext = Arc::clone(&click_calls);
+        let ext_task = tokio::spawn(async move {
+            while let Some(frame) = rx.recv().await {
+                let bsk_protocol::Frame::Request(req) = frame else {
+                    continue;
+                };
+                let body = match req.method {
+                    Method::ToolCooperate => ResponseBody::Ok(serde_json::json!({
+                        "session_id": "sess-ctx-reuse",
+                        "tab_id": 10,
+                        "control_policy": "target",
+                        "context_id": "ctx-live-1",
+                        "observation_id": "obs-live-1",
+                        "kind": "full",
+                        "observation": { "text": "@vom 1\n@e1 button \"Submit\"" }
+                    })),
+                    Method::ToolClick => {
+                        let injected = req
+                            .params
+                            .as_ref()
+                            .and_then(|p| p.get("context_id"))
+                            .and_then(Value::as_str)
+                            .map(str::to_owned);
+                        click_seen_ext.lock().unwrap().push(injected);
+                        match click_calls_ext.fetch_add(1, Ordering::SeqCst) {
+                            0 => ResponseBody::Err(RpcError {
+                                code: ErrorCode::PermissionDenied,
+                                message: "The pointer target moved or disappeared; synchronize before acting".into(),
+                                data: Some(serde_json::json!({
+                                    "reason": "target_moved",
+                                    "effect_state": "unknown",
+                                    "press_sent": false,
+                                    "context_valid": true,
+                                    "tab_id": 10,
+                                })),
+                            }),
+                            1 => ResponseBody::Ok(serde_json::json!({ "tab_id": 10 })),
+                            2 => ResponseBody::Err(RpcError {
+                                code: ErrorCode::PermissionDenied,
+                                message: "The pointer target moved or disappeared; synchronize before acting".into(),
+                                data: Some(serde_json::json!({
+                                    "reason": "target_moved",
+                                    "effect_state": "unknown",
+                                    "press_sent": false,
+                                    "context_valid": false,
+                                    "tab_id": 10,
+                                })),
+                            }),
+                            _ => ResponseBody::Err(RpcError {
+                                code: ErrorCode::PermissionDenied,
+                                message: "This action requires a valid control context from cooperate sync".into(),
+                                data: Some(serde_json::json!({
+                                    "reason": "control_context_invalid",
+                                    "effect_state": "none",
+                                    "tab_id": 10,
+                                })),
+                            }),
+                        }
+                    }
+                    _ => ResponseBody::Ok(serde_json::json!({})),
+                };
+                let _ = browser_for_ext
+                    .pending
+                    .lock()
+                    .unwrap()
+                    .resolve(bsk_protocol::ResponseFrame { id: req.id, body });
+            }
+        });
+
+        let meta = IpcRequestMeta::default();
+        let dispatch = |rpc_id: &str, method: Method, mut params: Value| {
+            let state = Arc::clone(&state);
+            let meta = meta.clone();
+            let rpc_id = rpc_id.to_owned();
+            async move {
+                prepare_implicit_session_and_evidence(&state, &method, &mut params, &meta).unwrap();
+                execute_tool_rpc(state, rpc_id, method, params, &meta).await
+            }
+        };
+
+        // 1. Initial sync binds target-policy implicit context `ctx-live-1` for tab 10.
+        let (sync_body, _) = dispatch(
+            "rpc-sync",
+            Method::ToolCooperate,
+            serde_json::json!({
+                "session_id": sid.0,
+                "action": "sync",
+                "tab_id": 10,
+                "control_policy": "target",
+            }),
+        )
+        .await;
+        assert!(matches!(sync_body, ResponseBody::Ok(_)), "{sync_body:?}");
+        assert_eq!(
+            state
+                .scopes
+                .implicit_target_context(&sid, Some(10))
+                .as_deref(),
+            Some("ctx-live-1")
+        );
+
+        // 2. First click fails as target_moved before press with context_valid: true ->
+        //    daemon keeps implicit context usable and WAL does not freeze the tab.
+        let (click1, _) = dispatch(
+            "rpc-click-1",
+            Method::ToolClick,
+            serde_json::json!({ "session_id": sid.0, "tab_id": 10, "ref": "@e1" }),
+        )
+        .await;
+        assert!(matches!(click1, ResponseBody::Err(_)), "{click1:?}");
+        assert_eq!(
+            state
+                .scopes
+                .implicit_target_context(&sid, Some(10))
+                .as_deref(),
+            Some("ctx-live-1")
+        );
+        assert!(state.intent_wal.check_gate(&sid, Some(10)).is_ok());
+
+        // 3. Follow-up click without explicit context still gets `ctx-live-1` auto-injected.
+        let (click2, _) = dispatch(
+            "rpc-click-2",
+            Method::ToolClick,
+            serde_json::json!({ "session_id": sid.0, "tab_id": 10, "ref": "@e1" }),
+        )
+        .await;
+        assert!(matches!(click2, ResponseBody::Ok(_)), "{click2:?}");
+
+        // 4. Unsubmitted failure with context_valid: false clears implicit context.
+        let (click3, _) = dispatch(
+            "rpc-click-3",
+            Method::ToolClick,
+            serde_json::json!({ "session_id": sid.0, "tab_id": 10, "ref": "@e1" }),
+        )
+        .await;
+        assert!(matches!(click3, ResponseBody::Err(_)), "{click3:?}");
+        assert_eq!(state.scopes.implicit_target_context(&sid, Some(10)), None);
+
+        // 5. Next click without explicit context no longer auto-injects the revoked context.
+        let (click4, _) = dispatch(
+            "rpc-click-4",
+            Method::ToolClick,
+            serde_json::json!({ "session_id": sid.0, "tab_id": 10, "ref": "@e1" }),
+        )
+        .await;
+        assert!(matches!(click4, ResponseBody::Err(_)), "{click4:?}");
+
+        assert_eq!(
+            *click_seen.lock().unwrap(),
+            vec![
+                Some("ctx-live-1".to_owned()),
+                Some("ctx-live-1".to_owned()),
+                Some("ctx-live-1".to_owned()),
+                None,
+            ]
+        );
 
         ext_task.abort();
     }
