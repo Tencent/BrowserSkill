@@ -19,6 +19,16 @@ controls and ancestor text containing them are null and listed in `redacted`.
 No arbitrary properties, functions or JavaScript are accepted. Transform returned
 JSON on the host when needed; use extract below for table/list normalization.
 
+To read many pages, loop in one command and print only the fields you need:
+
+~~~sh
+for p in 1 2 3; do bsk open "https://example.com/orders?page=$p" >/dev/null && bsk read --selector '.order' --fields-json '[{"key":"id","read":"text","selector":".id"}]'; done
+~~~
+
+Check the selector on one page first. Each read prints its page URL and item
+count; read a page again if it reports an error or an unexpected `items=0`,
+which can mean that it was still loading.
+
 Inspect `truncated`: default/max nodes are 100/1000; default bytes 262144,
 maximum 1048576; collection budget 3000ms, adjustable 100..10000ms. Human
 `bsk read` normalizes repeated HTML whitespace and caps stdout at 8 KiB

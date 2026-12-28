@@ -14,6 +14,10 @@ determines which versions can connect.
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
 
+### Changed
+
+- The bundled skill now ends action chains with `; bsk sync`, so a failed action still returns the current page, and shows how to read many pages in one command.
+
 ### Fixed
 
 - Under `target` policy, pointer actions refused as `target_moved` or `target_covered` before primary input (`click` with `press_sent: false`, and `hover`/`drag` with `dispatched: false`) now keep the reusable control context in both the extension and the daemon's implicit tab-context cache, reporting `context_valid` (and `observation_valid` for untargeted strict-observation actions) so subsequent actions are no longer rejected as `control_context_invalid`. Recovery text and CLI/MCP hints distinguish reusable contexts, expired contexts, and consumed strict observations, while human intervention, document/route changes, and already-sent input still revoke control (#940, #944).
