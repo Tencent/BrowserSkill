@@ -484,11 +484,12 @@ jobs:
         run: |
           cargo build -p bsk --locked
           pnpm --filter @browser-skill/extension build
-      - name: Validate interaction capture on HTTP intranet pages and hidden silent frames
+      - name: Validate interaction capture on HTTP intranet pages, hidden silent frames and requests started by input
         run: >-
           node scripts/run-browser-tests.mjs
           src/content/__tests__/cooperation-capture.browser.test.ts
           src/cooperation/hidden-frames.browser.test.ts
+          src/cooperation/input-requests.browser.test.ts
       - name: Validate window resize and viewport reporting
         run: node scripts/run-browser-tests.mjs src/tools/__tests__/window.browser.test.ts
       - name: Validate MCP cancellation, synchronization and navigating inputs

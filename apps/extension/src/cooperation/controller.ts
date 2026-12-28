@@ -40,6 +40,7 @@ import {
 import { guardedRunner, isInternalActionStep } from "./action-guard";
 import { type ControlAuthority, ControlAuthorityError } from "./control-authority";
 import { FrameCollectionError, FrameUnresponsiveError } from "./frame-error";
+import { InputRequests, startsRequests } from "./input-requests";
 import {
   contentChanges,
   type EvidenceTarget,
@@ -143,6 +144,9 @@ interface TabState {
   volatile?: Volatile;
   /** Changes learned from a refused action; active only after a fresh sync. */
   learned?: Volatile;
+  /** Requests started by the latest actions; the next sync waits for them, within a limit. */
+  requests?: InputRequests;
+  slowRequests: Map<string, number>;
 }
 interface Volatile {
   documents: string;
@@ -517,6 +521,7 @@ export class CooperationController implements ControlAuthority {
     if (existing) return existing;
     const state: TabState = {
       lease: crypto.randomUUID(),
+      slowRequests: new Map(),
       accessibilityLease: new AccessibilityLease(tabId),
       bootstrap,
       intervened: false,
@@ -604,6 +609,7 @@ export class CooperationController implements ControlAuthority {
   releaseTab(tabId: number) {
     const state = this.tabs.get(tabId);
     if (!state) return;
+    state.requests?.dispose();
     const reason = new Error("The task tab closed or left its window");
     state.interruption?.abort(reason);
     state.completion?.abort(reason);
@@ -1180,6 +1186,12 @@ export class CooperationController implements ControlAuthority {
           if (!state.working) state.unavailable = true;
         }
       };
+      if (params.action === "sync")
+        // Keep at least half of the caller's budget for reading the page.
+        await state.requests?.settle(
+          (requestedTimeoutMs ?? DEFAULT_SYNC_FRAME_REPLY_MS) / 2,
+          signal,
+        );
       await refresh();
       if (params.action === "wait") {
         const timeout = requestedTimeoutMs ?? 15000;
@@ -2126,6 +2138,18 @@ export class CooperationController implements ControlAuthority {
       );
     }
     const state = this.track(session, target.tabId);
+    if (startsRequests(req.method)) {
+      const action = invoke;
+      invoke = async (...args) => {
+        const requests = new InputRequests(cdp, state.tabId, state.slowRequests, state.requests);
+        state.requests = requests;
+        try {
+          return await action(...args);
+        } finally {
+          requests.end();
+        }
+      };
+    }
     if (state.bootstrap && !isInitialBlank(target)) state.bootstrap = false;
     if (state.bootstrap && policy.bootstrapAllowed && !params.context_id) {
       if (
