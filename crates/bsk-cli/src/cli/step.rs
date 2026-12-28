@@ -671,13 +671,7 @@ impl<'a> Output<'a> {
         self
     }
 
-    pub(crate) fn finish(
-        self,
-        mut reply: Value,
-        mut exit: u8,
-        compact: bool,
-        preview: bool,
-    ) -> Result<(), CliError> {
+    pub(crate) fn finalize(self, mut reply: Value, mut exit: u8, preview: bool) -> (Value, u8) {
         if business_rpc::cancel_requested() {
             reply["ok"] = false.into();
             reply["cancelled"] = true.into();
@@ -722,6 +716,17 @@ impl<'a> Output<'a> {
                 }
             }
         }
+        (reply, exit)
+    }
+
+    pub(crate) fn finish(
+        self,
+        reply: Value,
+        exit: u8,
+        compact: bool,
+        preview: bool,
+    ) -> Result<(), CliError> {
+        let (reply, exit) = self.finalize(reply, exit, preview);
         let rendered = if compact {
             serde_json::to_string(&reply)
         } else {

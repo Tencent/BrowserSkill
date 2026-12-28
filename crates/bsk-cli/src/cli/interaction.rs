@@ -39,6 +39,125 @@ impl From<CliMouseButton> for MouseButton {
     }
 }
 
+/// Decide whether a token is a named special key (`Enter`, `Tab`, `F5`, `ArrowDown`, …)
+/// or a modifier combo (`Ctrl+A`, `Shift+Tab`, …) accepted by `tool.press`.
+/// None of these tokens are standard HTML element tags or CSS selectors.
+pub(crate) fn is_named_or_modified_key(token: &str) -> bool {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    if trimmed.contains('+') {
+        let mut parts: Vec<&str> = trimmed
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if trimmed.trim_end().ends_with("++")
+            && !parts.is_empty()
+            && parts.iter().all(|p| is_key_modifier_token(p))
+        {
+            parts.push("+");
+        }
+        if parts.len() >= 2 {
+            let (mods, base) = parts.split_at(parts.len() - 1);
+            return mods.iter().all(|p| is_key_modifier_token(p))
+                && (is_named_special_key(base[0]) || base[0].chars().count() == 1);
+        }
+        return false;
+    }
+    is_named_special_key(trimmed)
+}
+
+/// Decide whether a token can be parsed as a valid key spec for `tool.press`
+/// (named special key, modifier combo, or single character).
+pub(crate) fn looks_like_key_spec(token: &str) -> bool {
+    let trimmed = token.trim();
+    is_named_or_modified_key(trimmed) || trimmed.chars().count() == 1
+}
+
+fn is_key_modifier_token(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "alt"
+            | "option"
+            | "opt"
+            | "ctrl"
+            | "control"
+            | "meta"
+            | "cmd"
+            | "command"
+            | "super"
+            | "shift"
+    )
+}
+
+fn is_named_special_key(token: &str) -> bool {
+    matches!(
+        token.to_ascii_lowercase().as_str(),
+        "enter"
+            | "escape"
+            | "tab"
+            | "backspace"
+            | "delete"
+            | "home"
+            | "end"
+            | "pageup"
+            | "pagedown"
+            | "arrowleft"
+            | "arrowup"
+            | "arrowright"
+            | "arrowdown"
+            | "space"
+            | "f1"
+            | "f2"
+            | "f3"
+            | "f4"
+            | "f5"
+            | "f6"
+            | "f7"
+            | "f8"
+            | "f9"
+            | "f10"
+            | "f11"
+            | "f12"
+    )
+}
+
+/// Resolve an unordered `(first, second)` pair for `press` into `(key, target)`.
+/// Accepts both `<KEY> <TARGET>` and `<TARGET> <KEY>` whenever refs, CSS selectors,
+/// or named/modified keys disambiguate the pair; otherwise preserves the command's
+/// default order (`target_first_default`).
+pub(crate) fn resolve_press_pair<'a>(
+    first: &'a str,
+    second: &'a str,
+    target_first_default: bool,
+) -> (&'a str, &'a str) {
+    if looks_like_ref(first) && !looks_like_ref(second) {
+        return (second, first);
+    }
+    if !looks_like_ref(first) && looks_like_ref(second) {
+        return (first, second);
+    }
+    if !looks_like_key_spec(first) && looks_like_key_spec(second) {
+        return (second, first);
+    }
+    if looks_like_key_spec(first) && !looks_like_key_spec(second) {
+        return (first, second);
+    }
+    if !is_named_or_modified_key(first) && is_named_or_modified_key(second) {
+        return (second, first);
+    }
+    if is_named_or_modified_key(first) && !is_named_or_modified_key(second) {
+        return (first, second);
+    }
+    if target_first_default {
+        (second, first)
+    } else {
+        (first, second)
+    }
+}
+
 /// Decide whether a target string looks like a snapshot ref. Refs are
 /// `@e<N>` or `e<N>` (decimal); anything else is treated as a CSS
 /// selector.
@@ -260,7 +379,7 @@ pub struct HoverArgs {
     pub modifiers: String,
 
     /// Wait after moving the mouse so hover-triggered UI can settle.
-    #[arg(long = "settle", default_value = "200ms", value_parser = parse_timeout_ms)]
+    #[arg(long = "settle", default_value = "350ms", value_parser = parse_timeout_ms)]
     pub settle: u32,
 
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
@@ -600,7 +719,7 @@ pub struct PressArgs {
     pub no_popup_tracking: bool,
 
     /// Key spec (`Enter`, `Ctrl+A`, `ArrowLeft`, `a`). When a second positional target
-    /// is supplied, `bsk press @e3 Enter` is also accepted.
+    /// is supplied, `bsk press @e3 Enter` and `bsk press '#search' Enter` are also accepted.
     pub key: String,
 
     /// Optional snapshot ref (`@e3`) or CSS selector to focus before dispatching the key.
@@ -644,11 +763,21 @@ fn resolve_press_key_and_target(
     args: &PressArgs,
 ) -> Result<(String, Option<String>, Option<String>), CliError> {
     if let Some(second) = &args.target {
-        if looks_like_ref(&args.key) && !looks_like_ref(second) {
-            return Ok((second.clone(), Some(args.key.clone()), None));
+        let (key, target) = resolve_press_pair(&args.key, second, false);
+        if looks_like_ref(key) {
+            return Err(CliError::invalid_params(anyhow::anyhow!(
+                "missing key: pass `bsk press <KEY> [TARGET]` (e.g. `bsk press Enter {key}` or `bsk press {key} Enter`)"
+            )));
         }
-        let (ref_, selector) = split_target(Some(second.clone()), None, None)?;
-        return Ok((args.key.clone(), ref_, selector));
+        let (ref_, selector) = split_target(Some(target.to_owned()), None, None)?;
+        return Ok((key.to_owned(), ref_, selector));
+    }
+    if looks_like_ref(&args.key) {
+        return Err(CliError::invalid_params(anyhow::anyhow!(
+            "missing key: pass `bsk press <KEY> [TARGET]` (e.g. `bsk press Enter {}` or `bsk press {} Enter`)",
+            args.key,
+            args.key
+        )));
     }
     Ok((args.key.clone(), args.ref_.clone(), args.selector.clone()))
 }

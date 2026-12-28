@@ -1914,6 +1914,108 @@ describe("ToolDispatcher", () => {
     );
   });
 
+  it("keeps the remembered hover latch across cooperate sync/status and releases it on enable/wait", async () => {
+    vi.stubGlobal("chrome", {
+      tabs: {
+        sendMessage: vi.fn(async () => undefined),
+      },
+    });
+    const { transport, deliver, sent } = fakeTransport();
+    const sessions = new SessionManager({
+      agentWindow: {
+        create: vi.fn(async () => ({ windowId: 1, initialTabIds: [] })),
+        remove: vi.fn(async () => {}),
+        ensureActiveTab: vi.fn(async () => 1),
+      },
+    });
+    const coopRun = vi.fn(
+      async (req: { method: string }, _cdp: unknown, _sig: unknown, run: () => Promise<unknown>) =>
+        req.method === "tool.tab_select" ? run() : { tab_id: 7, context_id: "c1" },
+    );
+    const send = vi.fn(async () => ({}));
+    const dispatcher = new ToolDispatcher({
+      transport,
+      sessions,
+      cdp: stubDispatcherCdp({ send: send as never }),
+      cooperation: { run: coopRun, enabled: () => false } as never,
+    });
+    dispatcher.start();
+    const helpers = dispatcher as unknown as {
+      rememberHover: (sessionId: string, result: unknown) => unknown;
+      setHoverBypass: (sessionId: string, tabId: number, enabled: boolean) => Promise<void>;
+      withHoverReassert: <T>(
+        params: { session_id: string; tab_id?: number },
+        work: (hoverActive: boolean) => Promise<T>,
+      ) => Promise<T>;
+    };
+
+    helpers.rememberHover("aa11", { tab_id: 7, x: 10, y: 20 });
+    await helpers.setHoverBypass("aa11", 7, true);
+
+    deliver(makeRequest("tool.cooperate", { session_id: "aa11", action: "sync" }));
+    await flushMicrotasks();
+    deliver(makeRequest("tool.cooperate", { session_id: "aa11", action: "status" }));
+    await flushMicrotasks();
+
+    expect(sent).toHaveLength(2);
+    expect(chrome.tabs.sendMessage).not.toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
+    );
+    // Hover latch is still active after sync/status: follow-up receives hoverActive=true
+    // (suppressing unfocused-window tab swap) and reasserts the mouse position.
+    let sawHoverActive = false;
+    await helpers.withHoverReassert({ session_id: "aa11", tab_id: 7 }, async (hoverActive) => {
+      sawHoverActive = hoverActive;
+      return {};
+    });
+    expect(sawHoverActive).toBe(true);
+    expect(send).toHaveBeenCalledWith(7, "Input.dispatchMouseEvent", {
+      type: "mouseMoved",
+      x: 10,
+      y: 20,
+    });
+
+    send.mockClear();
+    deliver(makeRequest("tool.cooperate", { session_id: "aa11", action: "wait" }));
+    await flushMicrotasks();
+    expect(sent).toHaveLength(3);
+    expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
+    );
+    await helpers.withHoverReassert({ session_id: "aa11", tab_id: 7 }, async (hoverActive) => {
+      sawHoverActive = hoverActive;
+      return {};
+    });
+    expect(sawHoverActive).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+
+    // Switching tabs via tool.tab_select also releases any active hover latch.
+    const ctx = await sessions.start("aa11");
+    ctx.agentCreatedTabs.add(8);
+    vi.stubGlobal("chrome", {
+      tabs: {
+        sendMessage: vi.fn(async () => undefined),
+        get: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 1, active: true })),
+        update: vi.fn(async (tabId: number) => ({ id: tabId, windowId: 1, active: true })),
+        query: vi.fn(async () => [{ id: 8, windowId: 1, active: true }]),
+      },
+      windows: { update: vi.fn(async () => ({})) },
+    });
+    helpers.rememberHover("aa11", { tab_id: 7, x: 10, y: 20 });
+    await helpers.setHoverBypass("aa11", 7, true);
+    deliver(makeRequest("tool.tab_select", { session_id: "aa11", tab_id: 8 }));
+    await flushMicrotasks();
+    expect(chrome.tabs.sendMessage).toHaveBeenCalledWith(
+      7,
+      expect.objectContaining({ enabled: false }),
+      { frameId: 0 },
+    );
+  });
+
   it("disconnects the transport when send() fails so keepalive can rebuild", async () => {
     const { transport, deliver } = fakeTransport();
     const sessions = new SessionManager({

@@ -912,6 +912,9 @@ export class ToolDispatcher {
         cdp,
       });
       if (!isRpcError(result)) {
+        if ((params.active ?? true) && params.session_id) {
+          await this.releaseHoverLatch(params.session_id);
+        }
         this.onAgentTabClaimed?.(result.tab_id, result.window_id);
       }
       return result;
@@ -924,7 +927,11 @@ export class ToolDispatcher {
       );
     },
     "tool.tab_select": async (params, { signal, cdp }) => {
-      return handleTabSelect(this.sessions, params, { signal, cdp });
+      const result = await handleTabSelect(this.sessions, params, { signal, cdp });
+      if (!isRpcError(result) && params.session_id) {
+        await this.releaseHoverLatch(params.session_id);
+      }
+      return result;
     },
     "tool.tab_borrow": async (params, { signal, cdp }) => {
       const result = await handleTabBorrow(this.sessions, params, {
@@ -1112,13 +1119,14 @@ export class ToolDispatcher {
       if (!cdp) return { code: "unsupported", message: "click requires CDP" };
       return this.withHoverReassert(
         params,
-        () =>
+        (hoverActive) =>
           handleClick(this.sessions, params, {
             cdp,
             tabsApi: chromeTabsApi,
             signal,
             bypassOverlay,
             onInputSent,
+            preserveWindowFocus: !hoverActive,
           }),
         { releaseAfter: true },
         signal,
@@ -1139,13 +1147,14 @@ export class ToolDispatcher {
       if (!cdp) return { code: "unsupported", message: "drag requires CDP" };
       return this.withHoverReassert(
         params,
-        () =>
+        (hoverActive) =>
           handleDrag(this.sessions, params, {
             cdp,
             tabsApi: chromeTabsApi,
             signal,
             bypassOverlay,
             onInputSent,
+            preserveWindowFocus: !hoverActive,
           }),
         { releaseAfter: true },
         signal,
@@ -1155,13 +1164,14 @@ export class ToolDispatcher {
       if (!cdp) return { code: "unsupported", message: "wheel requires CDP" };
       return this.withHoverReassert(
         params,
-        () =>
+        (hoverActive) =>
           handleWheel(this.sessions, params, {
             cdp,
             tabsApi: chromeTabsApi,
             ...(this.windowsApi ? { windowsApi: this.windowsApi } : {}),
             signal,
             bypassOverlay,
+            preserveWindowFocus: !hoverActive,
           }),
         { releaseAfter: true },
         signal,
@@ -1626,8 +1636,15 @@ export class ToolDispatcher {
       const dispatchMain = (): Promise<unknown> => {
         if (req.method === "tool.cooperate" && this.cooperation && sessionCdp) {
           const cdp = sessionCdp;
-          return this.releaseHoverLatch((req.params as { session_id: string }).session_id).then(
-            () => this.cooperation!.run(req, cdp, signal, run),
+          const coopParams = req.params as { session_id: string; action?: string };
+          // Keep hover latches and overlay bypass intact across read-only sync/status
+          // so `hover -> sync -> click` preserves hover-opened menus; release only on
+          // enable/wait when control is handed back or reset.
+          if (coopParams.action === "sync" || coopParams.action === "status") {
+            return this.cooperation.run(req, cdp, signal, run);
+          }
+          return this.releaseHoverLatch(coopParams.session_id).then(() =>
+            this.cooperation!.run(req, cdp, signal, run),
           );
         }
         return this.cooperation && sessionCdp
@@ -1762,18 +1779,27 @@ export class ToolDispatcher {
 
   private async withHoverReassert<T>(
     params: { session_id: string; tab_id?: number },
-    work: () => Promise<T>,
+    work: (hoverActive: boolean) => Promise<T>,
     options: { releaseAfter?: boolean } = {},
     signal?: AbortSignal,
   ): Promise<T> {
     throwIfDispatchAborted(signal);
     const scope = await this.resolveHoverLatchScope(params);
     throwIfDispatchAborted(signal);
-    if (scope.tab_id !== undefined && this.cooperation?.enabled(scope.tab_id)) return work();
+    const hoverActive = this.hasHoverLatchForScope(scope);
+    if (scope.tab_id !== undefined && this.cooperation?.enabled(scope.tab_id)) {
+      try {
+        return await work(hoverActive);
+      } finally {
+        if (options.releaseAfter) {
+          await this.releaseHoverLatch(scope.session_id, scope.tab_id);
+        }
+      }
+    }
     await this.reassertHover(scope);
     throwIfDispatchAborted(signal);
     try {
-      return await work();
+      return await work(hoverActive);
     } finally {
       if (options.releaseAfter) {
         await this.releaseHoverLatch(scope.session_id, scope.tab_id);
