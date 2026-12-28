@@ -213,4 +213,65 @@ describe.skipIf(!process.env.BSK_TEST_CHROME)("select disabled state in Chrome",
       await send("Target.closeTarget", { targetId });
     }
   });
+
+  it("lists the closest options first when a long list has no match", async () => {
+    const { targetId } = await send<{ targetId: string }>("Target.createTarget", {
+      url: "about:blank",
+    });
+    try {
+      const { sessionId } = await send<{ sessionId: string }>("Target.attachToTarget", {
+        targetId,
+        flatten: true,
+      });
+      await send(
+        "Runtime.evaluate",
+        {
+          expression: `document.body.innerHTML = '<select>' +
+            Array.from({ length: 40 }, (_, i) => '<option value="c' + i + '">Country ' + i + '</option>').join('') +
+            '<option value="KR">Korea, Republic of</option></select>'`,
+        },
+        sessionId,
+      );
+      const manager = new SessionManager({
+        agentWindow: {
+          create: async () => ({ windowId: 100, initialTabIds: [] }),
+          remove: async () => {},
+          ensureActiveTab: async () => 4,
+        },
+      });
+      await manager.start("aa11");
+      const cdp: CdpRunner = createStubCdpRunner({
+        send: async (_tabId, method, params) => send(method, params, sessionId) as never,
+      });
+      const select = (value: string) =>
+        handleSelect(
+          manager,
+          { session_id: "aa11", selector: "select", values: [value] },
+          {
+            cdp,
+            tabsApi: {
+              get: async (id) => ({ id, windowId: 100, active: true }) as chrome.tabs.Tab,
+              query: async () => [{ id: 4, windowId: 100, active: true } as chrome.tabs.Tab],
+            },
+          },
+        );
+      const similar = await select("korea");
+      expect(similar).toMatchObject({ data: { reason: "option_not_found", effect_state: "none" } });
+      const { message, data } = similar as unknown as {
+        message: string;
+        data: { available: string[] };
+      };
+      expect(data.available).toHaveLength(12);
+      expect(data.available[0]).toBe('KR="Korea, Republic of"');
+      expect(message).toContain('(available: KR="Korea, Republic of" | c0="Country 0" | ');
+      expect(message).toContain(" | +29 more)");
+      // Without a similar option the list keeps the page's own order.
+      expect(await select("Atlantis")).toMatchObject({
+        data: { available: expect.arrayContaining(['c0="Country 0"', 'c11="Country 11"']) },
+      });
+      expect(await select("KR")).toMatchObject({ selected_values: ["KR"] });
+    } finally {
+      await send("Target.closeTarget", { targetId });
+    }
+  });
 });

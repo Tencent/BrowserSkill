@@ -1127,10 +1127,10 @@ pub fn reason_info_for_error(
         (ErrorCode::InvalidParams, RpcErrorReason::OptionNotFound) => info(
             "option value not found in <select>",
             Some(
-                "check the inline `[options: ...]` candidates in the VOM observation or rerun `bsk snapshot`, then pass a valid value or unique option label via `--value`",
+                "pass a value or unique option label from the `available` list in the details via `--value`; the closest labels come first",
             ),
             Some(
-                "check the inline `[options: ...]` candidates in the VOM observation or call bsk_inspect(action='snapshot'), then pass a valid value or unique option label in `values`",
+                "pass a value or unique option label from the `available` list in `values`; the closest labels come first",
             ),
             base.exit_code,
         ),
