@@ -671,8 +671,9 @@ function extractPostData(
     const parts: string[] = [];
     const decoder = new TextDecoder();
     for (const item of body.raw) {
-      if (item.bytes) parts.push(decoder.decode(item.bytes));
+      if (item.bytes) parts.push(decoder.decode(item.bytes, { stream: true }));
     }
+    parts.push(decoder.decode());
     return parts.join("");
   }
   return undefined;
