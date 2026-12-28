@@ -35,8 +35,10 @@ for click. `--from-offset-x/y` and `--to-offset-x/y` adjust the endpoints from
 their visible action points in top-level viewport CSS pixels. Offsets inside
 out-of-process frames are unsupported. Use the actual thumb/handle when present.
 
-Under target policy, endpoint drags with `--to` need only `--context`; displacement-only
-drags with `--dx`/`--dy` also require sync's single-use `--observation` receipt.
+Under target policy, endpoint drags with `--to`, as well as DOM-anchored
+displacement drags with `--dx`/`--dy` on unshared Agent Window tabs, need only
+`--context`; displacement-only drags on borrowed or human-intervened tabs also
+require sync's single-use `--observation` receipt.
 Under strict policy, drag's optional `--observation-id <id>` rejects a superseded ref map;
 use the token from the matching observe/snapshot/continuation. Neither observation flag
 replaces `--context`. Never substitute a newer observation into an old decision.
@@ -226,10 +228,10 @@ sync attempts, each retry preceded by `cooperate wait` (default 1s per wait;
 `--timeout-ms` bounds the total settle budget). It retries only `cooperation_sync_required` (and
 mid-observation document replacements) with `effect_state: none`. Unknown
 effects, cancellation, user stop and other errors are returned without retries.
-On heavy pages whose main thread briefly stalls past the default 3s frame budget,
+On heavy pages whose main thread briefly stalls past the default 8s sync frame budget,
 pass `--timeout-ms` (up to `25000`) to `bsk sync`, `cooperate sync` or
 `cooperate enable` to extend the per-frame reply deadline while still retiring
-silent hidden child frames after 3s. A wait reporting `state.mode: unavailable`
+silent hidden child frames after 1s (`EARLY_HIDDEN_PROBE_MS`). A wait reporting `state.mode: unavailable`
 uses the remaining sync attempts, allowing navigation or slow frames to finish.
 If all three attempts fail, the last sync error is returned with a non-zero exit
 code; the CLI does not invent a frame failure or suggest reloading a loading page.

@@ -24,7 +24,7 @@
 
 `release_audit.py exec --lane admin` 使用同一 actual binary，`BSK_HOME` 强制为 `RUN/admin-runtime`，与浏览器测试 runtime 隔离。独立端口由 daemon 命令明确给出，不重启共享 daemon。
 
-- 在这里实际验证 daemon start/restart/stop/status/logs；server 模式仅 loopback，用临时配对测试 pair/devices/revoke。token 只留本地受控证据，报告脱敏。
+- 在这里实际验证 `daemon start/restart/stop` 及顶层 `status`/`logs`；server 模式仅 loopback，用临时配对测试 `daemon pair/devices/revoke`。token 只留本地受控证据，报告脱敏。
 - 前台 server 需托管进程，另一步操作配对；确保原命令结束后结算记录。
 - `update --check` 与 `install-skill --list` 验证无写入路径，报告明确模式；不能据此称实际更新/安装已通过。需要验证写入时，使用当前支持的独立目标，不覆盖全局 CLI 或技能，也不改 HOME/CODEX_HOME 伪造隔离。
 - 新出现的命令需补适用环境和业务断言，不能只执行帮助就计为覆盖。
