@@ -38,6 +38,7 @@ determines which versions can connect.
 - Fixed `bsk view` and MCP `bsk_inspect(action="view")` reporting a missing, unreadable, or malformed saved observation file as a daemon failure (`is the daemon running?`, exit code 2) even though `bsk view` never contacts the daemon. File and format failures now use the caller-side `local_file_error` contract (exit code 1, `not_found` for a missing file, `invalid_params` otherwise) with a hint pointing at the saved file, and an empty `--find` is rejected as `invalid_params`.
 - Report a missing URL in `bsk navigate` as an invalid argument (#684).
 - Fixed clicking a link, or pressing Enter on it, being reported as `input_cleanup_failed` (exit code 3, `effect_state: unknown`) when the Agent Window was in the background and the linked page took more than a second to respond, although the page opened. The next action is no longer refused as `uncertain_prior_effect`, and `bsk plan` and `click && sync` chains continue (#949).
+- CLI `bsk upload` now warns on stderr that uploaded files are staged until the session ends and that closing the session deletes the staged bytes, so a form that still shows the file name fails on submit with `net::ERR_FILE_NOT_FOUND`; the note is suppressed by `--quiet` and the upload section of `skill/references/files.md` carries the same guidance for MCP users (#873).
 
 ## [0.7.1] - 2026-12-18
 
