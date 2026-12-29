@@ -20,6 +20,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- 修复 `DOM.querySelectorAll` 绕过 `CdpReadGate` 以及 `cdpError()` / `resolveMainDocumentSelector()` 丢失 `CdpReadTimeoutError` 的结构化 `renderer_read_timeout`（及 `cdp_extension_access_denied`）元数据的问题：将 `DOM.querySelectorAll` 加入 `command-deadline.ts` 的 `GUARDED_READS`，在 `cdpError()` 中透传 `readTimeoutDetails(error)`，并让选择器解析兜底错误统一复用 `cdpError()`，确保基于 `--selector` 的命令（`click`、`fill`、`hover`、`select`、`scroll-to`、`wheel`、`wait-for-element`）返回一致的结构化超时与跨扩展拒绝原因。
 - 进一步加固 `cleanupFocus` 对快速导航与目标销毁竞态的判定：当清理超时时若 `pendingUrl` 或 `documentRevision` 已推进，或非超时 CDP 清理因附着已断开/替换而失败，不再误报 `input_cleanup_failed`（退出码 3）。
 - 明确区分严格观察拒绝错误：`observation_changed` 现输出 `"the page changed since the supplied observation"` 而非与 `observation_required` 混用同一报错；复用已消耗的单次 `observation_id` 时明确提示已被消费并引导使用 `bsk read`/`extract`、`--unverified` 或重新 `bsk sync`；在 `target` 策略下无目标执行 `bsk press` 且未传 `--observation` 时，即使焦点已变化也直接引导改用带目标的 `bsk press Enter @eN`。
 - 修复 `bsk hover` 打开 CSS `:hover` 或 JS `mouseenter` 下拉菜单后在后续 `bsk sync` 中消失的问题：移除 `handleHover` 在后台窗口上的取消激活/重激活切换（避免立即触发 `mouseleave`），将默认悬停稳定等待时间提升至 `350ms` 以覆盖常见 300ms hover-intent 菜单，在 `tool.cooperate(sync|status)` 期间保持悬停锁存不提前释放，并在协作标签页后续动作完成后正确释放锁存。
