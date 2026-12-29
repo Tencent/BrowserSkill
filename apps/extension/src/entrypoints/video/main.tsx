@@ -6,6 +6,9 @@ import { createRoot } from "react-dom/client";
 import { useVideos, videoTime } from "@/video/client";
 import { VideoArtifactStore } from "@/video/store";
 import "../long-screenshot/style.css";
+import { bindDocumentLanguage } from "@/lib/document-language";
+
+bindDocumentLanguage(document.documentElement);
 
 function VideoLibrary() {
   const { t } = useTranslation("extension");
@@ -58,7 +61,7 @@ function VideoLibrary() {
               key={value.recording_id}
               type="button"
               aria-pressed={value.recording_id === recording?.recording_id}
-              className={`w-full space-y-1 rounded-lg border p-3 text-left text-sm ${value.recording_id === recording?.recording_id ? "border-primary" : ""}`}
+              className={`w-full space-y-1 rounded-lg border p-3 text-start text-sm ${value.recording_id === recording?.recording_id ? "border-primary" : ""}`}
               onClick={() => setSelected(value.recording_id)}
             >
               <span className="block truncate">{value.title}</span>

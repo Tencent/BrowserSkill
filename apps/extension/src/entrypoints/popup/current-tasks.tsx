@@ -19,7 +19,7 @@ export function CurrentTasks({ enabled }: { enabled: boolean }) {
           key={task.session_id}
           type="button"
           onClick={() => openDebugPage(task.session_id, task.run?.id)}
-          className="flex w-full items-center gap-2 rounded-lg py-2 text-left transition-colors hover:bg-muted"
+          className="flex w-full items-center gap-2 rounded-lg py-2 text-start transition-colors hover:bg-muted"
         >
           <RiBugLine className="size-4 shrink-0 text-muted-foreground" aria-hidden />
           <span className="min-w-0 flex-1">

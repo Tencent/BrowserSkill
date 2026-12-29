@@ -155,7 +155,7 @@ export function App() {
             onClick={() => setView(view === "features" ? "main" : "features")}
             data-slot="popup-back"
           >
-            <RiArrowLeftLine className="size-4" aria-hidden />
+            <RiArrowLeftLine className="rtl:-scale-x-100 size-4" aria-hidden />
           </Button>
         ) : (
           <img
@@ -331,7 +331,7 @@ export function App() {
             className="flex min-w-0 items-center justify-between gap-2 border-t border-border/70 pt-2 text-[10px] leading-tight text-muted-foreground"
             data-slot="popup-meta"
           >
-            <div className="flex shrink-0 items-center gap-1">
+            <div dir="ltr" className="flex shrink-0 items-center gap-1">
               <span title={t("popup.daemonVersionHint")}>CLI {daemonVersion}</span>
               <span aria-hidden>/</span>
               <span title={t("popup.extensionVersionHint")}>Ext {extensionVersion}</span>
@@ -376,7 +376,7 @@ export function App() {
               <button
                 key={feature.id}
                 type="button"
-                className="flex w-full items-center gap-3 rounded-xl border border-border/80 bg-card/60 px-3 py-2.5 text-left transition-colors hover:bg-card/80"
+                className="flex w-full items-center gap-3 rounded-xl border border-border/80 bg-card/60 px-3 py-2.5 text-start transition-colors hover:bg-card/80"
                 onClick={() => setView(feature.id)}
                 data-slot={`popup-feature-${feature.id}`}
               >
@@ -389,7 +389,10 @@ export function App() {
                     {t(feature.descKey)}
                   </span>
                 </span>
-                <RiArrowRightSLine className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                <RiArrowRightSLine
+                  className="rtl:-scale-x-100 size-4 shrink-0 text-muted-foreground"
+                  aria-hidden
+                />
               </button>
             );
           })}
@@ -431,6 +434,7 @@ export function App() {
             <Input
               id="bh-record-start-url"
               type="url"
+              dir="ltr"
               value={startUrlDraft}
               onChange={(event: ChangeEvent<HTMLInputElement>) =>
                 setStartUrlDraft(event.target.value)
@@ -453,11 +457,11 @@ export function App() {
                 {t("popup.record.hintDisconnected")}
               </p>
             )}
-            <div className="relative ml-auto shrink-0">
+            <div className="relative ms-auto shrink-0">
               {showCopiedToast && (
                 <div
                   role="status"
-                  className="absolute bottom-full right-0 mb-1.5 flex items-center gap-1 whitespace-nowrap rounded-md bg-foreground/65 px-2 py-1 text-[10px] font-medium text-background shadow-md backdrop-blur-sm"
+                  className="absolute bottom-full end-0 mb-1.5 flex items-center gap-1 whitespace-nowrap rounded-md bg-foreground/65 px-2 py-1 text-[10px] font-medium text-background shadow-md backdrop-blur-sm"
                   data-slot="popup-record-copied-toast"
                 >
                   <RiCheckLine className="size-3" aria-hidden />

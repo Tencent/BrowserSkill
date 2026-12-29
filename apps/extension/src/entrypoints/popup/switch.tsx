@@ -40,7 +40,7 @@ export function Switch({
       <span
         className={cn(
           "pointer-events-none block size-4 rounded-full bg-background shadow-sm transition-transform",
-          checked ? "translate-x-4" : "translate-x-0.5",
+          checked ? "translate-x-4 rtl:-translate-x-4" : "translate-x-0.5 rtl:-translate-x-0.5",
         )}
         aria-hidden
       />

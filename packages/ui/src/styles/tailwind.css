@@ -84,4 +84,13 @@
     font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     @apply bg-background text-foreground;
   }
+
+  /* Code, URLs and IDs keep their own reading order on right-to-left pages. */
+  [dir="rtl"] :is(pre, code, .font-mono) {
+    unicode-bidi: plaintext;
+  }
+
+  [dir="rtl"] :is(p, h3).font-mono {
+    text-align: right;
+  }
 }

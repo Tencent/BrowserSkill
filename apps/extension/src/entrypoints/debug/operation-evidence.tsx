@@ -91,7 +91,7 @@ export function OperationEvidence({
                           {value.source?.includes(":n") ? (
                             <button
                               type="button"
-                              className="mt-1 break-all text-left font-mono text-[9px] text-[var(--debug-accent)] underline decoration-dotted underline-offset-4"
+                              className="mt-1 break-all text-start font-mono text-[9px] text-[var(--debug-accent)] underline decoration-dotted underline-offset-4"
                               onClick={() => {
                                 const request = requests.find(
                                   (item) => item.id === value.source?.split(" ")[0],
@@ -156,7 +156,7 @@ export function OperationEvidence({
                     if (request)
                       onRequest(request, item.part === "request" ? "request" : "response");
                   }}
-                  className="grid w-full grid-cols-[72px_minmax(0,1fr)] gap-3 rounded-lg bg-muted/40 px-3 py-2 text-left text-[11px] hover:bg-muted sm:grid-cols-[72px_minmax(0,1fr)_minmax(0,1fr)]"
+                  className="grid w-full grid-cols-[72px_minmax(0,1fr)] gap-3 rounded-lg bg-muted/40 px-3 py-2 text-start text-[11px] hover:bg-muted sm:grid-cols-[72px_minmax(0,1fr)_minmax(0,1fr)]"
                 >
                   <span className="text-[10px] text-muted-foreground">
                     {t(item.part === "request" ? "debug.requestBody" : "debug.responseBody")}
@@ -168,7 +168,7 @@ export function OperationEvidence({
                   <span className="col-start-2 break-all font-mono text-[var(--debug-accent)] sm:col-start-auto">
                     {item.value}
                     {item.truncated && (
-                      <span className="ml-2 text-[9px] text-muted-foreground">
+                      <span className="ms-2 text-[9px] text-muted-foreground">
                         {t("debug.value_truncated")}
                       </span>
                     )}
@@ -204,13 +204,13 @@ export function OperationEvidence({
           )}
           {evidence.changes.removed.map((line, i) => (
             <p key={`removed-${i}`} className="break-words text-muted-foreground">
-              <span className="mr-2 select-none">−</span>
+              <span className="me-2 select-none">−</span>
               {line}
             </p>
           ))}
           {evidence.changes.added.map((line, i) => (
             <p key={`added-${i}`} className="break-words text-[var(--debug-accent)]">
-              <span className="mr-2 select-none">+</span>
+              <span className="me-2 select-none">+</span>
               {line}
             </p>
           ))}

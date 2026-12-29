@@ -108,6 +108,16 @@ function interpolationVariables(message: string): string[] {
   return [...message.matchAll(/{{\s*([^{}]+?)\s*}}/g)].map((match) => match[1]).sort();
 }
 
+const PLURAL_SUFFIX = /_(zero|one|two|few|many|other)$/;
+
+/** Base key of an i18next plural form whose group exists in English, if any. */
+function pluralBase(key: string, english: Record<string, string>): string | undefined {
+  const match = PLURAL_SUFFIX.exec(key);
+  if (!match) return undefined;
+  const base = key.slice(0, match.index);
+  return `${base}_other` in english ? base : undefined;
+}
+
 describe("shipped translations", () => {
   it.each([
     "common",
@@ -115,17 +125,61 @@ describe("shipped translations", () => {
   ])("keeps %s keys and interpolation variables aligned", async (ns) => {
     const { i18n } = await loadI18n();
     const english = flattenMessages(i18n.getResourceBundle("en-US", ns));
+    const singularKeys = (keys: string[]) =>
+      keys.filter((key) => pluralBase(key, english) === undefined).sort();
     for (const language of Object.keys(i18n.options.resources ?? {})) {
       const translated = flattenMessages(i18n.getResourceBundle(language, ns));
-      expect(Object.keys(translated).sort(), `${language}/${ns}`).toEqual(
-        Object.keys(english).sort(),
+      expect(singularKeys(Object.keys(translated)), `${language}/${ns}`).toEqual(
+        singularKeys(Object.keys(english)),
       );
+      // Plural groups may carry the extra CLDR forms their language needs
+      // (Arabic uses all six), but only forms that language actually has.
+      const categories = new Intl.PluralRules(language).resolvedOptions().pluralCategories;
+      for (const key of Object.keys(translated)) {
+        const base = pluralBase(key, english);
+        if (base === undefined || key in english) continue;
+        const category = key.slice(base.length + 1) as Intl.LDMLPluralRule;
+        expect(categories, `${language}/${ns}/${key}`).toContain(category);
+      }
       for (const [key, message] of Object.entries(english)) {
+        const base = pluralBase(key, english);
+        if (base !== undefined) continue;
         expect(translated[key].trim(), `${language}/${ns}/${key}`).not.toBe("");
         expect(interpolationVariables(translated[key]), `${language}/${ns}/${key}`).toEqual(
           interpolationVariables(message),
         );
       }
+      for (const [key, message] of Object.entries(translated)) {
+        const base = pluralBase(key, english);
+        if (base === undefined) continue;
+        expect(message.trim(), `${language}/${ns}/${key}`).not.toBe("");
+        // Forms such as Arabic "one" and "two" spell the number out, so only
+        // `count` may be left out.
+        const expected = interpolationVariables(english[`${base}_other`]);
+        const actual = interpolationVariables(message);
+        expect(
+          actual.filter((variable) => variable !== "count"),
+          `${language}/${ns}/${key}`,
+        ).toEqual(expected.filter((variable) => variable !== "count"));
+      }
+      // Every plural form English ships must exist in each translation.
+      for (const key of Object.keys(english)) {
+        if (pluralBase(key, english) !== undefined) {
+          expect(translated[key], `${language}/${ns}/${key}`).toBeDefined();
+        }
+      }
     }
+  });
+
+  it("uses every Arabic plural form for counts", async () => {
+    const { i18n } = await loadI18n("ar");
+    expect(i18n.resolvedLanguage).toBe("ar-EG");
+    const requests = (count: number) => i18n.t("debug.requestCount", { ns: "extension", count });
+    expect(requests(0)).toBe("لا توجد طلبات");
+    expect(requests(1)).toBe("طلب واحد");
+    expect(requests(2)).toBe("طلبان");
+    expect(requests(3)).toBe("3 طلبات");
+    expect(requests(11)).toBe("11 طلبًا");
+    expect(requests(100)).toBe("100 طلب");
   });
 });

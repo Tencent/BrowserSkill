@@ -98,7 +98,7 @@ export function LongScreenshot() {
                 )}
               </span>
               {!cancelling && state.mode !== "manual" && (
-                <span className="ml-auto tabular-nums">{state.progress}%</span>
+                <span className="ms-auto tabular-nums">{state.progress}%</span>
               )}
             </div>
             {state.mode !== "manual" && (

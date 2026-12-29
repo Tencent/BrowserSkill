@@ -18,6 +18,7 @@ import {
   type CaptureSuppressMessage,
   isCaptureSuppressMessage,
 } from "@/lib/capture-suppress-bridge";
+import { bindDocumentLanguage } from "@/lib/document-language";
 import {
   HELP_ACK,
   HELP_FINISH,
@@ -110,6 +111,7 @@ export default defineContentScript({
     let activeRecordRequestId: string | null = null;
     const stoppedRecordRequestIds = new Set<string>();
     let reactRoot: ReactDOM.Root | null = null;
+    let unbindOverlayLanguage: (() => void) | null = null;
     let overlayHost: HTMLElement | null = null;
     let overlayContainer: HTMLElement | null = null;
     let activeAgentState: OverlayAgentStateMessage | null = null;
@@ -671,6 +673,9 @@ export default defineContentScript({
           inputPassthrough.onHostMounted(shadowHost);
           const app = document.createElement("div");
           app.className = "bsk-overlay-root";
+          // Set lang/dir on the overlay root only; the page's own <html> stays untouched.
+          unbindOverlayLanguage?.();
+          unbindOverlayLanguage = bindDocumentLanguage(app);
           container.append(app);
           reactRoot = ReactDOM.createRoot(app);
           renderAll();
@@ -678,6 +683,8 @@ export default defineContentScript({
           return reactRoot;
         },
         onRemove(root) {
+          unbindOverlayLanguage?.();
+          unbindOverlayLanguage = null;
           overlayHost = null;
           overlayContainer = null;
           root?.unmount();

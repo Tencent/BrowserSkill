@@ -81,7 +81,7 @@ export function RequestList({
           key={request.id}
           type="button"
           onClick={() => onSelect(request)}
-          className="group flex w-full items-center gap-3 px-5 py-3.5 text-left transition-colors hover:bg-muted/60"
+          className="group flex w-full items-center gap-3 px-5 py-3.5 text-start transition-colors hover:bg-muted/60"
         >
           <span
             className={`w-11 shrink-0 rounded-md py-1 text-center font-mono text-[11px] ${request.state === "failed" || (request.status ?? 0) >= 400 ? "bg-destructive/10 text-destructive" : "bg-muted text-muted-foreground"}`}
@@ -108,7 +108,7 @@ export function RequestList({
               )}
             </span>
           </span>
-          <span className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
+          <span dir="ltr" className="shrink-0 text-[11px] tabular-nums text-muted-foreground">
             {request.duration_ms === undefined ? "—" : `${Math.round(request.duration_ms)} ms`}
           </span>
           <RiArrowRightUpLine
@@ -121,7 +121,7 @@ export function RequestList({
         <button
           type="button"
           onClick={() => setVisibleCount((value) => value + 100)}
-          className="w-full px-5 py-3 text-left text-xs text-foreground"
+          className="w-full px-5 py-3 text-start text-xs text-foreground"
         >
           {t("debug.moreRequests", { count: visible.length - visibleCount })}
         </button>
@@ -130,7 +130,7 @@ export function RequestList({
         <button
           type="button"
           onClick={() => setShowNoise((value) => !value)}
-          className="w-full px-5 py-3 text-left text-[11px] text-muted-foreground"
+          className="w-full px-5 py-3 text-start text-[11px] text-muted-foreground"
         >
           {t(showNoise ? "debug.hideNoise" : "debug.showNoise", { count: noise })}
         </button>
@@ -154,7 +154,7 @@ export function ConsoleList({ entries }: { entries: DebugConsole[] }) {
             <span className={entry.level === "error" ? "text-destructive" : ""}>{entry.level}</span>
             {entry.count > 1 && <span>×{entry.count}</span>}
             {entry.relation === "delayed" && <span>{t("debug.delayedAssociation")}</span>}
-            <span className="ml-auto">
+            <span className="ms-auto">
               {t(`debug.source_${entry.source ?? "unknown"}` as "debug.source_unknown")}
             </span>
           </div>
@@ -178,7 +178,7 @@ export function ConsoleList({ entries }: { entries: DebugConsole[] }) {
         <button
           type="button"
           onClick={() => setShowOther((value) => !value)}
-          className="w-full px-5 py-3 text-left text-[11px] text-muted-foreground"
+          className="w-full px-5 py-3 text-start text-[11px] text-muted-foreground"
         >
           {t(showOther ? "debug.hideNoise" : "debug.otherSources", { count: other.length })}
         </button>
@@ -255,7 +255,7 @@ function BodyView({ body, onOffset }: { body: DebugBody; onOffset: (offset: numb
         <span>{t(`debug.${label}`)}</span>
         {body.reason && <span>· {body.reason}</span>}
         {body.redacted && (
-          <span className="ml-auto flex items-center gap-1">
+          <span className="ms-auto flex items-center gap-1">
             <RiCheckLine className="size-3" aria-hidden />
             {t("debug.redacted")}
           </span>
@@ -279,7 +279,7 @@ function BodyView({ body, onOffset }: { body: DebugBody; onOffset: (offset: numb
             disabled={!body.offset}
             onClick={() => onOffset(Math.max(0, (body.offset ?? 0) - 4096))}
           >
-            <RiArrowLeftLine className="size-3" />
+            <RiArrowLeftLine className="rtl:-scale-x-100 size-3" />
             {t("debug.previous")}
           </Button>
           <span className="font-mono text-[10px] text-muted-foreground">
@@ -292,7 +292,7 @@ function BodyView({ body, onOffset }: { body: DebugBody; onOffset: (offset: numb
             onClick={() => onOffset(body.next_offset!)}
           >
             {t("debug.next")}
-            <RiArrowRightLine className="size-3" />
+            <RiArrowRightLine className="rtl:-scale-x-100 size-3" />
           </Button>
         </div>
       )}
@@ -373,7 +373,7 @@ export function RequestDetail({
           onClick={onClose}
           className="mb-5 flex items-center gap-1 text-[11px] text-muted-foreground hover:text-foreground"
         >
-          <RiArrowLeftLine className="size-3.5" />
+          <RiArrowLeftLine className="rtl:-scale-x-100 size-3.5" />
           {t("debug.back")}
         </button>
         <div className="mb-2 flex items-center gap-2">
@@ -381,7 +381,7 @@ export function RequestDetail({
             {data?.status ?? request.status ?? request.state}
           </span>
           <span className="font-mono text-[11px] text-muted-foreground">{request.method}</span>
-          <span className="ml-auto font-mono text-[10px] text-muted-foreground">{request.id}</span>
+          <span className="ms-auto font-mono text-[10px] text-muted-foreground">{request.id}</span>
         </div>
         <h3 className="break-all font-mono text-sm leading-relaxed">{data?.url ?? request.url}</h3>
         {(data ?? request).integrity?.url === "truncated" && (

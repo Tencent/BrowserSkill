@@ -299,7 +299,7 @@ export function ConnectionSettings({
         <div className="flex items-center text-xs text-muted-foreground">
           <span>{t("popup.connectionSettings")}</span>
           {ready && !storageError && (
-            <span className="ml-2">
+            <span className="ms-2">
               · {t(activeMode === "local" ? "popup.connectionLocal" : "popup.connectionRemote")}
               {paired && activeMode === "local" ? ` · ${t("popup.localAuth.paired")}` : ""}
             </span>
@@ -312,13 +312,13 @@ export function ConnectionSettings({
               title={t("popup.localAuth.unpaired")}
               data-slot="local-pairing-toggle"
               onClick={() => setNoticeOpen((value) => !value)}
-              className="ml-1.5 flex size-5 items-center justify-center rounded-sm text-amber-600 focus-visible:outline-2 focus-visible:outline-ring dark:text-amber-400"
+              className="ms-1.5 flex size-5 items-center justify-center rounded-sm text-amber-600 focus-visible:outline-2 focus-visible:outline-ring dark:text-amber-400"
             >
               <RiAlertLine className="size-4" aria-hidden />
             </button>
           )}
           {needsAttention && (
-            <span className="ml-2 text-destructive">{t("popup.remoteNeedsAttention")}</span>
+            <span className="ms-2 text-destructive">{t("popup.remoteNeedsAttention")}</span>
           )}
         </div>
         {(!advisory || noticeOpen) && (
@@ -434,7 +434,7 @@ export function ConnectionSettings({
                       setSuccess(null);
                     }}
                     aria-invalid={port.invalid || undefined}
-                    className="ml-auto h-8 w-24 shrink-0 text-center"
+                    className="ms-auto h-8 w-24 shrink-0 text-center"
                     data-slot="popup-daemon-port-input"
                   />
                 </div>
@@ -480,6 +480,7 @@ export function ConnectionSettings({
                 </div>
                 <Input
                   id="remote-pairing"
+                  dir="ltr"
                   type="password"
                   autoComplete="off"
                   spellCheck={false}
