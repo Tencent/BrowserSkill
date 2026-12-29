@@ -4,6 +4,7 @@ use std::{net::IpAddr, path::PathBuf, time::Duration};
 
 use clap::Subcommand;
 
+use crate::cli::status::Output;
 use crate::daemon;
 
 /// Default WebSocket port the daemon listens on.
@@ -62,6 +63,26 @@ pub enum DaemonCmd {
         #[arg(value_enum)]
         setting: TrustSetting,
     },
+
+    /// Manage the optional Windows logon supervisor for the local daemon.
+    #[command(subcommand)]
+    Supervisor(SupervisorCmd),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SupervisorCmd {
+    /// Register a hidden per-user logon task that keeps the daemon running.
+    Install,
+
+    /// Remove the logon task, its hidden launcher, and any daemon it left running.
+    Uninstall,
+
+    /// Show whether the logon supervisor is installed and running.
+    Status,
+
+    /// Internal hidden supervisor loop launched by the logon task.
+    #[command(hide = true)]
+    Run,
 }
 
 #[derive(Debug, Clone, Copy, clap::ValueEnum)]
@@ -252,7 +273,7 @@ pub fn parse_duration(s: &str) -> Result<Duration, String> {
         .ok_or_else(|| "duration is too large".into())
 }
 
-pub fn dispatch(cmd: DaemonCmd) -> anyhow::Result<()> {
+pub fn dispatch(cmd: DaemonCmd, output: Output) -> anyhow::Result<()> {
     match cmd {
         DaemonCmd::Start(args) => daemon::start::run_start(args),
         DaemonCmd::Stop => daemon::start::run_stop(),
@@ -315,7 +336,80 @@ pub fn dispatch(cmd: DaemonCmd) -> anyhow::Result<()> {
             }
             Ok(())
         }
+        DaemonCmd::Supervisor(cmd) => match cmd {
+            SupervisorCmd::Install => daemon::supervisor::install(),
+            SupervisorCmd::Uninstall => daemon::supervisor::uninstall(),
+            SupervisorCmd::Status => {
+                render_supervisor_status(daemon::supervisor::status()?, output)
+            }
+            SupervisorCmd::Run => daemon::supervisor::run_supervisor(),
+        },
     }
+}
+
+fn render_supervisor_status(
+    status: daemon::supervisor::SupervisorStatus,
+    output: Output,
+) -> anyhow::Result<()> {
+    match output {
+        Output::Json => println!("{}", serde_json::to_string_pretty(&status)?),
+        Output::Human => {
+            println!("task: {}", status.task_name);
+            match status.state {
+                daemon::supervisor::TaskState::NotSupported => {
+                    println!("state: not supported on this platform (Windows logon supervisor)");
+                }
+                daemon::supervisor::TaskState::Missing => {
+                    println!("state: not installed (daemon starts on demand)");
+                }
+                daemon::supervisor::TaskState::HiddenSupervisor => {
+                    println!("state: installed (hidden logon supervisor)");
+                }
+                daemon::supervisor::TaskState::LegacyVisible => {
+                    println!("state: legacy visible task installed (opens a console window)");
+                }
+                daemon::supervisor::TaskState::Unknown => {
+                    println!("state: unrecognized logon task installed");
+                }
+            }
+            if let Some(path) = &status.launcher_path {
+                println!(
+                    "launcher: {} ({})",
+                    path.display(),
+                    if status.launcher_exists {
+                        "present"
+                    } else {
+                        "missing"
+                    }
+                );
+            }
+            if !matches!(
+                status.state,
+                daemon::supervisor::TaskState::NotSupported
+                    | daemon::supervisor::TaskState::Missing
+            ) {
+                println!("enabled: {}", status.enabled);
+                if matches!(
+                    status.state,
+                    daemon::supervisor::TaskState::LegacyVisible
+                        | daemon::supervisor::TaskState::Unknown
+                ) {
+                    println!(
+                        "hint: run `bsk daemon supervisor install` to replace it with a hidden supervisor, or `bsk daemon supervisor uninstall` to disable autostart"
+                    );
+                }
+            }
+            if !matches!(status.state, daemon::supervisor::TaskState::NotSupported) {
+                match status.daemon_pid {
+                    Some(pid) if status.daemon_running => {
+                        println!("daemon: running (pid {pid})");
+                    }
+                    _ => println!("daemon: not running"),
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 fn maintain(

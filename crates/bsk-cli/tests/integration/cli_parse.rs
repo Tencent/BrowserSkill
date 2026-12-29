@@ -2,7 +2,7 @@
 
 use std::time::Duration;
 
-use bsk::cli::daemon::{DaemonCmd, parse_duration};
+use bsk::cli::daemon::{DaemonCmd, SupervisorCmd, parse_duration};
 use bsk::cli::navigate::NavigateCmd;
 use bsk::cli::record::{RecordCmd, RecordSub};
 use bsk::cli::session::{SessionCmd, SessionSub};
@@ -264,6 +264,27 @@ fn parses_daemon_stop_and_restart() {
         panic!("expected daemon restart subcommand");
     };
     assert!(args.foreground);
+}
+
+#[test]
+fn parses_daemon_supervisor_commands() {
+    assert!(matches!(
+        parse(&["bsk", "daemon", "supervisor", "status"]).command,
+        Command::Daemon(DaemonCmd::Supervisor(SupervisorCmd::Status))
+    ));
+    assert!(matches!(
+        parse(&["bsk", "daemon", "supervisor", "install"]).command,
+        Command::Daemon(DaemonCmd::Supervisor(SupervisorCmd::Install))
+    ));
+    assert!(matches!(
+        parse(&["bsk", "daemon", "supervisor", "uninstall"]).command,
+        Command::Daemon(DaemonCmd::Supervisor(SupervisorCmd::Uninstall))
+    ));
+    assert!(matches!(
+        parse(&["bsk", "daemon", "supervisor", "run"]).command,
+        Command::Daemon(DaemonCmd::Supervisor(SupervisorCmd::Run))
+    ));
+    assert!(Cli::try_parse_from(["bsk", "daemon", "supervisor", "unknown"]).is_err());
 }
 
 #[test]

@@ -142,6 +142,9 @@ impl From<&StartArgs> for DaemonConfig {
 
 /// `bsk daemon start` entrypoint.
 pub fn run_start(args: StartArgs) -> Result<()> {
+    #[cfg(windows)]
+    let _ = crate::daemon::supervisor::clear_daemon_stop_request();
+
     let server = args.server_config()?;
 
     if args.foreground || server.is_some() {
@@ -296,7 +299,17 @@ fn disown_daemon(child: DaemonChild) {
 
 /// `bsk daemon stop` entrypoint.
 pub fn run_stop() -> Result<()> {
-    stop_if_running().map(|_| ())
+    stop_if_running().map(|_| ())?;
+    #[cfg(windows)]
+    {
+        crate::daemon::supervisor::request_daemon_stop()?;
+        if crate::daemon::supervisor::manages_current_home() {
+            eprintln!(
+                "note: the logon supervisor is installed for this bsk home; it will not restart the daemon until the next sign-in or `bsk daemon start`."
+            );
+        }
+    }
+    Ok(())
 }
 
 /// `bsk daemon restart` entrypoint.

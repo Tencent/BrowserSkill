@@ -266,6 +266,7 @@ fn collect_checks(
         skill,
         check_daemon_running(state),
         check_daemon_management(state),
+        check_daemon_supervisor(),
         check_version_compatible(state.status()),
         check_auto_update(
             state.status(),
@@ -639,6 +640,60 @@ fn check_daemon_management(state: &DaemonState) -> CheckResult {
             CheckResult::ok(name, "IPC peer PID matches daemon identity")
         }
         _ => CheckResult::na(name, "daemon IPC is unavailable"),
+    }
+}
+
+fn check_daemon_supervisor() -> CheckResult {
+    match crate::daemon::supervisor::inspect_task() {
+        Ok(status) => supervisor_check(&status),
+        Err(err) => CheckResult::warn(
+            "daemon supervisor",
+            format!("could not inspect logon supervisor: {err:#}"),
+            "run `bsk daemon supervisor status` for details",
+        ),
+    }
+}
+
+fn supervisor_check(status: &crate::daemon::supervisor::TaskStatus) -> CheckResult {
+    use crate::daemon::supervisor::TaskState;
+
+    let name = "daemon supervisor";
+    let task = &status.task_name;
+    match status.state {
+        TaskState::NotSupported => CheckResult::na(
+            name,
+            "not applicable on this platform (Windows logon supervisor)",
+        ),
+        TaskState::Missing => CheckResult::ok(
+            name,
+            "not installed; the daemon starts on demand (run `bsk daemon supervisor install` to start it at logon)",
+        ),
+        TaskState::HiddenSupervisor if !status.enabled => CheckResult::warn(
+            name,
+            format!("logon task `{task}` is installed but disabled"),
+            "run `bsk daemon supervisor install` to re-enable it, or `bsk daemon supervisor uninstall` to remove it",
+        ),
+        TaskState::HiddenSupervisor if !status.launcher_exists => CheckResult::warn(
+            name,
+            format!("logon task `{task}` is installed but its hidden launcher is missing"),
+            "run `bsk daemon supervisor install` to repair it, or `bsk daemon supervisor uninstall` to remove the task",
+        ),
+        TaskState::HiddenSupervisor => CheckResult::ok(
+            name,
+            format!("installed (hidden logon task `{task}`; no console window)"),
+        ),
+        TaskState::LegacyVisible => CheckResult::warn(
+            name,
+            format!(
+                "legacy logon task `{task}` launches a console/foreground daemon and can open a visible terminal window"
+            ),
+            "run `bsk daemon supervisor install` to replace it with a hidden supervisor, or `bsk daemon supervisor uninstall` to disable autostart",
+        ),
+        TaskState::Unknown => CheckResult::warn(
+            name,
+            format!("unrecognized logon task `{task}`"),
+            "inspect it with `schtasks /Query /TN \"BrowserSkill Daemon\" /XML`; run `bsk daemon supervisor uninstall` to remove it",
+        ),
     }
 }
 
@@ -1597,5 +1652,48 @@ mod m2_tests {
             older_hint.contains("update the BrowserSkill extension"),
             "{older_hint}"
         );
+    }
+    #[test]
+    fn supervisor_check_reports_hidden_legacy_and_missing_states() {
+        use crate::daemon::supervisor::{TaskState, TaskStatus};
+
+        let status = |state, enabled, launcher_exists| TaskStatus {
+            task_name: "BrowserSkill Daemon".into(),
+            state,
+            enabled,
+            launcher_path: Some("/tmp/supervisor.vbs".into()),
+            launcher_exists,
+        };
+
+        let unsupported = supervisor_check(&status(TaskState::NotSupported, false, false));
+        assert_eq!(unsupported.status, CheckStatus::NotApplicable);
+
+        let missing = supervisor_check(&status(TaskState::Missing, false, false));
+        assert_eq!(missing.status, CheckStatus::Ok);
+        assert!(missing.detail.contains("not installed"));
+
+        let hidden = supervisor_check(&status(TaskState::HiddenSupervisor, true, true));
+        assert_eq!(hidden.status, CheckStatus::Ok);
+        assert!(hidden.detail.contains("hidden logon task"));
+
+        let disabled = supervisor_check(&status(TaskState::HiddenSupervisor, false, true));
+        assert_eq!(disabled.status, CheckStatus::Warning);
+        assert!(disabled.hint.unwrap().contains("supervisor install"));
+
+        let missing_launcher = supervisor_check(&status(TaskState::HiddenSupervisor, true, false));
+        assert_eq!(missing_launcher.status, CheckStatus::Warning);
+        assert!(missing_launcher.hint.unwrap().contains("repair"));
+
+        let legacy = supervisor_check(&status(TaskState::LegacyVisible, true, false));
+        assert_eq!(legacy.status, CheckStatus::Warning);
+        assert!(legacy.detail.contains("visible terminal window"));
+        let hint = legacy.hint.as_ref().unwrap();
+        assert!(hint.contains("supervisor install"));
+        assert!(hint.contains("supervisor uninstall"));
+        assert!(!has_failures(&[legacy]));
+
+        let unknown = supervisor_check(&status(TaskState::Unknown, true, false));
+        assert_eq!(unknown.status, CheckStatus::Warning);
+        assert!(unknown.hint.unwrap().contains("schtasks /Query"));
     }
 }
