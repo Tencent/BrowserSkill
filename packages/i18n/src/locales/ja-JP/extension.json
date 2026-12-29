@@ -116,7 +116,11 @@
       "openAgentWindowMinimized": "Agent ウィンドウを最小化して開く",
       "openAgentWindowMinimizedHint": "オンにすると、新しいバックグラウンドの Agent ウィンドウは画面に表示されず最初から最小化された状態で開きます。オフにすると、通常の非フォーカスウィンドウとして開きます。",
       "openAgentWindowMinimizedScope": "このブラウザプロファイルに自動的に保存され、新しいバックグラウンドの Agent ウィンドウに適用されます。明示的なフォアグラウンドセッションと操作の記録は引き続き表示された状態で開きます。",
-      "openAgentWindowMinimizedInfoLabel": "Agent ウィンドウを最小化して開く設定について"
+      "openAgentWindowMinimizedInfoLabel": "Agent ウィンドウを最小化して開く設定について",
+      "reuseAgentWindow": "待機中の Agent ウィンドウを再利用",
+      "reuseAgentWindowHint": "オンにすると、新しいセッションは新しいウィンドウを開かず、同じモード（通常またはシークレット）の待機中かつ非フォーカスの Agent ウィンドウを再利用します。バックグラウンドでの再利用ではアクティブなタブを切り替えず、解放後にフォーカスされたウィンドウもスキップします。既存のタブは明示的にその場で借用されない限りユーザースコープのままです。オフにすると、セッションごとに新しいウィンドウを開きます。",
+      "reuseAgentWindowScope": "このブラウザプロファイルに自動的に保存され、新しいセッションに適用されます。既存のセッションには影響しません。ユーザータブが残っていない Agent ウィンドウはセッション終了時に引き続き閉じられます。",
+      "reuseAgentWindowInfoLabel": "待機中の Agent ウィンドウの再利用について"
     },
     "remoteLocal": "ローカルに切り替え",
     "remotePairing": "ペアリングリンク",

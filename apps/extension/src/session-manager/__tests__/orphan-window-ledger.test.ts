@@ -507,4 +507,60 @@ describe("OrphanAgentWindowLedger + SessionManager", () => {
       expect.objectContaining({ tabId: 701, originalWindowId: 1, originalIndex: 3 }),
     );
   });
+
+  it("preserves windows with in-place borrowed tabs without calling returnBorrowedTab or closing them", async () => {
+    const storage = createMemorySessionStorage();
+    const ledger = new OrphanAgentWindowLedger({
+      storage: () => storage.area,
+      now: () => 6000,
+    });
+    // Window 400: inPlace=true AND corrupted ownedTabIds containing the borrowed tab 901.
+    await ledger.upsertWindow(400, [401, 901], {
+      sessionId: "inplace-explicit",
+      borrowedTabs: [
+        { tabId: 901, originalWindowId: 400, originalIndex: 0, inPlace: true },
+        { tabId: 902, originalWindowId: 1, originalIndex: 2 },
+      ],
+    });
+    // Window 410: legacy record without inPlace flag where originalWindowId === windowId.
+    await ledger.upsertWindow(410, [411], {
+      sessionId: "inplace-legacy",
+      borrowedTabs: [{ tabId: 910, originalWindowId: 410, originalIndex: 0 }],
+    });
+
+    const tabStore = new Map<number, chrome.tabs.Tab>([
+      [401, { id: 401, windowId: 400, index: 0 } as chrome.tabs.Tab],
+      [901, { id: 901, windowId: 400, index: 1 } as chrome.tabs.Tab],
+      [902, { id: 902, windowId: 400, index: 2 } as chrome.tabs.Tab],
+      [411, { id: 411, windowId: 410, index: 0 } as chrome.tabs.Tab],
+      [910, { id: 910, windowId: 410, index: 1 } as chrome.tabs.Tab],
+    ]);
+    const returnedIds: number[] = [];
+    const preservedReusable: number[] = [];
+    const removeWindow = vi.fn(async () => {});
+    const report = await ledger.reapOrphans({
+      isActiveAgentWindow: () => false,
+      queryWindowTabs: async (wid) => [...tabStore.values()].filter((t) => t.windowId === wid),
+      removeWindow,
+      returnBorrowedTab: async (_wid, borrowed) => {
+        returnedIds.push(borrowed.tabId);
+        const tab = tabStore.get(borrowed.tabId);
+        if (tab) tab.windowId = borrowed.originalWindowId;
+        return true;
+      },
+      onWindowPreservedReusable: (wid) => {
+        preservedReusable.push(wid);
+      },
+    });
+
+    expect(returnedIds).toEqual([902]);
+    expect(removeWindow).not.toHaveBeenCalled();
+    expect(report.closedWindowIds).toEqual([]);
+    expect(report.preservedWindowIds.sort((a, b) => a - b)).toEqual([400, 410]);
+    expect(preservedReusable.sort((a, b) => a - b)).toEqual([400, 410]);
+    expect(tabStore.get(901)?.windowId).toBe(400);
+    expect(tabStore.get(902)?.windowId).toBe(1);
+    expect(tabStore.get(910)?.windowId).toBe(410);
+    expect((await ledger.readAll()).size).toBe(0);
+  });
 });

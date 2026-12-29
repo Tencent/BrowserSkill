@@ -322,6 +322,7 @@ describe("interaction preferences", () => {
         confirmTabBorrow: false,
         requestHelpEnabled: false,
         openAgentWindowMinimized: false,
+        reuseAgentWindow: true,
       }),
     ).rejects.toThrow("read failed");
     expect(storage.set).not.toHaveBeenCalled();
@@ -345,6 +346,7 @@ describe("interaction preferences", () => {
       confirmTabBorrow: false,
       requestHelpEnabled: false,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
     expect(storage.get).toHaveBeenCalledTimes(2);
     expect(addListener).toHaveBeenCalledOnce();
@@ -362,6 +364,7 @@ describe("interaction preferences", () => {
       confirmTabBorrow: enabled,
       requestHelpEnabled: enabled,
       openAgentWindowMinimized: !enabled,
+      reuseAgentWindow: enabled,
     };
     listener({ [INTERACTION_STORAGE_KEY]: { newValue: preferences } }, "local");
     await store.ready();
@@ -387,6 +390,7 @@ describe("interaction preferences", () => {
       confirmTabBorrow: true,
       requestHelpEnabled: false,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
   });
 
@@ -414,16 +418,22 @@ describe("interaction preferences", () => {
       confirmTabBorrow: false,
       requestHelpEnabled: true,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
     expect(addListener).toHaveBeenCalledOnce();
   });
 
-  it("keeps both prompts enabled and minimized windows off unless explicitly configured", () => {
+  it("keeps prompts and window reuse enabled and minimized windows off unless explicitly configured", () => {
     for (const value of [
       null,
       undefined,
       {},
-      { confirmTabBorrow: 0, requestHelpEnabled: "false", openAgentWindowMinimized: 1 },
+      {
+        confirmTabBorrow: 0,
+        requestHelpEnabled: "false",
+        openAgentWindowMinimized: 1,
+        reuseAgentWindow: "false",
+      },
     ]) {
       expect(normalizeInteractionPreferences(value)).toEqual(DEFAULT_INTERACTION_PREFERENCES);
     }
@@ -431,11 +441,19 @@ describe("interaction preferences", () => {
       confirmTabBorrow: false,
       requestHelpEnabled: true,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
     expect(normalizeInteractionPreferences({ openAgentWindowMinimized: true })).toEqual({
       confirmTabBorrow: true,
       requestHelpEnabled: true,
       openAgentWindowMinimized: true,
+      reuseAgentWindow: true,
+    });
+    expect(normalizeInteractionPreferences({ reuseAgentWindow: false })).toEqual({
+      confirmTabBorrow: true,
+      requestHelpEnabled: true,
+      openAgentWindowMinimized: false,
+      reuseAgentWindow: false,
     });
   });
 
@@ -465,6 +483,7 @@ describe("interaction preferences", () => {
         confirmTabBorrow: false,
         requestHelpEnabled: false,
         openAgentWindowMinimized: true,
+        reuseAgentWindow: false,
       }),
     ).rejects.toThrow("disk full");
     expect(store.get()).toEqual(DEFAULT_INTERACTION_PREFERENCES);
@@ -484,6 +503,7 @@ describe("interaction preferences", () => {
       confirmTabBorrow: false,
       requestHelpEnabled: true,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
     await vi.waitFor(() => expect(written).toBeDefined());
     listener(
@@ -493,6 +513,7 @@ describe("interaction preferences", () => {
             confirmTabBorrow: true,
             requestHelpEnabled: false,
             openAgentWindowMinimized: true,
+            reuseAgentWindow: false,
           },
         },
       },
@@ -504,6 +525,7 @@ describe("interaction preferences", () => {
       confirmTabBorrow: true,
       requestHelpEnabled: false,
       openAgentWindowMinimized: true,
+      reuseAgentWindow: false,
     });
   });
 

@@ -19,6 +19,17 @@ export interface AgentWindowApi {
    * can track the session's home tab without re-querying Chrome.
    */
   ensureActiveTab(windowId: number, url: string, ownedTabIds: ReadonlySet<number>): Promise<number>;
+  /** Optional window/tab helpers used for reusing idle released Agent Windows. */
+  isAllowedIncognitoAccess?(): Promise<boolean>;
+  getWindow?(windowId: number): Promise<chrome.windows.Window>;
+  updateWindow?(
+    windowId: number,
+    updateInfo: chrome.windows.UpdateInfo,
+  ): Promise<chrome.windows.Window>;
+  createTab?(props: chrome.tabs.CreateProperties): Promise<chrome.tabs.Tab>;
+  activateTab?(tabId: number): Promise<chrome.tabs.Tab | undefined>;
+  removeTab?(tabId: number): Promise<void>;
+  queryTabs?(queryInfo: chrome.tabs.QueryInfo): Promise<chrome.tabs.Tab[]>;
 }
 
 /** Resource identities captured from the creation result, before initialization. */
@@ -45,6 +56,10 @@ export interface AgentWindowCreateOptions {
 /** Initial tab URL for every new session's Agent Window. */
 export const AGENT_WINDOW_HOME = "about:blank";
 
+/** Error raised when an incognito session starts without extension incognito access. */
+export const INCOGNITO_DISABLED_ERROR =
+  "Incognito access is disabled. Open chrome://extensions → BrowserSkill → Details → Allow in incognito, then retry.";
+
 async function isLinuxPlatform(): Promise<boolean> {
   if (typeof chrome === "undefined" || typeof chrome.runtime?.getPlatformInfo !== "function") {
     return false;
@@ -56,9 +71,7 @@ async function isLinuxPlatform(): Promise<boolean> {
 export const chromeAgentWindowApi: AgentWindowApi = {
   async create(url: string, opts: AgentWindowCreateOptions = {}): Promise<AgentWindowCreation> {
     if (opts.incognito && !(await chrome.extension.isAllowedIncognitoAccess())) {
-      throw new Error(
-        "Incognito access is disabled. Open chrome://extensions → BrowserSkill → Details → Allow in incognito, then retry.",
-      );
+      throw new Error(INCOGNITO_DISABLED_ERROR);
     }
     const focused = opts.focused ?? false;
     const minimized = !focused && Boolean(opts.minimized);
@@ -162,4 +175,11 @@ export const chromeAgentWindowApi: AgentWindowApi = {
     }
     return created.id;
   },
+  isAllowedIncognitoAccess: () => chrome.extension.isAllowedIncognitoAccess(),
+  getWindow: (windowId) => chrome.windows.get(windowId),
+  updateWindow: (windowId, updateInfo) => chrome.windows.update(windowId, updateInfo),
+  createTab: (props) => chrome.tabs.create(props),
+  activateTab: (tabId) => chrome.tabs.update(tabId, { active: true }),
+  removeTab: (tabId) => chrome.tabs.remove(tabId),
+  queryTabs: (queryInfo) => chrome.tabs.query(queryInfo),
 };

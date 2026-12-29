@@ -138,6 +138,7 @@ export async function handleSessionStart(
       size: sizeOrErr,
       focused: params.focused,
       ...(minimized ? { minimized: true } : {}),
+      reuseAgentWindow: prefs.reuseAgentWindow,
       signal: deps.signal,
     });
     return {
@@ -464,9 +465,10 @@ async function stopSession(
     if (finished) return finished;
 
     if (shouldRelease) {
-      // Keep the window + its user tabs; only drop the session binding.
+      // Keep the window + its user tabs; only drop the session binding and mark
+      // the window eligible for reuse by a later mode-matched session.
       const observedTabIds = Array.from(ctx.observedTabs ?? []);
-      await manager.stop(params.session_id, { dropOnly: true });
+      await manager.stop(params.session_id, { dropOnly: true, reusable: true });
       evictSessionCdpRunner(deps.cdp, params.session_id);
       // Closing an agent tab may have reactivated an observed tab. Reset only
       // after dropping the session so subsequent overlay refreshes stay hidden.

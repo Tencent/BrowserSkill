@@ -553,6 +553,7 @@ describe("handleSessionStart window size", () => {
       confirmTabBorrow,
       requestHelpEnabled,
       openAgentWindowMinimized: false,
+      reuseAgentWindow: true,
     });
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100, 101]) });
     for (const unattended of [false, true]) {
@@ -614,6 +615,7 @@ describe("handleSessionStart window size", () => {
       confirmTabBorrow: true,
       requestHelpEnabled: true,
       openAgentWindowMinimized: true,
+      reuseAgentWindow: true,
     });
     const aw = fakeAgentWindow([100, 101, 102]);
     const sm = new SessionManager({ agentWindow: aw });

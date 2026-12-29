@@ -664,7 +664,7 @@ export class ToolDispatcher {
         if (!isRpcError(result)) {
           const invalid = validateToolResult(req.method, result);
           if (invalid && startsSession && requestSessionId)
-            await this.sessions.stop(requestSessionId);
+            await this.sessions.rollbackStart(requestSessionId);
           result = invalid ?? result;
         }
         this.debug?.after(debugTicket, isRpcError(result) ? result.message : undefined);
@@ -753,7 +753,7 @@ export class ToolDispatcher {
         // orphan window the user has to close manually (review M4/M5
         // round 3 I-R3-3).
         try {
-          const ctx = await this.sessions.stop(startedSession);
+          const ctx = await this.sessions.rollbackStart(startedSession);
           if (ctx) {
             console.warn(
               "[bsk dispatcher] rolled back orphan session after send failure",

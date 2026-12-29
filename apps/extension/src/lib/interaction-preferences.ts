@@ -5,6 +5,7 @@ export interface InteractionPreferences {
   confirmTabBorrow: boolean;
   requestHelpEnabled: boolean;
   openAgentWindowMinimized: boolean;
+  reuseAgentWindow: boolean;
 }
 
 export const INTERACTION_STORAGE_KEY = "bsk_interaction_preferences";
@@ -12,6 +13,7 @@ export const DEFAULT_INTERACTION_PREFERENCES: InteractionPreferences = {
   confirmTabBorrow: true,
   requestHelpEnabled: true,
   openAgentWindowMinimized: false,
+  reuseAgentWindow: true,
 };
 
 export function normalizeInteractionPreferences(value: unknown): InteractionPreferences {
@@ -20,6 +22,7 @@ export function normalizeInteractionPreferences(value: unknown): InteractionPref
     confirmTabBorrow: prefs?.confirmTabBorrow !== false,
     requestHelpEnabled: prefs?.requestHelpEnabled !== false,
     openAgentWindowMinimized: prefs?.openAgentWindowMinimized === true,
+    reuseAgentWindow: prefs?.reuseAgentWindow !== false,
   };
 }
 
@@ -59,7 +62,8 @@ export class InteractionPreferenceStore {
     if (
       next.confirmTabBorrow === this.value.confirmTabBorrow &&
       next.requestHelpEnabled === this.value.requestHelpEnabled &&
-      next.openAgentWindowMinimized === this.value.openAgentWindowMinimized
+      next.openAgentWindowMinimized === this.value.openAgentWindowMinimized &&
+      next.reuseAgentWindow === this.value.reuseAgentWindow
     )
       return;
     this.value = next;
