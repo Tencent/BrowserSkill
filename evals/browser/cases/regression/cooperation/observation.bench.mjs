@@ -200,7 +200,9 @@ async function measureInput(session, sync, skipTracking, evaluate) {
           : ["--steps", JSON.stringify([click(index - 1), click(index)])];
       const key = "orders." + kind;
       const result = JSON.parse(
-        await measure(key, i, () => bsk(kind, ...args, "--session", session)),
+        await measure(key, i, () =>
+          bsk(kind, ...(kind === "plan" ? ["--json"] : []), ...args, "--session", session),
+        ),
       );
       assert(result.ok);
       if (kind === "step") assert.equal(result.rpc_calls, 2);
@@ -250,7 +252,8 @@ async function measureReviewPosts(session, sync) {
         kind === "step"
           ? ["--action", "click", "--params", JSON.stringify({ ref })]
           : ["--steps", JSON.stringify([{ action: "click", ref }])];
-      const run = () => bsk(kind, ...args, "--session", session, ...flags);
+      const jsonFlag = kind === "plan" && !flags.includes("--json") ? ["--json"] : [];
+      const run = () => bsk(kind, ...jsonFlag, ...args, "--session", session, ...flags);
       const save = flags.includes("--save-full");
       const wait = flags.includes("--until-visible");
       const suffix = wait ? ".wait" : save ? ".save" : "";

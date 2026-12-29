@@ -35,7 +35,7 @@ export async function runPlanScenarios({ send, bsk, cli, env, base }) {
       await new Promise((resolve) => setTimeout(resolve, 50));
     }
     const planCli = async (context, actionArgs) => {
-      const args = ["plan", ...scope, "--context", context, ...actionArgs];
+      const args = ["plan", "--json", ...scope, "--context", context, ...actionArgs];
       try {
         return JSON.parse((await exec(cli, args, { env, timeout: 35000 })).stdout);
       } catch (error) {

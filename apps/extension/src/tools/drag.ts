@@ -153,7 +153,7 @@ export async function handleDrag(
           {
             ...deps,
             deadline,
-            preserveWindowFocus: true,
+            preserveWindowFocus: deps.preserveWindowFocus ?? true,
             registerCleanup: inputDeps.registerClickCleanup,
           },
           async (input): Promise<DragResult | RpcError> => {

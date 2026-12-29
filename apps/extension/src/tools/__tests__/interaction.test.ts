@@ -1227,6 +1227,72 @@ describe("click input readiness", () => {
       });
       expect(f.detach).toHaveBeenCalledExactlyOnceWith(4, "original");
     });
+
+    it("keeps a click when pendingUrl or documentRevision already advanced at cleanup timeout", async () => {
+      let resolve!: (reply: object) => void;
+      const f = await fixture({
+        onCommand: (method, params) =>
+          method === "focus" && !params.enabled
+            ? new Promise((r) => {
+                resolve = r;
+              })
+            : undefined,
+      });
+      f.tabsApi.get.mockImplementation(
+        async (id) =>
+          ({
+            id,
+            windowId: 100,
+            active: true,
+            status: "complete",
+            pendingUrl: "https://example.test/next",
+          }) as chrome.tabs.Tab,
+      );
+      const detach = vi.fn(async () => {});
+      f.cdp.detach = detach;
+      const click = f.click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await click).not.toHaveProperty("code");
+      resolve({});
+      await vi.runAllTimersAsync();
+      expect(detach).not.toHaveBeenCalled();
+
+      // Also when a fast navigation already bumped documentRevision before the cleanup reply arrived.
+      const f2 = await fixture({
+        onCommand: (method, params) => {
+          if (method === "focus" && !params.enabled) {
+            f2.ctx.refStore.invalidateTab(4);
+            return new Promise((r) => {
+              resolve = r;
+            });
+          }
+          return undefined;
+        },
+      });
+      f2.tabsApi.get.mockImplementation(
+        async (id) => ({ id, windowId: 100, active: true, status: "complete" }) as chrome.tabs.Tab,
+      );
+      const click2 = f2.click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await click2).not.toHaveProperty("code");
+      resolve({});
+      await vi.runAllTimersAsync();
+    });
+
+    it("treats a detached attachment during non-timeout focus cleanup as benign navigation teardown", async () => {
+      let currentAttachment = "original";
+      const f = await fixture({
+        onCommand: (method, params) => {
+          if (method === "focus" && !params.enabled) {
+            currentAttachment = "replaced";
+            return Promise.reject(new Error("Target closed"));
+          }
+          return undefined;
+        },
+      });
+      f.cdp.getAttachmentId = () => currentAttachment;
+      expect(await f.click()).not.toHaveProperty("code");
+    });
   });
 
   it("does not classify an exception from a ready action as renderer unreadiness", async () => {

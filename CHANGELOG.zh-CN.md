@@ -9,8 +9,21 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 - CLI 和 MCP 录制可选采集 HTTP 请求，将脱敏后的 URL 和关联步骤 ID 写入 `trace.json`（#140）。
 - `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
+- 新增可重复传入的 `bsk read --attr <NAME>` 简写（如 `bsk read --selector 'main a' --attr href`），无需手写 `--fields-json` 即可读取元素文本与 HTML 属性；同步为 `bsk get-html @eN` 增加位置引用参数支持，并为 `bsk wheel <TARGET> <delta_y>` 增加正负垂直滚动位置参数简写（与 `--delta-y` 兼容）。
+
+### 变更
+
+- `bsk plan` 人类文本模式现默认输出紧凑回执（`[plan ok/failed ...]`、`[state ... obs=oN url="..."]` 以及 `@vom-diff 1` 或有界预览），不再直接倾倒带 `frame_gaps` 噪声的原始 JSON；显式 `--json` 与 MCP `bsk_plan` 保持原有 JSON 契约不变。
+- `bsk get-html --full` 在人类标准输出模式下新增 32 KiB 上限保护，并在 stderr 提示优先使用 `bsk read --selector '<css>' --attr href`、`bsk get-html --ref @eN` 或传 `--out <file>`、`--max-bytes N`、`--json` 获取完整内容（上述选项均不受限）。
+- 统一 `bsk press` 与 `bsk plan`（`press`）的参数解析逻辑：同时兼容 `@eN` 引用与 CSS 选择器的 `<KEY> <TARGET>` 与 `<TARGET> <KEY>` 两种顺序（如 `bsk press '#search' Enter`），并在仅传入单个 `@eN` 引用时于本地直接给出清晰的用法报错。
+- 扩充完善 `crates/bsk-cli/skill/SKILL.md` 速查手册，覆盖批量/链式操作（`bsk plan --`、`&&`）、`bsk sync` 分页与检索参数、`bsk read --attr href`、单次消费 `--observation` 规则及禁止用 `bsk get-html --full` 倾倒整页等高频指引（同步将规范入口上限调整至 5,500 字节）。
 
 ### 修复
+
+- 进一步加固 `cleanupFocus` 对快速导航与目标销毁竞态的判定：当清理超时时若 `pendingUrl` 或 `documentRevision` 已推进，或非超时 CDP 清理因附着已断开/替换而失败，不再误报 `input_cleanup_failed`（退出码 3）。
+- 明确区分严格观察拒绝错误：`observation_changed` 现输出 `"the page changed since the supplied observation"` 而非与 `observation_required` 混用同一报错；复用已消耗的单次 `observation_id` 时明确提示已被消费并引导使用 `bsk read`/`extract`、`--unverified` 或重新 `bsk sync`；在 `target` 策略下无目标执行 `bsk press` 且未传 `--observation` 时，即使焦点已变化也直接引导改用带目标的 `bsk press Enter @eN`。
+- 修复 `bsk hover` 打开 CSS `:hover` 或 JS `mouseenter` 下拉菜单后在后续 `bsk sync` 中消失的问题：移除 `handleHover` 在后台窗口上的取消激活/重激活切换（避免立即触发 `mouseleave`），将默认悬停稳定等待时间提升至 `350ms` 以覆盖常见 300ms hover-intent 菜单，在 `tool.cooperate(sync|status)` 期间保持悬停锁存不提前释放，并在协作标签页后续动作完成后正确释放锁存。
+- 修复 `bsk tab new <url>` 在新标签页仍处于未提交加载中（`No observable document in this tab`）或尚未执行 `bsk sync` 时导致整个会话锁死（`control_context_invalid`）的问题：归属当前会话且未借用、未人工介入的 Agent 标签页现可立即执行 `tab select`、`tab close` 与 `open`/`navigate`，借用及人工介入标签页仍保持严格门禁。
 
 - 在 `target` 策略下，指针动作在主输入发出前因 `target_moved` 或 `target_covered` 被拒绝时（`click` 带 `press_sent: false`，`hover`/`drag` 带 `dispatched: false`），扩展与守护进程隐式上下文缓存均保留可复用的控制上下文，并上报 `context_valid`（对依赖严格观察的无目标动作同时上报 `observation_valid`），后续动作不再被误报为 `control_context_invalid`。recovery 与 CLI/MCP hint 会明确区分可复用上下文、已失效上下文以及已消耗的严格观察；人工介入、文档/路由变化以及已发出的输入仍会撤销控制权（#940、#944）。
 - MCP 的 `bsk_interact`（开启 `sync_after` 或 `until_visible`）与 `bsk_plan` 在动作、就绪等待或后置同步失败时，现改为按 MCP 错误结构输出并保留 `hint` 字段（#940、#944）。

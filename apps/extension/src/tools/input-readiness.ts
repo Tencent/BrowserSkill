@@ -208,11 +208,17 @@ async function restoreLeasedInput(
   }
 }
 
-/** True from the start of a navigation, before it commits, until the page has loaded. */
-async function isTabLoading(tabId: number, deps: InputReadinessDeps): Promise<boolean> {
+/** True when a navigation has started or already committed since input preparation began. */
+async function isTabNavigating(
+  tabId: number,
+  documentRevision: number,
+  ctx: SessionContext,
+  deps: InputReadinessDeps,
+): Promise<boolean> {
+  if (ctx.refStore.documentRevision(tabId) !== documentRevision) return true;
   const tabsApi = deps.tabsApi ?? globalThis.chrome?.tabs;
   const tab = await tabsApi?.get?.(tabId).catch(() => undefined);
-  return tab?.status === "loading";
+  return tab?.status === "loading" || Boolean(tab?.pendingUrl);
 }
 
 async function lacksForegroundPresentation(
@@ -413,9 +419,18 @@ export async function withInputReady<T extends object>(
       if (
         error instanceof Error &&
         error.name === "TimeoutError" &&
-        (await isTabLoading(tabId, deps))
+        (await isTabNavigating(tabId, documentRevision, ctx, deps))
       ) {
         void releaseFocus().catch(fence);
+        return;
+      }
+      // If the CDP send itself rejected because the owned attachment detached or
+      // was replaced during navigation/tab close, Chrome already dropped the override.
+      if (
+        !(error instanceof Error && error.name === "TimeoutError") &&
+        attachmentId !== undefined &&
+        deps.cdp.getAttachmentId?.(tabId) !== attachmentId
+      ) {
         return;
       }
       fence();

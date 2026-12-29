@@ -888,9 +888,30 @@ describe("negotiated target control", () => {
     ).toEqual({});
     expect(
       await f.run({ observation_id: f.first.observation_id }, "tool.evaluate", script),
-    ).toMatchObject({ data: { reason: "observation_required" } });
+    ).toMatchObject({
+      data: {
+        reason: "observation_required",
+        recovery: expect.stringContaining("single-use"),
+      },
+      message: expect.stringContaining("already consumed"),
+    });
     expect(await f.run()).toEqual({});
     expect(f.send).toHaveBeenCalledTimes(2);
+  });
+
+  it("guides untargeted press without observation_id toward targeted press even after focus moves", async () => {
+    const f = await fixture();
+    // Simulate a prior targeted fill changing focus before an untargeted `press Enter`.
+    f.change({ focus: "input#q" });
+    expect(await f.run({ key: "Enter" }, "tool.press")).toMatchObject({
+      code: "permission_denied",
+      data: {
+        reason: "observation_required",
+        effect_state: "none",
+        recovery: expect.stringContaining("bsk press Enter @eN"),
+      },
+    });
+    expect(f.send).not.toHaveBeenCalled();
   });
 
   it("names the sync reply's top-level observation_id when given a ref-map token", async () => {

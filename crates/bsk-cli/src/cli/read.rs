@@ -10,7 +10,7 @@ use super::{
 use anyhow::Context;
 use bsk_protocol::{
     Method,
-    tools::{ReadField, ReadItem, ReadParams, ReadResult},
+    tools::{DomRead, ReadField, ReadItem, ReadParams, ReadResult},
 };
 use clap::Args;
 use serde_json::{Value, json};
@@ -34,8 +34,11 @@ pub struct ReadArgs {
     pub ref_: Option<String>,
     /// JSON array of {key, read, optional selector/attribute}. Reads: text, attribute,
     /// value, checked, exists. Default: [{"key":"text","read":"text"}]. No JavaScript.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "attrs")]
     pub fields_json: Option<String>,
+    /// Shorthand to read element text plus one or more HTML attributes (repeatable, e.g. `--attr href`).
+    #[arg(long = "attr", value_name = "NAME", conflicts_with = "fields_json")]
+    pub attrs: Vec<String>,
     #[arg(long, value_parser=clap::value_parser!(u32).range(1..=1000))]
     pub max_nodes: Option<u32>,
     #[arg(long, value_parser=clap::value_parser!(u32).range(1024..=1048576))]
@@ -50,6 +53,48 @@ pub struct ReadArgs {
     pub out: Option<PathBuf>,
 }
 
+fn resolve_fields(
+    fields_json: Option<&str>,
+    attrs: &[String],
+) -> Result<Option<Vec<ReadField>>, CliError> {
+    if !attrs.is_empty() {
+        let mut fields = vec![ReadField {
+            key: "text".into(),
+            read: DomRead::Text,
+            selector: None,
+            attribute: None,
+        }];
+        let mut seen = std::collections::HashSet::new();
+        for raw in attrs {
+            let attr = raw.trim();
+            if attr.is_empty() {
+                return Err(CliError::invalid_params(anyhow::anyhow!(
+                    "--attr requires a non-empty attribute name"
+                )));
+            }
+            if seen.insert(attr.to_owned()) {
+                let key = if attr == "text" {
+                    "attr_text".to_owned()
+                } else {
+                    attr.to_owned()
+                };
+                fields.push(ReadField {
+                    key,
+                    read: DomRead::Attribute,
+                    selector: None,
+                    attribute: Some(attr.to_owned()),
+                });
+            }
+        }
+        return Ok(Some(fields));
+    }
+    fields_json
+        .map(serde_json::from_str)
+        .transpose()
+        .context("parse --fields-json as a DOM read field array")
+        .map_err(CliError::invalid_params)
+}
+
 pub fn dispatch(
     args: ReadArgs,
     ctx: &business_rpc::ClientContext,
@@ -58,12 +103,7 @@ pub fn dispatch(
     if let Some(out) = args.out.as_deref() {
         atomic_output::preflight_new_destination(out)?;
     }
-    let fields: Option<Vec<ReadField>> = args
-        .fields_json
-        .as_deref()
-        .map(serde_json::from_str)
-        .transpose()
-        .context("parse --fields-json as a DOM read field array")?;
+    let fields = resolve_fields(args.fields_json.as_deref(), &args.attrs)?;
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
     let params = ReadParams {
