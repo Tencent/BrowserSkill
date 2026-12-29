@@ -15,16 +15,18 @@ function secretName(name: string): boolean {
   return SECRET.test(name) || VENDOR_SECRET.test(name.replaceAll("_", "-"));
 }
 
-// A password word as one segment of a compound name (`old_password`, `newPassword`),
-// with the digit a confirmation pair carries (`password1`, `pass2`). `pass` counts
-// only as the last segment, so `pass_through` and `passes` are kept.
-const PASSWORD_SEGMENT = /(?:^|[_-])(?:(?:password|passwd|pwd)\d?(?:[_-]|$)|pass\d?$)/i;
+// A secret word as one segment of a compound name (`old_password`, `newPassword`,
+// `AWS_SECRET_ACCESS_KEY`), with the digit a confirmation pair carries (`password1`,
+// `pass2`). `pass` counts only as the last segment, so `pass_through` and `passes`
+// are kept. `token` is left out: `pageToken` and `token_count` are not secrets.
+const SECRET_SEGMENT =
+  /(?:^|[_-])(?:(?:password|passwd|pwd|pass[_-]?phrase|secret|(?:api|private)[_-]?key)\d?(?:[_-]|$)|pass\d?$)/i;
 
 function secretField(key: string): boolean {
   return key
     .replace(/([a-z0-9])([A-Z])/g, "$1_$2")
     .split(/[.[\]]+/)
-    .some((part) => secretName(part) || PASSWORD_SEGMENT.test(part));
+    .some((part) => secretName(part) || SECRET_SEGMENT.test(part));
 }
 
 const HTML_FIELD_SEPARATORS: Record<string, string> = {

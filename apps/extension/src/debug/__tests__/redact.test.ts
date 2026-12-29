@@ -112,6 +112,8 @@ describe("source-preserving evidence redaction", () => {
     ' { "id":18446744073709551615, "small":-9007199254740993, "n":1.234567890123456789 } ',
     '[1e400,1e-400,-0,1.00,true,false,null,"a\\u002fb",{"x":[]} ]',
     '{"id":1,"id":9007199254740993,"__proto__":{"value":1}}',
+    '{"passport":"US","bypass":1,"pass_through":1,"passes":3,"secretary":"Ann","public_key":"pk1"}',
+    '{"pageToken":"cursor-1","nextPageToken":"cursor-2","token_count":9}',
   ])("preserves every untouched byte: %s", (text) => {
     expect(redactBody(text, "application/json")).toEqual({
       text,
@@ -149,6 +151,16 @@ describe("source-preserving evidence redaction", () => {
     "confirmPassword",
     "old_password",
     "user[access_token]",
+    "AWS_SECRET_ACCESS_KEY",
+    "secretAccessKey",
+    "SECRET_KEY_BASE",
+    "webhook_secret",
+    "api_key_id",
+    "stripe_api_key",
+    "private_key",
+    "sshPrivateKey",
+    "passphrase",
+    "passPhrase",
   ])("redacts common form, query and JSON field names: %s", (key) => {
     const field = `${encodeURIComponent(key)}=example-secret`;
     const body = redactBody(
@@ -167,7 +179,8 @@ describe("source-preserving evidence redaction", () => {
 
   it("preserves non-secret form encoding, ordering and duplicates for replay", () => {
     const text =
-      "name=Alice%20Smith&label=a%2fb&v=1&v=2&flag&empty=&passport=US&bypass=1&pass_through=1&passes=3";
+      "name=Alice%20Smith&label=a%2fb&v=1&v=2&flag&empty=&passport=US&bypass=1&pass_through=1&passes=3" +
+      "&secretary=Ann&public_key=pk1&pageToken=cursor-1&nextPageToken=cursor-2&token_count=9";
     expect(redactBody(text, "application/x-www-form-urlencoded")).toMatchObject({
       text,
       replay_safe: true,
