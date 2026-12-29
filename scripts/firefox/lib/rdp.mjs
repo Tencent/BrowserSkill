@@ -62,6 +62,9 @@ export class RdpClient {
           for (const p of queue) p.reject(new Error("RDP connection closed"));
         }
         this.#queues.clear();
+        for (const [, waiter] of this.#evalWaiters)
+          waiter.reject(new Error("RDP connection closed"));
+        this.#evalWaiters.clear();
       });
       this.#socket = socket;
       setTimeout(() => {
@@ -91,7 +94,7 @@ export class RdpClient {
       const waiter = this.#evalWaiters.get(packet.resultID);
       if (waiter) {
         this.#evalWaiters.delete(packet.resultID);
-        waiter(packet);
+        waiter.resolve(packet);
       } else {
         this.#evalResults.set(packet.resultID, packet);
       }
@@ -154,13 +157,17 @@ export class RdpClient {
     const packet =
       this.#evalResults.get(resultID) ??
       (await new Promise((resolve, reject) => {
+        const settle = (fn, value) => {
+          clearTimeout(timer);
+          fn(value);
+        };
         const timer = setTimeout(() => {
           this.#evalWaiters.delete(resultID);
           reject(new Error("RDP evaluation timed out"));
         }, timeoutMs);
-        this.#evalWaiters.set(resultID, (p) => {
-          clearTimeout(timer);
-          resolve(p);
+        this.#evalWaiters.set(resultID, {
+          resolve: (p) => settle(resolve, p),
+          reject: (e) => settle(reject, e),
         });
       }));
     this.#evalResults.delete(resultID);
