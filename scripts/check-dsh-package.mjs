@@ -65,6 +65,30 @@ try {
     "npm tarball must ship cordis.patch.yml unchanged",
   );
 
+  const MAX_ICON_BYTES = 256 * 1024;
+  const packedManifest = JSON.parse(readFileSync(join(unpacked, "package.json"), "utf8"));
+  assert.equal(
+    packedManifest.icon,
+    "./icon.png",
+    "package.json icon field must point to ./icon.png",
+  );
+  assert(
+    Array.isArray(packedManifest.files) && packedManifest.files.includes("icon.png"),
+    "package.json files whitelist must include icon.png",
+  );
+  const packedIconPath = join(unpacked, packedManifest.icon);
+  const sourceIcon = readFileSync(join(pkgDir, "icon.png"));
+  const packedIcon = readFileSync(packedIconPath);
+  assert(
+    packedIcon.length > 0 && packedIcon.length <= MAX_ICON_BYTES,
+    `packed icon.png must be between 1 and ${MAX_ICON_BYTES} bytes, got ${packedIcon.length}`,
+  );
+  assert.deepEqual(
+    packedIcon,
+    sourceIcon,
+    "npm tarball must ship icon.png byte-for-byte identical to package source",
+  );
+
   symlinkSync(join(pkgDir, "node_modules"), join(unpacked, "node_modules"), "junction");
   process.chdir(temp);
 
