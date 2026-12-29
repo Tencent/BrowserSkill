@@ -25,6 +25,7 @@
   "type": "module",
   "main": "./lib/index.mjs",
   "types": "./lib/index.d.mts",
+  "icon": "./icon.png",
   "bin": {
     "bsk-dsh-install": "./bin/install-bsk.mjs"
   },
@@ -43,6 +44,7 @@
     "install.ps1",
     "AGENT_INSTALL.md",
     "cordis.patch.yml",
+    "icon.png",
     "LICENSE"
   ],
   "dsh": {
