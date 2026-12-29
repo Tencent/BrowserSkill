@@ -16,6 +16,7 @@ export class BidiClient {
   #seq = 0;
   #pending = new Map();
   #listeners = new Map();
+  #eventWaiters = new Set();
   closed = false;
 
   static async connect(url, { timeoutMs = 10000 } = {}) {
@@ -43,6 +44,8 @@ export class BidiClient {
         this.closed = true;
         for (const [, p] of this.#pending) p.reject(new Error("BiDi connection closed"));
         this.#pending.clear();
+        for (const cancel of this.#eventWaiters) cancel();
+        this.#eventWaiters.clear();
       });
       ws.addEventListener("message", (e) => this.#onMessage(e.data));
       this.#ws = ws;
@@ -90,17 +93,23 @@ export class BidiClient {
   }
 
   waitForEvent(method, predicate = () => true, timeoutMs = 15000) {
+    if (this.closed) return Promise.reject(new Error("BiDi connection closed"));
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(() => {
+      const finish = (fn, value) => {
+        clearTimeout(timer);
         off();
-        reject(new Error(`BiDi event ${method} not seen within ${timeoutMs} ms`));
+        this.#eventWaiters.delete(cancel);
+        fn(value);
+      };
+      const cancel = () => finish(reject, new Error("BiDi connection closed"));
+      const timer = setTimeout(() => {
+        finish(reject, new Error(`BiDi event ${method} not seen within ${timeoutMs} ms`));
       }, timeoutMs);
       const off = this.on(method, (params) => {
         if (!predicate(params)) return;
-        clearTimeout(timer);
-        off();
-        resolve(params);
+        finish(resolve, params);
       });
+      this.#eventWaiters.add(cancel);
     });
   }
 
