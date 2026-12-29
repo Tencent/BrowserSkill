@@ -744,6 +744,88 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     }
   });
 
+  it("preserves multi-byte UTF-8 characters split across requestBody.raw chunks in FirefoxNetworkDomain", async () => {
+    const { FirefoxNetworkDomain } = await import("../domains/network-domain");
+    const prevChrome = globalThis.chrome;
+    const beforeRequestListeners: Array<(details: Record<string, unknown>) => void> = [];
+    const mockWebRequest = {
+      onBeforeRequest: {
+        addListener: vi.fn((fn: (d: Record<string, unknown>) => void) => {
+          beforeRequestListeners.push(fn);
+        }),
+        removeListener: vi.fn((fn: (d: Record<string, unknown>) => void) => {
+          const idx = beforeRequestListeners.indexOf(fn);
+          if (idx >= 0) beforeRequestListeners.splice(idx, 1);
+        }),
+      },
+      onSendHeaders: { addListener: vi.fn(), removeListener: vi.fn() },
+      onHeadersReceived: { addListener: vi.fn(), removeListener: vi.fn() },
+      onCompleted: { addListener: vi.fn(), removeListener: vi.fn() },
+      onErrorOccurred: { addListener: vi.fn(), removeListener: vi.fn() },
+    };
+
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: { webRequest: mockWebRequest },
+    });
+
+    const events: Array<{ tabId: number; method: string; params: Record<string, unknown> }> = [];
+    const domain = new FirefoxNetworkDomain((tabId, method, params) => {
+      events.push({ tabId, method, params });
+    });
+
+    try {
+      await domain.ensureCapture(12);
+      const payload = '{"msg":"你好🚀"}';
+      const bytes = new TextEncoder().encode(payload);
+      // Split right inside "你" (3-byte UTF-8 at offset 8..10) and inside "🚀" (4-byte UTF-8 at offset 14..17).
+      const chunk1 = bytes.slice(0, 9).buffer;
+      const chunk2 = bytes.slice(9, 16).buffer;
+      const chunk3 = bytes.slice(16).buffer;
+
+      for (const listener of [...beforeRequestListeners]) {
+        listener({
+          tabId: 12,
+          requestId: "req-utf8-split",
+          frameId: 0,
+          url: "https://example.test/api",
+          method: "POST",
+          type: "xmlhttprequest",
+          timeStamp: 1_000,
+          requestBody: {
+            raw: [{ bytes: chunk1 }, { bytes: chunk2 }, { bytes: chunk3 }],
+          },
+        });
+      }
+
+      const sent = events.find((e) => e.method === "Network.requestWillBeSent");
+      expect(sent).toBeDefined();
+      expect((sent!.params.request as { postData?: string }).postData).toBe(payload);
+
+      // Verify incomplete trailing UTF-8 bytes at EOF are still flushed as replacement character.
+      events.length = 0;
+      for (const listener of [...beforeRequestListeners]) {
+        listener({
+          tabId: 12,
+          requestId: "req-utf8-truncated",
+          frameId: 0,
+          url: "https://example.test/api",
+          method: "POST",
+          type: "xmlhttprequest",
+          timeStamp: 2_000,
+          requestBody: {
+            raw: [{ bytes: new Uint8Array([0x61, 0xe4, 0xbd]).buffer }],
+          },
+        });
+      }
+      const truncated = events.find((e) => e.method === "Network.requestWillBeSent");
+      expect((truncated!.params.request as { postData?: string }).postData).toBe("a\uFFFD");
+    } finally {
+      domain.forgetTab(12);
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
   it("keeps lightweight capture non-blocking, skips binary/beacon StreamFilters, and detaches blocking listener when disabled", async () => {
     const { FirefoxNetworkDomain } = await import("../domains/network-domain");
     const prevBrowserDesc = Object.getOwnPropertyDescriptor(globalThis, "browser");
