@@ -79,9 +79,14 @@ for (const c of components) {
 
 if (pushTagsOnly) {
   const currentVersion = readCurrentVersions();
-  const ver = positionals[0] ?? currentVersion.cargo;
+  const versions = {
+    cli: currentVersion.cargo,
+    ext: currentVersion.extension,
+    dsh: currentVersion.dshPlugin,
+  };
+  const versionOverride = positionals[0];
   for (const c of components) {
-    const tag = `${TAG_PREFIX[c]}${ver}`;
+    const tag = `${TAG_PREFIX[c]}${versionOverride ?? versions[c]}`;
     console.log(`  pushing tag ${tag}`);
     if (!dryRun) {
       runFile("git", ["push", "origin", tag]);
