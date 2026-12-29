@@ -144,6 +144,8 @@ Select your harness with **Space**, then press **Enter**. For non-interactive se
 bsk install-skill --harness cursor --json
 ```
 
+For [Rovo CLI](https://community.atlassian.com/forums/discussion/3315222/introducing-rovo-cli-beta), `bsk install-skill --harness rovo` installs the skill in `~/.rovo/skills/browser-skill/`.
+
 Use `bsk install-skill --list` to see supported targets and paths. Existing installations are skipped unless you explicitly replace them with `--force`. For another harness, copy the entire [`crates/bsk-cli/skill/`](crates/bsk-cli/skill/) directory into its skills directory as `browser-skill/`, including `references/`.
 
 For MCP clients, `bsk install-skill --harness codex --mcp` also configures the

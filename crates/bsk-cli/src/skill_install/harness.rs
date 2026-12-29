@@ -25,6 +25,7 @@ pub enum HarnessId {
     Hermes,
     KimiCode,
     Dsh,
+    Rovo,
 }
 
 impl HarnessId {
@@ -44,6 +45,7 @@ impl HarnessId {
         HarnessId::Hermes,
         HarnessId::KimiCode,
         HarnessId::Dsh,
+        HarnessId::Rovo,
     ];
 
     pub fn index(self) -> usize {
@@ -67,6 +69,7 @@ impl HarnessId {
             HarnessId::Hermes => "hermes",
             HarnessId::KimiCode => "kimi-code",
             HarnessId::Dsh => "dsh",
+            HarnessId::Rovo => "rovo",
         }
     }
 
@@ -87,6 +90,7 @@ impl HarnessId {
             HarnessId::Hermes => "Hermes Agent",
             HarnessId::KimiCode => "Kimi Code",
             HarnessId::Dsh => "DeepSeek Harness",
+            HarnessId::Rovo => "Rovo CLI",
         }
     }
 
@@ -110,6 +114,7 @@ impl HarnessId {
             // https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/customization/skills.md
             HarnessId::KimiCode => kimi_code_home_for_user_home(home).join("skills"),
             HarnessId::Dsh => dsh_home_for_user_home(home).join("skills"),
+            HarnessId::Rovo => home.join(".rovo").join("skills"),
         }
     }
 
@@ -275,6 +280,15 @@ impl HarnessId {
                     push("`kimi` on PATH");
                 }
             }
+            HarnessId::Rovo => {
+                // An MCP installer can create ~/.rovo/mcp.json without the CLI.
+                if self.skills_dir_for_home(home).is_dir() {
+                    push("~/.rovo/skills");
+                }
+                if command_exists("rovo") {
+                    push("`rovo` on PATH");
+                }
+            }
             HarnessId::Dsh => {
                 let dsh_home = dsh_home_for_user_home(home);
                 if dsh_home.is_dir() {
@@ -346,6 +360,7 @@ pub fn parse_harness_id(raw: &str) -> Result<HarnessId> {
         "hermes" | "hermes-agent" | "hermes_agent" | "hermesagent" => Ok(HarnessId::Hermes),
         "kimi-code" | "kimi" | "kimicode" | "kimi-cli" | "kimi_cli" => Ok(HarnessId::KimiCode),
         "dsh" | "deepseek-harness" | "deepseek_harness" | "deepseekharness" => Ok(HarnessId::Dsh),
+        "rovo" => Ok(HarnessId::Rovo),
         other => bail!(
             "unknown harness '{other}'; expected one of: {}",
             HarnessId::ALL
@@ -633,6 +648,21 @@ mod tests {
         assert_eq!(HarnessId::Dsh.cli_name(), "dsh");
         assert_eq!(HarnessId::Dsh.display_name(), "DeepSeek Harness");
         assert!(report.detection_detail.unwrap().contains("$DSH_HOME"));
+    }
+
+    #[test]
+    fn rovo_uses_the_personal_skills_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let skills = home.path().join(".rovo/skills");
+        std::fs::create_dir_all(&skills).unwrap();
+        let id = parse_harness_id("rovo").unwrap();
+        assert!(HarnessId::ALL.contains(&id));
+        assert_eq!(id.cli_name(), "rovo");
+        assert_eq!(id.display_name(), "Rovo CLI");
+        let report = id.report_for_home(home.path());
+        assert_eq!(report.skills_dir, skills);
+        assert!(report.detected);
+        assert!(report.detection_detail.unwrap().contains("~/.rovo/skills"));
     }
 
     #[test]
