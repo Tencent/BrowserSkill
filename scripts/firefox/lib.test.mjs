@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
+import { createServer } from "node:http";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
+import { BidiClient } from "./lib/bidi.mjs";
 import {
   BLOCK_BEGIN,
   BLOCK_END,
@@ -10,7 +12,67 @@ import {
 } from "./lib/firefox.mjs";
 import { close, decodePng } from "./lib/png.mjs";
 import { parsePackets } from "./lib/rdp.mjs";
-import { acceptKey, decodeFrames, encodeFrame, OPCODE } from "./lib/ws.mjs";
+import { acceptKey, decodeFrames, encodeFrame, handleUpgrade, OPCODE } from "./lib/ws.mjs";
+
+test("BiDi connection close rejects outstanding event waits", async () => {
+  const server = createServer();
+  const sockets = new Set();
+  server.on("connection", (socket) => sockets.add(socket));
+  server.on("upgrade", (req, socket) => {
+    handleUpgrade(req, socket, (conn) => {
+      conn.once("message", (text) => {
+        const { id } = JSON.parse(text);
+        conn.send(JSON.stringify({ id, type: "success", result: {} }));
+        conn.close();
+      });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const client = await BidiClient.connect(`ws://127.0.0.1:${server.address().port}/session`);
+    const waiting = client.waitForEvent("browsingContext.load", () => true, 30000);
+    const waitingStarted = Date.now();
+    await client.newSession();
+    await assert.rejects(waiting, /BiDi connection closed/);
+    assert.ok(Date.now() - waitingStarted < 5000, "close must not wait for the event timeout");
+    assert.equal(client.closed, true);
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test("BiDi event wait still resolves a matching event", async () => {
+  const server = createServer();
+  const sockets = new Set();
+  server.on("connection", (socket) => sockets.add(socket));
+  server.on("upgrade", (req, socket) => {
+    handleUpgrade(req, socket, (conn) => {
+      conn.once("message", (text) => {
+        const { id, method, params } = JSON.parse(text);
+        conn.send(
+          JSON.stringify({
+            type: "event",
+            method,
+            params: { value: params.expected },
+          }),
+        );
+        conn.send(JSON.stringify({ id, type: "success", result: {} }));
+      });
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  try {
+    const client = await BidiClient.connect(`ws://127.0.0.1:${server.address().port}/session`);
+    const waiting = client.waitForEvent("browsingContext.load");
+    await client.send("browsingContext.load", { expected: 42 });
+    assert.deepEqual(await waiting, { value: 42 });
+    client.close();
+  } finally {
+    for (const socket of sockets) socket.destroy();
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
 
 test("websocket accept key matches RFC 6455 example", () => {
   assert.equal(acceptKey("dGhlIHNhbXBsZSBub25jZQ=="), "s3pPLMBiTxaQ9kYGzzhZRbK+xOo=");
