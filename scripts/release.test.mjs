@@ -122,6 +122,60 @@ test("fails when cargo check fails instead of silently continuing", (t) => {
   );
 });
 
+function preparePushTags(t, versions, extraArgs = []) {
+  const cwd = mkdtempSync(join(tmpdir(), "bsk-release-push-tags-test-"));
+  const remote = mkdtempSync(join(tmpdir(), "bsk-release-remote-test-"));
+  t.after(() => {
+    rmSync(cwd, { recursive: true, force: true });
+    rmSync(remote, { recursive: true, force: true });
+  });
+  mkdirSync(join(cwd, "apps/extension"), { recursive: true });
+  mkdirSync(join(cwd, "packages/dsh-plugin-browserskill"), { recursive: true });
+  writeFileSync(join(cwd, "Cargo.toml"), `[workspace.package]\nversion = "${versions.cli}"\n`);
+  writeFileSync(join(cwd, "apps/extension/package.json"), `{"version":"${versions.ext}"}\n`);
+  writeFileSync(
+    join(cwd, "packages/dsh-plugin-browserskill/package.json"),
+    `{"version":"${versions.dsh}"}\n`,
+  );
+  writeFileSync(join(cwd, "CHANGELOG.md"), "");
+  const git = (...args) =>
+    execFileSync("git", args, {
+      cwd,
+      stdio: "pipe",
+      env: {
+        ...process.env,
+        GIT_AUTHOR_NAME: "Test",
+        GIT_AUTHOR_EMAIL: "test@example.invalid",
+        GIT_COMMITTER_NAME: "Test",
+        GIT_COMMITTER_EMAIL: "test@example.invalid",
+      },
+    });
+  git("init");
+  git("init", "--bare", remote);
+  git("remote", "add", "origin", remote);
+  git("add", ".");
+  git("commit", "-m", "base");
+  for (const [component, version] of Object.entries(versions)) {
+    git("tag", `${{ cli: "cli-v", ext: "ext-v", dsh: "dsh-plugin-v" }[component]}${version}`);
+  }
+  execFileSync(process.execPath, [scriptPath, "--push-tags", ...extraArgs], { cwd, stdio: "pipe" });
+  return execFileSync("git", ["--git-dir", remote, "tag", "--list"], { encoding: "utf8" })
+    .trim()
+    .split(/\r?\n/)
+    .filter(Boolean)
+    .sort();
+}
+
+test("push-tags uses the extension version for an extension-only release", (t) => {
+  const tags = preparePushTags(t, { cli: "0.3.0", ext: "0.3.1", dsh: "0.3.0" }, ["--only", "ext"]);
+  assert.deepEqual(tags, ["ext-v0.3.1"]);
+});
+
+test("push-tags does not reuse the CLI version for other components", (t) => {
+  const tags = preparePushTags(t, { cli: "0.3.0", ext: "0.3.1", dsh: "0.3.2" });
+  assert.deepEqual(tags, ["cli-v0.3.0", "dsh-plugin-v0.3.2", "ext-v0.3.1"]);
+});
+
 test("commits and tags both changelogs without swallowing git errors", (t) => {
   const cwd = mkdtempSync(join(tmpdir(), "bsk-release-git-test-"));
   t.after(() => rmSync(cwd, { recursive: true, force: true }));
