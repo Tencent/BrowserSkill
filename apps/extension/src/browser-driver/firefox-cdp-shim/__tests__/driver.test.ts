@@ -744,6 +744,64 @@ describe("FirefoxCdpDriver request context & error handling", () => {
     }
   });
 
+  it("clears queued header overrides when Fetch is disabled for a tab", async () => {
+    const { FirefoxNetworkDomain } = await import("../domains/network-domain");
+    const prevChrome = globalThis.chrome;
+    const beforeRequestListeners: Array<(details: Record<string, unknown>) => unknown> = [];
+    let beforeSendHeaders!: (details: Record<string, unknown>) => unknown;
+    Object.defineProperty(globalThis, "chrome", {
+      configurable: true,
+      value: {
+        webRequest: {
+          onBeforeRequest: {
+            addListener: (fn: (details: Record<string, unknown>) => unknown) => {
+              beforeRequestListeners.push(fn);
+            },
+            removeListener: vi.fn(),
+          },
+          onBeforeSendHeaders: {
+            addListener: (fn: typeof beforeSendHeaders) => {
+              beforeSendHeaders = fn;
+            },
+            removeListener: vi.fn(),
+          },
+          onSendHeaders: { addListener: vi.fn() },
+          onHeadersReceived: { addListener: vi.fn() },
+          onCompleted: { addListener: vi.fn() },
+          onErrorOccurred: { addListener: vi.fn() },
+        },
+      },
+    });
+    try {
+      const domain = new FirefoxNetworkDomain(() => {});
+      domain.enableFetch(32);
+      for (const listener of beforeRequestListeners) {
+        void listener({
+          tabId: 32,
+          requestId: "reused-by-firefox",
+          url: "https://example.test/first",
+          method: "GET",
+          type: "xmlhttprequest",
+        });
+      }
+      domain.continueRequest("reused-by-firefox", [{ name: "Authorization", value: "secret" }]);
+      domain.disableFetch(32);
+      domain.enableFetch(32);
+
+      // Firefox reuses request IDs across redirects. No override remains from
+      // the previous interception after Fetch is disabled and later re-enabled.
+      expect(
+        beforeSendHeaders({
+          requestId: "reused-by-firefox",
+          tabId: 32,
+          requestHeaders: [],
+        }),
+      ).toBeUndefined();
+    } finally {
+      Object.defineProperty(globalThis, "chrome", { configurable: true, value: prevChrome });
+    }
+  });
+
   it("keeps lightweight capture non-blocking, skips binary/beacon StreamFilters, and detaches blocking listener when disabled", async () => {
     const { FirefoxNetworkDomain } = await import("../domains/network-domain");
     const prevBrowserDesc = Object.getOwnPropertyDescriptor(globalThis, "browser");
