@@ -119,7 +119,7 @@ pub(crate) fn window_size(s: &str) -> Result<u32, String> {
 #[derive(Debug, Clone, Args)]
 pub struct SessionStopArgs {
     /// Session id to stop (omit when `--all` is set).
-    #[arg(value_name = "SESSION_ID")]
+    #[arg(value_name = "SESSION_ID", conflicts_with = "all")]
     pub session_id: Option<String>,
 
     /// Stop every active session.
@@ -841,6 +841,18 @@ mod start_params_tests {
         assert_eq!(args.agent_name.as_deref(), Some("Codex"));
         assert_eq!(args.project.as_deref(), Some("Search"));
         assert_eq!(args.controller_color.as_deref(), Some("#2563eb"));
+    }
+
+    #[test]
+    fn stop_session_id_conflicts_with_all() {
+        use clap::Parser;
+        // Passing both used to parse fine and silently stop every session,
+        // ignoring the id. It must be a parse error, like `bsk close`.
+        assert!(
+            crate::cli::Cli::try_parse_from(["bsk", "session", "stop", "abc123", "--all"]).is_err()
+        );
+        assert!(crate::cli::Cli::try_parse_from(["bsk", "session", "stop", "abc123"]).is_ok());
+        assert!(crate::cli::Cli::try_parse_from(["bsk", "session", "stop", "--all"]).is_ok());
     }
 
     #[test]
