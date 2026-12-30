@@ -223,7 +223,8 @@ function runPlatformInstaller() {
       console.error(`error: bundled installer missing at ${script}`);
       process.exit(1);
     }
-    for (const shell of ["powershell.exe", "pwsh"]) {
+    // Prefer PowerShell 7 when installed; Windows PowerShell 5.1 remains the fallback.
+    for (const shell of ["pwsh", "powershell.exe"]) {
       const res = spawnSync(shell, ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", script], {
         stdio: "inherit",
       });
@@ -235,7 +236,7 @@ function runPlatformInstaller() {
       }
       return;
     }
-    console.error("error: neither powershell.exe nor pwsh was found on PATH");
+    console.error("error: neither pwsh nor powershell.exe was found on PATH");
     process.exit(1);
   }
 
