@@ -14,6 +14,7 @@ determines which versions can connect.
 - Added optional HTTP request capture to CLI and MCP recordings, with redacted request URLs and step IDs in `trace.json` (#140).
 - `bsk diagnostics export --output diagnostics.zip` saves redacted CLI checks, daemon status and recent daemon logs, including when the extension is disconnected. See [BrowserSkill diagnostics](docs/diagnostics.md).
 - Added repeatable `bsk read --attr <NAME>` shorthand (e.g. `bsk read --selector 'main a' --attr href`) to fetch element text plus HTML attributes without `--fields-json`, added positional `@eN` ref support to `bsk get-html @eN`, and added positional `<delta_y>` shorthand to `bsk wheel <TARGET> <delta_y>` (supporting positive and negative values alongside `--delta-y`).
+- AtomCode is available as a skill install target through `bsk install-skill --harness atomcode`, honoring `ATOMCODE_HOME`.
 
 ### Changed
 

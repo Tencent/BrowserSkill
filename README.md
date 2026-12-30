@@ -61,7 +61,7 @@ https://github.com/user-attachments/assets/6111d978-baa6-4a76-92c4-4f51d47ae617
   </tr>
 </table>
 
-Qoder, Qoder CN, and DeepSeek Harness are also supported as skill targets (`bsk install-skill --harness qoder`, `--harness qoder-cn`, and `--harness dsh`), and **[DeepSeek Harness](#deepseek-harness-plugin)** also provides a lightweight plugin (`@wxg-prc-cpg/browser-skill-dsh-plugin`) with bundled skill registration and on-demand `bsk` CLI setup.
+Qoder, Qoder CN, AtomCode, and DeepSeek Harness are also supported as skill targets (`bsk install-skill --harness qoder`, `--harness qoder-cn`, `--harness atomcode`, and `--harness dsh`), and **[DeepSeek Harness](#deepseek-harness-plugin)** also provides a lightweight plugin (`@wxg-prc-cpg/browser-skill-dsh-plugin`) with bundled skill registration and on-demand `bsk` CLI setup.
 
 These and other agents that can run shell commands use the same **`bsk` CLI**, and MCP clients can also connect through **`bsk mcp`** ([MCP setup](docs/mcp.md)). You choose the agent and model; BrowserSkill connects it to your browser.
 

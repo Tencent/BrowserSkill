@@ -24,6 +24,7 @@ pub enum HarnessId {
     PiAgent,
     Hermes,
     KimiCode,
+    Atomcode,
     Dsh,
 }
 
@@ -43,6 +44,7 @@ impl HarnessId {
         HarnessId::PiAgent,
         HarnessId::Hermes,
         HarnessId::KimiCode,
+        HarnessId::Atomcode,
         HarnessId::Dsh,
     ];
 
@@ -66,6 +68,7 @@ impl HarnessId {
             HarnessId::PiAgent => "pi",
             HarnessId::Hermes => "hermes",
             HarnessId::KimiCode => "kimi-code",
+            HarnessId::Atomcode => "atomcode",
             HarnessId::Dsh => "dsh",
         }
     }
@@ -86,6 +89,7 @@ impl HarnessId {
             HarnessId::PiAgent => "Pi",
             HarnessId::Hermes => "Hermes Agent",
             HarnessId::KimiCode => "Kimi Code",
+            HarnessId::Atomcode => "AtomCode",
             HarnessId::Dsh => "DeepSeek Harness",
         }
     }
@@ -109,6 +113,7 @@ impl HarnessId {
             // 默认 ~/.kimi-code/skills，见
             // https://github.com/MoonshotAI/kimi-code/blob/main/docs/en/customization/skills.md
             HarnessId::KimiCode => kimi_code_home_for_user_home(home).join("skills"),
+            HarnessId::Atomcode => atomcode_home_for_user_home(home).join("skills"),
             HarnessId::Dsh => dsh_home_for_user_home(home).join("skills"),
         }
     }
@@ -275,6 +280,23 @@ impl HarnessId {
                     push("`kimi` on PATH");
                 }
             }
+            HarnessId::Atomcode => {
+                let atomcode_home = atomcode_home_for_user_home(home);
+                if atomcode_home.is_dir() {
+                    let label = if std::env::var("ATOMCODE_HOME")
+                        .ok()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    {
+                        format!("$ATOMCODE_HOME ({})", atomcode_home.display())
+                    } else {
+                        "~/.atomcode".to_string()
+                    };
+                    push(&label);
+                }
+                if command_exists("atomcode") {
+                    push("`atomcode` on PATH");
+                }
+            }
             HarnessId::Dsh => {
                 let dsh_home = dsh_home_for_user_home(home);
                 if dsh_home.is_dir() {
@@ -345,6 +367,7 @@ pub fn parse_harness_id(raw: &str) -> Result<HarnessId> {
         "pi" | "pi-agent" | "pi_agent" | "piagent" => Ok(HarnessId::PiAgent),
         "hermes" | "hermes-agent" | "hermes_agent" | "hermesagent" => Ok(HarnessId::Hermes),
         "kimi-code" | "kimi" | "kimicode" | "kimi-cli" | "kimi_cli" => Ok(HarnessId::KimiCode),
+        "atomcode" | "atom-code" | "atom_code" => Ok(HarnessId::Atomcode),
         "dsh" | "deepseek-harness" | "deepseek_harness" | "deepseekharness" => Ok(HarnessId::Dsh),
         other => bail!(
             "unknown harness '{other}'; expected one of: {}",
@@ -371,6 +394,18 @@ fn kimi_code_home_for_user_home(home: &Path) -> PathBuf {
         }
     }
     home.join(".kimi-code")
+}
+
+/// AtomCode data root: `$ATOMCODE_HOME` when set and non-empty, otherwise
+/// `~/.atomcode`. User-level skills live in its `skills` directory.
+fn atomcode_home_for_user_home(home: &Path) -> PathBuf {
+    if let Ok(override_home) = std::env::var("ATOMCODE_HOME") {
+        let trimmed = override_home.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    home.join(".atomcode")
 }
 
 /// DeepSeek Harness (`dsh`) data root: `$DSH_HOME` when set and non-empty
@@ -496,6 +531,7 @@ mod tests {
             .env("BSK_HARNESS_TEST_HOME", root.path())
             .env_remove("HERMES_HOME")
             .env_remove("KIMI_CODE_HOME")
+            .env_remove("ATOMCODE_HOME")
             .env_remove("DSH_HOME")
             .env_remove("LOCALAPPDATA");
         configure(&mut command, root.path());
@@ -533,6 +569,8 @@ mod tests {
         assert_eq!(parse_harness_id("kimi").unwrap(), HarnessId::KimiCode);
         assert_eq!(parse_harness_id("kimi-code").unwrap(), HarnessId::KimiCode);
         assert_eq!(parse_harness_id("kimi-cli").unwrap(), HarnessId::KimiCode);
+        assert_eq!(parse_harness_id("atomcode").unwrap(), HarnessId::Atomcode);
+        assert_eq!(parse_harness_id("atom-code").unwrap(), HarnessId::Atomcode);
         assert_eq!(parse_harness_id("dsh").unwrap(), HarnessId::Dsh);
         assert_eq!(
             parse_harness_id("deepseek-harness").unwrap(),
@@ -609,6 +647,10 @@ mod tests {
             PathBuf::from("/home/user/.kimi-code/skills")
         );
         assert_eq!(
+            HarnessId::Atomcode.skills_dir_for_home(home),
+            PathBuf::from("/home/user/.atomcode/skills")
+        );
+        assert_eq!(
             HarnessId::Dsh.skills_dir_for_home(home),
             PathBuf::from("/home/user/.dsh/skills")
         );
@@ -665,6 +707,45 @@ mod tests {
             HarnessId::KimiCode.skills_dir_for_home(&home),
             home.join("custom-kimi-code/skills")
         );
+    }
+
+    #[test]
+    fn detects_atomcode_from_home_layout() {
+        if !in_harness_environment("detects_atomcode_from_home_layout", |_, _| {}) {
+            return;
+        }
+        let tmp = tempfile::TempDir::new().unwrap();
+        let home = tmp.path();
+        std::fs::create_dir_all(home.join(".atomcode")).unwrap();
+        let report = HarnessId::Atomcode.report_for_home(home);
+        assert!(report.detected);
+        assert_eq!(report.skills_dir, home.join(".atomcode").join("skills"));
+        assert!(report.detection_detail.unwrap().contains("~/.atomcode"));
+        assert_eq!(HarnessId::Atomcode.cli_name(), "atomcode");
+        assert_eq!(
+            serde_json::to_value(HarnessId::Atomcode).unwrap(),
+            "atomcode"
+        );
+        assert_eq!(HarnessId::Atomcode.display_name(), "AtomCode");
+    }
+
+    #[test]
+    fn atomcode_skills_dir_honors_atomcode_home_env() {
+        if !in_harness_environment(
+            "atomcode_skills_dir_honors_atomcode_home_env",
+            |command, home| {
+                command.env("ATOMCODE_HOME", home.join("custom-atomcode"));
+            },
+        ) {
+            return;
+        }
+        let home = PathBuf::from(std::env::var_os("BSK_HARNESS_TEST_HOME").unwrap());
+        let custom = home.join("custom-atomcode");
+        std::fs::create_dir_all(&custom).unwrap();
+        let report = HarnessId::Atomcode.report_for_home(&home);
+        assert!(report.detected);
+        assert_eq!(report.skills_dir, custom.join("skills"));
+        assert!(report.detection_detail.unwrap().contains("$ATOMCODE_HOME"));
     }
 
     #[test]
