@@ -241,7 +241,23 @@ pub struct UpdateArgs {
 }
 
 pub fn dispatch(args: UpdateArgs, format: Format) -> Result<(), CliError> {
-    run(args, format).map_err(CliError::Local)
+    run(args, format).map_err(CliError::Update)
+}
+
+pub(crate) fn update_recovery_hint(error: &anyhow::Error) -> &'static str {
+    let message = format!("{error:#}").to_ascii_lowercase();
+    if message.contains("no bsk release asset for platform")
+        || message.contains("unsupported platform for bsk auto-update")
+    {
+        return "install a bsk release that supports this platform, or update it through your package manager";
+    }
+    if message.contains("cannot create files")
+        || message.contains("permission denied")
+        || message.contains("read-only")
+    {
+        return "update bsk with the installer or package manager that owns the current executable, or choose a writable install directory";
+    }
+    "retry `bsk update`; if bsk is package-managed, update it through that package manager"
 }
 
 fn run(args: UpdateArgs, format: Format) -> Result<()> {
