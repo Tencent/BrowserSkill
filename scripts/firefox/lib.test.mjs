@@ -1,4 +1,6 @@
 import assert from "node:assert/strict";
+import { once } from "node:events";
+import net from "node:net";
 import test from "node:test";
 import { deflateSync } from "node:zlib";
 import {
@@ -9,7 +11,7 @@ import {
   withoutManagedBlock,
 } from "./lib/firefox.mjs";
 import { close, decodePng } from "./lib/png.mjs";
-import { parsePackets } from "./lib/rdp.mjs";
+import { parsePackets, RdpClient } from "./lib/rdp.mjs";
 import { acceptKey, decodeFrames, encodeFrame, OPCODE } from "./lib/ws.mjs";
 
 test("websocket accept key matches RFC 6455 example", () => {
@@ -37,6 +39,41 @@ test("RDP packets are parsed by byte length, including multi-byte UTF-8", () => 
   assert.deepEqual(packets, [{ from: "root", text: "标签页" }]);
   assert.ok(rest.length > 0);
   assert.equal(parsePackets(wire).packets.length, 2);
+});
+
+test("RDP timeout does not leave a stale waiter for the next request", async () => {
+  const server = net.createServer((socket) => {
+    const hello = Buffer.from(JSON.stringify({ from: "root", applicationType: "browser" }));
+    socket.write(`${hello.length}:`);
+    socket.write(hello);
+    let buffer = Buffer.alloc(0);
+    socket.on("data", (chunk) => {
+      buffer = Buffer.concat([buffer, chunk]);
+      const parsed = parsePackets(buffer);
+      buffer = parsed.rest;
+      for (const packet of parsed.packets) {
+        if (packet.type === "second") {
+          const reply = Buffer.from(JSON.stringify({ from: "root", request: "second" }));
+          socket.write(`${reply.length}:`);
+          socket.write(reply);
+        }
+      }
+    });
+  });
+  server.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  const client = await RdpClient.connect(server.address().port, { timeoutMs: 1000 });
+  try {
+    await assert.rejects(
+      client.request("root", "first", {}, { timeoutMs: 10 }),
+      /RDP first timed out/,
+    );
+    const reply = await client.request("root", "second", {}, { timeoutMs: 200 });
+    assert.equal(reply.request, "second");
+  } finally {
+    client.close();
+    server.close();
+  }
 });
 
 test("managed user.js block is appended once, replaced, and removed without touching user lines", () => {

@@ -106,10 +106,12 @@ export class RdpClient {
 
   request(to, type, extra = {}, { timeoutMs = 30000 } = {}) {
     return new Promise((resolve, reject) => {
-      const timer = setTimeout(
-        () => reject(new Error(`RDP ${type} timed out after ${timeoutMs} ms`)),
-        timeoutMs,
-      );
+      const timer = setTimeout(() => {
+        const queue = this.#queues.get(to);
+        const index = queue?.indexOf(entry) ?? -1;
+        if (index !== -1) queue.splice(index, 1);
+        reject(new Error(`RDP ${type} timed out after ${timeoutMs} ms`));
+      }, timeoutMs);
       const entry = {
         resolve: (v) => {
           clearTimeout(timer);
