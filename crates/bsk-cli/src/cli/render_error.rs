@@ -691,31 +691,40 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
-        (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged) => {
-            if agent_nav_obs_optional {
-                info(
-                    "this navigation requested an unnecessary strict whole-page observation",
-                    Some(
-                        "on an unshared Agent Window tab, navigate/back/forward/reload only need `--context` — omit `--observation` unless asserting the whole page did not change, or run `bsk sync` for a fresh observation",
-                    ),
-                    Some(
-                        "on an unshared Agent Window tab, bsk_page(action='navigate', url=..., context=...) (or back/forward/reload) only needs context — retry with context only (omit observation) unless enforcing a strict whole-page check, or call bsk_session(action='sync') first",
-                    ),
-                    base.exit_code,
-                )
-            } else {
-                info(
-                    "this action needs an explicit current observation",
-                    Some(
-                        "for DOM data use read/extract. Inspect the current state (bsk sync --find '<text>' if needed). Pass obs=oN as --observation oN for a new decision, including bsk open on an existing target tab. Never replay uncertain actions",
-                    ),
-                    Some(
-                        "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; scripts/visual actions require a fresh bsk_session(action='sync') and explicit observation (on unshared Agent Window tabs, bsk_page(action='navigate', url=..., context=...) needs context only). Never replay uncertain actions",
-                    ),
-                    base.exit_code,
-                )
-            }
+        (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged)
+            if agent_nav_obs_optional =>
+        {
+            info(
+                "this navigation requested an unnecessary strict whole-page observation",
+                Some(
+                    "on an unshared Agent Window tab, navigate/back/forward/reload only need `--context` — omit `--observation` unless asserting the whole page did not change, or run `bsk sync` for a fresh observation",
+                ),
+                Some(
+                    "on an unshared Agent Window tab, bsk_page(action='navigate', url=..., context=...) (or back/forward/reload) only needs context — retry with context only (omit observation) unless enforcing a strict whole-page check, or call bsk_session(action='sync') first",
+                ),
+                base.exit_code,
+            )
         }
+        (_, RpcErrorReason::ObservationChanged) => info(
+            "the page changed since the supplied observation",
+            Some(
+                "for DOM data use `bsk read`/`bsk extract` without syncing again. For scripts, read observed_changes and use `--expect` or `--unverified` (without `--observation`), or run `bsk sync` for a fresh `obs=oN`. Never replay uncertain actions",
+            ),
+            Some(
+                "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; for scripts inspect observed_changes and use explicit expect checks or unverified (without observation), or call bsk_session(action='sync') for a fresh observation. Never replay uncertain actions",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::ObservationRequired) => info(
+            "this action needs an explicit current observation",
+            Some(
+                "observations (`obs=oN`) are single-use. For DOM data use `bsk read`/`bsk extract`, for key presses pass a target (`bsk press Enter @eN`, no `--observation` needed), or for read-only JS use `bsk eval --unverified`; otherwise run `bsk sync` and pass the fresh `obs=oN` with `--observation oN`. Never replay uncertain actions",
+            ),
+            Some(
+                "observations are single-use. For DOM data call bsk_inspect(action='read'|'extract') without syncing again; pass a DOM target on press/wheel to avoid needing observation, or call bsk_session(action='sync') and pass the fresh observation (on unshared Agent Window tabs, bsk_page(action='navigate', url=..., context=...) needs context only). Never replay uncertain actions",
+            ),
+            base.exit_code,
+        ),
         (
             _,
             RpcErrorReason::TargetDetached

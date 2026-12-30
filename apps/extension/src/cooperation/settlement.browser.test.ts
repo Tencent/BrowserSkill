@@ -1549,7 +1549,7 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
 );
 
 it.skipIf(!process.env.BSK_TEST_CHROME)(
-  "keeps scripted evaluate edits/clicks out of human intervention, reports hidden targets before RPC timeout, and lets tab management escape failed-load agent tabs",
+  "keeps scripted evaluate edits/clicks out of human intervention, reports hidden targets before RPC timeout, lets tab management escape failed-load agent tabs, and completes slow links in a minimized Agent Window",
   async () => {
     const directory = await mkdtemp(path.join(tmpdir(), "bsk-eval-coop-"));
     const executable = path.resolve(process.env.BSK_TEST_CLI ?? defaultCli);
@@ -1592,6 +1592,22 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
       response.setHeader("Content-Type", "text/html; charset=utf-8");
       if (request.url?.startsWith("/healthy")) {
         response.end("<!doctype html><title>Healthy</title><h1>Healthy Recovery Tab</h1>");
+        return;
+      }
+      if (request.url?.startsWith("/links")) {
+        response.end(
+          '<!doctype html><title>Links</title><a id="slow" href="/slow">Open report</a>',
+        );
+        return;
+      }
+      if (request.url?.startsWith("/slow")) {
+        setTimeout(
+          () =>
+            response.end(
+              `<!doctype html><title>Report</title><button id="next" onclick="this.textContent='Opened'">Open</button>`,
+            ),
+          2000,
+        );
         return;
       }
       response.end(`<!doctype html>
@@ -1911,12 +1927,424 @@ it.skipIf(!process.env.BSK_TEST_CHROME)(
 
             const closedFailed = await runCli("tab", "close", String(failedTabId), ...scope);
             expect(closedFailed.exitCode, JSON.stringify(closedFailed)).toBe(0);
+
+            // 5. Chrome answers page commands only once a pending navigation commits. In a
+            // hidden Agent Window that delays the command that turns focus emulation off,
+            // which must not turn a delivered click or Enter into `input_cleanup_failed`.
+            const evaluateIn = async <T>(expression: string, sessionId: string) => {
+              const reply = await send<{ result: { value: T }; exceptionDetails?: unknown }>(
+                "Runtime.evaluate",
+                { expression, returnByValue: true, awaitPromise: true },
+                sessionId,
+              );
+              expect(reply.exceptionDetails).toBeUndefined();
+              return reply.result.value;
+            };
+            const succeed = async (...args: string[]) => {
+              const reply = await runCli(...args, ...scope);
+              expect(reply.exitCode, JSON.stringify({ args, reply })).toBe(0);
+              return reply;
+            };
+            await evaluateIn(
+              `chrome.tabs.get(${healthyTabId}).then(tab =>
+                chrome.windows.update(tab.windowId, { state: "minimized" })).then(() => true)`,
+              worker.sessionId,
+            );
+            for (const action of [
+              ["click", "#slow"],
+              ["press", "Enter", "--selector", "#slow"],
+            ]) {
+              await succeed("sync");
+              await succeed("navigate", `${baseUrl}/links`);
+              await succeed("sync");
+              const { targetInfos: pages } = await send<{
+                targetInfos: { targetId: string; url: string }[];
+              }>("Target.getTargets");
+              const page = pages.find((target) => target.url === `${baseUrl}/links`);
+              expect(page).toBeDefined();
+              const { sessionId: observer } = await send<{ sessionId: string }>(
+                "Target.attachToTarget",
+                { targetId: page!.targetId, flatten: true },
+              );
+              // Focus emulation makes a hidden page report "visible", so this shows a leak.
+              const pageState = () =>
+                evaluateIn(
+                  "({ path: location.pathname, visibility: document.visibilityState })",
+                  observer,
+                );
+              try {
+                expect(await pageState()).toEqual({ path: "/links", visibility: "hidden" });
+                await succeed(...action);
+                expect((await succeed("ledger", "status")).body.frozen).toBe(false);
+
+                // The delayed command still reaches the next page before any later action.
+                await succeed("sync");
+                expect(await pageState()).toEqual({ path: "/slow", visibility: "hidden" });
+                await succeed("click", "#next");
+                expect(
+                  await evaluateIn("document.querySelector('#next').textContent", observer),
+                ).toBe("Opened");
+              } finally {
+                await send("Target.detachFromTarget", { sessionId: observer });
+              }
+            }
           } finally {
             await runCli("session", "stop", session).catch(() => {});
           }
         },
       );
     } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+      if (daemon.exitCode === null && daemon.signalCode === null) {
+        const exited = once(daemon, "exit");
+        daemon.kill();
+        await exited;
+      }
+      await rm(directory, { recursive: true, force: true });
+    }
+  },
+  120000,
+);
+
+it.skipIf(!process.env.BSK_TEST_CHROME)(
+  "preserves hover menus into sync, recovers pending tab new without bricking, and supports human plan, press selector+key, read --attr, and bounded get-html --full",
+  async () => {
+    const directory = await mkdtemp(path.join(tmpdir(), "bsk-hardcore-e2e-"));
+    const executable = path.resolve(process.env.BSK_TEST_CLI ?? defaultCli);
+    const fixtureHome = path.join(directory, "user");
+    const env = {
+      ...process.env,
+      HOME: fixtureHome,
+      USERPROFILE: fixtureHome,
+      KIMI_CODE_HOME: path.join(fixtureHome, ".kimi-code"),
+      HERMES_HOME: path.join(fixtureHome, ".hermes"),
+      DSH_HOME: path.join(fixtureHome, ".dsh"),
+      CODEX_HOME: path.join(fixtureHome, ".codex"),
+      BSK_HOME: path.join(directory, "state"),
+      BSK_AUTO_START: "0",
+      BSK_AUTO_UPDATE: "off",
+    };
+    for (const key of [
+      "BSK_SESSION",
+      "BSK_SCOPE",
+      "CLAUDE_CODE_AGENT_ID",
+      "CODEX_THREAD_ID",
+      "ANTIGRAVITY_CONVERSATION_ID",
+      "CURSOR_TRACE_ID",
+      "DSH_SESSION_ID",
+    ]) {
+      delete (env as NodeJS.ProcessEnv)[key];
+    }
+    const daemon = spawn(executable, ["daemon", "start", "--foreground", "--port", "0"], {
+      env,
+      stdio: "ignore",
+    });
+    const pendingResponses: Array<() => void> = [];
+    const server = createServer((request, response) => {
+      response.setHeader("Content-Type", "text/html; charset=utf-8");
+      const reqUrl = new URL(request.url ?? "/", "http://127.0.0.1");
+      if (reqUrl.pathname === "/slow-pending") {
+        // Hold headers for 4s so `bsk tab new` returns while the tab is still pending/unobservable.
+        const finish = () => {
+          if (!response.writableEnded) {
+            response.end("<!doctype html><h1>Slow Pending Finished</h1>");
+          }
+        };
+        const timer = setTimeout(finish, 4000);
+        pendingResponses.push(() => {
+          clearTimeout(timer);
+          finish();
+        });
+        return;
+      }
+      if (reqUrl.pathname === "/makeup") {
+        response.end("<!doctype html><h1>Makeup Category</h1>");
+        return;
+      }
+      if (reqUrl.pathname === "/skincare") {
+        response.end("<!doctype html><h1>Skincare Category</h1>");
+        return;
+      }
+      if (reqUrl.pathname === "/search") {
+        const q = reqUrl.searchParams.get("q") ?? "";
+        response.end(
+          `<!doctype html><h1>Search: ${q}</h1><main><a href="/items/1">Item One</a><a href="/items/2">Item Two</a></main>`,
+        );
+        return;
+      }
+      if (reqUrl.pathname === "/delayed-commit") {
+        // Commit ~150ms after `bsk tab new` returns so real Page.frameNavigated -> invalidate(tabId) fires.
+        const finish = () => {
+          if (!response.writableEnded) {
+            response.end("<!doctype html><h1>Delayed Commit Page</h1>");
+          }
+        };
+        const timer = setTimeout(finish, 150);
+        pendingResponses.push(() => {
+          clearTimeout(timer);
+          finish();
+        });
+        return;
+      }
+      if (reqUrl.pathname === "/fast") {
+        response.end("<!doctype html><h1>Fast Tab Page</h1>");
+        return;
+      }
+      if (reqUrl.pathname === "/recovered") {
+        response.end("<!doctype html><h1>Recovered Navigation</h1>");
+        return;
+      }
+      if (reqUrl.pathname === "/huge") {
+        response.end(
+          `<!doctype html><html><body><h1>Huge HTML</h1><p>${"x".repeat(48 * 1024)}</p></body></html>`,
+        );
+        return;
+      }
+      response.end(`<!doctype html>
+        <style>
+          .menu-bar { display: flex; gap: 24px; padding: 16px; }
+          .menu { position: relative; display: inline-block; }
+          .menu-trigger { display: inline-block; padding: 8px 16px; background: #eee; }
+          .css-sub { display: none; position: absolute; top: 100%; left: 0; background: #fff; border: 1px solid #999; padding: 8px; }
+          .css-menu:hover .css-sub { display: block; }
+          .js-sub { display: none; position: absolute; top: 100%; left: 0; background: #fff; border: 1px solid #999; padding: 8px; }
+          .js-sub.open { display: block; }
+        </style>
+        <h1>Storefront</h1>
+        <nav class="menu-bar">
+          <div class="menu css-menu">
+            <a id="css-trigger" class="menu-trigger" href="/beauty">Beauty CSS</a>
+            <div class="css-sub"><a id="css-makeup" href="/makeup">CSS Makeup</a></div>
+          </div>
+          <div id="js-menu" class="menu">
+            <a id="js-trigger" class="menu-trigger" href="/care">Beauty JS</a>
+            <div id="js-sub" class="js-sub"><a id="js-skincare" href="/skincare">JS Skincare</a></div>
+          </div>
+        </nav>
+        <form action="/search">
+          <input id="search" name="q" aria-label="Search store" />
+        </form>
+        <main>
+          <a href="/org/repo-alpha">Repo Alpha</a>
+          <a href="/org/repo-beta">Repo Beta</a>
+        </main>
+        <script>
+          const jsMenu = document.getElementById('js-menu');
+          const jsSub = document.getElementById('js-sub');
+          let timer = null;
+          jsMenu.addEventListener('mouseenter', () => {
+            timer = setTimeout(() => jsSub.classList.add('open'), 280);
+          });
+          jsMenu.addEventListener('mouseleave', () => {
+            if (timer) clearTimeout(timer);
+            timer = null;
+            jsSub.classList.remove('open');
+          });
+        </script>`);
+    });
+
+    const runRaw = async (...args: string[]) => {
+      try {
+        const { stdout, stderr } = await promisify(execFile)(executable, args, {
+          env,
+          timeout: 25000,
+        });
+        return { exitCode: 0, stdout, stderr };
+      } catch (error) {
+        const failed = error as { code?: number; stdout?: string; stderr?: string };
+        return {
+          exitCode: failed.code ?? 1,
+          stdout: failed.stdout ?? "",
+          stderr: failed.stderr ?? "",
+        };
+      }
+    };
+    const runJson = async (...args: string[]) => {
+      const res = await runRaw(...args, "--json");
+      return { ...res, body: res.stdout ? JSON.parse(res.stdout) : null };
+    };
+
+    try {
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      const baseUrl = `http://127.0.0.1:${(server.address() as { port: number }).port}`;
+      let port = 0;
+      await expect
+        .poll(
+          async () => {
+            try {
+              port = JSON.parse(
+                await readFile(path.join(env.BSK_HOME, "daemon.json"), "utf8"),
+              ).ws_port;
+              return port;
+            } catch {
+              return 0;
+            }
+          },
+          { timeout: 15000 },
+        )
+        .toBeGreaterThan(0);
+
+      const { copyPairingExtension, pairLocalBrowser } = await import(
+        new URL("../../../../evals/browser/local-pairing.mjs", import.meta.url).href
+      );
+      const distPath = fileURLToPath(new URL("../../dist/chrome-mv3", import.meta.url));
+      const extension = await copyPairingExtension(
+        distPath,
+        path.join(directory, "extension"),
+        port,
+      );
+      const manifestPath = path.join(extension, "manifest.json");
+      const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+      manifest.name = "BrowserSkill hardcore regressions e2e";
+      await writeFile(manifestPath, JSON.stringify(manifest));
+      const { withChrome } = await import(
+        new URL(
+          "../../../../evals/browser/cases/regression/snapshot-coordinates/chrome.mjs",
+          import.meta.url,
+        ).href
+      );
+
+      await withChrome(
+        {
+          executable: process.env.BSK_TEST_CHROME,
+          extensionPath: extension,
+          extensionViaCdp: process.env.BSK_TEST_LOAD_CDP === "1",
+          deviceScale: 1,
+          zoom: 1,
+        },
+        async (send: BrowserSend) => {
+          const worker = await attachVideoBackground(send, manifest.name);
+          await pairLocalBrowser(send, { executable, env, worker });
+          await expect
+            .poll(async () => (await runJson("browsers")).body.length, { timeout: 15000 })
+            .toBeGreaterThan(0);
+
+          const scope = ["--scope", "hardcore-e2e"];
+          try {
+            // 1. Hover persistence (Issue 3): both pure CSS `:hover` and 280ms JS `mouseenter`
+            // dropdowns stay open into `bsk sync --find` and remain clickable in background Agent Window.
+            const opened = await runJson("open", `${baseUrl}/`, ...scope);
+            expect(opened.exitCode, JSON.stringify(opened)).toBe(0);
+            const originTabId = opened.body.tab_id as number;
+
+            const cssHover = await runRaw("hover", "#css-trigger", ...scope);
+            expect(cssHover.exitCode, cssHover.stderr).toBe(0);
+            const cssSync = await runRaw("sync", "--find", "CSS Makeup", ...scope);
+            expect(cssSync.exitCode, cssSync.stderr).toBe(0);
+            const cssRef = cssSync.stdout.match(/(@e\d+) link "CSS Makeup"/)?.[1];
+            expect(cssRef, cssSync.stdout).toBeDefined();
+            const cssClick = await runRaw("click", cssRef!, ...scope);
+            expect(cssClick.exitCode, cssClick.stderr).toBe(0);
+            const makeupSync = await runRaw("sync", ...scope);
+            expect(makeupSync.stdout).toContain("Makeup Category");
+
+            expect((await runRaw("open", `${baseUrl}/`, ...scope)).exitCode).toBe(0);
+            const jsHover = await runRaw("hover", "#js-trigger", ...scope);
+            expect(jsHover.exitCode, jsHover.stderr).toBe(0);
+            const jsSync = await runRaw("sync", "--find", "JS Skincare", ...scope);
+            expect(jsSync.exitCode, jsSync.stderr).toBe(0);
+            const jsRef = jsSync.stdout.match(/(@e\d+) link "JS Skincare"/)?.[1];
+            expect(jsRef, jsSync.stdout).toBeDefined();
+            const jsClick = await runRaw("click", jsRef!, ...scope);
+            expect(jsClick.exitCode, jsClick.stderr).toBe(0);
+            const skincareSync = await runRaw("sync", ...scope);
+            expect(skincareSync.stdout).toContain("Skincare Category");
+
+            // 2. Human `bsk plan` + `press '#search' Enter` (Issues 5 & 7).
+            expect((await runRaw("open", `${baseUrl}/`, ...scope)).exitCode).toBe(0);
+            const planRes = await runRaw(
+              "plan",
+              ...scope,
+              "--",
+              "fill",
+              "#search",
+              "lipstick",
+              "press",
+              "#search",
+              "Enter",
+            );
+            expect(planRes.exitCode, `${planRes.stdout}\n${planRes.stderr}`).toBe(0);
+            expect(planRes.stdout).toMatch(/^\[plan ok completed=2\/2 /);
+            expect(planRes.stdout).toContain("[state ");
+            expect(planRes.stdout).toContain("obs=o");
+            expect(planRes.stdout).not.toContain('"frame_gaps"');
+            expect(planRes.stdout).toContain("Search: lipstick");
+
+            // 3. `bsk read --selector 'main a' --attr href` + bounded `bsk get-html --full` (Issue 6).
+            const readRes = await runRaw(
+              "read",
+              "--selector",
+              "main a",
+              "--attr",
+              "href",
+              ...scope,
+            );
+            expect(readRes.exitCode, readRes.stderr).toBe(0);
+            expect(readRes.stdout).toContain('href="/items/1"');
+            expect(readRes.stdout).toContain('href="/items/2"');
+
+            expect((await runRaw("open", `${baseUrl}/huge`, ...scope)).exitCode).toBe(0);
+            const hugeHuman = await runRaw("get-html", "--full", ...scope);
+            expect(hugeHuman.exitCode, hugeHuman.stderr).toBe(0);
+            expect(hugeHuman.stdout.length).toBeLessThanOrEqual(32 * 1024 + 2);
+            expect(hugeHuman.stderr).toContain("HTML stdout capped at 32768");
+
+            const outFile = path.join(directory, "huge.html");
+            const hugeOut = await runRaw("get-html", "--full", "--out", outFile, ...scope);
+            expect(hugeOut.exitCode, hugeOut.stderr).toBe(0);
+            expect((await readFile(outFile, "utf8")).length).toBeGreaterThan(48 * 1024);
+
+            // 4. `bsk tab new <pending-url>` must never brick the session (Issue 4).
+            expect((await runRaw("open", `${baseUrl}/`, ...scope)).exitCode).toBe(0);
+            const pendingNew = await runJson("tab", "new", `${baseUrl}/slow-pending`, ...scope);
+            expect(pendingNew.exitCode, JSON.stringify(pendingNew)).toBe(0);
+            const pendingTabId = pendingNew.body.tab_id as number;
+            expect(pendingTabId).not.toBe(originTabId);
+
+            // Immediately switch back to origin tab and close pending tab while still loading.
+            const selBack = await runRaw("tab", "select", String(originTabId), ...scope);
+            expect(selBack.exitCode, selBack.stderr).toBe(0);
+            const closePending = await runRaw("tab", "close", String(pendingTabId), ...scope);
+            expect(closePending.exitCode, closePending.stderr).toBe(0);
+
+            // Verify real async commit (~150ms) firing Page.frameNavigated -> controller.invalidate(tabId)
+            // after `bsk tab new` returns still allows `tab select`, `tab close`, and `open` without sync.
+            const delayedNew = await runJson("tab", "new", `${baseUrl}/delayed-commit`, ...scope);
+            expect(delayedNew.exitCode, JSON.stringify(delayedNew)).toBe(0);
+            const delayedTabId = delayedNew.body.tab_id as number;
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            const switchBack = await runRaw("tab", "select", String(originTabId), ...scope);
+            expect(switchBack.exitCode, switchBack.stderr).toBe(0);
+            const closeDelayed = await runRaw("tab", "close", String(delayedTabId), ...scope);
+            expect(closeDelayed.exitCode, closeDelayed.stderr).toBe(0);
+
+            const delayedForOpen = await runJson(
+              "tab",
+              "new",
+              `${baseUrl}/delayed-commit`,
+              ...scope,
+            );
+            expect(delayedForOpen.exitCode, JSON.stringify(delayedForOpen)).toBe(0);
+            const delayedOpenTabId = delayedForOpen.body.tab_id as number;
+            await new Promise((resolve) => setTimeout(resolve, 350));
+            const openOnDelayed = await runRaw("open", `${baseUrl}/recovered`, ...scope);
+            expect(openOnDelayed.exitCode, openOnDelayed.stderr).toBe(0);
+            expect(openOnDelayed.stdout).toContain("Recovered Navigation");
+            const closeDelayedOpen = await runRaw(
+              "tab",
+              "close",
+              String(delayedOpenTabId),
+              ...scope,
+            );
+            expect(closeDelayedOpen.exitCode, closeDelayedOpen.stderr).toBe(0);
+          } finally {
+            await runRaw("close", ...scope).catch(() => {});
+          }
+        },
+      );
+    } finally {
+      for (const finish of pendingResponses) finish();
       server.closeAllConnections();
       await new Promise<void>((resolve) => server.close(() => resolve()));
       if (daemon.exitCode === null && daemon.signalCode === null) {

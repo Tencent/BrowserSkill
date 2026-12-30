@@ -380,3 +380,292 @@ it("allows tab_create, tab_select, and tab_close when an agent-created tab is st
     ),
   ).toEqual({ tab_id: 7 });
 });
+
+it("recovers cleanly when tab_create lands on a pending or never-synced agent tab", async () => {
+  const tabs: Record<
+    number,
+    { id: number; windowId: number; active: boolean; url?: string; pendingUrl?: string }
+  > = {
+    7: { id: 7, windowId: 100, active: true, url: "https://fixture.test/origin" },
+  };
+  const framesByTab: Record<number, { frames: CooperationFrames; error?: Error }> = {
+    7: { frames: { frames: new Map([[0, structuredClone(frame)]]), gaps: [] } },
+  };
+  vi.stubGlobal("chrome", {
+    tabs: {
+      get: vi.fn(async (tabId: number) => {
+        const tab = tabs[tabId];
+        if (!tab) throw new Error(`No tab with id: ${tabId}`);
+        return tab;
+      }),
+      query: vi.fn(async () => Object.values(tabs)),
+    },
+    scripting: { executeScript: vi.fn(async () => []) },
+  });
+  const sessions = new SessionManager({
+    agentWindow: {
+      create: vi.fn(async () => ({ windowId: 100, initialTabIds: [7] })),
+      remove: vi.fn(async () => {}),
+      ensureActiveTab: vi.fn(async () => 7),
+    },
+  });
+  const ctx = await sessions.start("s");
+  ctx.agentCreatedTabs.add(7);
+  const { handleSnapshot } = await import("@/tools/observation");
+  vi.mocked(handleSnapshot).mockResolvedValue({
+    tab_id: 7,
+    text: "origin",
+    ref_count: 0,
+    truncated: false,
+  });
+  const cdp: CdpRunner = createStubCdpRunner({
+    send: vi.fn(async () => ({})) as CdpRunner["send"],
+    runBrowserMutation: async <T>(op: () => Promise<T>) => op(),
+  });
+  const controller = new CooperationController({
+    sessions,
+    readFrames: vi.fn(async (tabId: number) => {
+      const entry = framesByTab[tabId];
+      if (!entry) throw new Error("No observable document in this tab");
+      if (entry.error) throw entry.error;
+      return entry.frames;
+    }) as never,
+    resumeFrames: vi.fn(async () => {}),
+    changed: vi.fn(),
+    now: () => 10_000,
+  });
+  const signal = new AbortController().signal;
+  await controller.run(
+    { id: "start", method: "tool.session_start", params: { session_id: "s" } },
+    cdp,
+    signal,
+    async () => ({ agent_window_id: 100 }),
+  );
+  // Sync tab 7 under target policy first.
+  const synced = (await controller.run(
+    {
+      id: "sync",
+      method: "tool.cooperate",
+      params: { session_id: "s", action: "sync", control_policy: "target" },
+    },
+    cdp,
+    signal,
+    async () => ({ tab_id: 7, text: "origin", ref_count: 0, truncated: false }),
+  )) as { context_id: string };
+  expect(synced.context_id).toEqual(expect.any(String));
+
+  // Create tab 8 with a still-pending navigation (no observable document yet).
+  expect(
+    await controller.run(
+      {
+        id: "new-8",
+        method: "tool.tab_create",
+        params: { session_id: "s", url: "https://fixture.test/slow" },
+      },
+      cdp,
+      signal,
+      async () => {
+        tabs[7]!.active = false;
+        tabs[8] = { id: 8, windowId: 100, active: true, pendingUrl: "https://fixture.test/slow" };
+        framesByTab[8] = {
+          frames: { frames: new Map(), gaps: [] },
+          error: new Error("No observable document in this tab"),
+        };
+        sessions.get("s")!.agentCreatedTabs.add(8);
+        return { tab_id: 8, url: "https://fixture.test/slow" };
+      },
+    ),
+  ).toMatchObject({ tab_id: 8 });
+
+  // While tab 8 is unobservable/pending, tab_select back to tab 7 and tab_close(8) both succeed.
+  expect(
+    await controller.run(
+      { id: "sel-7", method: "tool.tab_select", params: { session_id: "s", tab_id: 7 } },
+      cdp,
+      signal,
+      async () => {
+        tabs[8]!.active = false;
+        tabs[7]!.active = true;
+        return { tab_id: 7 };
+      },
+    ),
+  ).toEqual({ tab_id: 7 });
+
+  expect(
+    await controller.run(
+      { id: "close-8", method: "tool.tab_close", params: { session_id: "s", tab_id: 8 } },
+      cdp,
+      signal,
+      async (runner) => {
+        await runner.runBrowserMutation!(async () => {
+          delete tabs[8];
+        });
+        return { tab_id: 8 };
+      },
+    ),
+  ).toEqual({ tab_id: 8 });
+
+  // Create tab 9 whose document commits immediately without a prior sync:
+  // immediate navigate and tab_close still work without control_context_invalid.
+  expect(
+    await controller.run(
+      {
+        id: "new-9",
+        method: "tool.tab_create",
+        params: { session_id: "s", url: "https://fixture.test/fast" },
+      },
+      cdp,
+      signal,
+      async () => {
+        tabs[7]!.active = false;
+        tabs[9] = { id: 9, windowId: 100, active: true, url: "https://fixture.test/fast" };
+        framesByTab[9] = { frames: { frames: new Map([[0, structuredClone(frame)]]), gaps: [] } };
+        sessions.get("s")!.agentCreatedTabs.add(9);
+        return { tab_id: 9, url: "https://fixture.test/fast" };
+      },
+    ),
+  ).toMatchObject({ tab_id: 9 });
+
+  expect(
+    await controller.run(
+      {
+        id: "nav-9",
+        method: "tool.navigate",
+        params: { session_id: "s", tab_id: 9, url: "https://fixture.test/next" },
+      },
+      cdp,
+      signal,
+      async (runner) => {
+        await runner.send(9, "Page.navigate", { url: "https://fixture.test/next" });
+        return { tab_id: 9, url: "https://fixture.test/next", reached: "load" };
+      },
+    ),
+  ).toMatchObject({ tab_id: 9 });
+
+  expect(
+    await controller.run(
+      { id: "close-9", method: "tool.tab_close", params: { session_id: "s", tab_id: 9 } },
+      cdp,
+      signal,
+      async (runner) => {
+        await runner.runBrowserMutation!(async () => {
+          delete tabs[9];
+          tabs[7]!.active = true;
+        });
+        return { tab_id: 9 };
+      },
+    ),
+  ).toEqual({ tab_id: 9 });
+
+  // Create tab 10, fire explicit `invalidate(10)` (real async Page.frameNavigated
+  // commit after `tab_create` returns) + `observeTab(10)`, switch away to tab 7,
+  // then close tab 10: neither `invalidate` nor `manageTabs` may erase recovery.
+  expect(
+    await controller.run(
+      {
+        id: "new-10",
+        method: "tool.tab_create",
+        params: { session_id: "s", url: "https://fixture.test/delayed-commit" },
+      },
+      cdp,
+      signal,
+      async () => {
+        tabs[7]!.active = false;
+        tabs[10] = {
+          id: 10,
+          windowId: 100,
+          active: true,
+          url: "about:blank",
+          pendingUrl: "https://fixture.test/delayed-commit",
+        };
+        framesByTab[10] = { frames: { frames: new Map([[0, structuredClone(frame)]]), gaps: [] } };
+        sessions.get("s")!.agentCreatedTabs.add(10);
+        return { tab_id: 10, url: "https://fixture.test/delayed-commit" };
+      },
+    ),
+  ).toMatchObject({ tab_id: 10 });
+
+  // Simulate async navigation commit: Page.frameNavigated -> invalidate(10) -> new doc observed.
+  controller.invalidate(10);
+  tabs[10] = { id: 10, windowId: 100, active: true, url: "https://fixture.test/delayed-commit" };
+  framesByTab[10] = {
+    frames: {
+      frames: new Map([[0, { ...structuredClone(frame), document: "doc-committed-10" }]]),
+      gaps: [],
+    },
+  };
+  await controller.observeTab(10);
+
+  expect(
+    await controller.run(
+      { id: "sel-7-after-10", method: "tool.tab_select", params: { session_id: "s", tab_id: 7 } },
+      cdp,
+      signal,
+      async () => {
+        tabs[10]!.active = false;
+        tabs[7]!.active = true;
+        return { tab_id: 7 };
+      },
+    ),
+  ).toEqual({ tab_id: 7 });
+
+  expect(
+    await controller.run(
+      { id: "close-10", method: "tool.tab_close", params: { session_id: "s", tab_id: 10 } },
+      cdp,
+      signal,
+      async (runner) => {
+        await runner.runBrowserMutation!(async () => {
+          delete tabs[10];
+        });
+        return { tab_id: 10 };
+      },
+    ),
+  ).toEqual({ tab_id: 10 });
+
+  // Human intervention on a newly created unobserved tab immediately revokes recovery.
+  expect(
+    await controller.run(
+      {
+        id: "new-11",
+        method: "tool.tab_create",
+        params: { session_id: "s", url: "https://fixture.test/human-touched" },
+      },
+      cdp,
+      signal,
+      async () => {
+        tabs[7]!.active = false;
+        tabs[11] = {
+          id: 11,
+          windowId: 100,
+          active: true,
+          url: "https://fixture.test/human-touched",
+        };
+        framesByTab[11] = {
+          frames: {
+            frames: new Map([[0, { ...structuredClone(frame), document: "doc-11" }]]),
+            gaps: [],
+          },
+        };
+        sessions.get("s")!.agentCreatedTabs.add(11);
+        return { tab_id: 11, url: "https://fixture.test/human-touched" };
+      },
+    ),
+  ).toMatchObject({ tab_id: 11 });
+
+  controller.receive(11, 0, {
+    ...structuredClone(frame),
+    document: "doc-11",
+    revision: 1,
+    human: 1,
+    lastInput: 10_000,
+  });
+  expect(
+    await controller.run(
+      { id: "close-11-blocked", method: "tool.tab_close", params: { session_id: "s", tab_id: 11 } },
+      cdp,
+      signal,
+      async () => ({ tab_id: 11 }),
+    ),
+  ).toMatchObject({ code: "permission_denied" });
+});

@@ -2752,6 +2752,8 @@ function canRegionBlockTarget(
   lineageCache: Map<number, Map<string | undefined, VomNode>>,
 ): boolean {
   if (target.id === blocker.id) return false;
+  if (!target.rect || !blocker.rect) return false;
+  if (!rectsOverlap(target.rect, blocker.rect)) return false;
   if (
     target.visualKey === undefined &&
     (target.domAncestorIds?.includes(blocker.id) || blocker.domAncestorIds?.includes(target.id))
@@ -2760,8 +2762,6 @@ function canRegionBlockTarget(
   }
   if (isAncestorOf(parentMap, blocker.id, target.id)) return false;
   if (isAncestorOf(parentMap, target.id, blocker.id)) return false;
-  if (!target.rect || !blocker.rect) return false;
-  if (!rectsOverlap(target.rect, blocker.rect)) return false;
   const paintNodes = comparablePaintNodes(target, blocker, parentMap, nodesById, lineageCache);
   if (!paintNodes) return false;
 
@@ -2935,9 +2935,11 @@ function applyActiveRegionPolicy(
 
   const blockedTargets = new Set<number>();
   for (const target of nodes) {
+    const resolvedTarget = visualSources?.get(target.id) ?? target;
+    if (!resolvedTarget.rect) continue;
     if (target.visualKey === undefined && !isVomReferenceNode(target)) continue;
     const blocked = isBlockedByRegions(
-      visualSources?.get(target.id) ?? target,
+      resolvedTarget,
       candidates,
       parentMap,
       nodesById,
