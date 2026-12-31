@@ -736,10 +736,27 @@ pub(crate) fn random_short_id() -> String {
 
 static STDIN_CONSUMED: AtomicBool = AtomicBool::new(false);
 
-/// Mark stdin as already consumed by CLI input (e.g. `plan --stdin` / `plan --steps -`)
-/// so `BSK_CANCEL_ON_STDIN_CLOSE=1` does not treat input EOF as parent cancellation.
+/// Mark stdin as already consumed by CLI input so `BSK_CANCEL_ON_STDIN_CLOSE=1`
+/// does not treat input EOF as parent cancellation.
 pub(crate) fn mark_stdin_consumed() {
     STDIN_CONSUMED.store(true, Ordering::Relaxed);
+}
+
+/// Read bounded UTF-8 input for commands whose stdin is data rather than a cancellation pipe.
+pub(crate) fn read_bounded_stdin(label: &str) -> anyhow::Result<String> {
+    use std::io::Read;
+    const MAX_STDIN_BYTES: u64 = 1024 * 1024;
+    mark_stdin_consumed();
+    let mut raw = Vec::new();
+    std::io::stdin()
+        .take(MAX_STDIN_BYTES + 1)
+        .read_to_end(&mut raw)
+        .with_context(|| format!("read {label} from stdin"))?;
+    anyhow::ensure!(
+        raw.len() as u64 <= MAX_STDIN_BYTES,
+        "stdin {label} exceeds 1 MiB limit"
+    );
+    String::from_utf8(raw).with_context(|| format!("stdin {label} must be valid UTF-8"))
 }
 
 /// Opt-in control pipe for parent processes that cannot send Ctrl-C (Node on

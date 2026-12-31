@@ -95,6 +95,19 @@ success message separately.
 
 ### Filling fields
 
+Use a positional value or `--value "text"` for inline input, or `--value-stdin`
+to keep the value out of CLI process arguments. Only one value source is allowed.
+For example, in a POSIX shell:
+
+```sh
+bsk fill @e3 --value-stdin --session SID --context CONTEXT_ID < /path/to/value.txt
+```
+
+Stdin is read as UTF-8 up to 1 MiB. Exactly one trailing LF or CRLF is removed;
+empty input, spaces, and all other characters are preserved. To include a final
+newline in the value, supply an additional newline. When stdin is input data,
+`BSK_CANCEL_ON_STDIN_CLOSE=1` does not treat its EOF as cancellation.
+
 `fill` supports enabled, editable text inputs, textareas, and contenteditable
 editor roots, as well as `date`, `time`, `datetime-local`, `month`, and `week`
 inputs. Use browser value formats such as `2026-10-14`, `14:30`,

@@ -7,6 +7,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 新增
 
+- 新增 `bsk fill --value-stdin`，从标准输入而非 CLI 参数读取 UTF-8 值（最多 1 MiB），仅去除一个末尾 LF 或 CRLF，其余字符保持不变。（#544）
 - CLI 和 MCP 录制可选采集 HTTP 请求，将脱敏后的 URL 和关联步骤 ID 写入 `trace.json`（#140）。
 - `bsk diagnostics export --output diagnostics.zip` 可将脱敏后的 CLI 检查结果、daemon 状态和近期日志保存到本地，扩展断开时也可使用。详见[诊断包说明](docs/diagnostics.md)。
 - 新增可重复传入的 `bsk read --attr <NAME>` 简写（如 `bsk read --selector 'main a' --attr href`），无需手写 `--fields-json` 即可读取元素文本与 HTML 属性；同步为 `bsk get-html @eN` 增加位置引用参数支持，并为 `bsk wheel <TARGET> <delta_y>` 增加正负垂直滚动位置参数简写（与 `--delta-y` 兼容）。

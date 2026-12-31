@@ -18,13 +18,11 @@ use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 use std::{
     fmt::Write as _,
-    io::Read,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
 const MAX_STEPS: usize = 20;
-const MAX_STDIN_BYTES: u64 = 1024 * 1024;
 const DEFAULT_WAIT_MS: u64 = 5000;
 /// Checked between steps. A step in flight finishes under its own timeout, because
 /// cutting it short would turn a clean result into an unknown effect.
@@ -282,20 +280,6 @@ fn target_object(target: &str) -> Value {
         "selector"
     };
     json!({ (field): target })
-}
-
-fn read_bounded_stdin() -> anyhow::Result<String> {
-    super::business_rpc::mark_stdin_consumed();
-    let mut raw = Vec::new();
-    std::io::stdin()
-        .take(MAX_STDIN_BYTES + 1)
-        .read_to_end(&mut raw)
-        .context("read plan from stdin")?;
-    ensure!(
-        raw.len() as u64 <= MAX_STDIN_BYTES,
-        "stdin plan exceeds 1 MiB limit"
-    );
-    String::from_utf8(raw).context("stdin plan must be valid UTF-8")
 }
 
 /// Split shell-style quoted lines into action tokens, skipping blank lines and `#` comments.
@@ -736,7 +720,7 @@ fn prepare_with_stdin(
 }
 
 fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
-    prepare_with_stdin(args, flags, read_bounded_stdin)
+    prepare_with_stdin(args, flags, || business_rpc::read_bounded_stdin("plan"))
 }
 
 fn render_plan_human(reply: &Value, session_fallback: &str, full: bool) -> String {

@@ -607,12 +607,16 @@ pub struct FillArgs {
     pub target: Option<String>,
 
     /// Text to type into the element (positional shortcut for `--value`).
-    #[arg(value_name = "VALUE", conflicts_with = "value")]
+    #[arg(value_name = "VALUE", conflicts_with_all = ["value", "value_stdin"])]
     pub value_pos: Option<String>,
 
     /// Text to type into the element.
-    #[arg(long, required_unless_present_any = ["value_pos", "ref_", "selector"])]
+    #[arg(long, required_unless_present_any = ["value_pos", "value_stdin", "ref_", "selector"])]
     pub value: Option<String>,
+
+    /// Read UTF-8 text (up to 1 MiB) from stdin, stripping one final LF or CRLF.
+    #[arg(long, conflicts_with_all = ["value", "value_pos"])]
+    pub value_stdin: bool,
 
     #[arg(long = "ref")]
     pub ref_: Option<String>,
@@ -645,6 +649,28 @@ fn resolve_fill_target_and_value(
     args: &FillArgs,
 ) -> Result<(Option<String>, Option<String>, String), CliError> {
     let explicit_target = args.ref_.is_some() || args.selector.is_some();
+    if args.value_stdin {
+        if explicit_target && args.target.is_some() {
+            return Err(CliError::invalid_params(anyhow::anyhow!(
+                "--value-stdin cannot be combined with a positional value"
+            )));
+        }
+        let (ref_, selector) = split_target(
+            args.target.clone(),
+            args.ref_.clone(),
+            args.selector.clone(),
+        )?;
+        let mut value = super::business_rpc::read_bounded_stdin("fill value")
+            .map_err(CliError::invalid_params)?;
+        // Remove only a conventional line terminator, not whitespace or interior newlines.
+        if value.ends_with('\n') {
+            value.pop();
+            if value.ends_with('\r') {
+                value.pop();
+            }
+        }
+        return Ok((ref_, selector, value));
+    }
     let (positional_target, value) = match (&args.value, &args.value_pos) {
         (Some(v), _) | (None, Some(v)) => (args.target.clone(), v.clone()),
         (None, None) if explicit_target && args.target.is_some() => {
@@ -652,7 +678,7 @@ fn resolve_fill_target_and_value(
         }
         (None, None) => {
             return Err(CliError::invalid_params(anyhow::anyhow!(
-                "missing value: pass `bsk fill <target> <value>` or `--value <value>`"
+                "missing value: pass `bsk fill <target> <value>`, `--value <value>`, or `--value-stdin`"
             )));
         }
     };
