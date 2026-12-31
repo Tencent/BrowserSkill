@@ -1,6 +1,6 @@
 {
   "source": "bsk-protocol",
-  "fingerprint": "fe7ea494d11eee3f90cbabb8c8841c4eef9eea6645529a80ebd5735cc66b4ccc",
+  "fingerprint": "5ba7b0bd673d9ab2f40225110d6135160d75d8aad744e98d36199e156e534353",
   "protocol_version": "2.1",
   "min_compatible_protocol": "2.0",
   "events": [
@@ -253,6 +253,7 @@
     "HoverParams",
     "HoverProbeReport",
     "HoverResult",
+    "HoverTarget",
     "InputFidelity",
     "IntentState",
     "InteractionPolicy",

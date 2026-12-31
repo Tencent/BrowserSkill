@@ -46,6 +46,17 @@ pub enum MouseButton {
 // click
 // ---------------------------------------------------------------------------
 
+/// Element to hover before a click so hover-revealed controls become visible.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct HoverTarget {
+    /// Optional `@e<N>` ref allocated by the last observation. Mutually exclusive with `selector`.
+    #[serde(rename = "ref", alias = "ref_", default, skip_serializing_if = "Option::is_none")]
+    pub ref_: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selector: Option<String>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ClickParams {
@@ -72,6 +83,16 @@ pub struct ClickParams {
     pub ref_: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selector: Option<String>,
+    /// Move the pointer over this element (ref or selector) and wait `hover_settle_ms`
+    /// before resolving the click target. For controls that are only rendered while a
+    /// row is hovered (tree-node "more" icons, inline row actions), the target cannot pass
+    /// the pre-dispatch visibility check otherwise. The hover target must itself be visible.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hover_target: Option<HoverTarget>,
+    /// Wait after moving to `hover_target` so hover-triggered UI can settle (default 200ms).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(range(min = 0))]
+    pub hover_settle_ms: Option<u32>,
     /// Target tab. Defaults to the Agent Window's active tab.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tab_id: Option<i64>,
@@ -575,6 +596,8 @@ mod tests {
             session_id: "abcd".into(),
             ref_: Some("@e3".into()),
             selector: None,
+            hover_target: None,
+            hover_settle_ms: None,
             tab_id: Some(42),
             button: Some(MouseButton::Left),
             click_count: Some(1),

@@ -300,6 +300,8 @@ pub fn dispatch_click(
         session_id: args.session.clone().unwrap_or_default(),
         ref_,
         selector,
+        hover_target: None,
+        hover_settle_ms: None,
         tab_id: args.tab_id,
         button: Some(args.button.into()),
         click_count: Some(args.click_count),

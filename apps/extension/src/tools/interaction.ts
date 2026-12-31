@@ -449,11 +449,64 @@ export async function handleClick(
       clickVisualPoint(ctx, target, params, deps, consumed, input.markSent),
     );
   }
+  if (params.hover_target) {
+    // Hover-revealed controls (tree-node "more" icons, inline row actions) fail the
+    // pre-dispatch visibility check because they are `display:none` until the row is
+    // hovered. Move the pointer over the hover target first, let the UI settle, then
+    // resolve the click target against the live DOM — all inside one input transaction.
+    return withInputReady(ctx, target.tabId, readiness, async (input) => {
+      const hovered = await hoverBeforeClick(ctx, target, params, deps, input.markSent);
+      if (hovered) return hovered;
+      const resolved = await resolveActionTarget(deps.cdp, ctx, target, params, "click");
+      if (isRpcError(resolved)) return resolved;
+      return clickResolvedTarget(ctx, resolved, params, deps, input.markSent);
+    });
+  }
   const resolved = await resolveActionTarget(deps.cdp, ctx, target, params, "click");
   if (isRpcError(resolved)) return resolved;
   return withInputReady(ctx, target.tabId, readiness, (input) =>
     clickResolvedTarget(ctx, resolved, params, deps, input.markSent),
   );
+}
+
+const DEFAULT_HOVER_TARGET_SETTLE_MS = 200;
+
+/** Move the pointer over `params.hover_target` so hover-revealed UI is rendered before the click resolves its target. */
+async function hoverBeforeClick(
+  ctx: SessionContext,
+  target: ResolvedTargetTab,
+  params: ClickParams,
+  deps: InteractionDeps,
+  markSent?: () => void,
+): Promise<RpcError | null> {
+  const hoverParams: HoverParams = {
+    session_id: params.session_id,
+    tab_id: params.tab_id ?? target.tabId,
+    ...(params.hover_target!.ref !== undefined ? { ref: params.hover_target!.ref } : {}),
+    ...(params.hover_target!.selector !== undefined
+      ? { selector: params.hover_target!.selector }
+      : {}),
+    settle_ms: params.hover_settle_ms ?? DEFAULT_HOVER_TARGET_SETTLE_MS,
+    timeout_ms: params.timeout_ms,
+  };
+  const node = await resolveBackendNode(deps.cdp, ctx, target, hoverParams, "hover");
+  if (isRpcError(node))
+    return {
+      ...node,
+      message: `hover_target failed before click: ${node.message ?? ""}`.trim(),
+      data: { ...node.data, effect_state: "none" },
+    };
+  const hovered = await hoverResolvedNode(ctx, target, hoverParams, node, deps, {
+    markSent: markSent ?? (() => {}),
+  });
+  if (isRpcError(hovered)) {
+    return {
+      ...hovered,
+      message: `hover_target failed before click: ${hovered.message ?? ""}`.trim(),
+      data: { ...hovered.data, effect_state: "none" },
+    };
+  }
+  return null;
 }
 
 export async function clickResolvedTarget(
@@ -702,7 +755,6 @@ export async function handleHover(
   if (isRpcError(target)) return target;
   const denied = enforceAgentWindow(ctx, target, "hover");
   if (denied) return denied;
-  const dialogCursor = markDialogCursor(deps.cdp, target.tabId);
 
   const node = await resolveBackendNode(deps.cdp, ctx, target, params, "hover");
   if (isRpcError(node)) return node;
@@ -712,7 +764,22 @@ export async function handleHover(
   // Do not pass preserveWindowFocus here: mouseMoved does not activate unfocused
   // Linux windows, whereas temporarily unselecting and re-selecting the tab fires
   // mouseout/mouseleave and collapses CSS `:hover` and JS hover menus before return.
-  return withInputReady(ctx, target.tabId, { ...deps, deadline }, async (input) => {
+  return withInputReady(ctx, target.tabId, { ...deps, deadline }, (input) =>
+    hoverResolvedNode(ctx, target, params, node, deps, input),
+  );
+}
+
+/** Pointer move + settle over an already resolved node. Shared by tool.hover and click{hover_target}. */
+async function hoverResolvedNode(
+  ctx: SessionContext,
+  target: ResolvedTargetTab,
+  params: HoverParams,
+  node: Exclude<Awaited<ReturnType<typeof resolveBackendNode>>, RpcError>,
+  deps: InteractionDeps,
+  input: { markSent: () => void },
+): Promise<HoverResult | RpcError> {
+  const dialogCursor = markDialogCursor(deps.cdp, target.tabId);
+  {
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
     const geometry = await resolveNodeGeometry(deps.cdp, target.tabId, node.handle, {
       scrollIntoView: true,
@@ -794,7 +861,7 @@ export async function handleHover(
       x: centre.x,
       y: centre.y,
     });
-  });
+  }
 }
 
 interface OverlayHitInspection {

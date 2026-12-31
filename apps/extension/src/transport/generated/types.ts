@@ -180,6 +180,7 @@ export type { HelpTarget } from './input';
 export type { HoverParams } from './input';
 export type { HoverProbeReport } from './output';
 export type { HoverResult } from './output';
+export type { HoverTarget } from './input';
 export type { InputFidelity } from './output';
 export type { IntentState } from './output';
 export type { InteractionPolicy } from './output';
