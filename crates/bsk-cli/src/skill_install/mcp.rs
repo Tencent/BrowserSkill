@@ -9,7 +9,7 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Value, json};
 
-use super::harness::HarnessId;
+use super::harness::{HarnessId, claude_config_dir};
 
 #[derive(Debug, Serialize)]
 pub struct McpInstallResult {
@@ -43,7 +43,12 @@ fn install_at(
         .context("bsk executable path is not valid Unicode")?;
     let (path, is_toml) = match harness {
         HarnessId::Codex => (codex_home.join("config.toml"), true),
-        HarnessId::ClaudeCode => (home.join(".claude.json"), false),
+        HarnessId::ClaudeCode => (
+            claude_config_dir(home)
+                .unwrap_or_else(|| home.to_path_buf())
+                .join(".claude.json"),
+            false,
+        ),
         HarnessId::Cursor => (home.join(".cursor/mcp.json"), false),
         _ => bail!("MCP setup is not supported for {}", harness.cli_name()),
     };

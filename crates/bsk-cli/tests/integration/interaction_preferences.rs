@@ -24,6 +24,7 @@ fn command(home: &Path, args: &[&str]) -> Command {
         .args(args)
         .env("BSK_HOME", home)
         .env("HOME", home)
+        .env("CLAUDE_CONFIG_DIR", home.join(".claude"))
         .env("USERPROFILE", home)
         .env("BSK_REQUEST_HELP", "off")
         .env("BSK_AUTO_START", "0")
