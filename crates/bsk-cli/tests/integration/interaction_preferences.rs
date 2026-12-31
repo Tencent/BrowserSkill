@@ -133,7 +133,7 @@ async fn start_with_protocol(protocol: &str) -> (tempfile::TempDir, Child, Ws) {
 }
 
 #[tokio::test]
-async fn fill_preserves_stdin_and_inline_values_through_the_daemon() {
+async fn fill_stdin_strips_one_line_ending_and_preserves_inline_values() {
     let (temp, mut daemon, mut ws) =
         start_with_protocol(bsk::daemon::state::PROTOCOL_VERSION).await;
     let start = command(temp.path(), &["session", "start", "--json"])
@@ -149,27 +149,55 @@ async fn fill_preserves_stdin_and_inline_values_through_the_daemon() {
     let started = successful_json(&output(start).await);
     let session = started["session_id"].as_str().unwrap();
 
-    for value in ["", "  private-填充🔒\r\nsecond line\n"] {
-        for from_stdin in [true, false] {
-            let mut args = vec!["fill", "@e3", "--session", session];
+    // A raw one-line password produced by echo or a normal CRLF text file
+    // must arrive without the terminator; a multiline field must retain the
+    // other newlines and whitespace. Existing argv inputs remain unchanged.
+    for (input, expected) in [
+        ("", ""),
+        ("\n", ""),
+        ("test-value\n", "test-value"),
+        ("test-value\r\n", "test-value"),
+        ("test-value\r", "test-value\r"),
+        (
+            "  test-填充🔒\r\nsecond line\n\n",
+            "  test-填充🔒\r\nsecond line\n",
+        ),
+    ] {
+        for (target, from_stdin) in [
+            (vec!["@e3"], true),
+            (vec!["--ref", "@e3"], true),
+            (vec!["--selector", "#field"], true),
+            (vec!["@e3", "--value", input], false),
+            (vec!["@e3", input], false),
+            (vec!["--ref", "@e3", input], false),
+        ] {
+            let mut args = vec!["fill", "--session", session];
+            let is_selector = target.contains(&"--selector");
+            args.extend(target);
             if from_stdin {
                 args.extend(["--value-stdin", "--no-clear"]);
-            } else {
-                args.extend(["--value", value]);
             }
-            let mut fill = command(temp.path(), &args)
-                .stdin(Stdio::piped())
-                .spawn()
-                .unwrap();
-            let mut stdin = fill.stdin.take().unwrap();
+            let mut cmd = command(temp.path(), &args);
             if from_stdin {
-                stdin.write_all(value.as_bytes()).await.unwrap();
+                // EOF is data, even when the parent cancellation setting is enabled.
+                cmd.env("BSK_CANCEL_ON_STDIN_CLOSE", "1")
+                    .stdin(Stdio::piped());
             }
-            drop(stdin);
+            let mut fill = cmd.spawn().unwrap();
+            if from_stdin {
+                let mut stdin = fill.stdin.take().unwrap();
+                stdin.write_all(input.as_bytes()).await.unwrap();
+                drop(stdin);
+            }
             let request = next_request(&mut ws, Method::ToolFill).await;
             let params = request.params.as_ref().unwrap();
+            let value = if from_stdin { expected } else { input };
             assert_eq!(params["value"], value);
-            assert_eq!(params["ref"], "@e3");
+            if is_selector {
+                assert_eq!(params["selector"], "#field");
+            } else {
+                assert_eq!(params["ref"], "@e3");
+            }
             assert_eq!(
                 params["clear_before"],
                 if from_stdin {
@@ -185,7 +213,7 @@ async fn fill_preserves_stdin_and_inline_values_through_the_daemon() {
             )
             .await;
             let result = output(fill).await;
-            assert!(result.status.success(), "{:?}", result);
+            assert!(result.status.success(), "{result:?}");
             let stdout = String::from_utf8_lossy(&result.stdout);
             assert_eq!(
                 stdout.trim_end(),
@@ -194,15 +222,65 @@ async fn fill_preserves_stdin_and_inline_values_through_the_daemon() {
                     value.encode_utf16().count()
                 )
             );
-            if !value.is_empty() {
-                assert!(!stdout.contains("private-"));
-                assert!(!String::from_utf8_lossy(&result.stderr).contains("private-"));
-            }
+            assert!(!stdout.contains("test-value"));
+            assert!(!String::from_utf8_lossy(&result.stderr).contains("test-value"));
         }
     }
     drop(ws);
     daemon.kill().await.unwrap();
     daemon.wait().await.unwrap();
+}
+
+#[tokio::test]
+async fn fill_stdin_rejects_input_errors_before_daemon_start() {
+    let temp = tempfile::tempdir().unwrap();
+    for (input, expected) in [
+        (vec![0xff], "valid UTF-8"),
+        (vec![b'x'; 1024 * 1024 + 1], "1 MiB limit"),
+    ] {
+        let mut child = command(temp.path(), &["fill", "@e3", "--value-stdin"])
+            .stdin(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(&input).await.unwrap();
+        drop(stdin);
+        let result = output(child).await;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        assert!(
+            String::from_utf8_lossy(&result.stderr).contains(expected),
+            "{result:?}"
+        );
+        assert!(!temp.path().join("daemon.json").exists());
+    }
+}
+
+#[tokio::test]
+async fn fill_stdin_rejects_other_value_sources_and_missing_target() {
+    let temp = tempfile::tempdir().unwrap();
+    for args in [
+        vec!["fill", "@e3", "--value-stdin", "--value", "test-value"],
+        vec!["fill", "@e3", "test-value", "--value-stdin"],
+        vec!["fill", "--ref", "@e3", "test-value", "--value-stdin"],
+        vec![
+            "fill",
+            "--selector",
+            "#field",
+            "test-value",
+            "--value-stdin",
+        ],
+        vec!["fill", "--value-stdin"],
+    ] {
+        let child = command(temp.path(), &args).spawn().unwrap();
+        let result = output(child).await;
+        assert_eq!(result.status.code(), Some(1), "{result:?}");
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            stderr.contains("--value-stdin") || stderr.contains("missing target"),
+            "{result:?}"
+        );
+        assert!(!temp.path().join("daemon.json").exists());
+    }
 }
 
 #[tokio::test]

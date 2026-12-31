@@ -58,7 +58,7 @@ const TRADITIONAL_ONLY = new Set(
  * curves (which would treat `navigation` on a non-English page as foreign).
  */
 const VOM_WORDS = new Map<string, number>();
-for (const word of "alert article banner button canvas cell checkbox checked complementary ctx definition dialog directory disabled document empty feed figure filled first focus form generic grid group heading hover iframe img layers link list main menu mixed more navigation nodes none option page paragraph placeholder presentation radio region row scrollbar search section separator slider status switch tab table term textarea textbox toolbar tooltip tree unchecked view vom".split(
+for (const word of "alert article banner button canvas cell checkbox checked complementary ctx definition dialog directory disabled document empty feed figure filled first focus form generic grid group heading hover iframe img layers link list main menu mixed more navigation nodes none option page paragraph placeholder presentation radio readonly region row scrollbar search section separator slider status switch tab table term textarea textbox toolbar tooltip tree unchecked view vom".split(
   " ",
 ))
   VOM_WORDS.set(word, 1);

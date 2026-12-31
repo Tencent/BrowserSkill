@@ -1,0 +1,142 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "additionalProperties": false,
+  "definitions": {
+    "EnhanceTabManifest": {
+      "properties": {
+        "private_window_count": {
+          "default": 0,
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "tabs": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/EnhanceTabRecord"
+          },
+          "type": "array"
+        },
+        "windows": {
+          "default": [],
+          "items": {
+            "$ref": "#/definitions/EnhanceWindowRecord"
+          },
+          "type": "array"
+        }
+      },
+      "type": "object"
+    },
+    "EnhanceTabRecord": {
+      "properties": {
+        "active": {
+          "default": false,
+          "type": "boolean"
+        },
+        "borrowed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "controlled": {
+          "default": false,
+          "type": "boolean"
+        },
+        "group_id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "origin_window_id": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "pinned": {
+          "default": false,
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "tab_id": {
+          "format": "int64",
+          "type": "integer"
+        },
+        "url": {
+          "type": "string"
+        },
+        "window_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "tab_id",
+        "window_id",
+        "url"
+      ],
+      "type": "object"
+    },
+    "EnhanceWindowRecord": {
+      "properties": {
+        "focused": {
+          "default": false,
+          "type": "boolean"
+        },
+        "height": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "incognito": {
+          "default": false,
+          "type": "boolean"
+        },
+        "session_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "width": {
+          "format": "int64",
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "window_id": {
+          "format": "int64",
+          "type": "integer"
+        }
+      },
+      "required": [
+        "window_id"
+      ],
+      "type": "object"
+    }
+  },
+  "properties": {
+    "enhance_id": {
+      "type": "string"
+    },
+    "manifest": {
+      "$ref": "#/definitions/EnhanceTabManifest"
+    }
+  },
+  "required": [
+    "enhance_id",
+    "manifest"
+  ],
+  "title": "EnhanceRecoverParams",
+  "type": "object"
+}

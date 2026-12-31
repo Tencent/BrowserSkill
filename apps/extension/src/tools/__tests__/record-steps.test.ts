@@ -3,6 +3,7 @@ import { rootEventSource, type TabEventSource } from "@/browser-driver/frame-han
 import {
   RECORD_CANCEL,
   RECORD_FINISH,
+  RECORD_QUERY,
   RECORD_START,
   RECORD_STEP,
   RECORD_STOP,
@@ -10,9 +11,11 @@ import {
 import { SessionManager } from "@/session-manager/manager";
 import { type CdpRunner, createStubCdpRunner } from "@/tools/shared";
 import { EXTENSION_VERSION } from "@/transport/handshake";
+import { validateToolResult } from "@/transport/protocol";
 import type { RecordStopResult, TraceV3 } from "@/transport/types";
 import {
   attachRecordFinishListener,
+  attachRecordQueryListener,
   attachRecordStepListener,
   handleRecordStart as rawHandleRecordStart,
   handleRecordStop as rawHandleRecordStop,
@@ -120,6 +123,7 @@ function axTree(rootName: string, controls: string[] = []): unknown {
 }
 
 type FakeCdp = CdpRunner & {
+  emitEvent(tabId: number, method: string, params: unknown): void;
   /** Simulate captures racing a document swap. */
   setCaptureFailure(failing: boolean): void;
   /** Keep the page reporting DOM churn for this long, as a slow render would. */
@@ -146,6 +150,7 @@ function makeFakeCdp(
     "Page.getFrameTree": () => ({
       frameTree: { frame: { id: "frame-1", loaderId: "loader-before" } },
     }),
+    "Page.createIsolatedWorld": () => ({ executionContextId: 1 }),
     "Page.navigate": () => {
       for (const listener of [...events]) {
         listener(rootEventSource(TAB_ID), "Page.lifecycleEvent", {
@@ -161,7 +166,8 @@ function makeFakeCdp(
     }),
     "Runtime.evaluate": (params: unknown) => {
       const expression = String((params as { expression?: string })?.expression ?? "");
-      if (!expression.includes("__bskRecordQuiet")) return { result: { value: "complete" } };
+      if (expression.includes("tokens.delete")) return { result: { value: true } };
+      if (!expression.includes("bsk.record.quiet")) return { result: { value: "complete" } };
       const idleMs = Date.now() >= busyUntil ? LONG_IDLE_MS : 0;
       return { result: { value: { idleMs, readyState: "complete" } } };
     },
@@ -188,6 +194,9 @@ function makeFakeCdp(
       busyUntil = Date.now() + ms;
     },
     trackSessionTab: () => {},
+    emitEvent: (tabId: number, method: string, params: unknown) => {
+      for (const listener of [...events]) listener(rootEventSource(tabId), method, params);
+    },
     onEvent: (_tabId: number, handler: EventListener) => {
       events.push(handler);
       return {
@@ -292,7 +301,7 @@ function runtimeOnMessageEmit(
   const sendResponse = vi.fn();
   chromeApi.runtimeOnMessage.emit(
     { type: RECORD_STEP, requestId, producerId, sequence, step },
-    { tab: { id: tabId, active } } as chrome.runtime.MessageSender,
+    { tab: { id: tabId, active }, frameId: 0 } as chrome.runtime.MessageSender,
     sendResponse,
   );
   return sendResponse;
@@ -357,11 +366,97 @@ describe("recorded user steps reach the exported trace", () => {
 
     expect(trace.recorder.bsk).toBe(EXTENSION_VERSION);
     expect(trace.steps).toHaveLength(1);
+    expect(trace).not.toHaveProperty("requests");
     const [step] = trace.steps;
     expect(step?.op).toBe("click");
     expect(step?.state).toBeTruthy();
     expect(step?.result.state).toBeTruthy();
     expect(trace.states.length).toBeGreaterThan(0);
+  });
+
+  it("exports requests by action time even when CDP and content messages arrive out of order", async () => {
+    const chromeApi = installChrome();
+    const manager = fakeManager();
+    const cdp = makeFakeCdp();
+    const tabsApi = makeTabsApi();
+    let requestId = "";
+    const sendToTab = vi.fn(
+      async (_tabId: number, message: { type: string; requestId: string }) => {
+        if (message.type === RECORD_START) requestId = message.requestId;
+        return { ok: true };
+      },
+    );
+    const deps = { tabsApi, sendToTab, cdp };
+    const started = await handleRecordStart(
+      manager,
+      { ...RECORD_START_V3, capture_network: true },
+      deps,
+    );
+    expect(started).toEqual({ tab_id: TAB_ID, recording: true });
+    attachRecordStepListener({ tabsApi, sendToTab });
+
+    const epoch = Date.now() - 100;
+    const request = (
+      id: string,
+      offset: number,
+      frameId = "frame-1",
+      tabId = TAB_ID,
+      documentURL = START_URL,
+      type = "Fetch",
+    ) => {
+      cdp.emitEvent(tabId, "Network.requestWillBeSent", {
+        requestId: id,
+        wallTime: (epoch + offset) / 1_000,
+        type,
+        frameId,
+        documentURL,
+        request: { method: "POST", url: new URL(id, START_URL).href },
+      });
+    };
+    const click = (offset: number) =>
+      runtimeOnMessageEmit(chromeApi, requestId, {
+        op: "click",
+        captured_at_ms: epoch + offset,
+        page_url: START_URL,
+        target: { role: "button", name: "Submit", tag: "button" },
+      });
+
+    request("background", 0);
+    request("search", 20);
+    click(10);
+    click(30);
+    request("save", 40);
+    request("other-frame", 50, "frame-2");
+    request("other-tab", 60, "frame-1", TAB_ID + 1);
+    cdp.emitEvent(TAB_ID, "Page.navigatedWithinDocument", {
+      frameId: "frame-1",
+      url: `${START_URL}results`,
+    });
+    request("spa-fetch", 110, "frame-1", TAB_ID, `${START_URL}results`);
+    request("full-navigation", 120, "frame-1", TAB_ID, `${START_URL}results`, "Document");
+    request("new-document-fetch", 130, "frame-1", TAB_ID, `${START_URL}results`);
+    for (let i = 0; i < 995; i++) request(`background-${i}`, 1_000 + i);
+    for (const [id, status] of [
+      ["save", 500],
+      ["search", 200],
+    ] as const) {
+      cdp.emitEvent(TAB_ID, "Network.responseReceived", { requestId: id, response: { status } });
+    }
+
+    const stopped = await handleRecordStop(manager, { session_id: "abcd" }, deps);
+    expect(validateToolResult("tool.record_stop", stopped)).toBeUndefined();
+    const trace = asTraceV3((stopped as RecordStopResult).trace);
+    expect(trace.requests).toHaveLength(1_000);
+    expect(trace.requests_dropped).toBe(2);
+    expect(trace.requests?.slice(0, 7)).toEqual([
+      { step_id: null, method: "POST", url: `${START_URL}background`, status: null },
+      { step_id: 1, method: "POST", url: `${START_URL}search`, status: 200 },
+      { step_id: 2, method: "POST", url: `${START_URL}save`, status: 500 },
+      { step_id: null, method: "POST", url: `${START_URL}other-frame`, status: null },
+      { step_id: 2, method: "POST", url: `${START_URL}spa-fetch`, status: null },
+      { step_id: 2, method: "POST", url: `${START_URL}full-navigation`, status: null },
+      { step_id: null, method: "POST", url: `${START_URL}new-document-fetch`, status: null },
+    ]);
   });
 
   it("keeps a fill followed by a click in recorded order", async () => {
@@ -1206,6 +1301,7 @@ describe("recorded user steps reach the exported trace", () => {
         await stopReleased;
         return false;
       }),
+      cleanup: vi.fn(async () => {}),
       cancel: vi.fn(),
     };
     const deps = { tabsApi, sendToTab, cdp: makeFakeCdp(), frameCoordinator };
@@ -1541,6 +1637,7 @@ describe("recorded user steps reach the exported trace", () => {
         }),
       ),
       stop: vi.fn(async () => true),
+      cleanup: vi.fn(async () => {}),
       cancel: vi.fn(),
     };
     const deps = { tabsApi, sendToTab, cdp: makeFakeCdp(), frameCoordinator };
@@ -1582,6 +1679,7 @@ describe("recorded user steps reach the exported trace", () => {
       armTab: vi.fn(async () => true),
       sourceFor: vi.fn(() => null),
       stop: vi.fn(async () => false),
+      cleanup: vi.fn(async () => {}),
       cancel: vi.fn(),
     };
     const deps = {
@@ -1907,5 +2005,127 @@ describe("recorded user steps reach the exported trace", () => {
       ),
     ).toBe(true);
     expect(bypassOverlay).toHaveBeenCalledWith(99, false);
+  });
+
+  it("replies { active: false } to RECORD_QUERY when recording is winding down or rearm fails", async () => {
+    const { runtimeOnMessage } = installChrome();
+    const manager = fakeManager();
+    const tabsApi = makeTabsApi();
+    let releaseStop!: () => void;
+    const sendToTab = vi.fn(async (_tabId: number, message: { type?: string }) => {
+      if (message.type === RECORD_STOP) {
+        await new Promise<void>((resolve) => {
+          releaseStop = resolve;
+        });
+      }
+      return { ok: true };
+    });
+    const cdp = makeFakeCdp();
+    const detachQuery = attachRecordQueryListener({ tabsApi, sendToTab, cdp });
+
+    try {
+      const started = await handleRecordStart(manager, RECORD_START_V3, {
+        tabsApi,
+        sendToTab,
+        cdp,
+      });
+      expect("code" in started).toBe(false);
+
+      // Begin stopping so `recording.finishAttempt` is in progress (winding down).
+      const stopping = handleRecordStop(
+        manager,
+        { session_id: "abcd" },
+        {
+          tabsApi,
+          sendToTab,
+          cdp,
+        },
+      );
+      await vi.waitFor(() => expect(releaseStop).toBeTypeOf("function"));
+
+      const queryReply = vi.fn();
+      runtimeOnMessage.emit(
+        { type: RECORD_QUERY },
+        { tab: { id: TAB_ID, active: true } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+        queryReply,
+      );
+      await vi.waitFor(() => expect(queryReply).toHaveBeenCalledWith({ active: false }));
+
+      releaseStop();
+      const stopped = await stopping;
+      expect("code" in stopped).toBe(false);
+    } finally {
+      detachQuery();
+    }
+  });
+
+  it("retires provisional recording and cancels tabs recovered via RECORD_QUERY when startup aborts", async () => {
+    const { runtimeOnMessage } = installChrome();
+    const manager = fakeManager();
+    const tabsApi = makeTabsApi();
+    const abort = new AbortController();
+    let releaseNav!: () => void;
+    const sendToTab = vi.fn(async () => ({ ok: true }));
+    const baseCdp = makeFakeCdp();
+    const cdp = {
+      ...baseCdp,
+      send: vi.fn(async (tabId: number, method: string, params?: Record<string, unknown>) => {
+        if (method === "Page.navigate") {
+          await new Promise<void>((resolve) => {
+            releaseNav = resolve;
+          });
+          return { frameId: "f1" };
+        }
+        return baseCdp.send(tabId, method, params);
+      }) as typeof baseCdp.send,
+    };
+    const detachQuery = attachRecordQueryListener({ tabsApi, sendToTab, cdp });
+
+    try {
+      const starting = rawHandleRecordStart(manager, RECORD_START_V3, {
+        tabsApi,
+        sendToTab,
+        cdp,
+        signal: abort.signal,
+      });
+      await vi.waitFor(() => expect(releaseNav).toBeTypeOf("function"));
+
+      // Destination page queries while startup navigation is still pending and mounts the overlay.
+      const queryReply = vi.fn();
+      runtimeOnMessage.emit(
+        { type: RECORD_QUERY },
+        { tab: { id: TAB_ID, active: true } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+        queryReply,
+      );
+      await vi.waitFor(() =>
+        expect(queryReply).toHaveBeenCalledWith(
+          expect.objectContaining({ active: true, requestId: expect.any(String) }),
+        ),
+      );
+      const recoveredRequestId = queryReply.mock.calls[0]?.[0]?.requestId as string;
+
+      // Startup is cancelled before navigation finishes.
+      abort.abort();
+      releaseNav();
+      const result = await starting;
+      expect(result).toMatchObject({ code: "cancelled" });
+
+      // The provisional recording must send RECORD_CANCEL to the tab that mounted via RECORD_QUERY.
+      expect(sendToTab).toHaveBeenCalledWith(TAB_ID, {
+        type: RECORD_CANCEL,
+        requestId: recoveredRequestId,
+      });
+
+      // Subsequent RECORD_QUERY sees no active recording.
+      const afterReply = vi.fn();
+      runtimeOnMessage.emit(
+        { type: RECORD_QUERY },
+        { tab: { id: TAB_ID, active: true } as chrome.tabs.Tab } as chrome.runtime.MessageSender,
+        afterReply,
+      );
+      await vi.waitFor(() => expect(afterReply).toHaveBeenCalledWith({ active: false }));
+    } finally {
+      detachQuery();
+    }
   });
 });

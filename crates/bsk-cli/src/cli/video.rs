@@ -393,12 +393,28 @@ pub(crate) fn run_command_with_rpc(
     }
 }
 
+pub(crate) fn preflight_command(command: &VideoCommand) -> Result<(), CliError> {
+    match command {
+        VideoCommand::Stop(args) => {
+            if let Some(out) = &args.out {
+                atomic_output::preflight_destination(out)?;
+            }
+        }
+        VideoCommand::Save(args) => {
+            atomic_output::preflight_destination(&args.out)?;
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
 pub fn dispatch(
     cmd: VideoCmd,
     ctx: &business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
     ctx.prepare_params(&Method::ToolVideo, Some(json!({})))?;
+    preflight_command(&cmd.command)?;
     let scope_override = match &cmd.command {
         VideoCommand::Start(args) => args.scope.clone(),
         _ => None,
@@ -406,12 +422,17 @@ pub fn dispatch(
     let op_ctx = ctx.with_scope(scope_override.as_deref());
     let sock = super::ensure_daemon::ensure_daemon()?.sock_path;
     let (value, failed) = run_command_with_rpc(cmd.command, |params| {
+        let timeout = if matches!(params, VideoParams::Start { .. }) {
+            std::time::Duration::from_secs(160)
+        } else {
+            TOOL_IPC_TIMEOUT
+        };
         op_ctx.call(
             sock.clone(),
             "video",
             Method::ToolVideo,
             Some(params),
-            TOOL_IPC_TIMEOUT,
+            timeout,
         )
     })?;
     if matches!(format, Format::Json) {
@@ -456,11 +477,16 @@ fn render(recording: &VideoRecording, out: Option<&Path>, format: Format) -> Res
         );
     } else {
         println!(
-            "{} · {:?} · {:.1}s · {} bytes",
+            "{} · {:?} · {:.1}s · {} bytes{}",
             recording.recording_id,
             recording.state,
             recording.duration_ms as f64 / 1000.0,
-            recording.byte_size
+            recording.byte_size,
+            if recording.degraded == Some(true) {
+                " · degraded"
+            } else {
+                ""
+            }
         );
         if let Some(reason) = &recording.stop_reason {
             println!(
@@ -471,8 +497,12 @@ fn render(recording: &VideoRecording, out: Option<&Path>, format: Format) -> Res
         if let Some(path) = out {
             println!("saved: {}", path.display());
         } else if recording.state == VideoState::Ready {
+            let ext = match recording.format.as_deref() {
+                Some("webm") => "webm",
+                _ => "mp4",
+            };
             println!(
-                "Waiting to save: bsk video save --recording {} --out <file.mp4>",
+                "Waiting to save: bsk video save --recording {} --out <file.{ext}>",
                 recording.recording_id
             );
         }

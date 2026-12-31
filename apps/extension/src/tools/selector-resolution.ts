@@ -471,10 +471,13 @@ export async function resolveMainDocumentSelector(
     if (isAbortError(err)) {
       return { code: "cancelled", message: `${options.toolName} aborted` };
     }
-    return {
-      code: "cdp_failed",
-      message: err instanceof Error ? err.message : String(err),
-    };
+    const message = err instanceof Error ? err.message : String(err);
+    // Chrome answers DOM.querySelector(All) with this fixed text when the
+    // selector does not parse, e.g. Playwright's `:has-text()` or `text=`.
+    if (message.includes("DOM Error while querying")) {
+      return { code: "invalid_params", message: `Invalid CSS selector: ${selector}` };
+    }
+    return { code: "cdp_failed", message };
   }
 }
 

@@ -1,4 +1,15 @@
-import type { ChromiumCdp } from "@/browser-driver/chromium-cdp";
+import type { CdpRunner } from "@/tools/shared";
+
+export type TaskPreviewCdp = Pick<CdpRunner, "send" | "getAttachmentId"> & {
+  getSessionClaimId(sessionId: string, tabId: number): object | undefined;
+  acquireBackgroundExecution(sessionId: string, tabId: number): Promise<void>;
+  releaseSessionTab(
+    sessionId: string,
+    tabId: number,
+    options?: { ifClaim?: object },
+  ): Promise<void>;
+};
+
 import type { SessionContext } from "@/session-manager/manager";
 import { isAgentControlledTab, type SessionManager } from "@/session-manager/manager";
 import {
@@ -13,7 +24,7 @@ const PREVIEW_WIDTH = 640;
 const previews = new WeakMap<object, Promise<unknown>>();
 export function captureTaskPreview(
   manager: SessionManager,
-  cdp: ChromiumCdp,
+  cdp: TaskPreviewCdp,
   sessionId: string,
 ): Promise<unknown> {
   const task = manager.get(sessionId);
@@ -77,7 +88,7 @@ export function focusTask(manager: SessionManager, sessionId: string) {
 
 async function capture(
   manager: SessionManager,
-  cdp: ChromiumCdp,
+  cdp: TaskPreviewCdp,
   sessionId: string,
   op: UiOperation,
   task: SessionContext,
@@ -117,7 +128,7 @@ const capturesInFlight = new WeakMap<
   Map<number, { attachment: string | undefined; shot: Promise<{ data: string }> }>
 >();
 async function captureViewport(
-  cdp: ChromiumCdp,
+  cdp: TaskPreviewCdp,
   tabId: number,
   signal: AbortSignal,
 ): Promise<{ data: string }> {

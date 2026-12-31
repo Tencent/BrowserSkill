@@ -9,7 +9,7 @@ import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { validateSkillDirectory } from "./lib/validate-skill.mjs";
+import { CANONICAL_SKILL_MAX_ENTRY_BYTES, validateSkillDirectory } from "./lib/validate-skill.mjs";
 
 const repoRoot = fileURLToPath(new URL("../", import.meta.url));
 const pkgDir = join(repoRoot, "packages", "dsh-plugin-browserskill");
@@ -43,7 +43,7 @@ try {
   execFileSync("tar", ["-xzf", join(temp, archive.filename), "-C", temp]);
   const unpacked = join(temp, "package");
 
-  const options = { maxEntryBytes: 2_000 };
+  const options = { maxEntryBytes: CANONICAL_SKILL_MAX_ENTRY_BYTES };
   const canonical = validateSkillDirectory(canonicalSkillDir, options);
   const packed = validateSkillDirectory(join(unpacked, "skill"), options);
   assert.deepEqual(

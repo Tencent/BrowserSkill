@@ -72,7 +72,7 @@ belongs in its own call after reading the state, unless `expect` protects its fa
 
 ## Limits
 
-- Steps share one control context, which requires target policy and daemon protocol 1.8.
+- Steps share one control context, which requires target policy (supported by protocol 2.0 peers).
   Under strict policy a context authorizes one action, so a plan stops after its first step.
 - A strict observation authorizes one action on the page as observed, so only the first
   step may be untargeted, and it needs `--observation`.

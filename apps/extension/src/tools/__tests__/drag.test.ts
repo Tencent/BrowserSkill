@@ -184,3 +184,22 @@ it("refuses a long gesture before input when overlay passthrough cannot cover it
   expect(action).not.toHaveBeenCalled();
   expect(passthrough).toBe(false);
 });
+
+it("forwards AbortSignal to the overlay hit probe in withClickOverlay", async () => {
+  const send = vi.fn(async () => ({ result: { value: "clear" } })) as CdpRunner["send"];
+  const cdp = createStubCdpRunner({ send });
+  const abort = new AbortController();
+  const res = await withClickOverlay(
+    4,
+    { x: 10, y: 20 },
+    {
+      cdp,
+      signal: abort.signal,
+    },
+    async () => ({ done: true }),
+    false,
+    1000,
+  );
+  expect(res).toEqual({ done: true });
+  expect(send).toHaveBeenCalledWith(4, "Runtime.evaluate", expect.anything(), abort.signal);
+});

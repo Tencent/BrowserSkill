@@ -97,9 +97,11 @@ export async function handleScrollTo(
     send: <T>(tabId: number, method: string, args?: object, sig?: AbortSignal) =>
       sendFrame<T>(toRootFrameHandle(tabId), method, args, sig ? { signal: sig } : undefined),
     sendToFrame: sendFrame,
-    ensureAttachedToUrl: async (tabId, expectedUrl) => {
+    ensureAttachedToUrl: async (tabId, expectedUrl, sig) => {
       checkActive();
-      await deps.cdp.ensureAttachedToUrl(tabId, expectedUrl);
+      const combined =
+        sig && deps.signal ? AbortSignal.any([sig, deps.signal]) : (sig ?? deps.signal);
+      await deps.cdp.ensureAttachedToUrl(tabId, expectedUrl, combined);
       checkActive();
     },
     getMainFrameHandle: async (tabId, sig) => {
@@ -137,25 +139,30 @@ export async function handleScrollTo(
     checkActive();
     if (isRpcError(node)) return node;
     deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-    return await withInputReady(ctx, target.tabId, { ...deps, deadline }, async () => {
-      const scrollError = await scrollElementAndFramesIntoView(cdp, target.tabId, node.handle);
-      checkActive();
-      if (scrollError) return scrollError;
-      const bounds = await scrollVisibleBounds(cdp, target.tabId, node.handle, deadline);
-      checkActive();
-      if (!bounds)
-        return rpcError(
-          "permission_denied",
-          "element_not_visible",
-          "scroll-to target has no visible area",
-        );
-      return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
-        tab_id: target.tabId,
-        used_ref: node.usedRef,
-        used_selector: node.usedSelector,
-        ...bounds,
-      });
-    });
+    return await withInputReady(
+      ctx,
+      target.tabId,
+      { ...deps, deadline, preserveWindowFocus: true },
+      async () => {
+        const scrollError = await scrollElementAndFramesIntoView(cdp, target.tabId, node.handle);
+        checkActive();
+        if (scrollError) return scrollError;
+        const bounds = await scrollVisibleBounds(cdp, target.tabId, node.handle, deadline);
+        checkActive();
+        if (!bounds)
+          return rpcError(
+            "permission_denied",
+            "element_not_visible",
+            "scroll-to target has no visible area",
+          );
+        return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
+          tab_id: target.tabId,
+          used_ref: node.usedRef,
+          used_selector: node.usedSelector,
+          ...bounds,
+        });
+      },
+    );
   } catch (error) {
     if (deps.signal?.aborted) return { code: "cancelled", message: "scroll-to aborted" };
     if (Date.now() >= deadline) return { code: "timeout", message: "scroll-to timed out" };

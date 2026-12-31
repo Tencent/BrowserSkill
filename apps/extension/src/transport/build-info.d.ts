@@ -12,3 +12,6 @@ declare const __BSK_EXT_VERSION__: string;
  * setting the {@code BSK_DAEMON_WS_URL} environment variable.
  */
 declare const __BSK_DAEMON_WS_URL__: string;
+
+/** Build target browser injected by WXT (`"chrome"`, `"firefox"`, etc.). */
+declare const __BSK_TARGET_BROWSER__: string;

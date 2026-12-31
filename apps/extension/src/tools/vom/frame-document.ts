@@ -83,6 +83,49 @@ export async function buildFrameDocuments<T extends FrameOwnedAxNode>(
   const rootFrameId = graph?.rootFrameId ?? captured.rootFrameId ?? frames[0]?.frameId;
   const domNodesForFrame = (frameId: string): CapturedNode[] =>
     captured.frameNodes?.get(frameId) ?? (frameId === rootFrameId ? captured.nodes : []);
+  // A single target, document and batch have only one possible owner.
+  // Prove the IDs and explicit claims first. Ambiguity still needs the full
+  // ownership walk below, including its diagnostics and tie breaking.
+  if (
+    frames.length === 1 &&
+    batches.length === 1 &&
+    frameProcessKeyOf(frames[0]) === frameProcessKeyOf(batches[0].frame)
+  ) {
+    const frame = frames[0];
+    const nodes = batches[0].nodes;
+    const ids = new Set<string>();
+    for (const node of nodes) {
+      if (work++ % 256 === 0) {
+        const pending = checkpoint();
+        if (pending) await pending;
+      }
+      if (node.frameId && node.frameId !== frame.frameId) break;
+      ids.add(node.nodeId);
+    }
+    if (ids.size === nodes.length) {
+      const axNodes: T[] = [];
+      for (const node of nodes) {
+        if (work++ % 256 === 0) {
+          const pending = checkpoint();
+          if (pending) await pending;
+        }
+        const owned = { ...node, frameId: frame.frameId };
+        if (node.parentId && !ids.has(node.parentId)) owned.parentId = undefined;
+        if (node.childIds?.some((id) => !ids.has(id)))
+          owned.childIds = node.childIds.filter((id) => ids.has(id));
+        axNodes.push(owned);
+      }
+      return [
+        {
+          ...frame,
+          contextScopeId: frame.frameId,
+          axNodes,
+          domNodes: domNodesForFrame(frame.frameId),
+          excludedBackendNodeIds: captured.frameExcludedBackendNodeIds?.get(frame.frameId),
+        },
+      ];
+    }
+  }
   const backendOwner = new Map<string, string>();
   for (const frame of frames) {
     const processIdentity = frameProcessKeyOf(frame);

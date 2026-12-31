@@ -115,6 +115,13 @@ impl CliError {
         }
     }
 
+    pub(crate) fn is_session_busy(&self) -> bool {
+        self.data()
+            .and_then(|d| d.get("reason"))
+            .and_then(serde_json::Value::as_str)
+            == Some(bsk_protocol::RpcErrorReason::SessionBusy.as_str())
+    }
+
     /// Map this error to the CLI exit code (§3.1).
     pub fn exit_code(&self) -> u8 {
         if let CliError::RenderedExit { exit_code } = self {
@@ -347,6 +354,19 @@ fn render_info_for(err: &CliError) -> Option<render_error::RenderInfo> {
         .map(|code| render_error::info_for_error(code, err.data()))
 }
 
+fn human_render_info_for(err: &CliError) -> Option<render_error::RenderInfo> {
+    // Local argument validation already includes the failing field or syntax.
+    match err {
+        CliError::Rpc {
+            code: ErrorCode::InvalidParams,
+            source: Some(_),
+            data: None,
+            ..
+        } => None,
+        _ => render_info_for(err),
+    }
+}
+
 /// Hint line for human / JSON rendering, including the local-failure
 /// fallback when there is no daemon [`ErrorCode`].
 fn hint_for<'a>(
@@ -396,7 +416,7 @@ fn mcp_hint_for(err: &CliError) -> Option<&str> {
             CliError::Local(error) => recovery_hint(error)
                 .or_else(|| super::update::source_recovery_hint(error))
                 .or(Some(
-                    "is the bsk daemon running? check bsk_session(action='status') or ask the user to start the bsk daemon",
+                    "is the bsk daemon running? check bsk_session(action='browsers') or ask the user to start the bsk daemon",
                 )),
             _ => None,
         })
@@ -425,6 +445,7 @@ pub fn render(err: &CliError, format: Format) -> ExitCode {
 /// ```text
 ///   error: <centralised summary>
 ///   <extras (caller-controlled)>
+///   observed: <structured evidence difference, when the refusal carries one>
 ///   hint: <centralised hint>
 ///   details: <raw daemon message, when it adds context>
 /// ```
@@ -440,7 +461,10 @@ pub fn render_with_extras(
     ) {
         return ExitCode::from(exit);
     }
-    let render_info = render_info_for(err);
+    let render_info = match format {
+        Format::Human => human_render_info_for(err),
+        Format::Json => render_info_for(err),
+    };
     let hint = hint_for(err, render_info.as_ref());
 
     match format {
@@ -475,9 +499,8 @@ pub fn render_with_extras(
             {
                 let _ = writeln!(out, "(failed to render extras: {e})");
             }
-            if let Some(h) = hint {
-                let _ = writeln!(out, "hint: {h}");
-            }
+            write_observed_change(&mut out, err);
+            write_human_hint(&mut out, err, hint);
             // When the wrapped daemon message adds context the
             // summary hides ("session reservation vanished before
             // commit", a CDP description, etc.), surface it on a
@@ -504,7 +527,7 @@ pub(crate) fn render_human_to_string(err: &CliError, extras: Option<&dyn RenderE
     ) {
         return String::new();
     }
-    let render_info = render_info_for(err);
+    let render_info = human_render_info_for(err);
     let summary = match render_info {
         Some(info) => info.summary.to_string(),
         None => err.to_string(),
@@ -516,9 +539,8 @@ pub(crate) fn render_human_to_string(err: &CliError, extras: Option<&dyn RenderE
     {
         let _ = writeln!(buf, "(failed to render extras: {e})");
     }
-    if let Some(h) = hint {
-        let _ = writeln!(buf, "hint: {h}");
-    }
+    write_observed_change(&mut buf, err);
+    write_human_hint(&mut buf, err, hint);
     let raw = err.to_string();
     if err.code().is_some() && !raw.is_empty() && raw != summary {
         let _ = writeln!(buf, "details: {raw}");
@@ -526,9 +548,52 @@ pub(crate) fn render_human_to_string(err: &CliError, extras: Option<&dyn RenderE
     String::from_utf8(buf).unwrap_or_default()
 }
 
+// Keep the extension's specific recovery instructions. Older extensions do
+// not explain how the human state header maps to the observation argument.
+fn write_human_hint(out: &mut dyn std::io::Write, err: &CliError, hint: Option<&str>) {
+    if let Some(h) = hint {
+        let _ = writeln!(out, "hint: {h}");
+    }
+    if let Some(data) = err.data()
+        && data["recovery"].is_string()
+        && matches!(
+            data["reason"].as_str(),
+            Some("observation_required" | "observation_changed")
+        )
+        && hint.is_none_or(|h| !h.contains("obs=oN"))
+    {
+        let _ = writeln!(
+            out,
+            "CLI: use the current obs=oN as --observation oN. If the page changed or you lack the VOM, inspect `bsk sync --find '<text>'` first."
+        );
+    }
+}
+
+/// Write the `observed:` line for an evidence refusal that carries the
+/// extension's structured diagnosis (`data.observed_change` /
+/// `data.observed_changes`). JSON and MCP callers already receive those fields;
+/// human output used to show only the generic refusal sentence.
+fn write_observed_change(out: &mut dyn std::io::Write, err: &CliError) {
+    if let Some(data) = err.data()
+        && let Some(line) = render_error::observed_change_line(data)
+    {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn local_invalid_params_show_the_specific_error_in_human_mode() {
+        let err = CliError::invalid_params(anyhow::anyhow!("step 1: use fill TARGET VALUE"));
+        assert_eq!(
+            render_human_to_string(&err, None),
+            "error: step 1: use fill TARGET VALUE\n"
+        );
+        assert_eq!(err.code(), Some(ErrorCode::InvalidParams));
+    }
 
     #[test]
     fn exit_code_matches_design_table() {
@@ -866,6 +931,76 @@ mod tests {
             serde_json::from_str(&json_error_string(&error, 1, hint)).unwrap();
         assert_eq!(rendered["data"]["expected"], "$12");
         assert_eq!(rendered["data"]["effect_state"], "none");
+    }
+
+    #[test]
+    fn human_evidence_refusal_names_the_observed_difference() {
+        let err = CliError::from_rpc(RpcError {
+            code: ErrorCode::PermissionDenied,
+            message: "The action's observed content changed; synchronize and replan".into(),
+            data: Some(serde_json::json!({
+                "reason": "cooperation_sync_required",
+                "effect_state": "none",
+                "observed_change": {
+                    "part": "media",
+                    "change": "changed",
+                    "scope": "form",
+                    "phase": "decision",
+                    "role": "slider",
+                    "name": "Preview progress",
+                    "field": "value",
+                    "before": "12%",
+                    "after": "13%"
+                },
+                "observed_changes": {"changed": 2, "added": 0, "removed": 1}
+            })),
+        });
+        let human = render_human_to_string(&err, None);
+        assert!(
+            human.contains(
+                "observed: part=media change=changed scope=form phase=decision role=\"slider\" \
+                 name=\"Preview progress\" field=\"value\" before=\"12%\" after=\"13%\" \
+                 (changed=2 added=0 removed=1)"
+            ),
+            "{human}"
+        );
+        assert!(human.contains("hint:"));
+        assert!(human.contains("details: The action's observed content changed"));
+        // The diagnosis is printed before the hint so it is not buried.
+        assert!(human.find("observed:").unwrap() < human.find("hint:").unwrap());
+        // JSON callers keep receiving the raw structured fields.
+        let json = mcp_json_error_value(&err);
+        assert_eq!(json["data"]["observed_change"]["field"], "value");
+        assert_eq!(json["data"]["observed_changes"]["changed"], 2);
+    }
+
+    #[test]
+    fn human_observation_hint_keeps_the_extensions_recovery() {
+        let err = CliError::from_rpc(RpcError {
+            code: ErrorCode::PermissionDenied,
+            message: "Missing observation".into(),
+            data: Some(serde_json::json!({
+                "reason":"observation_required", "recovery":"Inspect the current tab.",
+            })),
+        });
+        let human = render_human_to_string(&err, None);
+        assert!(human.contains("Inspect the current tab."));
+        assert!(human.contains("obs=oN as --observation oN"));
+        assert!(!mcp_json_error_value(&err).to_string().contains("obs=oN"));
+    }
+
+    #[test]
+    fn human_errors_without_evidence_diagnosis_stay_concise() {
+        let err = CliError::from_rpc(RpcError {
+            code: ErrorCode::PermissionDenied,
+            message: "The action's observed content changed; synchronize and replan".into(),
+            data: Some(serde_json::json!({
+                "reason": "cooperation_sync_required",
+                "effect_state": "none"
+            })),
+        });
+        let human = render_human_to_string(&err, None);
+        assert!(!human.contains("observed:"), "{human}");
     }
 }
 

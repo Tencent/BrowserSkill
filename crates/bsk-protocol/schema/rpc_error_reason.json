@@ -124,7 +124,13 @@
     "cancelled_before_dispatch",
     "cancelled",
     "cli_parse_error",
-    "dialog_pending"
+    "dialog_pending",
+    "enhance_declined",
+    "browser_restarted",
+    "browser_restarting",
+    "dialog_before_hook",
+    "bidi_session_orphaned",
+    "touch_unsupported"
   ],
   "title": "RpcErrorReason",
   "type": "string"

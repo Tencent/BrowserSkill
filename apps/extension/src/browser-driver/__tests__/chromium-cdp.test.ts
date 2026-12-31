@@ -10,6 +10,8 @@ import {
   type CdpDebuggee,
   type CdpDebuggerApi,
   ChromiumCdp,
+  DEBUGGER_ATTACH_FENCE_WAIT_MS,
+  DEBUGGER_ATTACH_TIMEOUT_MS,
   DEFAULT_IDLE_DETACH_MS,
 } from "../chromium-cdp";
 import { CdpReadTimeoutError, READ_TIMEOUT_MS } from "../command-deadline";
@@ -2015,7 +2017,75 @@ it("detaches on failed policy release even when a passive reader remains", async
   cdp.dispose();
 });
 
+it("keeps an active backgroundExecution lease intact when ad-hoc focus teardown sends enabled: false", async () => {
+  const { api } = fakeApi();
+  const cdp = new ChromiumCdp(api);
+  await cdp.acquireBackgroundExecution("video", 4);
+  vi.mocked(api.sendCommand).mockClear();
+
+  const dispatched = vi.fn();
+  await cdp.send(4, "Emulation.setFocusEmulationEnabled", { enabled: false });
+  await cdp.sendToFrame(
+    { tabId: 4, frameId: "", loaderId: "" },
+    "Emulation.setFocusEmulationEnabled",
+    { enabled: false },
+    { onDispatch: dispatched },
+  );
+  expect(dispatched).toHaveBeenCalledOnce();
+  expect(api.sendCommand).not.toHaveBeenCalledWith(
+    { tabId: 4 },
+    "Emulation.setFocusEmulationEnabled",
+    { enabled: false },
+  );
+
+  // Releasing the persistent lease itself still disables focus emulation cleanly.
+  await cdp.releaseSessionTab("video", 4);
+  expect(api.sendCommand).toHaveBeenCalledWith({ tabId: 4 }, "Emulation.setFocusEmulationEnabled", {
+    enabled: false,
+  });
+  cdp.dispose();
+});
+
 describe("bounded debugger cleanup", () => {
+  it("bounds a stuck attach and rolls back a late success before retrying", async () => {
+    vi.useFakeTimers();
+    try {
+      const { api } = fakeApi();
+      let finishAttach!: () => void;
+      vi.mocked(api.attach).mockImplementationOnce(
+        () =>
+          new Promise<void>((resolve) => {
+            finishAttach = resolve;
+          }),
+      );
+      const cdp = new ChromiumCdp(api);
+
+      const first = cdp.ensureAttached(5);
+      const firstRejected = expect(first).rejects.toThrow(/debugger\.attach.*10000ms/i);
+      await vi.advanceTimersByTimeAsync(DEBUGGER_ATTACH_TIMEOUT_MS);
+      await firstRejected;
+      expect(cdp.isAttached(5)).toBe(false);
+
+      const retryWhilePending = cdp.ensureAttached(5);
+      const retryRejected = expect(retryWhilePending).rejects.toThrow(/still settling/);
+      await vi.advanceTimersByTimeAsync(DEBUGGER_ATTACH_FENCE_WAIT_MS);
+      await retryRejected;
+      expect(api.attach).toHaveBeenCalledTimes(1);
+
+      finishAttach();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(api.detach).toHaveBeenCalledWith({ tabId: 5 });
+
+      await cdp.ensureAttached(5);
+      expect(api.attach).toHaveBeenCalledTimes(2);
+      expect(cdp.isAttached(5)).toBe(true);
+      await cdp.detachAll();
+      cdp.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("fences a late attach through rollback, including Chrome's detach event", async () => {
     vi.useFakeTimers();
     try {
@@ -3547,6 +3617,57 @@ describe("idle soft-detach and immediate close/return detach", () => {
     }
   });
 
+  it("reads a fresh idle root immediately but drains again after navigation or a new child", async () => {
+    vi.useFakeTimers();
+    const { api, onEvent } = fakeApi();
+    let reads = 0;
+    let child = false;
+    let loaderId = "first";
+    vi.mocked(api.sendCommand).mockImplementation(async (_, method) => {
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 42 };
+      if (method !== "Page.getFrameTree") return {};
+      reads++;
+      return {
+        frameTree: {
+          frame: { id: "main", loaderId },
+          childFrames: child ? [{ frame: { id: "child", parentId: "main", loaderId: "sub" } }] : [],
+        },
+      };
+    });
+    const cdp = new ChromiumCdp(api);
+    const collect = () =>
+      cdp.getFrameDocuments(4, undefined, { skipQuietWaitWhenIdle: "single-frame" });
+    try {
+      await cdp.ensureAttached(4);
+      const first = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(0);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await first).frames[0].loaderId).toBe("first");
+      await collect();
+      expect(reads).toBe(2);
+      loaderId = "second";
+      onEvent.fire({ tabId: 4 }, "Page.frameNavigated", { frame: { id: "main", loaderId } });
+      const navigated = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(2);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await navigated).frames[0].loaderId).toBe("second");
+      child = true;
+      const expanded = collect();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(reads).toBe(4);
+      await vi.advanceTimersByTimeAsync(1);
+      expect((await expanded).frames[1]).toMatchObject({
+        frameId: "child",
+        ownerBackendNodeId: 42,
+      });
+      expect(reads).toBe(5);
+    } finally {
+      cdp.dispose();
+    }
+  });
+
   it("supports fast selector frame graphs: skips owners, skips idle quiet wait, and bounds child OOPIF tree timeouts", async () => {
     vi.useFakeTimers();
     vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -3626,6 +3747,321 @@ describe("idle soft-detach and immediate close/return detach", () => {
       expect(g3.frames.map((f) => f.frameId)).toEqual(["main", "same-frame", "hung-frame"]);
       expect(hungReads).toBe(2);
     } finally {
+      cdp.dispose();
+    }
+  });
+
+  it("reconciles orphaned chrome.debugger tab attachments on SW restart while skipping active tabs and tolerating foreign debuggers", async () => {
+    const { api } = fakeApi();
+    let releaseOrphanDetach!: () => void;
+    const orphanDetachBlocked = new Promise<void>((resolve) => {
+      releaseOrphanDetach = resolve;
+    });
+    api.getTargets = vi.fn(async () => [
+      {
+        id: "t-orphan",
+        type: "page",
+        tabId: 41,
+        attached: true,
+        title: "orphan",
+        url: "https://a.test",
+      },
+      {
+        id: "t-active",
+        type: "page",
+        tabId: 42,
+        attached: true,
+        title: "active",
+        url: "https://b.test",
+      },
+      {
+        id: "t-foreign",
+        type: "page",
+        tabId: 43,
+        attached: true,
+        title: "devtools",
+        url: "https://c.test",
+      },
+      {
+        id: "t-unattached",
+        type: "page",
+        tabId: 44,
+        attached: false,
+        title: "idle",
+        url: "https://d.test",
+      },
+      { id: "t-worker", type: "worker", attached: true, title: "sw", url: "https://e.test" },
+    ]) as NonNullable<CdpDebuggerApi["getTargets"]>;
+    vi.mocked(api.detach).mockImplementation(async (target) => {
+      if (target.tabId === 41) await orphanDetachBlocked;
+      if (target.tabId === 43) throw new Error("Another debugger is already attached");
+    });
+
+    const cdp = new ChromiumCdp(api);
+    try {
+      const reconciling = cdp.reconcileOrphanedAttachments((tabId) => tabId === 42);
+      await vi.waitFor(() => expect(api.detach).toHaveBeenCalledWith({ tabId: 41 }));
+
+      // A concurrent attach for the same tab must wait for the orphan detach fence to finish.
+      let reattached = false;
+      const attaching = cdp.ensureAttached(41).then(() => {
+        reattached = true;
+      });
+      await Promise.resolve();
+      expect(reattached).toBe(false);
+
+      releaseOrphanDetach();
+      const report = await reconciling;
+      await attaching;
+
+      expect(reattached).toBe(true);
+      expect(report).toEqual([41]);
+      expect(vi.mocked(api.detach).mock.calls.map(([target]) => target.tabId)).toEqual([41, 43]);
+    } finally {
+      await cdp.detachAll();
+      cdp.dispose();
+    }
+  });
+
+  it("probes a same-origin iframe nested inside an OOPIF via isolated world instead of reading the OOPIF root document", async () => {
+    const { api, onEvent } = fakeApi();
+    vi.mocked(api.sendCommand).mockImplementation(async (target, method, params) => {
+      if (method === "Page.getFrameTree") {
+        if (target.sessionId === "oopif-s1") {
+          return {
+            frameTree: {
+              frame: { id: "oopif-root", loaderId: "oopif-loader", url: "https://cross.test/" },
+              childFrames: [
+                {
+                  frame: {
+                    id: "nested-same-origin",
+                    parentId: "oopif-root",
+                    loaderId: "nested-loader",
+                    url: "https://cross.test/inner",
+                  },
+                },
+              ],
+            },
+          };
+        }
+        return {
+          frameTree: {
+            frame: { id: "main", loaderId: "main-loader", url: "https://app.test/" },
+            childFrames: [
+              {
+                frame: {
+                  id: "oopif-root",
+                  parentId: "main",
+                  loaderId: "oopif-loader",
+                  url: "https://cross.test/",
+                },
+              },
+            ],
+          },
+        };
+      }
+      if (method === "DOM.getFrameOwner") return { backendNodeId: 500 };
+      if (method === "DOM.getDocument" && target.sessionId === "oopif-s1") {
+        return { root: { children: [{ nodeType: 1, backendNodeId: 1001 }] } };
+      }
+      if (
+        method === "Page.createIsolatedWorld" &&
+        target.sessionId === "oopif-s1" &&
+        (params as { frameId?: string })?.frameId === "nested-same-origin"
+      ) {
+        return { executionContextId: 77 };
+      }
+      if (
+        method === "Runtime.evaluate" &&
+        target.sessionId === "oopif-s1" &&
+        (params as { contextId?: number })?.contextId === 77
+      ) {
+        return { result: { deepSerializedValue: { backendNodeId: 2002 } } };
+      }
+      if (method === "DOM.resolveNode" && target.sessionId === "oopif-s1") {
+        return { object: { objectId: "obj-nested" } };
+      }
+      return {};
+    });
+
+    const cdp = new ChromiumCdp(api);
+    try {
+      await cdp.ensureAttached(9);
+      onEvent.fire({ tabId: 9 }, "Target.attachedToTarget", {
+        sessionId: "oopif-s1",
+        targetInfo: { type: "iframe", targetId: "oopif-root" },
+      });
+      await cdp.getFrameDocuments(9);
+
+      // Sending to the nested same-origin iframe inside the OOPIF with its own documentElementBackendNodeId (2002)
+      // must NOT query DOM.getDocument (which belongs to oopif-root=1001) and must succeed.
+      const res = await cdp.sendToFrame(
+        {
+          tabId: 9,
+          frameId: "nested-same-origin",
+          loaderId: "nested-loader",
+          documentElementBackendNodeId: 2002,
+          backendNodeId: 2050,
+        },
+        "DOM.resolveNode",
+        { backendNodeId: 2050 },
+      );
+      expect(res).toEqual({ object: { objectId: "obj-nested" } });
+      expect(
+        vi
+          .mocked(api.sendCommand)
+          .mock.calls.some(
+            ([target, method]) => target.sessionId === "oopif-s1" && method === "DOM.getDocument",
+          ),
+      ).toBe(false);
+
+      // Sending to the OOPIF root itself still uses DOM.getDocument (1001).
+      await expect(
+        cdp.sendToFrame(
+          {
+            tabId: 9,
+            frameId: "oopif-root",
+            loaderId: "oopif-loader",
+            documentElementBackendNodeId: 1001,
+            backendNodeId: 1050,
+          },
+          "DOM.resolveNode",
+          { backendNodeId: 1050 },
+        ),
+      ).resolves.toEqual({ object: { objectId: "obj-nested" } });
+      expect(
+        vi
+          .mocked(api.sendCommand)
+          .mock.calls.some(
+            ([target, method]) => target.sessionId === "oopif-s1" && method === "DOM.getDocument",
+          ),
+      ).toBe(true);
+    } finally {
+      await cdp.detachAll();
+      cdp.dispose();
+    }
+  });
+
+  it("evicts detached tab entries while keeping monotonic attachment versions and dropping late console/network events", async () => {
+    const { api, onEvent } = fakeApi();
+    const cdp = new ChromiumCdp(api);
+    const tabsMap = (cdp as unknown as { tabs: Map<number, unknown> }).tabs;
+    try {
+      await cdp.ensureAttached(61);
+      expect(tabsMap.has(61)).toBe(true);
+      const firstAttachmentId = cdp.getAttachmentId(61);
+
+      cdp.forgetClosedTab(61);
+      await vi.waitFor(() => expect(tabsMap.has(61)).toBe(false));
+
+      // Late console & network events after detach must be dropped without recreating an entry in `tabs`.
+      onEvent.fire({ tabId: 61 }, "Runtime.consoleAPICalled", {
+        type: "log",
+        args: [{ type: "string", value: "late-log" }],
+      });
+      onEvent.fire({ tabId: 61 }, "Network.requestWillBeSent", {
+        requestId: "req-late",
+        request: { url: "https://example.test/late", method: "GET" },
+      });
+      expect(tabsMap.has(61)).toBe(false);
+      expect(cdp.consoleEntriesSince(61, undefined, 10, 200, false).entries).toHaveLength(0);
+      expect(cdp.networkEntriesSince(61, undefined, 10, 200).entries).toHaveLength(0);
+
+      // Reattaching allocates a fresh attachment identity (monotonic version) and clean eviction works after detach too.
+      await cdp.ensureAttached(61);
+      expect(cdp.getAttachmentId(61)).not.toBe(firstAttachmentId);
+      await cdp.detach(61);
+      expect(tabsMap.has(61)).toBe(false);
+    } finally {
+      await cdp.detachAll();
+      cdp.dispose();
+    }
+  });
+
+  it("applies childReadTimeoutMs only to hiddenGapUrls while preserving READ_TIMEOUT_MS for visible OOPIFs", async () => {
+    vi.useFakeTimers();
+    const { api: baseApi, onEvent } = fakeApi();
+    const api: CdpDebuggerApi = {
+      ...baseApi,
+      sendCommand: vi.fn(async (target, method) => {
+        if (method === "Target.setAutoAttach" || method === "Page.enable") return {};
+        if (method === "Page.getFrameTree") {
+          if (!target.sessionId) {
+            return { frameTree: { frame: { id: "main", loaderId: "main-l" } } };
+          }
+          if (target.sessionId === "hidden-s") {
+            return await new Promise(() => {});
+          }
+          if (target.sessionId === "visible-s") {
+            return await new Promise((resolve) =>
+              setTimeout(
+                () =>
+                  resolve({
+                    frameTree: {
+                      frame: {
+                        id: "visible-f",
+                        parentId: "main",
+                        loaderId: "visible-l",
+                        url: "https://visible.test/widget",
+                      },
+                    },
+                  }),
+                2_500,
+              ),
+            );
+          }
+        }
+        return {};
+      }),
+    };
+    const cdp = new ChromiumCdp(api);
+    try {
+      await cdp.ensureAttached(4);
+      onEvent.fire({ tabId: 4 }, "Target.attachedToTarget", {
+        sessionId: "hidden-s",
+        targetInfo: { type: "iframe", targetId: "hidden-f", url: "https://ad.test/pixel?x=1" },
+      });
+      onEvent.fire({ tabId: 4 }, "Target.attachedToTarget", {
+        sessionId: "visible-s",
+        targetInfo: { type: "iframe", targetId: "visible-f", url: "https://visible.test/widget" },
+      });
+      const promise = cdp.getFrameDocuments(4, undefined, {
+        includeOwners: false,
+        childReadTimeoutMs: 1_500,
+        hiddenGapUrls: new Set(["https://ad.test/pixel"]),
+        skipQuietWaitWhenIdle: true,
+      });
+      await vi.advanceTimersByTimeAsync(2_600);
+      const graph = await promise;
+      expect(graph.frames.map((f) => f.frameId)).toEqual(["main", "visible-f"]);
+      expect(graph.unavailableFrames?.map((f) => f.frameId)).toEqual(["hidden-f"]);
+    } finally {
+      vi.useRealTimers();
+      cdp.dispose();
+    }
+  });
+
+  it("migrates session ownership and background execution leases across replaceTab and evicts the removed tab", async () => {
+    const { api } = fakeApi();
+    const cdp = new ChromiumCdp(api);
+    try {
+      cdp.trackSessionTab("sess-replace", 71);
+      await cdp.acquireBackgroundExecution("sess-replace", 71);
+      expect(cdp.ownsBackgroundExecution("sess-replace", 71)).toBe(true);
+
+      await cdp.replaceTab(72, 71);
+      expect(cdp.isAttached(71)).toBe(false);
+      expect(cdp.ownsBackgroundExecution("sess-replace", 71)).toBe(false);
+      expect(cdp.ownsBackgroundExecution("sess-replace", 72)).toBe(true);
+
+      // Subsequent session teardown detaches the replacement tab cleanly.
+      await cdp.ensureAttached(72);
+      expect(cdp.isAttached(72)).toBe(true);
+      await cdp.detachSession("sess-replace");
+      expect(cdp.isAttached(72)).toBe(false);
+      expect(cdp.ownsBackgroundExecution("sess-replace", 72)).toBe(false);
+    } finally {
+      await cdp.detachAll();
       cdp.dispose();
     }
   });

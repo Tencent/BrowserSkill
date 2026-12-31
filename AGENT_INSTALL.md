@@ -114,7 +114,8 @@ If the extension is not installed, give the user the page matching their browser
 [Chrome Web Store](https://chromewebstore.google.com/detail/hhcmgoofomhgciiibhipgmgkgnoenaoi)
 for Chrome and other Chromium browsers,
 [Edge Add-ons](https://microsoftedge.microsoft.com/addons/detail/browserskill/emacgiaaaiojkkpkddmmdfhmokgmnikg)
-for Microsoft Edge — and ask them to install it on the computer with that browser.
+for Microsoft Edge, or [GitHub Releases](https://github.com/Tencent/BrowserSkill/releases) / [docs/firefox.md](docs/firefox.md)
+for Firefox 153+ — and ask them to install it on the computer with that browser.
 
 - **Local:** enable the connection and continue when connected. Pairing is optional;
   an unpaired warning does not block installation or browser use. Do not make the

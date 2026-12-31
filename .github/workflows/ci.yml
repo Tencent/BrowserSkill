@@ -47,8 +47,20 @@ jobs:
       - uses: actions/checkout@v6
       - run: python3 scripts/windows-release.test.py
       - run: python3 scripts/macos-release.test.py
+      - run: python3 scripts/check-x86-64-baseline.test.py
       - run: python3 evals/browser/skills/browserskill-release-test/scripts/test_release_audit.py
       - run: node --test scripts/render-version-json.test.mjs
+
+  rust-msrv:
+    name: Check minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check the locked workspace with its declared minimum Rust version
+        run: |
+          msrv=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["rust-version"])')
+          rustup toolchain install "$msrv" --profile minimal --no-self-update
+          cargo +"$msrv" test --workspace --locked
 
   rust:
     name: Rust fmt, clippy, tests
@@ -126,6 +138,7 @@ jobs:
           cli::plan::
           cli::recipe::
           cli::mcp::tools::tests
+          cli::diagnostics::
           daemon::remote::authorization::tests
           daemon::lockfile::tests
           skill_install
@@ -136,6 +149,7 @@ jobs:
           cargo test -p bsk --test integration --locked --
           cli_usage_errors::
           cli_parse::
+          diagnostics::
           audit_ws::
           interaction_preferences::
           remote_server::
@@ -155,6 +169,9 @@ jobs:
       - name: Verify background startup refusal inside the runner Job
         run: cargo test -p bsk --test windows_daemon_start --locked restrictive_job_refuses_explicit_and_automatic_start_without_a_daemon -- --exact
 
+      - name: Verify supervised daemon idle policy on Windows
+        run: cargo test -p bsk --test process_env --locked idle_env
+
       - name: Run Windows cancellation process tests
         run: cargo test -p bsk --test parent_cancel --locked
 
@@ -169,6 +186,9 @@ jobs:
           node scripts/check-skill-bundles.mjs
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           node scripts/check-crate-skill.mjs
+
+      - name: Run release-test audit helper tests
+        run: python evals/browser/skills/browserskill-release-test/scripts/test_release_audit.py
 
       - name: Run installer tests (Windows PowerShell 5.1)
         shell: powershell
@@ -262,8 +282,14 @@ jobs:
       - name: Validate browser evaluation corpus and harness tests
         run: pnpm eval:browser:check
 
+      - name: Verify Firefox precompiled page-code registry
+        run: pnpm firefox:registry:check
+
       - name: Build extension
         run: pnpm ext:build
+
+      - name: Build Firefox extension
+        run: pnpm ext:build:firefox
 
   browser-download:
     name: Browser download cancellation regression
@@ -314,6 +340,7 @@ jobs:
         run: >-
           node scripts/run-browser-tests.mjs
           src/tools/__tests__/download-effect-state.browser.test.ts
+          src/tools/__tests__/evaluate-abort.browser.test.ts
           src/tools/__tests__/click.browser.test.ts
           src/tools/__tests__/click-listener-observation.browser.test.ts
           src/tools/__tests__/dom-multiclick.browser.test.ts
@@ -380,7 +407,10 @@ jobs:
       - name: Run geometry, scroll, wheel, focus, select and button-recording regressions
         run: >-
           node scripts/run-browser-tests.mjs
+          src/content/__tests__/record-capture.browser.test.ts
           src/content/__tests__/record-input-buttons.browser.test.ts
+          src/content/__tests__/record-editor-value.browser.test.ts
+          src/tools/__tests__/record-password-redaction.browser.test.ts
           src/tools/__tests__/focus.browser.test.ts
           src/tools/__tests__/scroll.browser.test.ts
           src/tools/__tests__/select.browser.test.ts
@@ -463,6 +493,8 @@ jobs:
         run: node scripts/run-browser-tests.mjs src/tools/__tests__/window.browser.test.ts
       - name: Validate MCP cancellation, synchronization and navigating inputs
         run: node scripts/run-browser-tests.mjs src/cooperation/settlement.browser.test.ts
+      - name: Validate multi-session concurrency stress and cancellation cleanup
+        run: node scripts/run-browser-tests.mjs src/cooperation/concurrency-stress.browser.test.ts
       - name: Validate task termination on tab detachment
         env:
           BSK_TAB_DETACH_REPORT: ${{ env.BSK_VIDEO_ARTIFACTS }}/tab-detachment.json

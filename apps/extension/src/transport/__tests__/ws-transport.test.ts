@@ -394,3 +394,265 @@ it("auth failures back off for 30 seconds and explicit retry resets the delay", 
   await t.disconnect();
   vi.useRealTimers();
 });
+
+it("resets auth backoff on setUrl() and disconnect()", async () => {
+  vi.useFakeTimers();
+  FakeSocket.instances = [];
+  const authenticate = vi.fn().mockRejectedValue(new Error("server_unverified"));
+  const t = new WSTransport({
+    url: DEFAULT_DAEMON_WS_URL,
+    authenticate,
+    webSocketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+  });
+
+  // 1) Trigger local auth backoff, then switch URL via setUrl(): must connect immediately.
+  const first = t.connect();
+  lastSocket().open();
+  await expect(first).rejects.toThrow("server_unverified");
+  await expect(t.connect()).rejects.toThrow("backoff");
+
+  expect(t.setUrl("wss://gateway.example/api/v1/local-browser/extension")).toBe(true);
+  authenticate.mockResolvedValue(undefined);
+  const switched = t.connect();
+  expect(lastSocket().url).toBe("wss://gateway.example/api/v1/local-browser/extension");
+  lastSocket().open();
+  await switched;
+  expect(t.state).toBe("connected");
+
+  // 2) Trigger auth backoff again, then disconnect(): next connect() must not stay locked out.
+  authenticate.mockRejectedValueOnce(new Error("server_unverified"));
+  lastSocket().serverClose();
+  await vi.advanceTimersByTimeAsync(1_000);
+  lastSocket().open();
+  await vi.waitFor(() => expect(authenticate).toHaveBeenCalledTimes(3));
+  await expect(t.connect()).rejects.toThrow("backoff");
+
+  await t.disconnect();
+  authenticate.mockResolvedValue(undefined);
+  const resumed = t.connect();
+  lastSocket().open();
+  await resumed;
+  expect(t.state).toBe("connected");
+  await t.disconnect();
+  vi.useRealTimers();
+});
+
+it("re-arms reconnect instead of stalling if the auth-backoff timer wakes slightly early", async () => {
+  vi.useFakeTimers();
+  FakeSocket.instances = [];
+  let earlyOffsetMs = 0;
+  const realPerformanceNow = performance.now.bind(performance);
+  const perfSpy = vi.spyOn(performance, "now").mockImplementation(() => {
+    const value = realPerformanceNow() - earlyOffsetMs;
+    return value;
+  });
+  try {
+    const authenticate = vi.fn().mockRejectedValueOnce(new Error("server_unverified"));
+    const t = new WSTransport({
+      url: DEFAULT_DAEMON_WS_URL,
+      authenticate,
+      webSocketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+    });
+
+    const first = t.connect();
+    lastSocket().open();
+    await expect(first).rejects.toThrow("server_unverified");
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    // Simulate OS/browser timer firing 2ms before the monotonic backoff deadline.
+    earlyOffsetMs = 2;
+    await vi.advanceTimersByTimeAsync(30_000);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    // Once the remaining 2ms elapse, the re-armed timer must open the next socket.
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    authenticate.mockResolvedValue(undefined);
+    lastSocket().open();
+    await vi.waitFor(() => expect(t.state).toBe("connected"));
+    await t.disconnect();
+  } finally {
+    perfSpy.mockRestore();
+    vi.useRealTimers();
+  }
+});
+
+it("keeps auth-backoff reconnect on schedule when wall-clock Date.now() jumps backward", async () => {
+  vi.useFakeTimers();
+  FakeSocket.instances = [];
+  try {
+    const authenticate = vi.fn().mockRejectedValueOnce(new Error("server_unverified"));
+    const t = new WSTransport({
+      url: DEFAULT_DAEMON_WS_URL,
+      authenticate,
+      webSocketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+    });
+
+    const first = t.connect();
+    lastSocket().open();
+    await expect(first).rejects.toThrow("server_unverified");
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    // NTP / manual clock adjustment moves wall clock backward by 60 seconds.
+    vi.setSystemTime(Date.now() - 60_000);
+    await vi.advanceTimersByTimeAsync(29_999);
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    authenticate.mockResolvedValue(undefined);
+    lastSocket().open();
+    await vi.waitFor(() => expect(t.state).toBe("connected"));
+    await t.disconnect();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("shortens a pending auth-backoff reconnect timer when resetAuthenticationBackoff() is called", async () => {
+  vi.useFakeTimers();
+  FakeSocket.instances = [];
+  try {
+    const authenticate = vi.fn().mockRejectedValueOnce(new Error("server_unverified"));
+    const t = new WSTransport({
+      url: DEFAULT_DAEMON_WS_URL,
+      authenticate,
+      webSocketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+    });
+
+    const first = t.connect();
+    lastSocket().open();
+    await expect(first).rejects.toThrow("server_unverified");
+    expect(FakeSocket.instances).toHaveLength(1);
+
+    // Credentials rotated / remote authorization succeeded while waiting out the 30s backoff.
+    authenticate.mockResolvedValue(undefined);
+    t.resetAuthenticationBackoff();
+
+    await vi.advanceTimersByTimeAsync(999);
+    expect(FakeSocket.instances).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    lastSocket().open();
+    await vi.waitFor(() => expect(t.state).toBe("connected"));
+    await t.disconnect();
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("treats socket close during async unpaired authenticate resolution as normal reconnect, not auth failure backoff", async () => {
+  vi.useFakeTimers();
+  FakeSocket.instances = [];
+  let finishAuth!: () => void;
+  const authGate = new Promise<void>((resolve) => {
+    finishAuth = resolve;
+  });
+  const onAuthenticationError = vi.fn();
+  const authenticate = vi.fn(() => authGate);
+  const t = new WSTransport({
+    url: DEFAULT_DAEMON_WS_URL,
+    authenticate,
+    onAuthenticationError,
+    webSocketFactory: (url) => new FakeSocket(url) as unknown as WebSocket,
+  });
+
+  const pending = t.connect();
+  const first = lastSocket();
+  first.open();
+  expect(authenticate).toHaveBeenCalledOnce();
+
+  // Daemon closes the socket while unpaired authenticate() is still awaiting IndexedDB readLocalState().
+  first.serverClose(1006);
+  // Async read finishes and resolves without error (unpaired skip path).
+  finishAuth();
+  await Promise.resolve();
+  await Promise.resolve();
+
+  // Must NOT fire onAuthenticationError or enter 30s local_auth_backoff; normal 1s reconnect applies.
+  expect(onAuthenticationError).not.toHaveBeenCalled();
+  expect(FakeSocket.instances).toHaveLength(1);
+  await vi.advanceTimersByTimeAsync(1_000);
+  expect(FakeSocket.instances).toHaveLength(2);
+
+  authenticate.mockResolvedValue(undefined);
+  lastSocket().open();
+  await pending;
+  expect(t.state).toBe("connected");
+  await t.disconnect();
+  vi.useRealTimers();
+});
+
+describe("WSTransport physical connect timeout", () => {
+  beforeEach(() => {
+    vi.useFakeTimers({ shouldAdvanceTime: false });
+    FakeSocket.instances = [];
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  function makeTransport(connectTimeoutMs: number): WSTransport {
+    return new WSTransport({
+      url: DEFAULT_DAEMON_WS_URL,
+      reconnect: { connectTimeoutMs, initialDelayMs: 5, maxDelayMs: 5 },
+      webSocketFactory: (url: string) => new FakeSocket(url) as unknown as WebSocket,
+    });
+  }
+
+  it("drops a socket stuck in CONNECTING and retries", async () => {
+    const t = makeTransport(10);
+    void t.connect().catch(() => {});
+
+    const stuck = lastSocket();
+    expect(stuck.readyState).toBe(0);
+    expect(t.state).toBe("connecting");
+
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(stuck.closeCalls).toBe(1);
+    expect(t.state).toBe("disconnected");
+
+    await vi.advanceTimersByTimeAsync(5);
+    expect(FakeSocket.instances).toHaveLength(2);
+
+    lastSocket().open();
+    await Promise.resolve();
+    expect(t.state).toBe("connected");
+    await t.disconnect();
+  });
+
+  it("leaves a socket that opens in time untouched", async () => {
+    const t = makeTransport(10);
+    const pending = t.connect();
+
+    await vi.advanceTimersByTimeAsync(5);
+    const socket = lastSocket();
+    socket.open();
+    await pending;
+    expect(t.state).toBe("connected");
+
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(socket.closeCalls).toBe(0);
+    expect(FakeSocket.instances).toHaveLength(1);
+    await t.disconnect();
+  });
+
+  it("clears the connect timer on disconnect", async () => {
+    const t = makeTransport(10);
+    void t.connect().catch(() => {});
+    const socket = lastSocket();
+
+    await t.disconnect();
+    await vi.advanceTimersByTimeAsync(1_000);
+
+    expect(socket.closeCalls).toBe(1);
+    expect(FakeSocket.instances).toHaveLength(1);
+  });
+});

@@ -2,6 +2,7 @@ import { VOM_DERIVED_NAME_CAP, type VomNode, type VomSelectOption } from "@brows
 import {
   INTERACTIVE_ARIA_ROLES,
   RECORD_PASSWORD_ATTRIBUTE,
+  revealedPasswordInput,
   sensitiveAutocomplete,
 } from "@/lib/dom-predicates";
 import type { NodeFacts } from "../facts";
@@ -31,6 +32,14 @@ import { frameBackendKey } from "./types";
 const FORM_TAGS = new Set(["input", "textarea", "select"]);
 const NATIVE_CONTROL_TAGS = new Set(["button", "input", "select", "textarea"]);
 const TEXT_AX_ROLES = new Set(["statictext", "inlinetextbox", "labeltext", "text"]);
+const GRAPHIC_AX_ROLES = new Set([
+  "image",
+  "img",
+  "graphicssymbol",
+  "graphics-symbol",
+  "graphicsobject",
+  "graphics-object",
+]);
 const INTERACTIVE_ROLES = INTERACTIVE_ARIA_ROLES;
 const SENSITIVE_INPUT_TYPES = new Set([
   "password",
@@ -40,8 +49,24 @@ const SENSITIVE_INPUT_TYPES = new Set([
   "new-password",
 ]);
 
+const AUTHOR_NAMED_LANDMARK_ROLES = new Set([
+  "main",
+  "navigation",
+  "banner",
+  "contentinfo",
+  "complementary",
+  "form",
+  "search",
+]);
+const PUA_GLYPH_RE = /[\uE000-\uF8FF]|[\u{F0000}-\u{10FFFF}]/gu;
+
 function clean(value: string | undefined): string | undefined {
   const normalized = value?.replace(/\s+/g, " ").trim();
+  return normalized || undefined;
+}
+
+function cleanDisplay(value: string | undefined): string | undefined {
+  const normalized = value?.replace(PUA_GLYPH_RE, " ").replace(/\s+/g, " ").trim();
   return normalized || undefined;
 }
 
@@ -57,6 +82,7 @@ interface ExtractedAxProps {
   focused?: string;
   modal?: string;
   disabled?: string;
+  readonly?: string;
   selected?: string;
   controls?: string;
 }
@@ -69,6 +95,7 @@ const TRACKED_AX_PROPS = new Set<keyof ExtractedAxProps>([
   "focused",
   "modal",
   "disabled",
+  "readonly",
   "selected",
   "controls",
 ]);
@@ -132,15 +159,15 @@ function resolvedRole(node: SemanticGraphNode): {
   value?: string;
   source: ResolvedSemanticNode["roleSource"];
 } {
-  const rawAxRole = clean(axValue(node.ax?.role));
-  const axRole = normalizeRole(rawAxRole);
-  const attrs = node.dom?.attrs ?? {};
-  const explicitDomRole = normalizeRole(attrs.role);
-  const nativeDomRole = nativeRole(node.dom?.tag.toLowerCase() ?? "", attrs);
+  const rawAxRole = axValue(node.ax?.role);
+  const axRole = rawAxRole?.toLowerCase();
   const usableAxRole = node.ax?.ignored !== true;
   if (usableAxRole && axRole && !["generic", "none", "presentation"].includes(axRole)) {
     return { value: rawAxRole, source: "ax" };
   }
+  const attrs = node.dom?.attrs ?? {};
+  const explicitDomRole = normalizeRole(attrs.role);
+  const nativeDomRole = nativeRole(node.dom?.tag.toLowerCase() ?? "", attrs);
   if (explicitDomRole) return { value: explicitDomRole, source: "dom-explicit" };
   if (nativeDomRole) return { value: nativeDomRole, source: "dom-native" };
   if (rawAxRole) {
@@ -156,7 +183,8 @@ function sensitive(node: SemanticGraphNode, axProps: ExtractedAxProps | undefine
     if (
       type === "password" ||
       Object.prototype.hasOwnProperty.call(attrs, RECORD_PASSWORD_ATTRIBUTE) ||
-      sensitiveAutocomplete(attrs.autocomplete)
+      sensitiveAutocomplete(attrs.autocomplete) ||
+      revealedPasswordInput(node.dom?.tag ?? "", attrs)
     ) {
       return true;
     }
@@ -164,11 +192,79 @@ function sensitive(node: SemanticGraphNode, axProps: ExtractedAxProps | undefine
   return SENSITIVE_INPUT_TYPES.has(axProps?.inputType ?? "");
 }
 
+function selectInputStateFromDom(
+  node: SemanticGraphNode,
+  sourceValue: string | undefined,
+  graph: SemanticGraph,
+  indexes: ResolveIndexes,
+): VomNode["inputState"] | undefined {
+  const options: Array<{
+    value: string;
+    selected: boolean;
+    defaultSelected: boolean;
+    disabled: boolean;
+  }> = [];
+  const visit = (childIds: readonly SemanticNodeId[] | undefined, groupDisabled = false): void => {
+    if (!childIds) return;
+    for (const childId of childIds) {
+      const child = graph.nodes.get(childId);
+      if (!child || child.excluded) continue;
+      const cTag = child.dom?.tag.toLowerCase() ?? "";
+      const cAttrs = child.dom?.attrs ?? {};
+      if (cTag === "optgroup") {
+        visit(
+          indexes.domChildren.get(childId),
+          groupDisabled || Object.prototype.hasOwnProperty.call(cAttrs, "disabled"),
+        );
+        continue;
+      }
+      if (cTag !== "option") continue;
+      const value = Object.prototype.hasOwnProperty.call(cAttrs, "value")
+        ? cAttrs.value
+        : (clean(child.dom?.textContent) ?? "");
+      const defaultSelected = Object.prototype.hasOwnProperty.call(cAttrs, "selected");
+      const selected =
+        child.dom?.checked !== undefined
+          ? child.dom.checked
+          : sourceValue !== undefined
+            ? value === sourceValue
+            : defaultSelected;
+      options.push({
+        value,
+        selected,
+        defaultSelected,
+        disabled: groupDisabled || Object.prototype.hasOwnProperty.call(cAttrs, "disabled"),
+      });
+    }
+  };
+  visit(indexes.domChildren.get(node.id));
+  if (options.length === 0) return undefined;
+  const multiple = Object.prototype.hasOwnProperty.call(node.dom?.attrs ?? {}, "multiple");
+  if (multiple) {
+    const selectedCount = options.filter((opt) => opt.selected).length;
+    if (selectedCount === 0) return "empty";
+    return options.every((opt) => opt.selected === opt.defaultSelected) ? "default" : "filled";
+  }
+  const selectedOpt = options.find((opt) => opt.selected);
+  if (!selectedOpt || selectedOpt.value === "") return "empty";
+  let defaultOpt: (typeof options)[number] | undefined;
+  for (const opt of options) {
+    if (opt.defaultSelected) defaultOpt = opt;
+  }
+  const size = Number.parseInt(node.dom?.attrs.size ?? "", 10);
+  if (!defaultOpt && !(Number.isFinite(size) && size > 1)) {
+    defaultOpt = options.find((opt) => !opt.disabled) ?? options[0];
+  }
+  return defaultOpt && selectedOpt === defaultOpt ? "default" : "filled";
+}
+
 function inputState(
   node: SemanticGraphNode,
   role: string | undefined,
   value: string | undefined,
   isSensitive: boolean,
+  graph?: SemanticGraph,
+  indexes?: ResolveIndexes,
 ): VomNode["inputState"] {
   if (node.dom?.formState) {
     return isSensitive && node.dom.formState === "default" ? "filled" : node.dom.formState;
@@ -176,6 +272,10 @@ function inputState(
   const tag = node.dom?.tag.toLowerCase() ?? "";
   if (!FORM_TAGS.has(tag) && !["textbox", "searchbox"].includes(role ?? "")) return undefined;
   if (isSensitive) return value ? "filled" : "empty";
+  if (tag === "select" && graph && indexes) {
+    const selectState = selectInputStateFromDom(node, value, graph, indexes);
+    if (selectState) return selectState;
+  }
   if (node.dom?.formValue !== undefined) {
     if (node.dom.formValue === "") return "empty";
     return node.dom.formValue === (node.dom.formDefaultValue ?? "") ? "default" : "filled";
@@ -231,6 +331,8 @@ interface ResolveIndexes {
   hasExcludedAxTextDescendant: (nodeId: SemanticNodeId) => boolean;
   hasNativeDescendant: (nodeId: SemanticNodeId) => boolean;
   isOrInsideNative: (nodeId: SemanticNodeId) => boolean;
+  inNegativeStackingContext: (nodeId: SemanticNodeId) => boolean;
+  rootStackingZIndex: (nodeId: SemanticNodeId) => number | undefined;
   selfOrEnclosingLabel: (nodeId: SemanticNodeId) => SemanticNodeId | undefined;
 }
 
@@ -323,7 +425,14 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     resolvingText.add(nodeId);
     const parts: string[] = [];
     let joinedLength = 0;
-    const own = clean(node.dom?.textContent);
+    const domTag = node.dom?.tag.toLowerCase() ?? "";
+    const own =
+      clean(node.dom?.textContent) ??
+      (domTag === "img" || domTag === "area"
+        ? clean(node.dom?.attrs.alt ?? node.dom?.attrs["aria-label"])
+        : domTag === "svg" || (node.dom?.attrs.role ?? "").trim().toLowerCase() === "img"
+          ? clean(node.dom?.attrs["aria-label"] ?? node.dom?.attrs.title)
+          : undefined);
     if (own) {
       parts.push(own);
       joinedLength = own.length;
@@ -347,46 +456,6 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
       parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP));
     textMemo.set(nodeId, result);
     return result;
-  };
-
-  const axTextMemo = new Map<SemanticNodeId, string | undefined>();
-  const resolvingAxText = new Set<SemanticNodeId>();
-  const axText = (nodeId: SemanticNodeId): string | undefined => {
-    if (axTextMemo.has(nodeId)) return axTextMemo.get(nodeId);
-    if (resolvingAxText.has(nodeId)) return undefined;
-    const node = graph.nodes.get(nodeId);
-    if (!node || node.excluded) {
-      axTextMemo.set(nodeId, undefined);
-      return undefined;
-    }
-    resolvingAxText.add(nodeId);
-    const complete = (value: string | undefined): string | undefined => {
-      resolvingAxText.delete(nodeId);
-      axTextMemo.set(nodeId, value);
-      return value;
-    };
-    const role = axRoleLower.get(nodeId) ?? "";
-    if (TEXT_AX_ROLES.has(role)) {
-      const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
-      if (own) return complete(own);
-    }
-    const parts: string[] = [];
-    let joinedLength = 0;
-    for (const childId of axChildren.get(nodeId) ?? []) {
-      const child = graph.nodes.get(childId);
-      if (!child || child.excluded) continue;
-      const childRole = axRoleLower.get(childId) ?? "";
-      if (INTERACTIVE_ROLES.has(childRole)) continue;
-      const childText = axText(childId);
-      if (childText) {
-        joinedLength += (parts.length > 0 ? 1 : 0) + childText.length;
-        parts.push(childText);
-      }
-      if (joinedLength >= VOM_DERIVED_NAME_CAP) break;
-    }
-    return complete(
-      parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP)),
-    );
   };
 
   const excludedAxSubtreeMemo = new Map<SemanticNodeId, boolean>();
@@ -445,6 +514,49 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     return found;
   };
 
+  const axTextMemo = new Map<SemanticNodeId, string | undefined>();
+  const resolvingAxText = new Set<SemanticNodeId>();
+  const axText = (nodeId: SemanticNodeId): string | undefined => {
+    if (axTextMemo.has(nodeId)) return axTextMemo.get(nodeId);
+    if (resolvingAxText.has(nodeId)) return undefined;
+    const node = graph.nodes.get(nodeId);
+    if (!node || node.excluded) {
+      axTextMemo.set(nodeId, undefined);
+      return undefined;
+    }
+    resolvingAxText.add(nodeId);
+    const complete = (value: string | undefined): string | undefined => {
+      resolvingAxText.delete(nodeId);
+      axTextMemo.set(nodeId, value);
+      return value;
+    };
+    const role = axRoleLower.get(nodeId) ?? "";
+    if (
+      TEXT_AX_ROLES.has(role) ||
+      (GRAPHIC_AX_ROLES.has(role) && !hasExcludedAxTextDescendant(nodeId))
+    ) {
+      const own = clean(axValue(node.ax?.name) ?? axValue(node.ax?.value));
+      if (own) return complete(own);
+    }
+    const parts: string[] = [];
+    let joinedLength = 0;
+    for (const childId of axChildren.get(nodeId) ?? []) {
+      const child = graph.nodes.get(childId);
+      if (!child || child.excluded) continue;
+      const childRole = axRoleLower.get(childId) ?? "";
+      if (INTERACTIVE_ROLES.has(childRole)) continue;
+      const childText = axText(childId);
+      if (childText) {
+        joinedLength += (parts.length > 0 ? 1 : 0) + childText.length;
+        parts.push(childText);
+      }
+      if (joinedLength >= VOM_DERIVED_NAME_CAP) break;
+    }
+    return complete(
+      parts.length === 0 ? undefined : clean(parts.join(" ").slice(0, VOM_DERIVED_NAME_CAP)),
+    );
+  };
+
   const nativeMemo = new Map<SemanticNodeId, boolean>();
   const hasNativeDescendant = (nodeId: SemanticNodeId): boolean => {
     const cached = nativeMemo.get(nodeId);
@@ -484,6 +596,62 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     return value;
   };
 
+  const negativeStackingMemo = new Map<SemanticNodeId, boolean>();
+  const visitingNegativeStacking = new Set<SemanticNodeId>();
+  const inNegativeStackingContext = (nodeId: SemanticNodeId): boolean => {
+    const cached = negativeStackingMemo.get(nodeId);
+    if (cached !== undefined) return cached;
+    if (visitingNegativeStacking.has(nodeId)) return false;
+    visitingNegativeStacking.add(nodeId);
+    const node = graph.nodes.get(nodeId);
+    let value = false;
+    if (node) {
+      const ownNegative =
+        node.dom !== undefined &&
+        node.dom.position !== "static" &&
+        node.dom.zIndex !== undefined &&
+        node.dom.zIndex < 0;
+      if (ownNegative) {
+        value = true;
+      } else if (node.domParentId) {
+        const parent = graph.nodes.get(node.domParentId);
+        value = parent?.frameId === node.frameId && inNegativeStackingContext(node.domParentId);
+      }
+    }
+    visitingNegativeStacking.delete(nodeId);
+    negativeStackingMemo.set(nodeId, value);
+    return value;
+  };
+
+  const rootStackingZMemo = new Map<SemanticNodeId, number | undefined>();
+  const visitingRootStackingZ = new Set<SemanticNodeId>();
+  const rootStackingZIndex = (nodeId: SemanticNodeId): number | undefined => {
+    if (rootStackingZMemo.has(nodeId)) return rootStackingZMemo.get(nodeId);
+    if (visitingRootStackingZ.has(nodeId)) return undefined;
+    visitingRootStackingZ.add(nodeId);
+    const node = graph.nodes.get(nodeId);
+    let value: number | undefined;
+    if (node) {
+      if (node.domParentId) {
+        const parent = graph.nodes.get(node.domParentId);
+        if (parent?.frameId === node.frameId) {
+          value = rootStackingZIndex(node.domParentId);
+        }
+      }
+      if (
+        value === undefined &&
+        node.dom !== undefined &&
+        node.dom.position !== "static" &&
+        node.dom.zIndex !== undefined
+      ) {
+        value = node.dom.zIndex;
+      }
+    }
+    visitingRootStackingZ.delete(nodeId);
+    rootStackingZMemo.set(nodeId, value);
+    return value;
+  };
+
   const enclosingLabelMemo = new Map<SemanticNodeId, SemanticNodeId | undefined>();
   const visitingLabel = new Set<SemanticNodeId>();
   const selfOrEnclosingLabel = (nodeId: SemanticNodeId): SemanticNodeId | undefined => {
@@ -516,6 +684,8 @@ function buildIndexes(graph: SemanticGraph): ResolveIndexes {
     hasExcludedAxTextDescendant,
     hasNativeDescendant,
     isOrInsideNative,
+    inNegativeStackingContext,
+    rootStackingZIndex,
     selfOrEnclosingLabel,
   };
 }
@@ -560,7 +730,8 @@ function precedingAxText(
     const sibling = graph.nodes.get(siblingId);
     if (!sibling || sibling.excluded) continue;
     const role = indexes.axRoleLower.get(siblingId) ?? "";
-    if (INTERACTIVE_ROLES.has(role)) break;
+    if (INTERACTIVE_ROLES.has(role) || indexes.hasNativeDescendant(siblingId)) break;
+    if (sibling.dom?.tag.toLowerCase() === "label" && clean(sibling.dom.attrs.for)) break;
     if (!TEXT_AX_ROLES.has(role) && role !== "generic") continue;
     const text = clean(axValue(sibling.ax?.name) ?? axValue(sibling.ax?.value))?.replace(
       /[：:]\s*$/,
@@ -580,11 +751,19 @@ function precedingDomText(
   const siblings = indexes.domChildren.get(node.domParentId) ?? [];
   const index = indexes.domSiblingIndex.get(node.id) ?? -1;
   for (let offset = 1; offset <= 4 && index - offset >= 0; offset += 1) {
-    const sibling = graph.nodes.get(siblings[index - offset]);
+    const siblingId = siblings[index - offset];
+    const sibling = graph.nodes.get(siblingId);
     if (!sibling || sibling.excluded) continue;
-    const siblingRole = domRole(sibling.dom?.tag.toLowerCase() ?? "", sibling.dom?.attrs ?? {});
-    if (siblingRole && INTERACTIVE_ROLES.has(siblingRole.toLowerCase())) break;
-    const text = indexes.domText(siblings[index - offset])?.replace(/[：:]\s*$/, "");
+    const siblingTag = sibling.dom?.tag.toLowerCase() ?? "";
+    const siblingRole = domRole(siblingTag, sibling.dom?.attrs ?? {});
+    if (
+      (siblingRole && INTERACTIVE_ROLES.has(siblingRole.toLowerCase())) ||
+      indexes.hasNativeDescendant(siblingId)
+    ) {
+      break;
+    }
+    if (siblingTag === "label" && clean(sibling.dom?.attrs.for)) break;
+    const text = indexes.domText(siblingId)?.replace(/[：:]\s*$/, "");
     if (text && text.length <= 80) return text;
   }
   return undefined;
@@ -600,20 +779,33 @@ function resolvedName(
   indexes: ResolveIndexes,
   supplementalNames: ReadonlyMap<string, string>,
   identifierFallback: boolean,
+  isSensitive: boolean,
+  maskedValuesInside: readonly string[] | undefined,
 ): string | undefined {
   const attrs = node.dom?.attrs ?? EMPTY_ATTRS;
   const axIgnored = node.ax?.ignored === true;
   const skipTaintedAxName =
     !axIgnored && node.ax !== undefined && indexes.hasExcludedAxTextDescendant(node.id);
+  const rawAxName = axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name);
+  // Chrome names a cell or grid row from its content, which includes the value
+  // of a text field inside it. None of the sources below read a field's value.
+  const repeatsMaskedValue =
+    rawAxName !== undefined && maskedValuesInside?.some((value) => rawAxName.includes(value));
+  const axName = repeatsMaskedValue ? undefined : cleanDisplay(rawAxName);
+  const roleLower = role?.toLowerCase() ?? "";
+  const skipDerivedContentName =
+    isSensitive || tag === "select" || AUTHOR_NAMED_LANDMARK_ROLES.has(roleLower);
   let name =
-    (axIgnored || skipTaintedAxName ? undefined : axValue(node.ax?.name)) ??
-    (attrs["aria-labelledby"] ? ariaLabelledText(node, indexes) : undefined) ??
-    clean(attrs["aria-label"]) ??
-    nativeLabelText(node, indexes) ??
-    clean(attrs.title) ??
-    clean(attrs.alt) ??
-    (axIgnored ? undefined : indexes.axText(node.id)) ??
-    indexes.domText(node.id);
+    axName ??
+    (attrs["aria-labelledby"] ? cleanDisplay(ariaLabelledText(node, indexes)) : undefined) ??
+    cleanDisplay(attrs["aria-label"]) ??
+    cleanDisplay(nativeLabelText(node, indexes)) ??
+    cleanDisplay(attrs.title) ??
+    cleanDisplay(attrs.alt) ??
+    // Sensitive controls, native <select>, and author-named landmarks must never
+    // derive their name from inner StaticText/DOM content.
+    (skipDerivedContentName || axIgnored ? undefined : cleanDisplay(indexes.axText(node.id))) ??
+    (skipDerivedContentName ? undefined : cleanDisplay(indexes.domText(node.id)));
   if (name === undefined) {
     const formControl = FORM_TAGS.has(tag);
     if (formControl) {
@@ -976,19 +1168,53 @@ export function resolveSemanticGraph(
   options: {
     supplementalNames?: ReadonlyMap<string, string>;
     identifierFallback?: boolean;
+    /** Mask editable AX-only controls lacking DOM attribute evidence (recording fallback). */
+    redactUnverifiedAxValues?: boolean;
   } = {},
 ): ResolvedSemanticGraph {
   const indexes = buildIndexes(graph);
   const resolveRowAnchor = createRowAnchorResolver(graph, indexes);
   const supplementalNames = options.supplementalNames ?? new Map<string, string>();
   const identifierFallback = options.identifierFallback ?? true;
+  const redactUnverifiedAxValues = options.redactUnverifiedAxValues ?? false;
   const nodes = new Map<SemanticNodeId, ResolvedSemanticNode>();
+  const masked = (
+    node: SemanticGraphNode,
+    axProps: ExtractedAxProps | undefined,
+    role: string | undefined,
+  ): boolean =>
+    sensitive(node, axProps) ||
+    (redactUnverifiedAxValues &&
+      node.dom === undefined &&
+      ["textbox", "searchbox", "combobox"].includes(role?.toLowerCase() ?? ""));
+  // Each masked field's value, filed under every element that contains the field.
+  // The page itself is left out: its name is the document title, not its content.
+  const maskedValuesInside = new Map<SemanticNodeId, string[]>();
+  for (const node of graph.nodes.values()) {
+    const value = axValue(node.ax?.value);
+    if (!value || !masked(node, extractAxProps(node.ax), resolvedRole(node).value)) continue;
+    // The accessibility and DOM trees can disagree about ancestry; follow both.
+    const filed = new Set<SemanticNodeId>();
+    for (const parentOf of ["axParentId", "domParentId"] as const) {
+      const climbed = new Set<SemanticNodeId>([node.id]);
+      for (let id = node[parentOf]; id && !climbed.has(id); id = graph.nodes.get(id)?.[parentOf]) {
+        climbed.add(id);
+        if (filed.has(id)) continue;
+        filed.add(id);
+        if (["rootwebarea", "webarea"].includes(indexes.axRoleLower.get(id) ?? "")) continue;
+        const values = maskedValuesInside.get(id);
+        if (values) values.push(value);
+        else maskedValuesInside.set(id, [value]);
+      }
+    }
+  }
   for (const node of graph.nodes.values()) {
     const axProps = extractAxProps(node.ax);
     const axIgnored = node.ax?.ignored === true;
     const roleResolution = resolvedRole(node);
     const role = roleResolution.value;
     const tag = node.dom?.tag.toLowerCase() ?? "";
+    const isSensitive = masked(node, axProps, role);
     const name = resolvedName(
       node,
       role,
@@ -997,8 +1223,9 @@ export function resolveSemanticGraph(
       indexes,
       supplementalNames,
       identifierFallback,
+      isSensitive,
+      maskedValuesInside.get(node.id),
     );
-    const isSensitive = sensitive(node, axProps);
     const sourceValue = node.dom?.formValue ?? axValue(node.ax?.value);
     const value = isSensitive ? undefined : sourceValue;
     const checked = checkedState(node, role, axProps);
@@ -1010,7 +1237,8 @@ export function resolveSemanticGraph(
     const inForm = node.dom?.inForm;
     const nearby = nearbyText(node, indexes);
     const placeholder = clean(node.dom?.formPlaceholder ?? attrs.placeholder);
-    const textContent = NON_TEXT_CONTAINER_TAGS.has(tag) ? undefined : clean(node.dom?.textContent);
+    const textContent =
+      isSensitive || NON_TEXT_CONTAINER_TAGS.has(tag) ? undefined : clean(node.dom?.textContent);
     const selectInfo =
       tag === "select" && !isSensitive
         ? extractSelectOptions(node, sourceValue, graph, indexes)
@@ -1018,6 +1246,7 @@ export function resolveSemanticGraph(
     const mayBeReferenced =
       node.backendNodeId !== undefined &&
       !node.excluded &&
+      !node.dom?.clippedOut &&
       (INTERACTIVE_ROLES.has(role?.toLowerCase() ?? "") ||
         NATIVE_CONTROL_TAGS.has(tag) ||
         tag === "a" ||
@@ -1025,46 +1254,67 @@ export function resolveSemanticGraph(
         node.dom?.clickable === true ||
         node.dom?.cursor === "pointer");
     const rowAnchor = mayBeReferenced ? resolveRowAnchor(node) : undefined;
-    const vom: ResolvedSemanticNode["vom"] = {
+    const resolvedZIndex =
+      node.dom?.zIndex !== undefined && node.dom.zIndex < 0
+        ? node.dom.zIndex
+        : node.dom && node.dom.position !== "static" && indexes.inNegativeStackingContext(node.id)
+          ? -1
+          : node.dom?.zIndex;
+    const rootZIndex =
+      node.dom && node.dom.position !== "static" ? indexes.rootStackingZIndex(node.id) : undefined;
+    const vom: VomNode = {
+      id: node.id,
+      parentId: node.axParentId ?? node.domParentId ?? null,
+      frameId: node.frameId,
+      contextScopeId: frame?.contextScopeId ?? node.frameId,
+      referenceable: node.backendNodeId !== undefined,
       tag,
       rect: node.dom?.rect ?? null,
       paintOrder: node.dom?.paintOrder ?? 0,
       position: node.dom?.position || "static",
       pointerEvents: node.dom?.pointerEvents || "auto",
-      ...(node.dom?.cursor ? { cursor: node.dom.cursor } : {}),
-      ...(node.dom?.clickable ? { clickable: true } : {}),
-      ...(role ? { role } : {}),
-      ...(name ? { name } : {}),
-      ...(value !== undefined ? { value } : {}),
-      ...(inForm !== undefined ? { inForm } : {}),
-      ...(checked !== undefined ? { checked } : {}),
-      ...(!axIgnored && axProps?.focused === "true" ? { focused: true } : {}),
-      ...(placeholder ? { placeholder } : {}),
       attrs,
-      ...(textContent ? { text: textContent } : {}),
-      ...(nearby ? { nearbyText: nearby } : {}),
-      ...(selectInfo
-        ? {
-            selectOptions: selectInfo.options,
-            ...(selectInfo.truncated ? { selectOptionsTruncated: true } : {}),
-          }
-        : {}),
-      ...(rowAnchor ? { rowAnchor } : {}),
-      inputState: inputState(node, role, sourceValue, isSensitive),
+      inputState: inputState(node, role, sourceValue, isSensitive, graph, indexes),
       sensitive: isSensitive,
-      // An available AX result is authoritative, including ignored/nonmodal nodes.
-      modal: node.ax
-        ? !axIgnored && axProps?.modal === "true"
-        : (attrs["aria-modal"] ?? "").toLowerCase() === "true",
+      // An available AX result is authoritative, including ignored/nonmodal nodes,
+      // except when CSS visibility:hidden/collapse or zero-size clipping suppresses the box.
+      modal:
+        !(node.dom?.rendered === false && node.dom.pointerEvents === "none") &&
+        (node.ax
+          ? !axIgnored && axProps?.modal === "true"
+          : (attrs["aria-modal"] ?? "").toLowerCase() === "true"),
       disabled:
         (!axIgnored && axProps?.disabled === "true") ||
         Object.prototype.hasOwnProperty.call(attrs, "disabled") ||
         (attrs["aria-disabled"] ?? "").toLowerCase() === "true",
+      readonly:
+        (!axIgnored && axProps?.readonly === "true") ||
+        Object.prototype.hasOwnProperty.call(attrs, "readonly") ||
+        (attrs["aria-readonly"] ?? "").toLowerCase() === "true",
       inert: Object.prototype.hasOwnProperty.call(attrs, "inert"),
       hasNativeDescendant: indexes.hasNativeDescendant(node.id),
       insideNative: node.domParentId ? indexes.isOrInsideNative(node.domParentId) : false,
-      ...(role?.toLowerCase() === "link" ? { href: externalHrefHost(attrs.href, frame?.url) } : {}),
     };
+    if (node.backendNodeId !== undefined) vom.backendNodeId = node.backendNodeId;
+    if (resolvedZIndex !== undefined) vom.zIndex = resolvedZIndex;
+    if (rootZIndex !== undefined && rootZIndex !== resolvedZIndex) vom.rootZIndex = rootZIndex;
+    if (node.dom?.cursor) vom.cursor = node.dom.cursor;
+    if (node.dom?.clickable) vom.clickable = true;
+    if (role) vom.role = role;
+    if (name) vom.name = name;
+    if (value !== undefined) vom.value = value;
+    if (inForm !== undefined) vom.inForm = inForm;
+    if (checked !== undefined) vom.checked = checked;
+    if (!axIgnored && axProps?.focused === "true") vom.focused = true;
+    if (placeholder) vom.placeholder = placeholder;
+    if (textContent) vom.text = textContent;
+    if (nearby) vom.nearbyText = nearby;
+    if (selectInfo) {
+      vom.selectOptions = selectInfo.options;
+      if (selectInfo.truncated) vom.selectOptionsTruncated = true;
+    }
+    if (rowAnchor) vom.rowAnchor = rowAnchor;
+    if (role?.toLowerCase() === "link") vom.href = externalHrefHost(attrs.href, frame?.url);
     const selected = axIgnored ? undefined : axProps?.selected;
     const expanded = axIgnored ? undefined : axProps?.expanded;
     const hasPopup = axIgnored ? undefined : axProps?.hasPopup;
@@ -1104,9 +1354,8 @@ export function resolveSemanticGraph(
     nodes.set(node.id, {
       ...node,
       vom,
-      referenceable: node.backendNodeId !== undefined,
       roleSource: roleResolution.source,
     });
   }
-  return { ...graph, nodes };
+  return { ...graph, nodes, domChildren: indexes.domChildren, axChildren: indexes.axChildren };
 }

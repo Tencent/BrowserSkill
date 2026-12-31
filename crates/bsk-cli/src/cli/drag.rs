@@ -24,11 +24,14 @@ pub enum CliDragMode {
 pub struct DragArgs {
     /// Source ref or CSS selector (selectors must match exactly one element).
     pub source: String,
+    /// Optional positional destination ref or CSS selector (shortcut for `--to`).
+    #[arg(value_name = "TARGET", conflicts_with_all = ["to", "dx", "dy"])]
+    pub target_pos: Option<String>,
     /// Mouse gesture. Click-move-click releases before moving, then clicks the destination.
     #[arg(long, value_enum, default_value_t = CliDragMode::PressMoveRelease)]
     pub mode: CliDragMode,
     /// Destination ref or CSS selector; mutually exclusive with --dx/--dy.
-    #[arg(long, conflicts_with_all = ["dx", "dy"], required_unless_present_any = ["dx", "dy"])]
+    #[arg(long, conflicts_with_all = ["dx", "dy"], required_unless_present_any = ["dx", "dy", "target_pos"])]
     pub to: Option<String>,
     #[arg(long, allow_negative_numbers = true)]
     pub dx: Option<f64>,
@@ -39,9 +42,9 @@ pub struct DragArgs {
     pub from_offset_x: f64,
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     pub from_offset_y: f64,
-    #[arg(long, requires = "to", allow_negative_numbers = true)]
+    #[arg(long, allow_negative_numbers = true)]
     pub to_offset_x: Option<f64>,
-    #[arg(long, requires = "to", allow_negative_numbers = true)]
+    #[arg(long, allow_negative_numbers = true)]
     pub to_offset_y: Option<f64>,
     #[arg(long)]
     pub session: Option<String>,
@@ -61,6 +64,9 @@ pub struct DragArgs {
     pub duration: u32,
     #[arg(long, default_value = "30s", value_parser = parse_timeout_ms)]
     pub timeout: u32,
+    /// Dispatch trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
+    #[arg(long, default_value_t = false)]
+    pub trusted: bool,
 }
 
 fn target(value: String, x: f64, y: f64) -> Result<DragTarget, CliError> {
@@ -86,14 +92,19 @@ pub fn dispatch(
     ctx: &super::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
-    if args.mode == CliDragMode::ClickMoveClick && (args.to.is_none() || args.hold != 0) {
+    let to = args.to.or(args.target_pos);
+    if to.is_none() && (args.to_offset_x.is_some() || args.to_offset_y.is_some()) {
+        return Err(CliError::Local(anyhow::anyhow!(
+            "--to-offset-x/--to-offset-y require a drag destination (--to or positional TARGET)"
+        )));
+    }
+    if args.mode == CliDragMode::ClickMoveClick && (to.is_none() || args.hold != 0) {
         return Err(CliError::Local(anyhow::anyhow!(
             "click-move-click requires --to and --hold 0ms"
         )));
     }
     let source = target(args.source, args.from_offset_x, args.from_offset_y)?;
-    let destination = args
-        .to
+    let destination = to
         .map(|s| {
             target(
                 s,
@@ -152,6 +163,7 @@ pub fn dispatch(
         observation_id: None,
         depends_on: None,
         expect: None,
+        trusted: args.trusted.then_some(true),
     };
     let info = ensure_daemon().context("ensure daemon is running")?;
     let reply: DragResult = op_ctx.call(
@@ -167,8 +179,9 @@ pub fn dispatch(
             serde_json::to_string_pretty(&reply).map_err(|e| CliError::Local(e.into()))?
         ),
         Format::Human => {
+            let fidelity = crate::cli::interaction::synthetic_fidelity_suffix(reply.input_fidelity);
             println!(
-                "drag input delivered tab={} from=({}, {}) to=({}, {}); observe to verify",
+                "drag input delivered tab={} from=({}, {}) to=({}, {}); observe to verify{fidelity}",
                 reply.tab_id, reply.source.x, reply.source.y, reply.target.x, reply.target.y
             );
             print_dialog_summaries(&reply.dialogs);

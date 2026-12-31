@@ -33,9 +33,13 @@ pub struct ObserveArgs {
     #[arg(long = "max-depth")]
     pub max_depth: Option<u32>,
 
-    /// Soft cap on rendered tokens (estimated; CJK-aware).
+    /// Soft cap on rendered tokens (estimated; CJK-aware; 0 = unbounded capture).
     #[arg(long = "max-tokens")]
     pub max_tokens: Option<u32>,
+
+    /// Skip folding. Text over 8 KiB uses a line index. Use --json for the original capture.
+    #[arg(long)]
+    pub full: bool,
 
     /// Include conditional surface probe diagnostics in JSON output.
     #[arg(long = "debug-surfaces")]
@@ -64,12 +68,17 @@ fn run(
     args: ObserveArgs,
     format: Format,
 ) -> Result<(), CliError> {
+    let has_cursor = args.cursor.is_some();
     let params = ObserveParams {
         cursor: args.cursor,
         session_id: args.session.unwrap_or_default(),
         tab_id: args.tab_id,
         max_depth: args.max_depth,
-        max_tokens: args.max_tokens,
+        max_tokens: if has_cursor && args.max_tokens == Some(0) {
+            Some(0)
+        } else {
+            crate::cli::effective_max_tokens(args.max_tokens)
+        },
         debug_surfaces: args.debug_surfaces,
         probe_hover: args.probe_hover,
         context_id: None,
@@ -88,7 +97,12 @@ fn run(
             if reply.text.is_empty() {
                 println!("(empty observation — page may still be loading)");
             } else {
-                println!("{}", reply.text);
+                let compact = !args.full
+                    && args.max_tokens.is_none()
+                    && !reply.truncated
+                    && !has_cursor
+                    && reply.next_cursor.is_none();
+                crate::cli::cooperate::line_view::print_capture(&reply.text, compact);
             }
             if reply.truncated && reply.next_cursor.is_none() {
                 eprintln!(

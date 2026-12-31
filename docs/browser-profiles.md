@@ -60,8 +60,9 @@ bsk session start --browser <instance-id> --incognito --json
 ```
 
 Without `--incognito`, sessions continue to use normal windows. Incognito starts
-require daemon and extension protocol 1.4 or later. Missing permission, an older
-peer, or a browser refusal returns an error; BrowserSkill never retries the start
+require matching protocol 2.0 daemon and extension peers with Chrome's "Allow in
+incognito" permission enabled. Missing permission, an incompatible peer, or a browser
+refusal returns an error; BrowserSkill never retries the start
 as a normal window. Direct extension callers can pass `incognito: true` to
 `tool.session_start`.
 
@@ -89,9 +90,9 @@ bsk_session({ action: "start", browser: "<verified-instance-id>" })
 ```
 
 For an incognito Agent Window, add `incognito: true` to that call. The extension
-must have **Allow in incognito** enabled, and the CLI, daemon and extension
-must support protocol 1.4 or later; a missing permission or an older peer returns an
-error instead of retrying as a normal window.
+must have **Allow in incognito** enabled, and the CLI, daemon, and extension
+must run matching protocol 2.0 peers; a missing permission or an incompatible peer
+returns an error instead of retrying as a normal window.
 
 **Copy instructions** includes this tool call alongside the CLI command.
 When using MCP, call `bsk_session` instead of running a separate CLI session.

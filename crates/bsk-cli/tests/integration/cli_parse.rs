@@ -15,31 +15,6 @@ fn parse(args: &[&str]) -> Cli {
 }
 
 #[test]
-fn fill_requires_exactly_one_value_source() {
-    let Command::Fill(fill) =
-        parse(&["bsk", "fill", "@e3", "--session", "s1", "--value-stdin"]).command
-    else {
-        panic!("expected fill");
-    };
-    assert!(fill.value_stdin);
-    assert!(fill.value.is_none());
-
-    let Command::Fill(fill) =
-        parse(&["bsk", "fill", "@e3", "--session", "s1", "--value", ""]).command
-    else {
-        panic!("expected fill");
-    };
-    assert_eq!(fill.value.as_deref(), Some(""));
-    assert!(!fill.value_stdin);
-
-    for source in [vec![], vec!["--value", "secret", "--value-stdin"]] {
-        let mut argv = vec!["bsk", "fill", "@e3", "--session", "s1"];
-        argv.extend(source);
-        assert!(Cli::try_parse_from(argv).is_err());
-    }
-}
-
-#[test]
 fn global_output_flags_work_before_and_after_the_command() {
     for args in [
         vec![
@@ -212,6 +187,48 @@ fn parses_daemon_start_with_defaults() {
     assert!(!args.foreground);
     assert_eq!(args.resolved_port(), bsk_protocol::DEFAULT_DAEMON_PORT);
     assert_eq!(args.resolved_daemon_idle(), Duration::from_secs(600));
+    assert_eq!(args.resolved_session_idle(), Duration::from_secs(300));
+}
+
+#[test]
+fn parses_daemon_start_with_env_idle_and_flag_override() {
+    let cli = parse(&["bsk", "daemon", "start"]);
+    let Command::Daemon(DaemonCmd::Start(args)) = cli.command else {
+        panic!("expected daemon start subcommand");
+    };
+    let from_env = args.with_env_idle_from(Some("15m"), Some("45m")).unwrap();
+    assert_eq!(
+        from_env.resolved_session_idle(),
+        Duration::from_secs(15 * 60)
+    );
+    assert_eq!(
+        from_env.resolved_daemon_idle(),
+        Duration::from_secs(45 * 60)
+    );
+
+    let cli_override = parse(&[
+        "bsk",
+        "daemon",
+        "start",
+        "--session-idle",
+        "2m",
+        "--daemon-idle",
+        "5m",
+    ]);
+    let Command::Daemon(DaemonCmd::Start(explicit)) = cli_override.command else {
+        panic!("expected daemon start subcommand");
+    };
+    let effective = explicit
+        .with_env_idle_from(Some("15m"), Some("45m"))
+        .unwrap();
+    assert_eq!(
+        effective.resolved_session_idle(),
+        Duration::from_secs(2 * 60)
+    );
+    assert_eq!(
+        effective.resolved_daemon_idle(),
+        Duration::from_secs(5 * 60)
+    );
 }
 
 #[test]

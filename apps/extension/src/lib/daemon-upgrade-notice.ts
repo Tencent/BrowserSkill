@@ -1,4 +1,5 @@
 import { i18n } from "@browser-skill/i18n";
+import { supportsNotificationButtons } from "./browser-runtime";
 import type { ConnectionController, SnapshotInfo } from "./connection-controller";
 
 const NOTIFICATION_ID = "bsk-daemon-upgrade-required";
@@ -79,13 +80,16 @@ export function attachDaemonUpgradeNotice(options: UpgradeNoticeOptions) {
       // The toolbar and popup remain useful even if session storage is unavailable.
     }
     if (disposed || issueKey() !== key) return;
-    await chrome.notifications.create(NOTIFICATION_ID, {
+    const notifOptions: chrome.notifications.NotificationOptions<true> = {
       type: "basic",
       iconUrl: chrome.runtime.getURL("icon/logo.png"),
       title: copy("title"),
       message: copy("notificationMessage"),
-      buttons: [{ title: copy("notificationButton") }],
-    });
+      ...(supportsNotificationButtons()
+        ? { buttons: [{ title: copy("notificationButton") }] }
+        : {}),
+    };
+    await chrome.notifications.create(NOTIFICATION_ID, notifOptions);
     // An update or disable may finish while Chrome is creating the notice.
     if (disposed || issueKey() !== key) await chrome.notifications.clear(NOTIFICATION_ID);
   }
@@ -114,7 +118,12 @@ export function attachDaemonUpgradeNotice(options: UpgradeNoticeOptions) {
     if (index === 0) showInstructions(id);
   };
   chrome.notifications.onClicked.addListener(showInstructions);
-  chrome.notifications.onButtonClicked.addListener(onButtonClicked);
+  if (
+    supportsNotificationButtons() &&
+    typeof chrome.notifications?.onButtonClicked?.addListener === "function"
+  ) {
+    chrome.notifications.onButtonClicked.addListener(onButtonClicked);
+  }
   const unsubscribe = options.controller.subscribe((next) => {
     const previouslyRequired = currentIssue();
     snapshot = next;
@@ -137,7 +146,12 @@ export function attachDaemonUpgradeNotice(options: UpgradeNoticeOptions) {
       unsubscribe();
       i18n.off("languageChanged", refresh);
       chrome.notifications.onClicked.removeListener(showInstructions);
-      chrome.notifications.onButtonClicked.removeListener(onButtonClicked);
+      if (
+        supportsNotificationButtons() &&
+        typeof chrome.notifications?.onButtonClicked?.removeListener === "function"
+      ) {
+        chrome.notifications.onButtonClicked.removeListener(onButtonClicked);
+      }
     },
   };
 }

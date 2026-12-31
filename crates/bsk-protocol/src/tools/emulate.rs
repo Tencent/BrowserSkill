@@ -132,6 +132,9 @@ pub struct EmulateResult {
     /// not inherited by new tabs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Non-fatal capability warnings (e.g. `["touch_unsupported"]` on Firefox).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 #[cfg(test)]
@@ -231,6 +234,7 @@ mod tests {
                 ..EmulateOverrides::default()
             }),
             note: Some("per-tab".into()),
+            warnings: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
         let round: EmulateResult = serde_json::from_value(v).unwrap();
@@ -244,6 +248,7 @@ mod tests {
             cleared: true,
             applied: None,
             note: None,
+            warnings: vec![],
         };
         let v = serde_json::to_value(&r).unwrap();
         assert_eq!(v, json!({ "tab_id": 7, "cleared": true }));

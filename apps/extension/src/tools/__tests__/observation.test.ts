@@ -489,6 +489,55 @@ describe("handleScreenshot", () => {
     );
     expect(res).toMatchObject({ code: "cdp_failed", message: /capture refused/ });
   });
+
+  it("captures a visible ref on an unborrowed user tab without scrolling it", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e5", 999, { tabId: 9 });
+    const { cdp, sent } = makeFakeCdp({
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
+      "Page.captureScreenshot": () => ({ data: TINY_PNG }),
+    });
+    const res = await handleScreenshot(
+      sm,
+      { session_id: "aa11", ref: "@e5", tab_id: 9 },
+      makeScreenshotDeps({
+        cdp,
+        get: vi.fn(async () => ({ id: 9, windowId: 200, active: true }) as chrome.tabs.Tab),
+        query: vi.fn(),
+        captureVisibleTab: vi.fn(),
+      }),
+    );
+    if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
+    expect(res.tab_id).toBe(9);
+    expect(res.image_base64).toBe(TINY_PNG);
+    expect(sent.some((c) => c.method === "DOM.scrollIntoViewIfNeeded")).toBe(false);
+  });
+
+  it("refuses off-screen ref screenshot on an unborrowed user tab without scrolling", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e5", 999, { tabId: 9 });
+    const { cdp, sent } = makeFakeCdp({
+      "DOM.getContentQuads": () => ({ quads: [[10, 2000, 110, 2000, 110, 2040, 10, 2040]] }),
+    });
+    const res = await handleScreenshot(
+      sm,
+      { session_id: "aa11", ref: "@e5", tab_id: 9 },
+      makeScreenshotDeps({
+        cdp,
+        get: vi.fn(async () => ({ id: 9, windowId: 200, active: true }) as chrome.tabs.Tab),
+        query: vi.fn(),
+        captureVisibleTab: vi.fn(),
+      }),
+    );
+    expect(res).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "element_not_visible" },
+    });
+    expect(sent.some((c) => c.method === "DOM.scrollIntoViewIfNeeded")).toBe(false);
+    expect(sent.some((c) => c.method === "Page.captureScreenshot")).toBe(false);
+  });
 });
 
 describe("handleScreenshot overlay suppression", () => {
@@ -1449,6 +1498,165 @@ describe("buildFrameVomScene", () => {
     expect(rendered).toContain('      @e2 textbox "验证码"');
   });
 
+  // Chrome names a cell, and an ARIA grid row, from its content, and that
+  // includes the value of a text field inside it.
+  it.each<
+    [
+      string,
+      {
+        names: { page?: string; row: string; cell: string };
+        value: string;
+        autocomplete?: string;
+        fieldName?: string;
+        expected: { page?: string; row: string | undefined; cell: string | undefined };
+      },
+    ]
+  >([
+    [
+      "drops a cell and row name that repeat a masked field's value",
+      {
+        names: { row: "Card 4111111111111111", cell: "4111111111111111" },
+        value: "4111111111111111",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "drops the name when the value sits beside other text",
+      {
+        names: { row: "Card", cell: "4111111111111111 Show" },
+        value: "4111111111111111",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "keeps the page title even when it contains the value",
+      {
+        names: { page: "Order 482913", row: "Code", cell: "482913" },
+        value: "482913",
+        autocomplete: "one-time-code",
+        expected: { page: "Order 482913", row: "Code", cell: undefined },
+      },
+    ],
+    [
+      "falls back to the row's own text when a one-character value matches its name",
+      {
+        names: { row: "Card 4 of 5", cell: "4" },
+        value: "4",
+        autocomplete: "one-time-code",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "drops a cell name that repeats a password a toggle has shown",
+      {
+        names: { row: "Card hunter2", cell: "hunter2" },
+        value: "hunter2",
+        autocomplete: "off",
+        fieldName: "password",
+        expected: { row: "Card", cell: undefined },
+      },
+    ],
+    [
+      "keeps names around an empty masked field",
+      {
+        names: { row: "Card details", cell: "Card number" },
+        value: "",
+        expected: { row: "Card details", cell: "Card number" },
+      },
+    ],
+    [
+      "keeps names that do not contain the value",
+      {
+        names: { row: "Card details", cell: "Card number" },
+        value: "4111111111111111",
+        expected: { row: "Card details", cell: "Card number" },
+      },
+    ],
+    [
+      "keeps names that repeat an ordinary field's value",
+      {
+        names: { row: "User alice", cell: "alice" },
+        value: "alice",
+        autocomplete: "username",
+        expected: { row: "User alice", cell: "alice" },
+      },
+    ],
+  ])("%s", (_title, { names, value, autocomplete = "cc-number", fieldName, expected }) => {
+    const name = (text: string) => ({ type: "computedString", value: text });
+    const role = (text: string) => ({ type: "role", value: text });
+    const axNodes: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: role("RootWebArea"),
+        name: name(names.page ?? "Checkout"),
+        backendDOMNodeId: 1,
+        childIds: ["2"],
+      },
+      {
+        nodeId: "2",
+        parentId: "1",
+        role: role("row"),
+        name: name(names.row),
+        backendDOMNodeId: 20,
+        childIds: ["3", "5"],
+      },
+      { nodeId: "3", parentId: "2", role: role("cell"), backendDOMNodeId: 30, childIds: ["4"] },
+      { nodeId: "4", parentId: "3", role: role("StaticText"), name: name("Card") },
+      {
+        nodeId: "5",
+        parentId: "2",
+        role: role("cell"),
+        name: name(names.cell),
+        backendDOMNodeId: 40,
+        childIds: ["6"],
+      },
+      // The field sits one level down, as it does inside a wrapper element.
+      { nodeId: "6", parentId: "5", role: role("generic"), backendDOMNodeId: 41, childIds: ["7"] },
+      {
+        nodeId: "7",
+        parentId: "6",
+        role: role("textbox"),
+        name: name("Card"),
+        value: { value },
+        backendDOMNodeId: 50,
+      },
+    ];
+    const box = (backendNodeId: number, parentBackendNodeId: number | null, tag: string) => ({
+      backendNodeId,
+      parentBackendNodeId,
+      tag,
+      attrs: {} as Record<string, string>,
+      rect: { x: 0, y: 0, w: 300, h: 30 },
+      paintOrder: backendNodeId,
+      position: "static",
+      pointerEvents: "auto",
+    });
+    const scene = buildTestScene(axNodes, {
+      viewport: { width: 1000, height: 800 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        box(1, null, "html"),
+        box(20, 1, "tr"),
+        box(30, 20, "td"),
+        box(40, 20, "td"),
+        box(41, 40, "div"),
+        {
+          ...box(50, 41, "input"),
+          attrs: { type: "text", autocomplete, ...(fieldName ? { name: fieldName } : {}) },
+        },
+      ],
+    });
+    const nameOf = (backendNodeId: number) =>
+      scene.nodes.find((node) => node.backendNodeId === backendNodeId)?.name;
+    expect({ page: nameOf(1), row: nameOf(20), cell: nameOf(40) }).toEqual({
+      page: names.page ?? "Checkout",
+      ...expected,
+    });
+    // Outside the page title, a masked value appears nowhere in the rendered text.
+    const rendered = renderVom(scene).text.replace(names.page ?? "", "");
+    if (value && autocomplete !== "username") expect(rendered).not.toContain(value);
+  });
+
   it.each([
     "current-password",
     "section-login current-password",
@@ -1492,6 +1700,51 @@ describe("buildFrameVomScene", () => {
         sensitive: true,
       }),
     );
+  });
+
+  it.each([
+    [{ type: "text", name: "password", id: "password" }, true],
+    [{ name: "user[pass_word]", id: "loginPwd" }, true],
+    [{ type: "TEXT", id: "signin-passwd" }, true],
+    [{ type: "email", name: "password_reset_email" }, false],
+    [{ type: "text", name: "username" }, false],
+  ])("hides the value of a password shown by a toggle: %j", (attrs, hidden) => {
+    const axNodes: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: { type: "role", value: "textbox" },
+        name: { type: "computedString", value: "Password" },
+        value: { value: "hunter2-S3cret" },
+        backendDOMNodeId: 10,
+      },
+    ];
+    const captured: SceneFixture = {
+      viewport: { width: 320, height: 240 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        {
+          backendNodeId: 10,
+          parentBackendNodeId: null,
+          tag: "input",
+          attrs,
+          formValue: "hunter2-S3cret",
+          rect: { x: 10, y: 10, w: 200, h: 30 },
+          paintOrder: 1,
+          position: "static",
+          pointerEvents: "auto",
+        },
+      ],
+    };
+
+    const scene = buildTestScene(axNodes, captured);
+    expect(scene.nodes[0]?.sensitive === true).toBe(hidden);
+    const rendered = renderVom(scene).text;
+    if (hidden) {
+      expect(rendered).toContain('textbox "Password" [filled] ="•••"');
+      expect(rendered).not.toContain("hunter2-S3cret");
+    } else {
+      expect(rendered).toContain('="hunter2-S3cret"');
+    }
   });
 
   it("keeps placeholder separate from the accessible name", () => {
@@ -2452,6 +2705,482 @@ describe("buildFrameVomScene", () => {
     ]);
     expect(renderVom(scene).text).toContain('@e1 button "Products" [expanded]');
     expect(scene.nodes.find((node) => node.backendNodeId === 30)?.sensitive).toBe(true);
+  });
+
+  it("scopes hover surface probes and aria-controls active scopes by frameId and skips hidden scope descendants", () => {
+    const mainAx: CdpAxNode[] = [
+      {
+        nodeId: "1",
+        role: { type: "role", value: "RootWebArea" },
+        name: { type: "computedString", value: "Shop App" },
+        backendDOMNodeId: 10,
+        childIds: ["2", "3", "4"],
+      },
+      {
+        nodeId: "2",
+        parentId: "1",
+        role: { type: "role", value: "button" },
+        name: { type: "computedString", value: "Main Products" },
+        backendDOMNodeId: 20,
+      },
+      {
+        nodeId: "3",
+        parentId: "1",
+        role: { type: "role", value: "tab" },
+        name: { type: "computedString", value: "Main Tab" },
+        backendDOMNodeId: 30,
+      },
+      {
+        nodeId: "4",
+        parentId: "1",
+        role: { type: "role", value: "Iframe" },
+        name: { type: "computedString", value: "Widget Frame" },
+        backendDOMNodeId: 40,
+      },
+    ];
+    const oopifAx: CdpAxNode[] = [
+      {
+        nodeId: "f1",
+        role: { type: "role", value: "RootWebArea" },
+        backendDOMNodeId: 10,
+        childIds: ["f2", "f3", "f4"],
+      },
+      // Separate OOPIF renderer allocates the exact same backendNodeId 20 as main document!
+      {
+        nodeId: "f2",
+        parentId: "f1",
+        role: { type: "role", value: "button" },
+        name: { type: "computedString", value: "OOPIF Cart" },
+        backendDOMNodeId: 20,
+      },
+      {
+        nodeId: "f3",
+        parentId: "f1",
+        role: { type: "role", value: "tab" },
+        name: { type: "computedString", value: "Frame Tab" },
+        backendDOMNodeId: 30,
+      },
+      // Must NOT cross-link to main document's #main-only panel!
+      {
+        nodeId: "f4",
+        parentId: "f1",
+        role: { type: "role", value: "tab" },
+        name: { type: "computedString", value: "Orphan Frame Tab" },
+        backendDOMNodeId: 31,
+      },
+    ];
+
+    const scene = buildTestScene(
+      mainAx,
+      {
+        rootFrameId: "main",
+        viewport: { width: 1000, height: 800 },
+        excludedBackendNodeIds: new Set(),
+        nodes: [
+          {
+            backendNodeId: 10,
+            parentBackendNodeId: null,
+            frameId: "main",
+            tag: "body",
+            attrs: {},
+            rect: { x: 0, y: 0, w: 1000, h: 800 },
+            paintOrder: 0,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+          },
+          {
+            backendNodeId: 20,
+            parentBackendNodeId: 10,
+            frameId: "main",
+            tag: "button",
+            attrs: {},
+            rect: { x: 20, y: 20, w: 120, h: 40 },
+            paintOrder: 1,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+          },
+          {
+            backendNodeId: 30,
+            parentBackendNodeId: 10,
+            frameId: "main",
+            tag: "button",
+            attrs: { role: "tab", "aria-selected": "true", "aria-controls": "shared-panel" },
+            rect: { x: 20, y: 80, w: 100, h: 32 },
+            paintOrder: 2,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+          },
+          {
+            backendNodeId: 35,
+            parentBackendNodeId: 10,
+            frameId: "main",
+            tag: "div",
+            attrs: { id: "shared-panel" },
+            rect: { x: 20, y: 120, w: 300, h: 80 },
+            paintOrder: 3,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+          },
+          {
+            backendNodeId: 36,
+            parentBackendNodeId: 35,
+            frameId: "main",
+            tag: "p",
+            attrs: {},
+            rect: { x: 20, y: 120, w: 200, h: 20 },
+            paintOrder: 4,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+            textContent: "Main Visible Summary",
+          },
+          // display:none descendant (rendered: false in Chrome DOMSnapshot) -> must be skipped!
+          {
+            backendNodeId: 37,
+            parentBackendNodeId: 35,
+            frameId: "main",
+            tag: "div",
+            attrs: { style: "display: none" },
+            rect: null,
+            paintOrder: 0,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: false,
+            textContent: "Hidden Display None Text",
+          },
+          // visibility:hidden descendant with an explicit visibility:visible grandchild -> skip hidden, keep visible!
+          {
+            backendNodeId: 38,
+            parentBackendNodeId: 35,
+            frameId: "main",
+            tag: "div",
+            attrs: { style: "visibility: hidden" },
+            rect: { x: 20, y: 140, w: 200, h: 20 },
+            paintOrder: 5,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: false,
+            textContent: "Hidden Visibility Text",
+          },
+          {
+            backendNodeId: 39,
+            parentBackendNodeId: 38,
+            frameId: "main",
+            tag: "span",
+            attrs: { style: "visibility: visible" },
+            rect: { x: 20, y: 140, w: 120, h: 20 },
+            paintOrder: 6,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+            textContent: "Explicitly Visible Child",
+          },
+          {
+            backendNodeId: 41,
+            parentBackendNodeId: 10,
+            frameId: "main",
+            tag: "div",
+            attrs: { id: "main-only" },
+            rect: { x: 20, y: 220, w: 200, h: 30 },
+            paintOrder: 7,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+            textContent: "Main Secret Panel",
+          },
+          {
+            backendNodeId: 40,
+            parentBackendNodeId: 10,
+            frameId: "main",
+            tag: "iframe",
+            attrs: { title: "Widget Frame" },
+            rect: { x: 20, y: 300, w: 400, h: 200 },
+            paintOrder: 8,
+            position: "static",
+            pointerEvents: "auto",
+            rendered: true,
+          },
+        ],
+        documents: [
+          frameDoc({
+            frameId: "oopif-1",
+            parentFrameId: "main",
+            ownerBackendNodeId: 40,
+            processKey: "oopif-proc",
+            isOutOfProcess: true,
+            contextScopeId: "oopif-1",
+            axNodes: oopifAx,
+            domNodes: [
+              {
+                backendNodeId: 10,
+                parentBackendNodeId: null,
+                frameId: "oopif-1",
+                tag: "body",
+                attrs: {},
+                rect: { x: 20, y: 300, w: 400, h: 200 },
+                paintOrder: 0,
+                position: "static",
+                pointerEvents: "auto",
+                rendered: true,
+              },
+              {
+                backendNodeId: 20,
+                parentBackendNodeId: 10,
+                frameId: "oopif-1",
+                tag: "button",
+                attrs: {},
+                rect: { x: 40, y: 320, w: 120, h: 40 },
+                paintOrder: 1,
+                position: "static",
+                pointerEvents: "auto",
+                rendered: true,
+              },
+              {
+                backendNodeId: 30,
+                parentBackendNodeId: 10,
+                frameId: "oopif-1",
+                tag: "button",
+                attrs: { role: "tab", "aria-selected": "true", "aria-controls": "shared-panel" },
+                rect: { x: 40, y: 370, w: 100, h: 32 },
+                paintOrder: 2,
+                position: "static",
+                pointerEvents: "auto",
+                rendered: true,
+              },
+              {
+                backendNodeId: 31,
+                parentBackendNodeId: 10,
+                frameId: "oopif-1",
+                tag: "button",
+                attrs: { role: "tab", "aria-selected": "true", "aria-controls": "main-only" },
+                rect: { x: 150, y: 370, w: 120, h: 32 },
+                paintOrder: 3,
+                position: "static",
+                pointerEvents: "auto",
+                rendered: true,
+              },
+              {
+                backendNodeId: 35,
+                parentBackendNodeId: 10,
+                frameId: "oopif-1",
+                tag: "div",
+                attrs: { id: "shared-panel" },
+                rect: { x: 40, y: 410, w: 300, h: 60 },
+                paintOrder: 4,
+                position: "static",
+                pointerEvents: "auto",
+                rendered: true,
+                textContent: "OOPIF Own Panel Content",
+              },
+            ],
+          }),
+        ],
+      },
+      {
+        surfaceProbes: [
+          {
+            triggerBackendNodeId: 20,
+            triggerFrameId: "main",
+            triggerAction: "hover",
+            subItems: ["Shoes", "Bags"],
+          },
+          {
+            triggerBackendNodeId: 20,
+            triggerFrameId: "oopif-1",
+            triggerAction: "hover",
+            subItems: ["Checkout", "Clear cart"],
+          },
+        ],
+      },
+    );
+
+    const mainProducts = scene.nodes.find(
+      (node) => node.frameId === "main" && node.backendNodeId === 20,
+    )!;
+    const oopifCart = scene.nodes.find(
+      (node) => node.frameId === "oopif-1" && node.backendNodeId === 20,
+    )!;
+    expect(scene.surfaces).toEqual([
+      { triggerId: mainProducts.id, triggerAction: "hover", subItems: ["Shoes", "Bags"] },
+      { triggerId: oopifCart.id, triggerAction: "hover", subItems: ["Checkout", "Clear cart"] },
+    ]);
+
+    const mainTab = scene.nodes.find(
+      (node) => node.frameId === "main" && node.backendNodeId === 30,
+    )!;
+    const frameTab = scene.nodes.find(
+      (node) => node.frameId === "oopif-1" && node.backendNodeId === 30,
+    )!;
+    expect(scene.activeScopeBlocks).toEqual([
+      {
+        triggerId: mainTab.id,
+        label: "Main Tab",
+        lines: ["Main Visible Summary", "Explicitly Visible Child"],
+      },
+      {
+        triggerId: frameTab.id,
+        label: "Frame Tab",
+        lines: ["OOPIF Own Panel Content"],
+      },
+    ]);
+    const rendered = renderVom(scene).text;
+    expect(rendered).toContain('button "Main Products" [hover first: Shoes | Bags]');
+    expect(rendered).toContain('button "OOPIF Cart" [hover first: Checkout | Clear cart]');
+    expect(rendered).not.toContain("Hidden Display None Text");
+    expect(rendered).not.toContain("Hidden Visibility Text");
+    expect(rendered).not.toContain("Main Secret Panel");
+  });
+
+  it("isolates repeated shadow-root aria-controls panels and omits textarea/select form values from active scope blocks", () => {
+    const mk = (
+      id: number,
+      parent: number | null,
+      tag: string,
+      attrs: Record<string, string> = {},
+      textContent?: string,
+      extra: Partial<CapturedNode> = {},
+    ): CapturedNode => ({
+      backendNodeId: id,
+      parentBackendNodeId: parent,
+      frameId: "main",
+      tag,
+      attrs,
+      ...(textContent !== undefined ? { textContent } : {}),
+      rect: { x: 0, y: id * 10, w: 120, h: 20 },
+      rendered: true,
+      paintOrder: id,
+      position: "static",
+      pointerEvents: "auto",
+      ...extra,
+    });
+
+    const scene = buildTestScene([], {
+      rootFrameId: "main",
+      viewport: { width: 800, height: 600 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        mk(1, null, "body"),
+        // Shadow root A (stripped #document-fragment id 100)
+        mk(10, 1, "order-card"),
+        mk(11, 100, "button", {
+          role: "button",
+          "aria-expanded": "true",
+          "aria-controls": "details",
+          "aria-label": "Order A",
+        }),
+        mk(12, 100, "div", { id: "details" }, "Order A summary"),
+        mk(13, 12, "textarea", { "aria-label": "Delivery note" }, "Secret delivery pin 4829"),
+        mk(14, 12, "select", { "aria-label": "Secret tier" }),
+        mk(15, 14, "option", { value: "vip" }, "Secret VIP Option"),
+        // Shadow root B (stripped #document-fragment id 200) reuses id="details"
+        mk(20, 1, "order-card"),
+        mk(21, 200, "button", {
+          role: "button",
+          "aria-expanded": "true",
+          "aria-controls": "details",
+          "aria-label": "Order B",
+        }),
+        mk(22, 200, "div", { id: "details" }, "Order B summary"),
+      ],
+    });
+
+    expect(scene.activeScopeBlocks).toEqual([
+      expect.objectContaining({ label: "Order A", lines: ["Order A summary"] }),
+      expect.objectContaining({ label: "Order B", lines: ["Order B summary"] }),
+    ]);
+    const redacted = renderVom(scene, { redactValues: true }).text;
+    expect(redacted).toContain("Order A summary");
+    expect(redacted).toContain("Order B summary");
+    expect(redacted).not.toContain("Secret delivery pin 4829");
+    expect(redacted).not.toContain("Secret VIP Option");
+  });
+
+  it("isolates repeated Chrome DOMSnapshot shadow trees via shadowRootType without breaking slotted light-DOM aria-controls", () => {
+    const mk = (
+      id: number,
+      parent: number | null,
+      tag: string,
+      attrs: Record<string, string> = {},
+      textContent?: string,
+      shadowRootType?: string,
+    ): CapturedNode => ({
+      backendNodeId: id,
+      parentBackendNodeId: parent,
+      frameId: "main",
+      ...(shadowRootType ? { shadowRootType } : {}),
+      tag,
+      attrs,
+      ...(textContent !== undefined ? { textContent } : {}),
+      rect: { x: 0, y: id * 10, w: 120, h: 20 },
+      rendered: true,
+      paintOrder: id,
+      position: "static",
+      pointerEvents: "auto",
+    });
+
+    const scene = buildTestScene([], {
+      rootFrameId: "main",
+      viewport: { width: 800, height: 600 },
+      excludedBackendNodeIds: new Set(),
+      nodes: [
+        // Real Chrome DOMSnapshot omits `#document` (id 1) from normalized nodes; HTML points to 1.
+        mk(2, 1, "html"),
+        mk(3, 2, "body"),
+        // Light-DOM panel controlled by a light-DOM button slotted inside host A's shadow <slot>.
+        mk(4, 3, "div", { id: "details" }, "Light DOM details"),
+        // Shadow host A: direct shadow children point to host A (10) and carry shadowRootType="open".
+        mk(10, 3, "order-card"),
+        mk(11, 10, "div", { class: "wrap" }, undefined, "open"),
+        mk(
+          12,
+          11,
+          "button",
+          {
+            role: "button",
+            "aria-expanded": "true",
+            "aria-controls": "details",
+            "aria-label": "Shadow Card A",
+          },
+          undefined,
+          "open",
+        ),
+        mk(13, 11, "div", { id: "details" }, "Shadow A details", "open"),
+        mk(14, 11, "slot", {}, undefined, "open"),
+        // Light-DOM button slotted into <slot> (14): parentBackendNodeId is 14, shadowRootType is undefined!
+        mk(15, 14, "button", {
+          role: "button",
+          "aria-expanded": "true",
+          "aria-controls": "details",
+          "aria-label": "Slotted Light Trigger",
+        }),
+        // Shadow host B: reuses id="details" inside its own open shadow root.
+        mk(20, 3, "order-card"),
+        mk(
+          21,
+          20,
+          "button",
+          {
+            role: "button",
+            "aria-expanded": "true",
+            "aria-controls": "details",
+            "aria-label": "Shadow Card B",
+          },
+          undefined,
+          "open",
+        ),
+        mk(22, 20, "div", { id: "details" }, "Shadow B details", "open"),
+      ],
+    });
+
+    expect(scene.activeScopeBlocks).toEqual([
+      expect.objectContaining({ label: "Shadow Card A", lines: ["Shadow A details"] }),
+      expect.objectContaining({ label: "Slotted Light Trigger", lines: ["Light DOM details"] }),
+      expect.objectContaining({ label: "Shadow Card B", lines: ["Shadow B details"] }),
+    ]);
   });
 
   it("aggregates AX virtual text into unnamed structural nodes", () => {

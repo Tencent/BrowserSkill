@@ -47,6 +47,7 @@ export default defineConfig({
   define: {
     __BSK_EXT_VERSION__: JSON.stringify(pkg.version),
     __BSK_DAEMON_WS_URL__: JSON.stringify(process.env.BSK_DAEMON_WS_URL ?? DEFAULT_DAEMON_WS_URL),
+    __BSK_TARGET_BROWSER__: JSON.stringify("chrome"),
   },
   resolve: {
     alias: {

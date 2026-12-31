@@ -2,7 +2,12 @@
 
 Use `debug` to investigate a website failure, unexpected request or performance
 problem, or to save evidence of a reproduction. Ordinary browsing and isolated
-console/network reads do not require capture. Debugging records browser evidence;
+console/network reads do not require capture: `bsk network` and `bsk console`
+default to `--limit 25`, support `--failed`/`--url <substr>` (`network`) and
+`--level <lvl>` (`console`), and cap stdout (8 KiB human / 12 KiB JSON) while
+setting `truncated: true` and advancing `next_since` to the last emitted entry;
+pass `--out <file>` to dump full logs without flooding context, or `--full` to
+disable the stdout cap. Debugging records browser evidence;
 it does not discover a source repository or repair code.
 
 ## Capture, reproduce, inspect, save
@@ -122,6 +127,8 @@ Effects are `block`, `modify` or `mock`. Modify supports same-origin URL, method
 headers (`null` removes), complete text body, or top-level JSON set/remove/rename.
 Use exact text body replacement for unsafe numeric values; never guess field mappings.
 Mock supplies status/body and optional headers/delay; it does not call the endpoint.
+For a cross-origin request, mock and block answer the CORS preflight, and mock adds
+headers allowing the page's origin unless the rule sets `access-control-allow-origin`.
 Use `capabilities` and the rule schema for limits and unsupported options.
 
 Read `rules` for hit counts/state; `rule_enable`, `rule_disable`, `rule_remove`

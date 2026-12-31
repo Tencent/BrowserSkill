@@ -986,12 +986,107 @@ async fn native_input_retains_terminal_reason_after_user_moves_tab() {
 }
 
 #[tokio::test]
-async fn snapshot_outer_timeout_preserves_terminal_reason_without_extending_wait() {
+async fn snapshot_late_cancel_allows_cleanup_and_preserves_terminal_reason() {
     let (handle, _sock) = spawn_daemon().await;
     let mut ws = connect_ext(handle.ws_addr()).await;
     let _ = handshake_as_ext(&mut ws).await;
     let state = handle.state();
     let browser_id = bsk::daemon::browsers::BrowserId(TEST_EXT_ID.into());
+
+    // Part 1: cancelling a non-`cancel_at_deadline` tool in the last ~1s before
+    // timeout lets the inner 2s cancel cleanup finish instead of timing out the
+    // outer wait early while the worker stays `busy` (causing `session_busy`).
+    {
+        let sid = state
+            .sessions
+            .reserve_id(browser_id.clone(), 8, || 0)
+            .unwrap();
+        state.tool_queues.spawn(sid.clone());
+        let guard = state
+            .tool_inflight
+            .register("snapshot-clean".into(), sid.clone())
+            .unwrap();
+        let task = {
+            let queues = Arc::clone(&state.tool_queues);
+            let sid = sid.clone();
+            let inflight = guard.entry();
+            tokio::spawn(async move {
+                queues
+                    .dispatch(
+                        &sid,
+                        Method::ToolSnapshot,
+                        json!({"session_id": sid.0, "tab_id": 42}),
+                        Duration::from_millis(1500),
+                        Some(inflight),
+                    )
+                    .await
+            })
+        };
+        let request = next_request(&mut ws).await;
+        assert_eq!(request.method, Method::ToolSnapshot);
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1200)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(!task.is_finished());
+
+        ws.send(Message::Text(
+            json!({
+                "event": "session.user_interrupt",
+                "payload": {"session_id": sid.0},
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let cancel = next_request(&mut ws).await;
+        assert_eq!(cancel.method, Method::Cancel);
+        assert_eq!(cancel.params.unwrap()["rpc_id"], request.id);
+
+        // Advance past the old `timeout + 1s = 2.5s` outer deadline, still
+        // inside the 2s cancel-cleanup window (`1.2s + 2.0s = 3.2s`).
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(1400)).await;
+        tokio::task::yield_now().await;
+        tokio::time::resume();
+        assert!(
+            !task.is_finished(),
+            "outer wait must allow the inner 2s cancel cleanup to finish"
+        );
+
+        // Extension completes cancel cleanup at 2.6s: caller gets UserAborted
+        // and the queue worker immediately clears `busy`.
+        ws.send(Message::Text(
+            json!({
+                "id": request.id,
+                "error": {
+                    "code": "cancelled",
+                    "message": "snapshot cleanup completed",
+                }
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let error = tokio::time::timeout(Duration::from_secs(5), task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap_err()
+            .into_rpc();
+        assert_eq!(error.code, ErrorCode::UserAborted);
+        assert_eq!(
+            state.tool_queues.activity(&sid).unwrap().state,
+            "idle",
+            "worker must not remain busy after cancel cleanup finishes"
+        );
+        drop(guard);
+        state.teardown_session(&sid, "session_stopped");
+    }
+
+    // Part 2: when extension cleanup itself exceeds the 2s cleanup budget, the
+    // worker cancels the pending waiter, clears `busy`, and preserves any
+    // terminal session-end reason (`user_moved_tab`).
     for end_session in [false, true] {
         let sid = state
             .sessions
@@ -1020,8 +1115,6 @@ async fn snapshot_outer_timeout_preserves_terminal_reason_without_extending_wait
         };
         let request = next_request(&mut ws).await;
         assert_eq!(request.method, Method::ToolSnapshot);
-        // Cancellation at 1.2s pushes worker cleanup to ~3.2s, past the
-        // ordinary outer dispatch deadline of 1.5s + 1s.
         tokio::time::pause();
         tokio::time::advance(Duration::from_millis(1200)).await;
         tokio::task::yield_now().await;
@@ -1047,7 +1140,7 @@ async fn snapshot_outer_timeout_preserves_terminal_reason_without_extending_wait
             assert_eq!(cancel.params.unwrap()["rpc_id"], request.id);
         }
         tokio::time::pause();
-        tokio::time::advance(Duration::from_millis(1400)).await;
+        tokio::time::advance(Duration::from_millis(2100)).await;
         tokio::task::yield_now().await;
         tokio::time::resume();
         let error = tokio::time::timeout(Duration::from_secs(5), task)
@@ -1057,11 +1150,12 @@ async fn snapshot_outer_timeout_preserves_terminal_reason_without_extending_wait
             .unwrap_err()
             .into_rpc();
         assert_eq!(error.code, ErrorCode::Timeout);
-        assert_eq!(error.message, "tool dispatch timed out");
-        // An outstanding extension waiter proves dispatch returned before
-        // worker cleanup. Resolve it now instead of using a narrow elapsed bound.
+        assert_eq!(
+            error.message,
+            "cancelled tool did not finish cleanup within 2s"
+        );
         assert!(
-            state
+            !state
                 .browsers
                 .get(&browser_id)
                 .unwrap()
@@ -1072,11 +1166,11 @@ async fn snapshot_outer_timeout_preserves_terminal_reason_without_extending_wait
                     id: request.id,
                     body: ResponseBody::Err(bsk_protocol::RpcError {
                         code: ErrorCode::Cancelled,
-                        message: "snapshot cleanup completed".into(),
+                        message: "late cleanup response".into(),
                         data: None,
                     }),
                 }),
-            "the outer timeout must not wait for the worker's cleanup deadline"
+            "worker cleanup timeout must have already cancelled the pending waiter"
         );
         let rendered = bsk::cli::render_error::info_for_error(error.code, error.data.as_ref());
         if end_session {
@@ -1096,10 +1190,14 @@ async fn snapshot_outer_timeout_preserves_terminal_reason_without_extending_wait
             );
             assert!(state.sessions.get(&sid).is_none());
         } else {
-            assert!(error.data.is_none());
+            assert_eq!(
+                error.data,
+                Some(json!({"reason": "cancel_cleanup_timeout"}))
+            );
             assert!(!rendered.hint.unwrap_or_default().contains("cannot resume"));
             assert!(state.sessions.end_info(&sid).is_none());
             assert!(state.sessions.get(&sid).is_some());
+            assert_eq!(state.tool_queues.activity(&sid).unwrap().state, "idle");
         }
     }
     drop(ws);
@@ -1592,6 +1690,464 @@ async fn debug_activity_wait_and_busy_observe_without_dispatching_or_cancelling_
     assert!(
         req_rx.try_recv().is_err(),
         "waiting must not retry the original command"
+    );
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavy_browser_rpcs_are_capped_at_two_and_drain_all_four_sessions() {
+    let (handle, sock) = spawn_daemon().await;
+    let mut ws = connect_ext(handle.ws_addr()).await;
+    let _ = handshake_as_ext(&mut ws).await;
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    tokio::spawn(run_fake_extension(
+        ws,
+        Arc::new(Mutex::new(1)),
+        req_tx,
+        reply_rx,
+    ));
+
+    let state = handle.state();
+    let mut tasks = Vec::new();
+    for i in 0..4 {
+        let s = ipc_session_start(&sock).await;
+        let sid = bsk::daemon::sessions::SessionId(s);
+        let queues = Arc::clone(&state.tool_queues);
+        tasks.push(tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": format!("snap-{i}")}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        }));
+    }
+
+    let mut first_wave = Vec::new();
+    for _ in 0..2 {
+        let (rpc_id, tag) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("first two heavy RPCs arrive immediately")
+            .unwrap();
+        first_wave.push((rpc_id, tag));
+    }
+    assert!(
+        tokio::time::timeout(Duration::from_millis(120), req_rx.recv())
+            .await
+            .is_err(),
+        "at most 2 heavy RPCs may be in flight per browser"
+    );
+
+    for (rpc_id, _) in first_wave {
+        reply_tx.send((rpc_id, json!({"ok": true}))).unwrap();
+    }
+    for _ in 0..2 {
+        let (rpc_id, _tag) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("queued heavy RPC drains after first wave finishes")
+            .unwrap();
+        reply_tx.send((rpc_id, json!({"ok": true}))).unwrap();
+    }
+    for task in tasks {
+        assert!(task.await.unwrap().is_ok());
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lightweight_and_control_rpcs_bypass_heavy_concurrency_limit() {
+    let (handle, sock) = spawn_daemon().await;
+    let mut ws = connect_ext(handle.ws_addr()).await;
+    let _ = handshake_as_ext(&mut ws).await;
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    tokio::spawn(run_fake_extension(
+        ws,
+        Arc::new(Mutex::new(1)),
+        req_tx,
+        reply_rx,
+    ));
+
+    let state = handle.state();
+    let s1 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s2 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s3 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let mut heavy = Vec::new();
+    for (idx, sid) in [&s1, &s2].into_iter().enumerate() {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = sid.clone();
+        heavy.push(tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": format!("heavy-{idx}")}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        }));
+    }
+    let mut held_ids = Vec::new();
+    for _ in 0..2 {
+        let (rpc_id, _tag) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("both heavy RPCs arrive")
+            .unwrap();
+        held_ids.push(rpc_id);
+    }
+
+    // Lightweight and control RPCs on s3 must bypass the occupied heavy slots immediately.
+    for (method, params, tag) in [
+        (
+            Method::ToolTabList,
+            json!({"session_id": s3.0, "tag": "tab-list"}),
+            "tab-list",
+        ),
+        (
+            Method::ToolDialogStatus,
+            json!({"session_id": s3.0, "tag": "dialog-status"}),
+            "dialog-status",
+        ),
+        (
+            Method::ToolDialogAccept,
+            json!({"session_id": s3.0, "tag": "dialog-accept"}),
+            "dialog-accept",
+        ),
+        (
+            Method::ToolDialogDismiss,
+            json!({"session_id": s3.0, "tag": "dialog-dismiss"}),
+            "dialog-dismiss",
+        ),
+        (
+            Method::ToolObserve,
+            json!({"session_id": s3.0, "cursor": "page-2", "tag": "observe-cursor"}),
+            "observe-cursor",
+        ),
+    ] {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = s3.clone();
+        let light_task = tokio::spawn(async move {
+            queues
+                .dispatch(&sid, method, params, Duration::from_secs(5), None)
+                .await
+        });
+        let (rpc_id, got_tag) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .expect("lightweight RPC must not block behind heavy slots")
+            .unwrap();
+        assert_eq!(got_tag, tag);
+        reply_tx.send((rpc_id, json!({"ok": true}))).unwrap();
+        assert!(light_task.await.unwrap().is_ok());
+    }
+    let stop_res = state
+        .tool_queues
+        .dispatch(
+            &s3,
+            Method::ToolSessionStop,
+            json!({"session_id": s3.0}),
+            Duration::from_secs(5),
+            None,
+        )
+        .await;
+    assert!(stop_res.is_ok());
+
+    for id in held_ids {
+        reply_tx.send((id, json!({"ok": true}))).unwrap();
+    }
+    for task in heavy {
+        assert!(task.await.unwrap().is_ok());
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cancelling_a_heavy_rpc_waiting_for_slot_does_not_reach_extension() {
+    let (handle, sock) = spawn_daemon().await;
+    let mut ws = connect_ext(handle.ws_addr()).await;
+    let _ = handshake_as_ext(&mut ws).await;
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    tokio::spawn(run_fake_extension(
+        ws,
+        Arc::new(Mutex::new(1)),
+        req_tx,
+        reply_rx,
+    ));
+
+    let state = handle.state();
+    let s1 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s2 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s3 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let mut held_tasks = Vec::new();
+    for (idx, sid) in [&s1, &s2].into_iter().enumerate() {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = sid.clone();
+        held_tasks.push(tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": format!("held-{idx}")}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        }));
+    }
+    let mut held_ids = Vec::new();
+    for _ in 0..2 {
+        let (rpc_id, _) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        held_ids.push(rpc_id);
+    }
+
+    let rpc3 = "heavy-cancel-3".to_string();
+    let guard3 = state
+        .tool_inflight
+        .register(rpc3.clone(), s3.clone())
+        .unwrap();
+    let wait_task = {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = s3.clone();
+        let entry = guard3.entry();
+        tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": "snap-3"}),
+                    Duration::from_secs(5),
+                    Some(entry),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(req_rx.try_recv().is_err());
+
+    state.tool_inflight.cancel(&rpc3);
+    let err = match tokio::time::timeout(Duration::from_secs(2), wait_task)
+        .await
+        .expect("cancelled waiter returns promptly")
+        .unwrap()
+    {
+        Err(DispatchError::Rpc(err)) => err,
+        other => panic!("expected cancelled DispatchError::Rpc, got {other:?}"),
+    };
+    assert_eq!(err.code, ErrorCode::Cancelled);
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d.get("dispatched")),
+        Some(&json!(false))
+    );
+    tokio::time::sleep(Duration::from_millis(60)).await;
+    assert!(
+        req_rx.try_recv().is_err(),
+        "cancelled pre-slot request must never reach extension"
+    );
+
+    for id in held_ids {
+        reply_tx.send((id, json!({"ok": true}))).unwrap();
+    }
+    for task in held_tasks {
+        assert!(task.await.unwrap().is_ok());
+    }
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dialog_pending_releases_heavy_slot_so_third_session_can_proceed() {
+    let (handle, sock) = spawn_daemon().await;
+    let mut ws = connect_ext(handle.ws_addr()).await;
+    let _ = handshake_as_ext(&mut ws).await;
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    tokio::spawn(run_fake_extension(
+        ws,
+        Arc::new(Mutex::new(1)),
+        req_tx,
+        reply_rx,
+    ));
+
+    let state = handle.state();
+    let s1 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s2 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s3 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+
+    let guard1 = state
+        .tool_inflight
+        .register("heavy-dialog-1".into(), s1.clone())
+        .unwrap();
+    let task1 = {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = s1.clone();
+        let entry = guard1.entry();
+        tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": "snap-1"}),
+                    Duration::from_secs(5),
+                    Some(entry),
+                )
+                .await
+        })
+    };
+    let task2 = {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = s2.clone();
+        tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": "snap-2"}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        })
+    };
+
+    let mut held_ids = Vec::new();
+    for _ in 0..2 {
+        let (rpc_id, _) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        held_ids.push(rpc_id);
+    }
+
+    let task3 = {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = s3.clone();
+        tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": "snap-3"}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        })
+    };
+    assert!(
+        tokio::time::timeout(Duration::from_millis(80), req_rx.recv())
+            .await
+            .is_err(),
+        "third heavy RPC waits while both slots are held"
+    );
+
+    // JS dialog pause on session 1 immediately releases its heavy concurrency permit.
+    guard1.entry().dialog_pending.send_replace(true);
+    let (rpc3_id, tag3) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+        .await
+        .expect("dialog_pending must release heavy slot for session 3")
+        .unwrap();
+    assert_eq!(tag3, "snap-3");
+    reply_tx.send((rpc3_id, json!({"ok": true}))).unwrap();
+    assert!(task3.await.unwrap().is_ok());
+
+    for id in held_ids {
+        reply_tx.send((id, json!({"ok": true}))).unwrap();
+    }
+    assert!(task1.await.unwrap().is_ok());
+    assert!(task2.await.unwrap().is_ok());
+    handle.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn heavy_slot_wait_timeout_with_response_grace_does_not_dispatch_or_freeze_unknown() {
+    let (handle, sock) = spawn_daemon().await;
+    let mut ws = connect_ext(handle.ws_addr()).await;
+    let _ = handshake_as_ext(&mut ws).await;
+    let (req_tx, mut req_rx) = mpsc::unbounded_channel::<(String, String)>();
+    let (reply_tx, reply_rx) = mpsc::unbounded_channel::<(String, serde_json::Value)>();
+    tokio::spawn(run_fake_extension(
+        ws,
+        Arc::new(Mutex::new(1)),
+        req_tx,
+        reply_rx,
+    ));
+
+    let state = handle.state();
+    let s1 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s2 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let s3 = bsk::daemon::sessions::SessionId(ipc_session_start(&sock).await);
+    let mut held = Vec::new();
+    for (idx, sid) in [&s1, &s2].into_iter().enumerate() {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = sid.clone();
+        held.push(tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolSnapshot,
+                    json!({"session_id": sid.0, "tag": format!("held-{idx}")}),
+                    Duration::from_secs(5),
+                    None,
+                )
+                .await
+        }));
+    }
+    let mut held_ids = Vec::new();
+    for _ in 0..2 {
+        let (rpc_id, _) = tokio::time::timeout(Duration::from_secs(2), req_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        held_ids.push(rpc_id);
+    }
+
+    // s3 sends ToolNavigate with 2.1s total timeout (2s grace + 100ms navigation budget);
+    // release held slots after 200ms so s3 acquires a permit with <= grace remaining and must NOT dispatch.
+    let s3_task = {
+        let queues = Arc::clone(&state.tool_queues);
+        let sid = s3.clone();
+        tokio::spawn(async move {
+            queues
+                .dispatch(
+                    &sid,
+                    Method::ToolNavigate,
+                    json!({"session_id": sid.0, "url": "https://example.test", "timeout_ms": 100, "tag": "nav-late"}),
+                    Duration::from_millis(2_100),
+                    None,
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    for id in held_ids {
+        reply_tx.send((id, json!({"ok": true}))).unwrap();
+    }
+    for t in held {
+        assert!(t.await.unwrap().is_ok());
+    }
+    let err = match tokio::time::timeout(Duration::from_secs(2), s3_task)
+        .await
+        .unwrap()
+        .unwrap()
+    {
+        Err(DispatchError::Rpc(err)) => err,
+        other => panic!("expected Timeout DispatchError::Rpc, got {other:?}"),
+    };
+    assert_eq!(err.code, ErrorCode::Timeout);
+    assert_eq!(
+        err.data.as_ref().and_then(|d| d.get("dispatched")),
+        Some(&json!(false))
+    );
+    assert!(
+        req_rx.try_recv().is_err(),
+        "ToolNavigate whose wait exhausted response_grace reserve must not be dispatched"
     );
     handle.shutdown().await;
 }

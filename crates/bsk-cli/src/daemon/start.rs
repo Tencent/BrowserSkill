@@ -21,7 +21,7 @@ use anyhow::{Context, Result};
 use bsk_protocol::StatusResult;
 use tracing::{debug, error, info, warn};
 
-use crate::cli::daemon::StartArgs;
+use crate::cli::daemon::{DISABLED_DAEMON_IDLE, StartArgs};
 use crate::cli::ensure_daemon::SPAWN_DEADLINE;
 use crate::cli::update::state::UpdateRecord;
 use crate::daemon::{
@@ -142,15 +142,19 @@ impl From<&StartArgs> for DaemonConfig {
 
 /// `bsk daemon start` entrypoint.
 pub fn run_start(args: StartArgs) -> Result<()> {
-    let mut cfg = DaemonConfig::from(&args);
-    cfg.server = args.server_config()?;
+    let server = args.server_config()?;
 
-    if args.foreground || cfg.server.is_some() {
+    if args.foreground || server.is_some() {
+        let effective = args.with_env_idle()?;
+        let mut cfg = DaemonConfig::from(&effective);
+        cfg.server = server;
         return run_foreground(cfg);
     }
 
     // Detached child mode (set by parent before spawn).
     if is_daemonized_child() {
+        let effective = args.with_env_idle()?;
+        let mut cfg = DaemonConfig::from(&effective);
         detach_stdio()?;
         cfg.detached = true;
         cfg.replaces = replaced_daemon();
@@ -203,10 +207,11 @@ pub(crate) fn start_owned(
     args: &StartArgs,
     version: &str,
 ) -> Result<daemon_info::DaemonInfo> {
-    let mut child = spawn_detached_at(exe, args, None)?;
+    let effective = args.with_env_idle()?;
+    let mut child = spawn_detached_at(exe, &effective, None)?;
     let pid = child.id();
     let expected = handover::Expected {
-        port: Some(args.resolved_port()).filter(|port| *port != 0),
+        port: Some(effective.resolved_port()).filter(|port| *port != 0),
         version,
     };
     let daemon = handover::wait_until_serving(&mut child, pid, handover::HANDOVER_TIMEOUT, || {
@@ -231,12 +236,13 @@ fn start_background_at(
     args: &StartArgs,
     deadline: Instant,
 ) -> Result<(daemon_info::DaemonInfo, String)> {
+    let effective = args.with_env_idle()?;
     anyhow::ensure!(
         Instant::now() < deadline,
         "daemon startup deadline exceeded"
     );
-    let child = spawn_detached_at(exe, args, None)?;
-    wait_for_background(child, args, deadline)
+    let child = spawn_detached_at(exe, &effective, None)?;
+    wait_for_background(child, &effective, deadline)
 }
 
 fn wait_for_background(
@@ -293,13 +299,38 @@ pub fn run_stop() -> Result<()> {
     stop_if_running().map(|_| ())
 }
 
+/// `bsk daemon restart` entrypoint.
+///
+/// Preserves the running daemon's bound WebSocket port when `--port` is not
+/// explicitly specified on the restart command, so daemons started on a custom
+/// or ephemeral port restart on the same port instead of falling back to the
+/// default `52800`.
+pub fn run_restart(args: StartArgs) -> Result<()> {
+    args.server_config()?;
+    args.with_env_idle()?;
+    let stopped_port = stop_running_and_port().context("restart failed during stop phase")?;
+    let restart_args = resolve_cli_restart_args(args, stopped_port);
+    run_start(restart_args)
+}
+
+fn resolve_cli_restart_args(mut args: StartArgs, previous_ws_port: Option<u16>) -> StartArgs {
+    if args.port.is_none() {
+        args.port = previous_ws_port.filter(|&port| port != 0);
+    }
+    args
+}
+
 /// Stop with the same checks for explicit management and CLI self-update.
 /// The return value tells the updater whether it should restart a daemon.
 /// Observed replacement instances are errors, so update/restart must abort.
 pub(crate) fn stop_if_running() -> Result<bool> {
+    stop_running_and_port().map(|port| port.is_some())
+}
+
+fn stop_running_and_port() -> Result<Option<u16>> {
     let daemon = match probe::probe(Duration::from_secs(2))? {
         Probe::Ready(daemon) => daemon,
-        Probe::Absent(None) => return Ok(false),
+        Probe::Absent(None) => return Ok(None),
         Probe::Absent(Some(expected)) => {
             // A missing PID cannot authorize cleanup across namespaces. The
             // lock excludes a live daemon, including one still starting up.
@@ -318,14 +349,15 @@ pub(crate) fn stop_if_running() -> Result<bool> {
                 Probe::Absent(Some(current)) if current == expected => daemon_info::remove()?,
                 _ => anyhow::bail!("daemon became reachable during cleanup; retry stop"),
             }
-            return Ok(false);
+            return Ok(None);
         }
     };
+    let ws_port = daemon.status.ws_port;
     let pid = daemon.require_local_pid()?;
     send_term(pid)?;
     if wait_for_stopped(&daemon.info, Duration::from_secs(5))? {
         info!(pid, "daemon stopped");
-        return Ok(true);
+        return Ok(Some(ws_port));
     }
 
     // Revalidate before escalation: a PID may have been reused, or a
@@ -342,7 +374,7 @@ pub(crate) fn stop_if_running() -> Result<bool> {
         wait_for_stopped(&daemon.info, Duration::from_secs(5))?,
         "daemon did not release its lock after KILL"
     );
-    Ok(true)
+    Ok(Some(ws_port))
 }
 
 fn wait_for_stopped(expected: &daemon_info::DaemonInfo, timeout: Duration) -> Result<bool> {
@@ -506,6 +538,7 @@ enum StopReason {
     Signal,
     Idle,
     Handover,
+    WsServerExited(anyhow::Error),
 }
 
 /// The auto-update a daemon is applying. Its blocking steps store each result
@@ -587,6 +620,7 @@ fn serve(
             .context("initialize transfer staging")?;
         let session_idle_task = spawn_session_idle_reaper(Arc::clone(&state));
         let browser_liveness_task = spawn_browser_liveness_reaper(Arc::clone(&state));
+        let log_prune_task = spawn_daily_log_pruner();
         let ws_addr = SocketAddr::new(cfg.listen_ip(), cfg.ws_port);
         let ws_handle = ws::WsServer::new(Arc::clone(&state))
             .bind(ws_addr)
@@ -605,7 +639,7 @@ fn serve(
             Arc::clone(&stopping),
         );
 
-        let info = daemon_info::DaemonInfo::now(
+        let mut info = daemon_info::DaemonInfo::now(
             std::process::id(),
             sock_path.clone(),
             ws_port,
@@ -614,6 +648,8 @@ fn serve(
         .with_host_managed(!cfg.detached)
         .with_protocol_version(crate::daemon::state::PROTOCOL_VERSION)
         .with_ipc_envelope(true);
+        info.compact_vom = true;
+        info.publish_baseline = true;
         daemon_info::write(&info).context("write daemon.json")?;
         info!(
             pid = info.pid,
@@ -716,7 +752,7 @@ fn serve(
             let state = Arc::clone(&state);
             let daemon_idle = cfg.daemon_idle;
             tokio::spawn(async move {
-                if state.config.server.is_some() {
+                if state.config.server.is_some() || daemon_idle == DISABLED_DAEMON_IDLE {
                     return std::future::pending::<Option<()>>().await;
                 }
                 let tick = (daemon_idle / 4).max(Duration::from_millis(250));
@@ -753,6 +789,8 @@ fn serve(
         // check task is never missed (Notify stores one permit).
         let restart_notified = restart_notify.notified();
         tokio::pin!(restart_notified);
+        let ws_shutdown = ws_handle.shutdown;
+        let mut ws_task = ws_handle.task;
 
         let reason = tokio::select! {
             _ = wait_for_shutdown() => {
@@ -769,6 +807,14 @@ fn serve(
                 info!("bsk daemon releasing its endpoints to the replacement (auto-update)");
                 StopReason::Handover
             }
+            ws_res = &mut ws_task => {
+                let err = match ws_res {
+                    Ok(()) => anyhow::anyhow!("WS server task exited unexpectedly"),
+                    Err(join_err) => anyhow::anyhow!("WS server task failed: {join_err}"),
+                };
+                error!(error = %err, "bsk daemon shutting down because WS server exited");
+                StopReason::WsServerExited(err)
+            }
         };
         stopping.store(true, std::sync::atomic::Ordering::SeqCst);
 
@@ -778,16 +824,23 @@ fn serve(
         let _ = session_idle_task.await;
         browser_liveness_task.abort();
         let _ = browser_liveness_task.await;
+        log_prune_task.abort();
+        let _ = log_prune_task.await;
         update_check_task.abort();
         let _ = update_check_task.await;
-        // There is one accept loop. Retain a permit if it is between accepts
-        // or has not polled yet; notify_waiters would lose that shutdown.
-        ws_handle.shutdown.notify_one();
-        let _ = ws_handle.task.await;
+        if !matches!(reason, StopReason::WsServerExited(_)) {
+            // There is one accept loop. Retain a permit if it is between accepts
+            // or has not polled yet; notify_waiters would lose that shutdown.
+            ws_shutdown.notify_one();
+            let _ = ws_task.await;
+        }
 
         let _ = daemon_info::remove();
         let _ = std::fs::remove_file(&sock_path);
-        Result::<StopReason>::Ok(reason)
+        match reason {
+            StopReason::WsServerExited(err) => Err(err),
+            other => Result::<StopReason>::Ok(other),
+        }
         }
     });
     // Dropping the runtime waits for blocking update steps still running, so
@@ -862,6 +915,7 @@ pub(crate) fn spawn_browser_liveness_reaper(
                         idle_secs = client.idle_for().as_secs(),
                         "reaping unresponsive browser (no heartbeat within liveness window)"
                     );
+                    client.close();
                     state.purge_sessions_of_browser(
                         &client.id,
                         bsk_protocol::RpcErrorReason::BrowserDisconnected.as_str(),
@@ -899,6 +953,7 @@ pub(crate) fn spawn_session_idle_reaper(state: Arc<DaemonState>) -> tokio::task:
                 {
                     continue;
                 }
+                let owner_browser = state.sessions.get(&session_id).map(|s| s.browser_id);
                 let idle_reason = bsk_protocol::RpcErrorReason::SessionIdleTimeout.as_str();
                 match state
                     .stop_session_with_reason(
@@ -911,12 +966,24 @@ pub(crate) fn spawn_session_idle_reaper(state: Arc<DaemonState>) -> tokio::task:
                 {
                     Ok(_) => {
                         info!(session = %session_id, "idle session stopped");
+                        if let Some(browser_id) = owner_browser {
+                            super::enhance::EnhanceCoordinator::on_session_ended(
+                                Arc::clone(&state),
+                                &browser_id,
+                            );
+                        }
                     }
                     Err(StopSessionError::SessionBusy | StopSessionError::Stopping) => {
                         debug!(session = %session_id, "idle session still active; retrying later");
                     }
                     Err(StopSessionError::NotFound | StopSessionError::BrowserGone) => {
                         state.teardown_session(&session_id, idle_reason);
+                        if let Some(browser_id) = owner_browser {
+                            super::enhance::EnhanceCoordinator::on_session_ended(
+                                Arc::clone(&state),
+                                &browser_id,
+                            );
+                        }
                     }
                     Err(err) => {
                         warn!(session = %session_id, error = %err, "failed to stop idle session");
@@ -1056,6 +1123,7 @@ fn spawn_update_check_task(
                                 exe_path.as_deref(),
                                 &transaction,
                                 &stopping,
+                                &state.sessions,
                             )
                         },
                     )?;
@@ -1065,6 +1133,17 @@ fn spawn_update_check_task(
             };
             let (outcome, not_writable, last_attempt) = match result {
                 Ok(Ok(checked)) => checked,
+                Ok(Err(err))
+                    if err
+                        .chain()
+                        .any(|cause| cause.is::<update::DeferredForActiveSessions>()) =>
+                {
+                    info!(
+                        sessions = state.sessions.len(),
+                        "auto-update postponed: agent session(s) became active during download; will retry on the next tick"
+                    );
+                    continue;
+                }
                 Ok(Err(err)) => {
                     warn!(error = %format_args!("{err:#}"), "periodic update check failed");
                     continue;
@@ -1147,9 +1226,10 @@ fn spawn_update_check_task(
                     );
                     let exe = exe_path.clone();
                     let config = state.config.clone();
+                    let sessions = Arc::clone(&state.sessions);
                     let transaction = Arc::clone(&transaction);
                     let started = tokio::task::spawn_blocking(move || {
-                        start_replacement(&transaction, exe.as_deref(), &config, ws_port)
+                        start_replacement(&transaction, exe.as_deref(), &config, ws_port, &sessions)
                     })
                     .await;
                     match started {
@@ -1175,38 +1255,51 @@ struct Prepared {
 
 /// Install and self-check `candidate` under the update lock, leaving the
 /// result in `transaction`. Blocking. Installs nothing once the daemon
-/// started stopping; any later stop finds the result in `transaction`.
+/// started stopping or agent sessions became active during download; any later
+/// stop finds the result in `transaction`.
 fn prepare_handover(
     candidate: &crate::cli::update::UpdateCandidate,
     exe: Option<&Path>,
     transaction: &TransactionSlot,
     stopping: &std::sync::atomic::AtomicBool,
+    sessions: &crate::daemon::sessions::SessionRegistry,
 ) -> Result<()> {
     use crate::cli::update::{
-        self,
+        self, InstallAbort,
         state::{UpdateLock, UpdateRecord, UpdateSource},
     };
     let exe = exe.context("current executable unknown")?;
     let lock = UpdateLock::try_acquire(exe)?;
     let mut record = UpdateRecord::start(UpdateSource::Daemon, &candidate.latest, exe);
     record.save();
-    let cancelled = || stopping.load(std::sync::atomic::Ordering::SeqCst);
-    let installed = update::self_install_candidate(candidate, exe, &mut record, lock, &cancelled)?;
+    let abort = || {
+        if stopping.load(std::sync::atomic::Ordering::SeqCst) {
+            Some(InstallAbort::Stopping)
+        } else if !sessions.is_empty() {
+            Some(InstallAbort::SessionsActive)
+        } else {
+            None
+        }
+    };
+    let installed = update::self_install_candidate(candidate, exe, &mut record, lock, &abort)?;
     *lock_slot(transaction) = Some(Transaction::Installed(Prepared { installed, record }));
     Ok(())
 }
 
 /// Spawn the replacement daemon from the new executable, on the port this
-/// daemon serves, and leave it in `transaction`. If it cannot even be
-/// started, restore the previous executable and keep serving. Returns
-/// whether a replacement waits for the lock. Blocking.
+/// daemon serves, and leave it in `transaction`. Re-checks under the session
+/// registry lock that zero sessions became active during install/self-check;
+/// if sessions are active, restores the previous executable cleanly without
+/// triggering a restart or failure cooldown. If the replacement cannot be
+/// started, restores the previous executable and keeps serving. Blocking.
 fn start_replacement(
     transaction: &TransactionSlot,
     exe: Option<&Path>,
     config: &DaemonConfig,
     ws_port: u16,
+    sessions: &crate::daemon::sessions::SessionRegistry,
 ) -> bool {
-    use crate::cli::update::state::{Recovery, UpdateStage};
+    use crate::cli::update::state::{Recovery, UpdateRecord, UpdateStage};
     let mut slot = lock_slot(transaction);
     let Some(Transaction::Installed(Prepared {
         installed,
@@ -1215,6 +1308,23 @@ fn start_replacement(
     else {
         return false;
     };
+    if !sessions.try_begin_handover() {
+        info!(
+            sessions = sessions.len(),
+            "auto-update handover deferred: agent session(s) became active during install; restoring previous executable"
+        );
+        match installed.restore() {
+            Ok(()) => UpdateRecord::clear(),
+            Err(err) => {
+                warn!(
+                    error = %format_args!("{err:#}"),
+                    "could not restore previous executable after deferring handover"
+                );
+                record.fail(&err, installed.restore_failed());
+            }
+        }
+        return false;
+    }
     record.enter(UpdateStage::Handover);
     let spawned = exe
         .context("current executable unknown")
@@ -1240,6 +1350,7 @@ fn start_replacement(
             true
         }
         Err(err) => {
+            sessions.cancel_handover();
             warn!(
                 error = %format_args!("{err:#}"),
                 "could not start the replacement daemon; restoring the previous executable and serving on"
@@ -1351,6 +1462,71 @@ fn record_ipc_close(activity: &Arc<Mutex<IpcActivityState>>) {
     lock_activity(activity).closed(Instant::now());
 }
 
+/// Maximum number of daily rotated `daemon.log.YYYY-MM-DD` files retained.
+const MAX_DAEMON_LOG_FILES: usize = 14;
+
+pub(crate) fn is_daily_daemon_log_name(name: &str) -> bool {
+    let Some(date) = name.strip_prefix("daemon.log.") else {
+        return false;
+    };
+    let bytes = date.as_bytes();
+    bytes.len() == 10
+        && bytes[4] == b'-'
+        && bytes[7] == b'-'
+        && bytes
+            .iter()
+            .enumerate()
+            .all(|(idx, byte)| idx == 4 || idx == 7 || byte.is_ascii_digit())
+}
+
+/// Prune daily rotated `daemon.log.YYYY-MM-DD` files beyond `max_files` on
+/// startup (`tracing-appender`'s `max_log_files` only prunes on midnight
+/// rollover, which idle-exiting local daemons rarely cross).
+fn prune_old_daemon_logs(dir: &Path, max_files: usize) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut rotated: Vec<(String, std::path::PathBuf)> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let file_type = entry.file_type().ok()?;
+            if !file_type.is_file() {
+                return None;
+            }
+            let name = entry.file_name().into_string().ok()?;
+            is_daily_daemon_log_name(&name).then(|| (name, entry.path()))
+        })
+        .collect();
+    if rotated.len() <= max_files {
+        return;
+    }
+    rotated.sort_by(|a, b| a.0.cmp(&b.0));
+    let excess = rotated.len() - max_files;
+    for (_, path) in rotated.into_iter().take(excess) {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
+/// Periodic daily cleanup task for long-running daemons (e.g. `--mode server`)
+/// so daily rotated `daemon.log.YYYY-MM-DD` files stay capped at
+/// [`MAX_DAEMON_LOG_FILES`] without deleting unrelated `daemon.log.*` files.
+fn spawn_daily_log_pruner() -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let day = Duration::from_secs(24 * 60 * 60);
+        let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + day, day);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            if let Ok(dir) = paths::log_dir() {
+                let _ = tokio::task::spawn_blocking(move || {
+                    prune_old_daemon_logs(&dir, MAX_DAEMON_LOG_FILES);
+                })
+                .await;
+            }
+        }
+    })
+}
+
 /// Initialise tracing for the daemon: write a daily-rotated file in
 /// `~/.bsk/` and (best-effort) also mirror to stderr. Returns the
 /// non-blocking writer guard which must outlive the daemon loop.
@@ -1363,14 +1539,26 @@ fn init_tracing() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let env_filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     let (file_layer, guard) = if let Some(dir) = log_dir {
-        let appender = tracing_appender::rolling::daily(&dir, "daemon.log");
-        let (writer, guard) = tracing_appender::non_blocking(appender);
-        let layer = fmt::layer()
-            .with_writer(writer)
-            .with_ansi(false)
-            .with_target(true)
-            .json();
-        (Some(layer), Some(guard))
+        // Deliberately avoid `tracing-appender`'s prefix-based `max_log_files`
+        // (which can prune unrelated `daemon.log.*` files); prune strictly
+        // date-stamped `daemon.log.YYYY-MM-DD` files here and daily in `serve`.
+        match tracing_appender::rolling::Builder::new()
+            .rotation(tracing_appender::rolling::Rotation::DAILY)
+            .filename_prefix("daemon.log")
+            .build(&dir)
+        {
+            Ok(appender) => {
+                prune_old_daemon_logs(&dir, MAX_DAEMON_LOG_FILES);
+                let (writer, guard) = tracing_appender::non_blocking(appender);
+                let layer = fmt::layer()
+                    .with_writer(writer)
+                    .with_ansi(false)
+                    .with_target(true)
+                    .json();
+                (Some(layer), Some(guard))
+            }
+            Err(_) => (None, None),
+        }
     } else {
         (None, None)
     };
@@ -1526,7 +1714,12 @@ fn apply_start_args(cmd: &mut std::process::Command, args: &StartArgs) {
         cmd.arg("--session-idle").arg(format_duration(d));
     }
     if let Some(d) = args.daemon_idle {
-        cmd.arg("--daemon-idle").arg(format_duration(d));
+        let value = if d == DISABLED_DAEMON_IDLE {
+            "never".to_string()
+        } else {
+            format_duration(d)
+        };
+        cmd.arg("--daemon-idle").arg(value);
     }
 }
 
@@ -1949,6 +2142,33 @@ mod tests {
     }
 
     #[test]
+    fn cli_restart_args_preserve_previous_port_unless_overridden() {
+        // Without `--port`, restart preserves the previously bound port (e.g. custom admin lane).
+        let preserved = resolve_cli_restart_args(StartArgs::default(), Some(52203));
+        assert_eq!(preserved.port, Some(52203));
+        assert_eq!(preserved.resolved_port(), 52203);
+
+        // Explicit `--port` on `bsk daemon restart --port ...` takes precedence.
+        let overridden = resolve_cli_restart_args(
+            StartArgs {
+                port: Some(53000),
+                ..Default::default()
+            },
+            Some(52203),
+        );
+        assert_eq!(overridden.port, Some(53000));
+
+        // When no daemon was running (or port was 0), fall back to the default port.
+        let absent = resolve_cli_restart_args(StartArgs::default(), None);
+        assert_eq!(absent.port, None);
+        assert_eq!(absent.resolved_port(), bsk_protocol::DEFAULT_DAEMON_PORT);
+
+        let zero = resolve_cli_restart_args(StartArgs::default(), Some(0));
+        assert_eq!(zero.port, None);
+        assert_eq!(zero.resolved_port(), bsk_protocol::DEFAULT_DAEMON_PORT);
+    }
+
+    #[test]
     fn only_detached_daemons_install_updates_themselves() {
         use crate::cli::update::AutoUpdatePolicy;
         assert_eq!(auto_update_policy(true, true), AutoUpdatePolicy::Install);
@@ -2006,5 +2226,77 @@ mod tests {
         activity.touch(request_at);
         assert!(!activity.should_exit_for_idle(request_at + Duration::from_secs(9), idle));
         assert!(activity.should_exit_for_idle(request_at + idle, idle));
+    }
+
+    #[test]
+    fn prune_old_daemon_logs_keeps_newest_daily_files_and_preserves_other_files() {
+        let dir = tempfile::tempdir().unwrap();
+        for day in 1..=20 {
+            let name = format!("daemon.log.2026-11-{day:02}");
+            std::fs::write(dir.path().join(name), b"line\n").unwrap();
+        }
+        std::fs::write(dir.path().join("other.log"), b"keep\n").unwrap();
+        std::fs::write(dir.path().join("daemon.log.custom"), b"keep\n").unwrap();
+
+        prune_old_daemon_logs(dir.path(), MAX_DAEMON_LOG_FILES);
+
+        for day in 1..=6 {
+            assert!(
+                !dir.path()
+                    .join(format!("daemon.log.2026-11-{day:02}"))
+                    .exists(),
+                "oldest daily log day {day} should have been pruned"
+            );
+        }
+        for day in 7..=20 {
+            assert!(
+                dir.path()
+                    .join(format!("daemon.log.2026-11-{day:02}"))
+                    .exists(),
+                "recent daily log day {day} should be retained"
+            );
+        }
+        assert!(dir.path().join("other.log").exists());
+        assert!(dir.path().join("daemon.log.custom").exists());
+    }
+
+    #[test]
+    fn handover_gate_blocks_restart_when_sessions_active_and_rejects_new_starts_when_draining() {
+        use crate::daemon::browsers::BrowserId;
+        use crate::daemon::sessions::{Session, SessionId, SessionRegistry};
+
+        let sessions = SessionRegistry::new();
+        sessions.insert(Session {
+            controller: None,
+            interaction: None,
+            id: SessionId("live".into()),
+            browser_id: BrowserId("b1".into()),
+            agent_window_id: Some(1),
+            created_at_ms: 0,
+        });
+        assert!(
+            !sessions.try_begin_handover(),
+            "handover must defer when a session became active during update download/install"
+        );
+
+        sessions.remove(&SessionId("live".into()));
+        assert!(
+            sessions.try_begin_handover(),
+            "handover gate must arm once zero sessions remain"
+        );
+        assert!(
+            sessions
+                .reserve_id(BrowserId("b1".into()), 8, || 0)
+                .is_none(),
+            "new session starts must be rejected while handover is draining"
+        );
+
+        sessions.cancel_handover();
+        assert!(
+            sessions
+                .reserve_id(BrowserId("b1".into()), 8, || 0)
+                .is_some(),
+            "cancelling handover after spawn failure must restore session creation"
+        );
     }
 }

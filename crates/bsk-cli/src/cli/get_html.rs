@@ -18,6 +18,10 @@ use crate::cli::error::{CliError, Format};
 
 #[derive(Debug, Clone, Args)]
 pub struct GetHtmlArgs {
+    /// Optional `@eN` ref from the last `bsk snapshot` (positional shortcut for `--ref`).
+    #[arg(value_name = "REF", conflicts_with = "ref_")]
+    pub ref_pos: Option<String>,
+
     /// Session id (omit to resolve via caller scope).
     #[arg(long)]
     pub session: Option<String>,
@@ -35,9 +39,13 @@ pub struct GetHtmlArgs {
     #[arg(long = "ref")]
     pub ref_: Option<String>,
 
-    /// Maximum HTML bytes to return before truncation.
+    /// Maximum HTML bytes to return before truncation (defaults to 16 KiB in human stdout mode; 512 KiB with --out/--json/--max-bytes).
     #[arg(long = "max-bytes")]
     pub max_bytes: Option<u32>,
+
+    /// Widen the 16 KiB human stdout default (human stdout is still capped at 32 KiB unless `--out`, `--max-bytes`, or `--json` is passed).
+    #[arg(long)]
+    pub full: bool,
 
     /// Write HTML to this path instead of stdout. With `--json`, stdout reports the
     /// path and sizes without the HTML.
@@ -45,11 +53,37 @@ pub struct GetHtmlArgs {
     pub out: Option<PathBuf>,
 }
 
+const DEFAULT_HUMAN_HTML_MAX_BYTES: u32 = 16 * 1024;
+const HUMAN_FULL_HTML_STDOUT_CAP: usize = 32 * 1024;
+
+fn truncate_utf8(text: &str, max_bytes: usize) -> (&str, bool) {
+    if text.len() <= max_bytes {
+        return (text, false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    (&text[..end], true)
+}
+
 pub fn dispatch(
     args: GetHtmlArgs,
     ctx: &crate::cli::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
+    if let Some(pos) = args.ref_pos.as_deref()
+        && !crate::cli::interaction::looks_like_ref(pos)
+    {
+        return Err(CliError::invalid_params(anyhow::anyhow!(
+            "bsk get-html accepts a snapshot ref (e.g. `bsk get-html @e5`), not CSS selector {pos:?}; use `bsk read --selector '<css>' --attr href` for CSS queries"
+        )));
+    }
+    // The dump itself needs a live extension round trip; fail on an unusable
+    // destination first, like `bsk download` and `bsk extract` do.
+    if let Some(out) = args.out.as_deref() {
+        crate::cli::atomic_output::preflight_destination(out)?;
+    }
     let op_ctx = ctx.with_scope(args.scope.as_deref());
     let info = ensure_daemon().context("ensure daemon is running")?;
     run(info.sock_path, &op_ctx, args, format)
@@ -61,11 +95,19 @@ fn run(
     args: GetHtmlArgs,
     format: Format,
 ) -> Result<(), CliError> {
+    let max_bytes = args.max_bytes.or_else(|| {
+        if matches!(format, Format::Human) && args.out.is_none() && !args.full {
+            Some(DEFAULT_HUMAN_HTML_MAX_BYTES)
+        } else {
+            None
+        }
+    });
+    let ref_ = args.ref_.clone().or_else(|| args.ref_pos.clone());
     let params = GetHtmlParams {
         session_id: args.session.clone().unwrap_or_default(),
         tab_id: args.tab_id,
-        ref_: args.ref_.clone(),
-        max_bytes: args.max_bytes,
+        ref_,
+        max_bytes,
         context_id: None,
     };
     let reply: GetHtmlResult = call(sock, ctx, params)?;
@@ -87,10 +129,25 @@ fn run(
                     reply.tab_id, reply.byte_size, reply.truncated
                 );
             } else {
-                println!("{}", reply.html);
-                if reply.truncated {
+                let (shown_html, stdout_capped) = if args.max_bytes.is_none()
+                    && args.full
+                    && reply.html.len() > HUMAN_FULL_HTML_STDOUT_CAP
+                {
+                    truncate_utf8(&reply.html, HUMAN_FULL_HTML_STDOUT_CAP)
+                } else {
+                    (reply.html.as_str(), false)
+                };
+                println!("{shown_html}");
+                if stdout_capped {
                     eprintln!(
-                        "warning: HTML truncated (full size {} bytes). Pass `--max-bytes N` to widen.",
+                        "warning: HTML stdout capped at {} of {} bytes to protect context size. Prefer `bsk read --selector '<css>' --attr href` or `bsk get-html --ref @eN`; pass `--out <file>`, `--max-bytes N`, or `--json` for the complete dump.",
+                        shown_html.len(),
+                        reply.byte_size
+                    );
+                } else if reply.truncated {
+                    eprintln!(
+                        "warning: HTML truncated to {} of {} bytes. Prefer `bsk read --selector '<css>' --attr href` or `bsk get-html --ref @eN`, or pass `--out <file>` / `--max-bytes N`.",
+                        shown_html.len(),
                         reply.byte_size
                     );
                 }

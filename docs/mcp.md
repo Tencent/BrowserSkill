@@ -44,13 +44,13 @@ and [Codex MCP setup](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
 The server exposes 11 first-class base tools (`bsk_session`, `bsk_page`,
 `bsk_inspect`, `bsk_interact`, `bsk_plan`, `bsk_tabs`, `bsk_assist`,
 `bsk_ledger`, `bsk_debug`, `bsk_video`, and `bsk_record`), plus opt-in `bsk_recipe`
-when enabled by `--recipes`. Each tool except `bsk_plan` has an
+when enabled by `BSK_RECIPES=1`. Each tool except `bsk_plan` has an
 `action` field; its schema and description list the available arguments. For example, use these MCP tool calls:
 
 1. `bsk_session` with `{"action":"browsers"}` to select the required browser
    profile, then `{"action":"start","browser":"<instance_id>"}`.
 2. `bsk_page` with `{"action":"navigate","session":"<session_id>","url":"https://example.com"}`.
-3. `bsk_session` with `{"action":"sync","session":"<session_id>"}`. Read the
+3. `bsk_session` with `{"action":"sync","session":"<session_id>"}` (pass `"compact":true` to return verified line patches against the prior observation when supported). Read the
    VOM text block and the JSON metadata block, including `context_id` and the
    top-level `observation_id` when returned.
 4. `bsk_interact` with `{"action":"click","session":"<session_id>","context":"<context_id>","params":{"ref":"@e1"},"sync_after":true}`.
@@ -58,6 +58,10 @@ when enabled by `--recipes`. Each tool except `bsk_plan` has an
    with `expect` when the decision depends on them.
 5. Call `bsk_session` with `{"action":"stop","session":"<session_id>"}` when
    finished, including on failure.
+
+On Firefox, `bsk_session` also exposes `browser_enhance` (with optional `wait: true`),
+`browser_enhance_status`, and `browser_restore_normal` to manage user-confirmed
+WebDriver BiDi Enhanced Mode; see [Firefox support](firefox.md).
 
 Use the context actually returned by a sync you inspected; the MCP server never
 silently reuses cached authority. Target policy allows many DOM-targeted actions
@@ -95,11 +99,11 @@ explicit; closing the MCP connection does not close all existing sessions.
 
 The MCP adapter provides 100% parity with CLI automation, inspection, file transfer
 (`upload`/`download`), emulation, dialog/cooperation control, ledger management,
-debugging, video recording, and trace v3 recording/export. Sensitive-value/keychain
+debugging, video recording, Firefox Enhanced Mode control, and trace v3 recording/export. Sensitive-value/keychain
 input is not implemented; avoid passing credentials in tool arguments when the client
-logs them. Protocol `"2.0"` is required across client, daemon, and extension.
+logs them. Protocol `"2.x"` (current `"2.1"`, minimum compatible `"2.0"`) is required across client, daemon, and extension.
 
-## Dynamic page reads (protocol 2.0)
+## Dynamic page reads (protocol 2.x)
 
 Use `bsk_inspect` with action=read, selector (main document) or ref (exact frame/
 shadow node), and optional read_fields, e.g.

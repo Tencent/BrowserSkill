@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>河岸街区导览</title>
+<style>
+* { box-sizing: border-box }
+body { margin: 1.5rem auto; padding: 0 1rem; max-width: 64rem; font: 16px/1.5 system-ui; color: #20383e }
+main { display: grid; grid-template-columns: minmax(0, 2fr) minmax(14rem, 1fr); gap: 1rem }
+#map { position: relative; aspect-ratio: 3 / 2; overflow: hidden; border: 1px solid #8fa9a3; background: #eef1e7 }
+svg { display: block; width: 100%; height: 100% }
+button { font: inherit; cursor: pointer }
+.marker { position: absolute; transform: translate(-50%, -50%); background: white; border: 1px solid #416661; border-radius: 1rem; white-space: nowrap; padding: .1rem .6rem }
+.marker[aria-pressed=true] { color: white; background: #19564f }
+.controls, #scale { position: absolute; bottom: .5rem; background: white; padding: .2rem .4rem }
+.controls { right: .5rem }
+#scale { left: .5rem; border-bottom: 3px solid #243839; width: 12%; white-space: nowrap }
+aside { padding: 0 1rem; border-left: 2px solid #cedbd7 }
+h2 { margin-top: 0 }
+dd { margin-left: 1rem }
+nav a { margin-right: 1rem }
+@media (max-width: 680px) { main { grid-template-columns: 1fr } }
+</style>
+<h1>河岸街区导览</h1>
+<main>
+<section aria-label="街区地图">
+<div id="map">
+<svg viewBox="0 0 600 400" aria-label="河岸展馆轮廓与周边道路" role="img">
+  <rect x="-300" y="-200" width="1200" height="800" fill="#eef1e7"/>
+  <path d="M0 42 Q240 108 600 30" stroke="#a5cedb" stroke-width="58" fill="none"/>
+  <path d="M10 340 L570 340 M480 0 L480 400" stroke="white" stroke-width="24"/>
+  <path d="M190 128 H410 V266 H190 Z" fill="#b2c8bc" stroke="#54766b" stroke-width="3"/>
+  <g font-family="sans-serif" font-size="13" fill="#405953"><text x="78" y="65">清溪河</text><text x="118" y="345">滨河南路</text></g>
+</svg>
+<div id="markers"></div>
+<output id="scale" aria-label="比例尺"></output>
+<div class="controls"><button id="out" aria-label="缩小">−</button> <button id="in" aria-label="放大">＋</button></div>
+</div>
+</section>
+<aside aria-label="地点详情"><h2 id="title"></h2><dl id="details"></dl><nav id="members" aria-label="轮廓节点"></nav></aside>
+</main>
+<p><a id="view-link">分享当前视野</a> · <a id="place-link">分享所选地点</a></p>
+<script>
+const places = {
+  hall: { name: '河岸展馆', code: '馆舍 12', x: 295, y: 191, fields: {类别: '展馆', 设施: '无障碍卫生间'} },
+  east: { name: '东门', code: '节点 31', x: 410, y: 190, fields: {所属建筑: '河岸展馆', 入口类型: '主入口'} },
+  corner: { name: '东北角', code: '节点 32', x: 410, y: 128, fields: {所属建筑: '河岸展馆'} },
+  south: { name: '南门', code: '节点 33', x: 295, y: 266, fields: {所属建筑: '河岸展馆', 入口类型: '步行入口'} }
+};
+const params = new URLSearchParams(location.search);
+let zoom = params.get('z') === '2' ? 2 : 1;
+let selected = params.has('place') ? params.get('place') : (params.has('z') ? null : 'hall');
+if (!Object.hasOwn(places, selected)) selected = null;
+const byId = id => document.getElementById(id);
+function url(place) {
+  const target = new URL(location.pathname, location.href);
+  target.searchParams.set('z', zoom);
+  if (place) target.searchParams.set('place', place);
+  return target.href;
+}
+function selectPlace(key) {
+  selected = key;
+  render();
+}
+function render() {
+  history.replaceState(null, '', url(selected));
+  const width = 600 / zoom, height = 400 / zoom;
+  const left = 300 - width / 2, top = 200 - height / 2;
+  document.querySelector('svg').setAttribute('viewBox', [left, top, width, height].join(' '));
+  byId('scale').textContent = zoom === 1 ? '100 米' : '50 米';
+  byId('in').disabled = zoom === 2;
+  byId('out').disabled = zoom === 1;
+  byId('markers').replaceChildren();
+  for (const [key, place] of Object.entries(places)) {
+    const button = document.createElement('button');
+    button.className = 'marker';
+    button.textContent = place.name;
+    button.setAttribute('aria-pressed', String(key === selected));
+    button.style.left = (place.x - left) / width * 100 + '%';
+    button.style.top = (place.y - top) / height * 100 + '%';
+    button.onclick = () => selectPlace(key);
+    byId('markers').append(button);
+  }
+  const place = places[selected];
+  byId('title').textContent = place ? place.name : '街区概览';
+  byId('details').replaceChildren();
+  for (const [field, value] of Object.entries(place ? {编号: place.code, ...place.fields} : {})) {
+    const term = document.createElement('dt'), description = document.createElement('dd');
+    term.textContent = field;
+    description.textContent = value;
+    byId('details').append(term, description);
+  }
+  byId('members').replaceChildren();
+  if (selected === 'hall') {
+    for (const key of ['corner', 'east', 'south']) {
+      const link = document.createElement('a');
+      link.href = url(key);
+      link.textContent = places[key].name;
+      link.onclick = event => { event.preventDefault(); selectPlace(key); };
+      byId('members').append(link);
+    }
+  }
+  byId('view-link').href = url(null);
+  byId('place-link').hidden = !place;
+  if (place) byId('place-link').href = url(selected);
+  else byId('place-link').removeAttribute('href');
+}
+byId('in').onclick = () => { zoom = 2; render(); };
+byId('out').onclick = () => { zoom = 1; render(); };
+render();
+</script>
+</html>

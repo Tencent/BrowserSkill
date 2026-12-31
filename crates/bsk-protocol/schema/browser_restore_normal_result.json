@@ -1,0 +1,44 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "EnhanceState": {
+      "description": "Lifecycle state of the per-browser Firefox enhanced-mode state machine.",
+      "enum": [
+        "unavailable",
+        "awaiting_consent",
+        "preflight",
+        "preparing",
+        "quitting",
+        "relaunching",
+        "connecting",
+        "recovering",
+        "enhanced",
+        "degraded",
+        "unexpected_enhanced"
+      ],
+      "type": "string"
+    }
+  },
+  "properties": {
+    "browser_instance_id": {
+      "type": "string"
+    },
+    "enhance_id": {
+      "type": "string"
+    },
+    "restored": {
+      "type": "boolean"
+    },
+    "state": {
+      "$ref": "#/definitions/EnhanceState"
+    }
+  },
+  "required": [
+    "enhance_id",
+    "browser_instance_id",
+    "state",
+    "restored"
+  ],
+  "title": "BrowserRestoreNormalResult",
+  "type": "object"
+}

@@ -1,3 +1,4 @@
+import { browserEngine, firefoxBrowserApi, isFirefoxRuntime } from "../lib/browser-runtime";
 import {
   EXTENSION_CLIENT_ID,
   MIN_COMPATIBLE_PROTOCOL,
@@ -39,6 +40,9 @@ export interface HandshakeInput {
   instanceId: string;
   browser: BrowserMeta;
   label: string;
+  engine?: "chromium" | "firefox";
+  enhanced?: boolean;
+  bidiMode?: string;
   /**
    * Used to make the handshake's RPC id stable in tests. Defaults to a
    * random short string.
@@ -68,6 +72,11 @@ function ridToString(): string {
   return `hs-${Math.random().toString(36).slice(2, 10)}`;
 }
 
+/** Minimum compatible daemon protocol required by the current browser engine (D11). */
+export function localMinCompatibleProtocol(engine = browserEngine()): string {
+  return engine === "firefox" ? PROTOCOL_VERSION : MIN_COMPATIBLE_PROTOCOL;
+}
+
 /**
  * Send the mandatory first frame on a fresh connection: `system.handshake`.
  */
@@ -82,8 +91,14 @@ export function performHandshake(
   } = {},
 ): Promise<HandshakeOutcome> {
   const id = input.rpcId ?? ridToString();
+  const engine = input.engine ?? browserEngine();
+  // D11: Firefox extension requires daemon >= 0.5 (protocol 2.1); Chromium keeps floor 2.0.
+  const minCompatibleProtocol = localMinCompatibleProtocol(engine);
   const params: HandshakeParams = {
     ...(input.auditEnabled !== undefined ? { audit_enabled: input.auditEnabled } : {}),
+    ...(engine === "firefox" ? { engine } : {}),
+    ...(input.enhanced !== undefined ? { enhanced: input.enhanced } : {}),
+    ...(input.bidiMode !== undefined ? { bidi_mode: input.bidiMode } : {}),
     client: CLIENT_ID,
     version: EXTENSION_VERSION,
     protocol_version: PROTOCOL_VERSION,
@@ -91,7 +106,7 @@ export function performHandshake(
     browser: input.browser,
     label: input.label,
     min_compatible_peer: MIN_COMPATIBLE_PEER,
-    min_compatible_protocol: MIN_COMPATIBLE_PROTOCOL,
+    min_compatible_protocol: minCompatibleProtocol,
   };
 
   const req: RequestFrame = { id, method: "system.handshake", params };
@@ -161,11 +176,31 @@ export function detectBrowserMeta(ua: string = navigator.userAgent): BrowserMeta
     [/OPR\/([0-9.]+)/, "opera"],
     [/Brave\/([0-9.]+)/, "brave"],
     [/Arc\/([0-9.]+)/, "arc"],
+    [/Firefox\/([0-9.]+)/, "firefox"],
     [/Chrome\/([0-9.]+)/, "chrome"],
   ];
   for (const [re, name] of probes) {
     const m = re.exec(ua);
     if (m) return { name, version: m[1] };
   }
-  return { name: "chromium", version: "unknown" };
+  return { name: isFirefoxRuntime() ? "firefox" : "chromium", version: "unknown" };
+}
+
+/**
+ * Prefer `browser.runtime.getBrowserInfo()` on Firefox for accurate version reporting
+ * (including ESR and Developer Edition) and fall back to UA detection elsewhere.
+ */
+export async function detectBrowserMetaAsync(): Promise<BrowserMeta> {
+  try {
+    const info = await firefoxBrowserApi()?.runtime?.getBrowserInfo?.();
+    if (info?.name && info?.version) {
+      return {
+        name: info.name.toLowerCase().includes("firefox") ? "firefox" : info.name.toLowerCase(),
+        version: info.version,
+      };
+    }
+  } catch {
+    // Fall back to UA detection.
+  }
+  return detectBrowserMeta();
 }

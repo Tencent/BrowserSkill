@@ -31,6 +31,10 @@ use super::state::DaemonState;
 use super::tool_pipeline::invalid_params;
 
 pub(super) const DEFAULT_RPC_TIMEOUT: Duration = Duration::from_secs(15);
+/// Extension round-trip budget for `tool.session_start`. Creating a fresh
+/// Agent Window on a cold/App-Napped Firefox instance plus syncing dynamic
+/// content scripts can occasionally exceed the general 15s RPC timeout.
+pub(super) const SESSION_START_RPC_TIMEOUT: Duration = Duration::from_secs(25);
 /// Upper bound on `wait_for_browser_ms` accepted over IPC.
 const MAX_BROWSER_WAIT: Duration = Duration::from_secs(60);
 // `session.stop` fast-fails while another tool is active; this budget
@@ -156,7 +160,20 @@ pub(super) async fn handle_session_start_scoped(
     let binds_caller_scope = req_meta.bind_scope || req_meta.reuse_or_start_scope;
     let scope_lock = binds_caller_scope.then(|| state.scopes.scope_start_lock(scope));
     let _scope_guard = match &scope_lock {
-        Some(lock) => Some(lock.lock().await),
+        Some(lock) => {
+            if cancel.is_cancelled() {
+                return Err(map_start_error(StartSessionError::Cancelled));
+            }
+            let acquire = lock.lock();
+            tokio::pin!(acquire);
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => {
+                    return Err(map_start_error(StartSessionError::Cancelled));
+                }
+                guard = &mut acquire => Some(guard),
+            }
+        }
         None => None,
     };
     if req_meta.reuse_or_start_scope
@@ -236,7 +253,7 @@ pub(super) async fn handle_session_start_scoped(
             focused: params.focused,
         },
         state.config.extension_connect_wait,
-        DEFAULT_RPC_TIMEOUT,
+        SESSION_START_RPC_TIMEOUT,
         Some(cancel),
         recoverable,
     )
@@ -267,7 +284,7 @@ pub(super) async fn handle_session_start_scoped(
         }
         Err(err) => {
             if recoverable && let StartSessionError::CleanupFailed { session_id, .. } = &err {
-                state.tool_queues.spawn(session_id.clone());
+                state.tool_queues.spawn_if_live(session_id.clone());
             }
             let mut error = map_start_error(err);
             if error.code == ErrorCode::NoBrowserConnected && state.recent_unpaired().is_some() {
@@ -290,6 +307,7 @@ pub(super) fn map_start_error(err: StartSessionError) -> RpcError {
         StartSessionError::CleanupFailed { .. } => ErrorCode::ProtocolError,
         StartSessionError::TransportClosed => ErrorCode::ProtocolError,
         StartSessionError::ExtensionUnresponsive => ErrorCode::Timeout,
+        StartSessionError::DaemonRestarting => ErrorCode::ProtocolError,
         StartSessionError::ExtensionError(inner) => inner.code,
     };
     let message = err.to_string();
@@ -508,6 +526,7 @@ async fn stop_one_session(
     session_id: &SessionId,
     cancel: Option<AbortToken>,
 ) -> SessionStopReply {
+    let owner_browser = state.sessions.get(session_id).map(|s| s.browser_id);
     match state
         .stop_session_with_reason(
             session_id,
@@ -517,13 +536,25 @@ async fn stop_one_session(
         )
         .await
     {
-        Ok(stop) => Ok(CliSessionStopResult {
-            stopped: vec![session_id.0.clone()],
-            failed: Vec::new(),
-            returned_tab_ids: stop.returned_tab_ids,
-            return_failures: stop.return_failures,
-        }),
-        Err(StopSessionError::ReturnFailures(stop)) => {
+        Ok(mut stop) => {
+            if let Some(browser_id) = owner_browser {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
+                super::enhance::EnhanceCoordinator::on_session_ended(
+                    Arc::clone(state),
+                    &browser_id,
+                );
+            }
+            Ok(CliSessionStopResult {
+                stopped: vec![session_id.0.clone()],
+                failed: Vec::new(),
+                returned_tab_ids: stop.returned_tab_ids,
+                return_failures: stop.return_failures,
+            })
+        }
+        Err(StopSessionError::ReturnFailures(mut stop)) => {
+            if let Some(browser_id) = owner_browser {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
+            }
             let message = format!(
                 "failed to return borrowed tabs during session stop ({} failure(s)); session left running",
                 stop.return_failures.len()
@@ -540,6 +571,22 @@ async fn stop_one_session(
             })
         }
         Err(err) => Err(map_stop_error(err)),
+    }
+}
+
+fn remap_stop_tabs_to_external(
+    enhance: &super::enhance::EnhanceCoordinator,
+    browser_id: &super::browsers::BrowserId,
+    stop: &mut bsk_protocol::SessionStopResult,
+) {
+    if !enhance.has_tab_id_remap(browser_id) {
+        return;
+    }
+    for tid in &mut stop.returned_tab_ids {
+        *tid = enhance.external_tab_id(browser_id, *tid);
+    }
+    for failure in &mut stop.return_failures {
+        failure.tab_id = enhance.external_tab_id(browser_id, failure.tab_id);
     }
 }
 
@@ -585,17 +632,18 @@ async fn handle_session_stop_all(
     state: &Arc<DaemonState>,
     cancel: Option<AbortToken>,
 ) -> Result<Value, RpcError> {
-    let ids: Vec<SessionId> = state
+    let snapshot: Vec<(SessionId, super::browsers::BrowserId)> = state
         .sessions
         .snapshot()
         .into_iter()
-        .map(|s| s.id)
+        .map(|s| (s.id, s.browser_id))
         .collect();
     let mut stopped = Vec::new();
     let mut failed = Vec::new();
     let mut returned_tab_ids = Vec::new();
     let mut return_failures = Vec::new();
-    for id in ids {
+    let mut stopped_browsers = std::collections::HashSet::new();
+    for (id, browser_id) in snapshot {
         if cancel.as_ref().is_some_and(AbortToken::is_cancelled) {
             return Err(RpcError {
                 code: ErrorCode::Cancelled,
@@ -612,12 +660,15 @@ async fn handle_session_stop_all(
             )
             .await
         {
-            Ok(stop) => {
+            Ok(mut stop) => {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
                 stopped.push(id.0);
+                stopped_browsers.insert(browser_id);
                 returned_tab_ids.extend(stop.returned_tab_ids);
                 return_failures.extend(stop.return_failures);
             }
-            Err(StopSessionError::ReturnFailures(stop)) => {
+            Err(StopSessionError::ReturnFailures(mut stop)) => {
+                remap_stop_tabs_to_external(&state.enhance, &browser_id, &mut stop);
                 debug!(
                     session = %id,
                     failures = stop.return_failures.len(),
@@ -653,6 +704,9 @@ async fn handle_session_stop_all(
                 });
             }
         }
+    }
+    for browser_id in stopped_browsers {
+        super::enhance::EnhanceCoordinator::on_session_ended(Arc::clone(state), &browser_id);
     }
     let result = CliSessionStopResult {
         stopped,

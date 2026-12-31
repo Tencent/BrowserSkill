@@ -105,6 +105,21 @@
     }
   },
   "properties": {
+    "capture_started_at": {
+      "description": "Unix epoch ms when Firefox page-level hook began capturing (logs before this may be missed).",
+      "format": "int64",
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "degraded": {
+      "description": "True when browser-level logs were requested but only page-level logs are available.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "entries": {
       "default": [],
       "items": {

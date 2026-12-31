@@ -11,11 +11,14 @@ const CANDIDATE_BUDGET_MS = 500;
  * Cross-window or late targets retain the explicit borrow flow. */
 export async function withTaskPopups<T>(
   manager: SessionManager,
-  params: { session_id?: string; tab_id?: number },
+  params: { session_id?: string; tab_id?: number; no_popup_tracking?: boolean },
   run: (inputSent: (tabId: number) => void) => Promise<T>,
   onClaimed?: (tabId: number, windowId: number) => void,
   signal?: AbortSignal,
 ): Promise<T> {
+  // An explicit opt-out shortens the action by giving up automatic popup
+  // control entirely. Never leave a listener granting access after the reply.
+  if (params.no_popup_tracking === true) return run(() => {});
   const task = params.session_id ? manager.get(params.session_id) : null;
   const targets = globalThis.chrome?.webNavigation?.onCreatedNavigationTarget;
   if (!task || !targets || signal?.aborted) return run(() => {});
@@ -35,15 +38,14 @@ export async function withTaskPopups<T>(
     manager.get(task.sessionId) === task &&
     !manager.isWindowCloseExpected(task);
   const validSource = async (id: number) => {
-    if (!live() || invalid.has(id) || (task.remote && !isAgentControlledTab(task, id)))
-      return false;
+    if (!live() || invalid.has(id) || !isAgentControlledTab(task, id)) return false;
     try {
       const tab = await chrome.tabs.get(id);
       return (
         live() &&
         !invalid.has(id) &&
         tab.windowId === task.agentWindowId &&
-        (!task.remote || isAgentControlledTab(task, id))
+        isAgentControlledTab(task, id)
       );
     } catch {
       return false;
@@ -59,7 +61,15 @@ export async function withTaskPopups<T>(
     tabId: number;
   }) => {
     const parent = candidates.get(sourceTabId);
-    if (!live() || !listening || sourceFrameId !== 0 || !parent || candidates.has(tabId)) return;
+    if (
+      !live() ||
+      !listening ||
+      typeof sourceFrameId !== "number" ||
+      sourceFrameId < 0 ||
+      !parent ||
+      candidates.has(tabId)
+    )
+      return;
     const work = Promise.resolve()
       .then(async () => {
         if (!(await parent) || !(await validSource(sourceTabId))) return false;

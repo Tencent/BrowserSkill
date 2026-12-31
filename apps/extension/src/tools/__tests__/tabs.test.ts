@@ -384,9 +384,10 @@ describe("handleTabClose", () => {
     expect(spies.remove).not.toHaveBeenCalled();
     expect(approval).not.toHaveBeenCalled();
   });
-  it("removes a tab inside the Agent Window", async () => {
+  it("removes an agent-controlled tab inside the Agent Window", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
-    await sm.start("aa11");
+    const ctx = await sm.start("aa11");
+    ctx.agentCreatedTabs.add(5);
     const state: FakeTabState = {
       tabs: new Map([[5, { id: 5, windowId: 100 } as chrome.tabs.Tab]]),
       nextTabId: 50,
@@ -397,6 +398,27 @@ describe("handleTabClose", () => {
     if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
     expect(res.tab_id).toBe(5);
     expect(spies.remove).toHaveBeenCalledWith(5);
+  });
+
+  it("refuses to close an unmanaged user-opened tab inside the Agent Window in local sessions", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    const state: FakeTabState = {
+      tabs: new Map([
+        [1, { id: 1, windowId: 100, active: true } as chrome.tabs.Tab],
+        [5, { id: 5, windowId: 100, active: false } as chrome.tabs.Tab],
+      ]),
+      nextTabId: 50,
+      windowsClosed: new Set(),
+    };
+    const { api, spies } = makeTabMutationApi(state);
+    const res = await handleTabClose(sm, { session_id: "aa11", tab_id: 5 }, { tabs: api });
+    expect(res).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope" },
+    });
+    expect(ctx.agentCreatedTabs.has(5)).toBe(false);
+    expect(spies.remove).not.toHaveBeenCalled();
   });
 
   it("rejects closing a borrowed tab — caller must tab_return first", async () => {
@@ -446,10 +468,7 @@ describe("handleTabClose", () => {
   });
 });
 
-describe("handleTabClose browser compatibility (issue #272)", () => {
-  beforeEach(() => {
-    vi.stubGlobal("navigator", { userAgent: "Chrome/150.0.0.0 YaBrowser/26.8.0.0" });
-  });
+describe("handleTabClose last-tab window cleanup (issues #272, #826)", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   async function setup(tabIds = [5]) {
@@ -470,7 +489,19 @@ describe("handleTabClose browser compatibility (issue #272)", () => {
     return { manager, ctx, state, spies, deps: { tabs, tabsQuery, windows } };
   }
 
-  it("closes the final tab through its window and leaves onRemoved cleanup enabled", async () => {
+  it.each([
+    { browser: "Chrome", userAgent: "Chrome/150.0.0.0 Safari/537.36" },
+    { browser: "Edge", userAgent: "Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0" },
+    { browser: "Yandex", userAgent: "Chrome/150.0.0.0 YaBrowser/26.8.0.0" },
+    {
+      browser: "360 Extreme Browser X",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/132.0.0.0 Safari/537.36",
+    },
+  ])("closes the final tab through its window on $browser and leaves onRemoved cleanup enabled", async ({
+    userAgent,
+  }) => {
+    vi.stubGlobal("navigator", { userAgent });
     const f = await setup();
     vi.mocked(f.deps.windows.remove).mockImplementation(async (windowId) => {
       expect(windowId).toBe(100);
@@ -493,20 +524,6 @@ describe("handleTabClose browser compatibility (issue #272)", () => {
     expect(f.spies.remove).toHaveBeenCalledExactlyOnceWith(5);
     expect(f.deps.windows.remove).not.toHaveBeenCalled();
     expect([...f.state.tabs.keys()]).toEqual([99]);
-  });
-
-  it.each([
-    { browser: "Chrome", userAgent: "Chrome/150.0.0.0 Safari/537.36" },
-    { browser: "Edge", userAgent: "Chrome/150.0.0.0 Safari/537.36 Edg/150.0.0.0" },
-  ])("preserves last-tab removal on $browser", async ({ userAgent }) => {
-    vi.stubGlobal("navigator", { userAgent });
-    const f = await setup();
-    expect(await handleTabClose(f.manager, { session_id: "aa11", tab_id: 5 }, f.deps)).toEqual({
-      tab_id: 5,
-    });
-    expect(f.spies.remove).toHaveBeenCalledExactlyOnceWith(5);
-    expect(f.deps.tabsQuery.query).not.toHaveBeenCalled();
-    expect(f.deps.windows.remove).not.toHaveBeenCalled();
   });
 
   it("does not close anything if querying the window fails", async () => {
@@ -571,9 +588,10 @@ describe("handleTabClose browser compatibility (issue #272)", () => {
 });
 
 describe("handleTabSelect", () => {
-  it("activates a tab inside the Agent Window", async () => {
+  it("activates an agent-controlled tab inside the Agent Window", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
-    await sm.start("aa11");
+    const ctx = await sm.start("aa11");
+    ctx.agentCreatedTabs.add(3);
     const state: FakeTabState = {
       tabs: new Map([[3, { id: 3, windowId: 100 } as chrome.tabs.Tab]]),
       nextTabId: 50,
@@ -584,6 +602,23 @@ describe("handleTabSelect", () => {
     if ("code" in res) throw new Error(`unexpected error: ${JSON.stringify(res)}`);
     expect(res).toEqual({ tab_id: 3, window_id: 100 });
     expect(spies.update).toHaveBeenCalledWith(3, { active: true });
+  });
+
+  it("refuses to select an unmanaged user-opened tab inside the Agent Window in local sessions", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const state: FakeTabState = {
+      tabs: new Map([[3, { id: 3, windowId: 100 } as chrome.tabs.Tab]]),
+      nextTabId: 50,
+      windowsClosed: new Set(),
+    };
+    const { api, spies } = makeTabMutationApi(state);
+    const res = await handleTabSelect(sm, { session_id: "aa11", tab_id: 3 }, { tabs: api });
+    expect(res).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope" },
+    });
+    expect(spies.update).not.toHaveBeenCalled();
   });
 
   it("rejects activating a tab in a different session's Agent Window", async () => {
@@ -2150,4 +2185,61 @@ it("never returns a borrowed user tab into another live session's Agent Window w
   expect(res.toWindowId).toBe(999);
   expect(res.toWindowId).not.toBe(101);
   expect(spies.move).toHaveBeenCalledWith(7, { windowId: 999, index: 0 });
+});
+
+it("invalidates an uncommitted borrow reservation on replaceTab so the replacement tab can be borrowed cleanly", async () => {
+  const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+  await sm.start("sess-replace-borrow");
+
+  const state: FakeTabState = {
+    tabs: new Map([
+      [55, { id: 55, windowId: 200, index: 0, url: "https://example.test" } as chrome.tabs.Tab],
+    ]),
+    nextTabId: 90,
+    windowsClosed: new Set(),
+  };
+  const { api } = makeTabMutationApi(state);
+
+  let releaseApproval!: (value: boolean) => void;
+  const approvalGate = new Promise<boolean>((resolve) => {
+    releaseApproval = resolve;
+  });
+
+  const pendingBorrow = handleTabBorrow(
+    sm,
+    { session_id: "sess-replace-borrow", tab_id: 55 },
+    {
+      tabs: api,
+      approveBorrow: vi.fn(() => approvalGate),
+    },
+  );
+
+  // While approval is still pending on tab 55, Chrome replaces tab 55 -> 88.
+  state.tabs.delete(55);
+  state.tabs.set(88, {
+    id: 88,
+    windowId: 200,
+    index: 0,
+    url: "https://example.test",
+  } as chrome.tabs.Tab);
+  sm.replaceTab(88, 55);
+
+  releaseApproval(true);
+  const oldResult = await pendingBorrow;
+  expect("code" in oldResult).toBe(true);
+
+  // Replacement tab 88 must NOT be locked in borrowReservations; borrowing 88 succeeds cleanly.
+  const retryResult = await handleTabBorrow(
+    sm,
+    { session_id: "sess-replace-borrow", tab_id: 88 },
+    {
+      tabs: api,
+      approveBorrow: vi.fn(async () => true),
+    },
+  );
+  expect(retryResult).toMatchObject({
+    tab_id: 88,
+    original_window_id: 200,
+    agent_window_id: 100,
+  });
 });

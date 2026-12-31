@@ -1,5 +1,9 @@
 # Interaction details
 
+- For a known in-page action, `click` and `press` accept `--no-popup-tracking`
+  (MCP `params.no_popup_tracking: true`). This skips the wait for new tabs
+  and gives up automatic control of any popup from that input. Keep the default
+  for links, sign-in, payment flows and any action that might open a tab.
 - Hover markers such as `[hover first: Shoes | Bags]`, `[has-submenu]`, or
   `[expanded]` identify triggers. Hover the trigger, observe, then use the revealed
   item's ref. Listed labels are not refs; do not click the trigger unless its own
@@ -11,6 +15,12 @@
   occlusion. `wheel` sends signed deltas (at least one nonzero), not a guaranteed
   scroll distance. An optional target is scrolled into view first; without one,
   input lands at the viewport centre. Observe to check the page's response.
+- **Firefox input fidelity**: On Firefox, `click`, `hover`, `press`, `drag`, `wheel`,
+  and `fill` dispatch synthetic DOM events by default and return
+  `input_fidelity: "synthetic"`. If a site checks `event.isTrusted` or CSS `:hover`,
+  retry with `--trusted` (or MCP `params.trusted: true`), which uses WebDriver BiDi
+  in Firefox enhanced mode (`bsk browser enhance --wait`). `--trusted` is ignored on
+  Chromium where input is always browser-trusted.
 
 ### Dragging
 
@@ -85,18 +95,18 @@ success message separately.
 
 ### Filling fields
 
-Use `--value "text"` for an inline value, or `--value-stdin` to keep the value
-out of the CLI's process arguments. Exactly one of these options is required.
+Use a positional value or `--value "text"` for inline input, or `--value-stdin`
+to keep the value out of CLI process arguments. Only one value source is allowed.
 For example, in a POSIX shell:
 
 ```sh
 bsk fill @e3 --value-stdin --session SID --context CONTEXT_ID < /path/to/value.txt
 ```
 
-Standard input must be UTF-8 and is read until EOF without trimming: all spaces,
-newlines (including a trailing newline), and an empty input are preserved.
-This cannot be combined with `BSK_CANCEL_ON_STDIN_CLOSE=1`, which reserves stdin
-for parent-process cancellation; unset that variable for stdin values.
+Stdin is read as UTF-8 up to 1 MiB. Exactly one trailing LF or CRLF is removed;
+empty input, spaces, and all other characters are preserved. To include a final
+newline in the value, supply an additional newline. When stdin is input data,
+`BSK_CANCEL_ON_STDIN_CLOSE=1` does not treat its EOF as cancellation.
 
 `fill` supports enabled, editable text inputs, textareas, and contenteditable
 editor roots, as well as `date`, `time`, `datetime-local`, `month`, and `week`
@@ -294,7 +304,9 @@ current document; earlier documents and some exception stacks may be unavailable
 To retain messages across navigation, read `console` before reproducing the issue.
 `emulate --device iphone-14` affects one tab; `--off` restores it.
 `window resize` changes outer window dimensions, not an exact viewport size. It
-checks the actual bounds and whether the target tab's viewport follows a change.
+accepts bounds within 2 px of the request on either axis, so fractional display
+scaling (for example Windows 10 at 125%) does not fail a resize the browser did
+commit, and it checks whether the target tab's viewport follows a change.
 If the target tab is inactive, select it within the Agent Window and sync before
 resizing. A fixed emulated viewport may need its own `emulate` adjustment; resize
 does not clear emulation or focus the window. When a resize reports an unconfirmed
@@ -305,3 +317,9 @@ the script relies on with `--expect` rather than retrying; `--unverified` skips 
 page check entirely and comes last ([scripts](cooperation.md#scripts)). `record start` captures user actions;
 read its help first and never record banking, SSO or password-manager pages.
 Use `bsk --help` to find navigation/history, tab, wait and window commands.
+
+To include HTTP request metadata, start recording with `bsk record start --capture-network` or call
+`bsk_record` with `{"action":"start","capture_network":true}`. The recording saves request methods,
+redacted URLs, status codes, and associated step IDs in `trace.json`. Unmatched requests have a null
+step ID. The trace keeps the first 1,000 requests and reports any additional requests in
+`requests_dropped`.

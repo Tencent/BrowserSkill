@@ -80,14 +80,19 @@ export async function withClickOverlay<T>(
       const hit = await deps.cdp.send<{
         result?: { value?: unknown };
         exceptionDetails?: unknown;
-      }>(tabId, "Runtime.evaluate", {
-        expression: `(() => {
+      }>(
+        tabId,
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
           const host = document.querySelector(${selector});
           if (!host) return "absent";
           return document.elementFromPoint(${point.x},${point.y})?.closest(${selector}) ? "covered" : "clear";
         })()`,
-        returnByValue: true,
-      });
+          returnByValue: true,
+        },
+        deps.signal,
+      );
       const value = hit.result?.value;
       if (!hit.exceptionDetails && (value === "absent" || value === "clear" || value === "covered"))
         return value;

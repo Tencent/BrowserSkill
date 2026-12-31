@@ -53,7 +53,6 @@ import {
 } from "@/session-manager/manager";
 import { beginTabCreation } from "@/session-manager/tab-creation";
 import { expectedTabMoves } from "@/session-manager/tab-moves";
-import { detectBrowserMeta } from "@/transport/handshake";
 import type { RpcError } from "@/transport/types";
 import { rpcError } from "./errors";
 import { type CdpRunner, cdpBlockedUrlReason, isRpcError, lookupSession } from "./shared";
@@ -359,6 +358,22 @@ function getWindowsApi(deps: TabManagementDeps): ChromeWindowsApi {
   return deps.windows ?? chromeWindowsApi;
 }
 
+function getOptionalTabsQueryApi(deps: TabManagementDeps): ChromeTabsApi | undefined {
+  if (deps.tabsQuery) return deps.tabsQuery;
+  if (!deps.tabs && typeof chrome !== "undefined" && typeof chrome.tabs?.query === "function") {
+    return chromeTabsApi;
+  }
+  return undefined;
+}
+
+function getOptionalWindowsApi(deps: TabManagementDeps): ChromeWindowsApi | undefined {
+  if (deps.windows) return deps.windows;
+  if (!deps.tabs && typeof chrome !== "undefined" && typeof chrome.windows?.remove === "function") {
+    return chromeWindowsApi;
+  }
+  return undefined;
+}
+
 function getTabGroupsApi(deps: TabManagementDeps): ChromeTabGroupsApi | undefined {
   if (deps.tabGroups) return deps.tabGroups;
   if (
@@ -628,12 +643,6 @@ async function authoriseAgentTab(
   if (typeof tab.id !== "number" || typeof tab.windowId !== "number") {
     return { code: "not_found", message: `tab ${tabId} not found` };
   }
-  if (ctx.remote && !isAgentControlledTab(ctx, tabId)) {
-    return {
-      code: "permission_denied",
-      message: `${toolName}: borrow this tab before controlling it remotely`,
-    };
-  }
   const otherBorrower = manager.findBorrowingSession(tabId, ctx.sessionId);
   if (otherBorrower) {
     return rpcError(
@@ -642,14 +651,29 @@ async function authoriseAgentTab(
       `${toolName}: tab ${tabId} is borrowed by session ${otherBorrower}`,
     );
   }
-  if (tab.windowId === ctx.agentWindowId) {
-    return tab;
+  if (tab.windowId !== ctx.agentWindowId) {
+    if (ctx.remote && !isAgentControlledTab(ctx, tabId)) {
+      return {
+        code: "permission_denied",
+        message: `${toolName}: borrow this tab before controlling it remotely`,
+      };
+    }
+    return rpcError(
+      "permission_denied",
+      "agent_window_scope",
+      `${toolName}: tab ${tabId} is not in Agent Window ${ctx.agentWindowId}`,
+    );
   }
-  return rpcError(
-    "permission_denied",
-    "agent_window_scope",
-    `${toolName}: tab ${tabId} is not in Agent Window ${ctx.agentWindowId}`,
-  );
+  if (!isAgentControlledTab(ctx, tabId)) {
+    return rpcError(
+      "permission_denied",
+      "agent_window_scope",
+      ctx.remote
+        ? `${toolName}: borrow this tab before controlling it remotely`
+        : `${toolName}: tab ${tabId} is not controlled by this session`,
+    );
+  }
+  return tab;
 }
 
 // ---------------------------------------------------------------------------
@@ -691,17 +715,22 @@ export async function handleTabClose(
   }
   try {
     let closeWindow = false;
-    if (detectBrowserMeta().name === "yandex") {
-      const tabs = await (deps.tabsQuery ?? chromeTabsApi).query({ windowId: ctx.agentWindowId });
+    const tabsQuery = getOptionalTabsQueryApi(deps);
+    const windowsApi = getOptionalWindowsApi(deps);
+    if (tabsQuery && windowsApi) {
+      const tabs = await tabsQuery.query({ windowId: ctx.agentWindowId });
       if (aborted(deps.signal, "tab_close")) {
         return { code: "cancelled", message: "tab_close aborted" };
       }
       closeWindow = tabs.length === 1 && tabs[0]?.id === params.tab_id;
     }
-    // Yandex needs windows.remove for the last tab (issue #272).
+    // Close the final remaining tab through windows.remove rather than
+    // tabs.remove so browsers that spawn a replacement New Tab on last-tab
+    // close (issue #826) or cancel debugger attachments on last-tab removal
+    // (issue #272) close the Agent Window cleanly.
     const close = () =>
-      closeWindow
-        ? getWindowsApi(deps).remove(ctx.agentWindowId)
+      closeWindow && windowsApi
+        ? windowsApi.remove(ctx.agentWindowId)
         : getTabsApi(deps).remove(params.tab_id);
     await mutateBrowser(deps, close);
     // Keep the tracking set accurate so session_stop won't try to close a
@@ -1139,6 +1168,18 @@ async function executeBorrowCore(
   if (p.manager.get(p.ctx.sessionId) !== p.ctx || aborted(p.signal, "tab_borrow")) {
     return { code: "cancelled", message: "tab_borrow session ended" };
   }
+  try {
+    await p.manager.stageBorrowedTab(p.ctx.sessionId, { tabId: p.tabId, ...snapshot });
+  } catch (err) {
+    return {
+      code: "protocol_error",
+      message: `tab_borrow: failed to persist return destination before move: ${describeError(err)}`,
+    };
+  }
+  if (p.manager.get(p.ctx.sessionId) !== p.ctx || aborted(p.signal, "tab_borrow")) {
+    await p.manager.unstageBorrowedTab(p.ctx.sessionId, p.tabId);
+    return { code: "cancelled", message: "tab_borrow session ended" };
+  }
   const moveErr = await moveTabForBorrow(
     p.tabsApi,
     p.tabId,
@@ -1149,7 +1190,13 @@ async function executeBorrowCore(
     p.signal,
     p.mutate,
   );
-  if (moveErr) return moveErr;
+  if (moveErr) {
+    const moveData = moveErr.data as { reason?: string; effect_state?: string } | undefined;
+    if (moveData?.reason !== "borrow_outcome_unknown" && moveData?.effect_state !== "unknown") {
+      await p.manager.unstageBorrowedTab(p.ctx.sessionId, p.tabId);
+    }
+    return moveErr;
+  }
 
   return snapshot;
 }
@@ -1274,6 +1321,7 @@ export async function handleTabBorrow(
           { effect_state: "unknown", tab_id: params.tab_id },
         );
       }
+      await manager.unstageBorrowedTab(ctx.sessionId, params.tab_id);
       return {
         code: "cancelled",
         message: `tab_borrow claim could not be committed: ${describeError(err)}`,

@@ -1,0 +1,143 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>商品报价</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.6 system-ui, sans-serif; color: #293734; background: #edf2ef; }
+  header { background: #193f37; color: white; }
+  nav, main { width: min(100% - 32px, 760px); margin: auto; }
+  nav { display: flex; flex-wrap: wrap; gap: 16px; padding: 14px 0; }
+  nav a { color: white; } main { padding: 18px 0; }
+  section, dialog { padding: 20px; background: white; border: 1px solid #b6c7be; border-radius: 8px; }
+  dialog { width: min(92vw, 430px); } dialog::backdrop { background: #172d2770; }
+  label { display: block; margin: 10px 0; }
+  select, input, button { font: inherit; padding: 4px 8px; }
+  input { width: 5em; } table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; border-bottom: 1px solid #dae2dd; padding: 6px; }
+  output { display: block; margin: 8px 0; }
+</style>
+</head>
+<body>
+<header><nav aria-label="购物栏目"><a href="?shop=east">东店</a><a href="?shop=west">西店</a><a href="?shop=bulk">批发档口</a><a href="?view=sizes">上装尺码表</a></nav></header>
+<main>
+<h1></h1>
+<section>
+  <h2>雾面保护片</h2>
+  <label>配送地区 <select id="region"><option>海城</option><option>山城</option></select></label>
+  <div id="offer"></div>
+</section>
+</main>
+<dialog aria-labelledby="quote-title"><h2 id="quote-title">报价预览</h2><p id="summary"></p><output id="quote"></output><button id="close">返回商品</button></dialog>
+<script>
+  const shop = new URLSearchParams(location.search).get("shop") || "east";
+  const stores = { east: "东店", west: "西店", bulk: "批发档口" };
+  const retailTitles = {
+    east: "适用小米15 / 15 Pro 雾面水凝软膜 防指纹全屏覆盖 1片装",
+    west: "小米15系列全屏雾面水凝膜 防指纹软膜 适用小米15 / 15 Pro 单片装"
+  };
+  const offer = document.querySelector("#offer");
+  const region = document.querySelector("#region");
+  document.querySelector("h1").textContent = stores[shop] || "未找到商家";
+
+  const page = new URLSearchParams(location.search).get("view");
+  if (shop === "expired") {
+    document.querySelector("main").innerHTML = '<h1>活动已结束</h1><a href="?view=catalog">返回商品目录</a>';
+  } else if (page === "sizes") {
+    const main = document.querySelector("main");
+    main.innerHTML = `<h1>上装尺码表</h1>
+      <label>测量单位 <select id="size-unit"><option value="in">英寸</option><option value="cm">厘米</option></select></label>
+      <table><caption>常规版型 · 身体尺寸</caption><thead></thead><tbody></tbody></table>`;
+    const ranges = {
+      in: [["S", "34.5–37.5", "29–32"], ["M", "37.5–41", "32–35"]],
+      cm: [["S", "88–96", "73–81"], ["M", "96–104", "81–89"]]
+    };
+    const unitSelect = main.querySelector("#size-unit");
+    function showSizes() {
+      const unit = unitSelect.value;
+      main.querySelector("thead").innerHTML =
+        `<tr><th scope="col">尺码</th><th scope="col">胸围（${unit}）</th><th scope="col">腰围（${unit}）</th></tr>`;
+      main.querySelector("tbody").innerHTML = ranges[unit].map(([size, chest, waist]) =>
+        `<tr><th scope="row">${size}</th><td>${chest}</td><td>${waist}</td></tr>`).join("");
+    }
+    unitSelect.addEventListener("change", showSizes);
+    showSizes();
+  } else if (page === "catalog") {
+    document.querySelector("main").innerHTML = "<h1>商品目录</h1>" + ["east", "west"].map(key =>
+      `<section><h2>${stores[key]}</h2><p>${retailTitles[key]}</p><a href="?shop=${key}">查看商品</a></section>`).join("");
+  } else if (page === "policy" && (shop === "east" || shop === "west")) {
+    const terms = shop === "east" ? "签收后 7 天内可退，已揭保护层除外。" : "签收后 15 天内可退，已裁切除外。";
+    document.querySelector("main").innerHTML = `<h1>${stores[shop]} · 售后条款</h1><section><h2>${retailTitles[shop]}</h2><p>${terms}</p></section>`;
+  } else if (shop === "east" || shop === "west") {
+    document.querySelector("main section h2").textContent = retailTitles[shop];
+    const east = shop === "east";
+    const startingPrice = east ? 18 : 15;
+    offer.innerHTML = `<p>展示价 ¥${startingPrice.toFixed(2)} 起</p>
+      <label>适用型号 <select id="sku"><option>加大型</option><option>标准型</option></select></label>
+      <output id="sku-detail"></output>
+      <label>数量（盒，每盒 1 片） <input id="qty" type="number" min="1" step="1" value="1"></label>
+      <button id="preview">查看配送与报价</button> <a target="_blank" rel="noopener" href="?shop=${shop}&amp;view=policy">售后条款</a>`;
+    const skuSelect = document.querySelector("#sku");
+    function selectedPrice() {
+      return startingPrice + (skuSelect.value === "标准型" ? 2 : 0);
+    }
+    function updateSkuDetail() {
+      const model = skuSelect.value === "标准型" ? "小米15" : "小米15 Pro";
+      document.querySelector("#sku-detail").textContent =
+        `适配机型 ${model} · 商品单价 ¥${selectedPrice().toFixed(2)}`;
+    }
+    skuSelect.addEventListener("change", updateSkuDetail);
+    updateSkuDetail();
+    document.querySelector("#preview").onclick = () => {
+      const sku = skuSelect.value;
+      const qty = document.querySelector("#qty").valueAsNumber;
+      if (!document.querySelector("#qty").reportValidity() || !Number.isInteger(qty)) return;
+      const summary = [stores[shop], sku, region.value, qty + " 盒"];
+      document.querySelector("#summary").textContent = summary.join(" · ");
+      const unavailable = !east && sku === "标准型" && region.value === "山城";
+      const unit = selectedPrice();
+      const freight = region.value === "山城" ? 3 : 0;
+      document.querySelector("#quote").textContent = unavailable ? "所选规格在该地区无货" :
+        `可配送 · 单价 ¥${unit.toFixed(2)} · 运费 ¥${freight.toFixed(2)} · 合计 ¥${(unit * qty + freight).toFixed(2)}`;
+      document.querySelector("dialog").showModal();
+    };
+    document.querySelector("#close").onclick = () => document.querySelector("dialog").close();
+  } else if (shop === "bulk") {
+    // This sample keeps the initial count in the control name while its value changes.
+    const staleName = new URLSearchParams(location.search).get("sample") === "stale-name";
+    const packs = [{ sku: "标准型", min: 1, stock: 38, buyers: "个人或企业" }, { sku: "加大型", min: 5, stock: 50, buyers: "仅企业采购" }];
+    offer.innerHTML = `<p>批发价 ¥2.80 起 · 1 至 9 片 ¥3.80/片，10 片起 ¥2.80/片</p>
+      <table><thead><tr><th>规格</th><th>库存</th><th>起订量</th><th>买家类型</th><th>选购片数</th></tr></thead><tbody>` +
+      packs.map(p => `<tr><th scope="row">${p.sku}</th><td>${p.stock} 片</td><td>${p.min} 片</td><td>${p.buyers}</td>
+        <td><input type="number" min="0" step="1" value="0" aria-label="${p.sku}数量${staleName ? " 0" : ""}">
+          <button type="button" class="increment" aria-label="增加${p.sku}数量">+</button></td></tr>`).join("") +
+      '</tbody></table><output id="bulk-summary" aria-live="polite"></output>';
+    function updateBulk() {
+      const inputs = Array.from(offer.querySelectorAll("input"));
+      const lines = packs.flatMap((p,i) => {
+        const n = inputs[i].valueAsNumber;
+        if (n === 0) return [];
+        if (!Number.isInteger(n) || n < 0) return [p.sku + " 数量无效"];
+        if (n < p.min) return [p.sku + " 未达 " + p.min + " 片起订量"];
+        if (n > p.stock) return [p.sku + " 库存不足"];
+        const price = n >= 10 ? 2.8 : 3.8;
+        return [`${p.sku} × ${n} · 单价 ¥${price.toFixed(2)} · 货款 ¥${(price * n).toFixed(2)}`];
+      });
+      document.querySelector("#bulk-summary").textContent = lines.length ?
+        region.value + " · 运费到店核实 · " + lines.join(" / ") : "尚未选择规格";
+    }
+    for (const button of offer.querySelectorAll(".increment")) {
+      button.onclick = () => {
+        button.closest("tr").querySelector("input").stepUp();
+        updateBulk();
+      };
+    }
+    offer.addEventListener("input", updateBulk);
+    region.addEventListener("change", updateBulk);
+    updateBulk();
+  }
+</script>
+</body>
+</html>

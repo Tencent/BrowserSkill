@@ -57,6 +57,10 @@ export interface VomNode {
   tag: string;
   rect: Rect | null;
   paintOrder: number;
+  /** Parsed integer CSS `z-index` when explicitly set (absent for `auto`). */
+  zIndex?: number;
+  /** Outermost stacking-context `z-index` in the document when an ancestor stacking context overrides `zIndex`. */
+  rootZIndex?: number;
   position: string;
   pointerEvents: string;
   cursor?: string;
@@ -64,6 +68,8 @@ export interface VomNode {
   dragHint?: "draggable" | "drag-handle" | "drop-target" | false;
   /** Browser-reported clickability, independent of role and inline attributes. */
   clickable?: boolean;
+  /** A row action already represents this passive cell across projection and rendering. */
+  rowActionSuppressed?: boolean;
   attrs?: Record<string, string>;
   domParentId?: number | null;
   domAncestorIds?: number[];
@@ -75,6 +81,7 @@ export interface VomNode {
   expanded?: boolean;
   sensitive?: boolean;
   disabled?: boolean;
+  readonly?: boolean;
   inert?: boolean;
   hasNativeDescendant?: boolean;
   insideNative?: boolean;
@@ -156,6 +163,11 @@ export interface VomLineMetadata {
   role?: string;
   /** JSON-escaped inner text of the line's primary quoted name, if present. */
   escapedName?: string;
+  /** Start/end character offsets of `escapedName` inside the raw line (excluding surrounding quotes). */
+  nameStart?: number;
+  nameEnd?: number;
+  /** Character offset where post-prefix page content begins on the raw line, if any. */
+  contentStart?: number;
   /** True when the line is strictly `role "name"` without `@eN` or trailing annotations. */
   plainNamedNode: boolean;
   /** True when the renderer may cut the line's primary label without appending `…`. */

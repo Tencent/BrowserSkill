@@ -287,4 +287,22 @@ describe("pointer hit through frame ancestors", () => {
     ).toBe(false);
     expect(h.hits).toEqual([]);
   });
+
+  it("inverse-projects non-root frames with distinct processKey even when isOutOfProcess is false (Firefox shim)", async () => {
+    const h = nestedFrames();
+    const origGetFrames = h.cdp.getFrameDocuments;
+    h.cdp.getFrameDocuments = async (tabId, signal, options) => {
+      const g = await origGetFrames(tabId, signal, options);
+      return {
+        ...g,
+        frames: g.frames.map((f) => ({ ...f, isOutOfProcess: false })),
+      };
+    };
+    expect(await pointReachesTarget(h.cdp, h.target, { x: 220, y: 130 })).toBe(true);
+    expect(h.hits).toEqual([
+      { target: "root", x: 220, y: 130 },
+      { target: "parent", x: 120, y: 80 },
+      { target: "child", x: 100, y: 50 },
+    ]);
+  });
 });

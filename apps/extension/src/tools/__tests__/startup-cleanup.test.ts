@@ -56,7 +56,7 @@ describe("failed startup through the production stop handler", () => {
       },
     );
     expect(result).not.toHaveProperty("window_released", true);
-    expect(b.tabs.remove).toHaveBeenCalledWith(7);
+    expect(b.tabs.remove).not.toHaveBeenCalled();
     expect(b.windows.remove).toHaveBeenCalledTimes(2);
     expect(b.liveTabs.size).toBe(0);
     expect(b.manager.has("broken")).toBe(false);

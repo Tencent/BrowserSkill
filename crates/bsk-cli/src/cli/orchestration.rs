@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use bsk_protocol::system::{BrowserStatusEntry, SessionStatusEntry};
 use bsk_protocol::tools::ClickParams;
-use bsk_protocol::{ErrorCode, RpcError, RpcErrorReason};
+use bsk_protocol::{ErrorCode, Method, RpcError, RpcErrorReason};
 use serde_json::{Value, json};
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -138,6 +138,39 @@ pub fn validate_open_timeout_ms(timeout_ms: u64) -> Result<u32, String> {
     Ok(timeout_ms as u32)
 }
 
+/// Build a consistent timeout [`RpcError`] when `open`'s initial `tool.navigate`
+/// reports `reached: "timeout"`, preserving the opened `session_id` and `tab_id`
+/// so CLI and MCP callers fail closed (exit 4 / `isError: true`) instead of
+/// silently returning success on a half-loaded page.
+pub fn open_navigation_timeout_error(
+    session_id: &str,
+    tab_id: Option<i64>,
+    url: &str,
+    error_text: Option<&str>,
+    timeout_ms: u32,
+) -> RpcError {
+    let message = error_text
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("navigation to {url} timed out after {timeout_ms}ms"));
+    let tab_hint = tab_id.map_or_else(String::new, |tid| format!(" --tab-id {tid}"));
+    RpcError {
+        code: ErrorCode::Timeout,
+        message,
+        data: Some(json!({
+            "session_id": session_id,
+            "tab_id": tab_id,
+            "url": url,
+            "reached": "timeout",
+            "timeout_ms": timeout_ms,
+            "recovery": format!(
+                "navigation timed out while session {session_id} stayed open; inspect the page via `bsk sync --session {session_id}{tab_hint}` (or bsk_session action='sync'), or retry `open` with wait_until='domcontentloaded' or a larger timeout_ms"
+            ),
+        })),
+    }
+}
+
 /// Validate `sync` `timeout_ms`:
 /// - With `wait_for` or `wait_not`: `1..=120_000`
 /// - Without wait conditions: `0..=25_000` when `allow_zero_without_wait` is true
@@ -153,12 +186,38 @@ pub fn validate_sync_timeout_ms(
         }
     } else if allow_zero_without_wait {
         if timeout_ms > MAX_PLAIN_SYNC_TIMEOUT_MS {
-            return Err("timeout_ms must be 0..=25000".into());
+            return Err(
+                "timeout_ms must be 0..=25000 without wait_for/wait_not (1..=120000 with wait_for/wait_not)"
+                    .into(),
+            );
         }
     } else if !(1..=MAX_PLAIN_SYNC_TIMEOUT_MS).contains(&timeout_ms) {
         return Err("timeout_ms must be 1..=25000 without --wait-for/--wait-not".into());
     }
     Ok(timeout_ms as u32)
+}
+
+/// Compute a dynamic client-side IPC timeout from `method` and `params`
+/// (`timeout_ms` + transport/daemon grace) so slow operations and navigations
+/// are never severed prematurely before the daemon's own deadline settles.
+pub fn tool_ipc_timeout(method: &Method, params: &Value) -> Duration {
+    if *method == Method::ToolCooperate {
+        return super::cooperate::cooperate_ipc_timeout(
+            params.get("timeout_ms").and_then(Value::as_u64),
+        );
+    }
+    let default_ms: u32 = match method {
+        Method::ToolScreenshotFullPage => 120_000,
+        Method::ToolRequestHelp => 300_000,
+        Method::ToolWaitForElement => 10_000,
+        Method::ToolNavigateBack | Method::ToolNavigateForward | Method::ToolReload => 15_000,
+        _ => 30_000,
+    };
+    let ms = params
+        .get("timeout_ms")
+        .and_then(Value::as_u64)
+        .map_or(default_ms, |ms| u32::try_from(ms).unwrap_or(u32::MAX));
+    super::business_rpc::ipc_timeout(ms)
 }
 
 /// Resolve the `browser_instance_id` owning `session_id` from `session.list`.
@@ -207,6 +266,58 @@ pub fn check_explicit_session_browser_conflict(
         });
     }
     Ok(())
+}
+
+/// Benign Chrome prerender/bfcache documents (`inactive_document`) are outside
+/// the active page observation and do not invalidate predecessor reuse; active
+/// missing frames (`load_error`, `hidden_frame`, or untyped gaps) still block reuse.
+fn has_active_frame_gaps(reply: &Value) -> bool {
+    reply.get("frame_gaps").is_some_and(|gaps| {
+        gaps.as_array().is_none_or(|items| {
+            items
+                .iter()
+                .any(|gap| gap.get("reason").and_then(Value::as_str) != Some("inactive_document"))
+        })
+    })
+}
+
+/// Only a caller holding the immediately preceding full observation can
+/// opt out of replay. Waits may advance through unseen intermediate states.
+fn complete_cached_predecessor(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["history_complete"] == true
+        && reply["previous_context_id"].is_string()
+        && (!reply["observation_id"].is_string() || reply["previous_observation_id"].is_string())
+        && !has_active_frame_gaps(reply)
+        && reply.get("observation").is_none()
+        && meta.is_some_and(|m| {
+            m.cache_reusable
+                && !m.cached_vom_unseen
+                && (m.cached_vom.is_some() || m.cached_vom_omitted)
+                && !m.cached_vom_truncated
+                && m.cached_vom_next_cursor.is_none()
+        })
+}
+
+pub fn can_omit_cached_vom(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "unchanged"
+        && reply["changes"].as_array().is_some_and(Vec::is_empty)
+        && reply.get("observation_patch").is_none()
+        && complete_cached_predecessor(reply, meta)
+}
+
+/// The daemon only marks a delta reusable after checking its predecessor,
+/// budget, line numbers and old text against the cached observation.
+pub fn can_return_text_patch(reply: &Value, meta: Option<&ScopeResultMeta>) -> bool {
+    reply["kind"] == "delta"
+        && reply["observation_id"].is_string()
+        && reply["previous_observation_id"].is_string()
+        && reply["changes"].as_array().is_some_and(|changes| {
+            !changes.is_empty() && changes.iter().all(|change| change["kind"] == "text")
+        })
+        && reply["observation_patch"]["lines"]
+            .as_array()
+            .is_some_and(|lines| !lines.is_empty())
+        && complete_cached_predecessor(reply, meta)
 }
 
 /// Hydrate `/observation/*` fields from [`ScopeResultMeta`] when `cache_reusable`
@@ -267,6 +378,7 @@ mod tests {
 
     fn base_click() -> ClickParams {
         ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,
@@ -282,6 +394,7 @@ mod tests {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         }
     }
 
@@ -350,7 +463,11 @@ mod tests {
             60_000
         );
         assert!(validate_sync_timeout_ms(60_000, false, false).is_err());
-        assert!(validate_sync_timeout_ms(60_000, false, true).is_err());
+        let plain_mcp_err = validate_sync_timeout_ms(30_000, false, true).unwrap_err();
+        assert!(
+            plain_mcp_err.contains("without wait_for/wait_not"),
+            "{plain_mcp_err}"
+        );
         assert_eq!(validate_sync_timeout_ms(0, false, true).unwrap(), 0);
         assert!(validate_sync_timeout_ms(0, false, false).is_err());
     }
@@ -368,6 +485,10 @@ mod tests {
             version_skew: false,
             extension_protocol_version: "2.0".into(),
             unresponsive: false,
+            engine: None,
+            enhanced: false,
+            bidi_mode: None,
+            enhance_state: None,
         }];
         assert!(
             check_explicit_session_browser_conflict("s1", "b-chrome", "b-chrome", &browsers)
@@ -403,17 +524,20 @@ mod tests {
             tab_id: Some(7),
             short_ctx: Some("c1".into()),
             short_obs: Some("o1".into()),
-            cached_vom: Some("@vom 1\nbutton Save [ref=@e1]".into()),
+            cached_vom: Some("@vom 1\n  @e1 button \"Save\"".into()),
+            cached_vom_omitted: false,
             cached_vom_truncated: true,
             cached_vom_next_cursor: Some("cur-2".into()),
             cached_url: Some("https://example.test/app".into()),
             cached_title: Some("App".into()),
             cache_reusable: true,
+            cached_vom_unseen: false,
+            incremental_diff: None,
         };
         assert!(hydrate_cached_observation(&mut reply, Some(&meta)));
         assert_eq!(
             reply["observation"]["text"],
-            "@vom 1\nbutton Save [ref=@e1]"
+            "@vom 1\n  @e1 button \"Save\""
         );
         assert_eq!(reply["observation"]["truncated"], true);
         assert_eq!(reply["observation"]["next_cursor"], "cur-2");
@@ -421,6 +545,30 @@ mod tests {
         assert_eq!(reply["observation"]["tab_id"], 7);
         assert_eq!(reply["observation"]["url"], "https://example.test/app");
         assert_eq!(reply["observation"]["title"], "App");
+    }
+
+    #[test]
+    fn tool_ipc_timeout_tracks_method_defaults_and_param_timeout() {
+        assert_eq!(
+            tool_ipc_timeout(&Method::ToolNavigate, &json!({"timeout_ms": 60_000})),
+            Duration::from_secs(75)
+        );
+        assert_eq!(
+            tool_ipc_timeout(&Method::ToolClick, &json!({"timeout_ms": 30_000})),
+            Duration::from_secs(45)
+        );
+        assert_eq!(
+            tool_ipc_timeout(&Method::ToolWaitForElement, &json!({})),
+            Duration::from_secs(25)
+        );
+        assert_eq!(
+            tool_ipc_timeout(&Method::ToolScreenshotFullPage, &json!({})),
+            Duration::from_secs(135)
+        );
+        assert_eq!(
+            tool_ipc_timeout(&Method::ToolCooperate, &json!({"timeout_ms": 60_000})),
+            Duration::from_secs(85)
+        );
     }
 
     #[tokio::test]

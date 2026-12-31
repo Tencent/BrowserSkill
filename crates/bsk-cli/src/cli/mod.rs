@@ -3,6 +3,7 @@
 use std::time::Duration;
 
 mod atomic_output;
+pub mod browser;
 pub mod browser_wait;
 pub mod browsers;
 pub mod business_rpc;
@@ -10,6 +11,7 @@ pub mod console;
 pub mod cooperate;
 pub mod daemon;
 pub mod debug;
+pub mod diagnostics;
 pub mod dialog_control;
 pub mod dialogs;
 pub mod doctor;
@@ -88,6 +90,30 @@ use crate::cli::window::WindowCmd;
 /// IPC connection first.
 pub const TOOL_IPC_TIMEOUT: Duration = Duration::from_secs(35);
 
+/// Output policy for CLI commands that return a page observation.
+#[derive(Debug, Clone, Args, Default)]
+pub struct PageOutput {
+    /// Use compact output (default). Keep the preceding page for unchanged and text patch replies.
+    #[arg(long, conflicts_with = "full")]
+    pub compact: bool,
+
+    /// Disable compaction and restore expanded JSON. Human open/sync index pages over 8 KiB.
+    #[arg(long, visible_alias = "no-compact")]
+    pub full: bool,
+}
+
+impl PageOutput {
+    pub fn is_compact(&self) -> bool {
+        self.compact || !self.full
+    }
+}
+
+/// Normalize CLI `--max-tokens`: `Some(0)` requests an unbounded observation
+/// (omits `max_tokens` from protocol params). Human output limits still apply.
+pub(crate) fn effective_max_tokens(raw: Option<u32>) -> Option<u32> {
+    raw.filter(|&n| n > 0)
+}
+
 /// Global flags shared by every subcommand.
 #[derive(Debug, Clone, Args, Default)]
 pub struct GlobalFlags {
@@ -156,7 +182,7 @@ pub enum Command {
     /// Cooperate with a person on the same browser tab.
     Cooperate(cooperate::CooperateArgs),
     /// Execute one action, await a known condition, and return synchronized state.
-    Step(step::StepArgs),
+    Step(step::StepCommand),
     /// Run several decided actions in order, stop at the first failure, and return synchronized state.
     Plan(plan::PlanArgs),
     /// Replay a saved, reviewed flow without a model turn per step.
@@ -172,6 +198,10 @@ pub enum Command {
 
     /// Run diagnostics + repair hints.
     Doctor,
+
+    /// Collect local CLI and daemon diagnostics, even when disconnected.
+    #[command(subcommand)]
+    Diagnostics(diagnostics::DiagnosticsCmd),
 
     /// Install the browser-skill agent skill into local agent harnesses.
     #[command(name = "install-skill")]
@@ -191,6 +221,9 @@ pub enum Command {
 
     /// List connected browsers.
     Browsers,
+
+    /// Manage Firefox enhanced mode (enable, status, restore normal mode).
+    Browser(browser::BrowserCmd),
 
     /// Tab management commands.
     Tab(TabCmd),
@@ -228,14 +261,15 @@ pub enum Command {
     Extract(extract::ExtractArgs),
 
     /// Navigate the Agent Window's tab to a URL.
+    #[command(alias = "goto")]
     Navigate(NavigateCommand),
 
     /// Step back in history one entry.
-    #[command(name = "navigate-back")]
+    #[command(name = "navigate-back", alias = "back")]
     NavigateBack(NavigateHistoryArgs),
 
     /// Step forward in history one entry.
-    #[command(name = "navigate-forward")]
+    #[command(name = "navigate-forward", alias = "forward")]
     NavigateForward(NavigateHistoryArgs),
 
     /// Reload the current tab.
@@ -254,7 +288,7 @@ pub enum Command {
     Drag(drag::DragArgs),
 
     /// Scroll a snapshot ref or CSS selector into the visible viewport.
-    #[command(name = "scroll-to")]
+    #[command(name = "scroll-to", alias = "scroll")]
     ScrollTo(ScrollToArgs),
 
     /// Focus a snapshot ref or CSS selector.
@@ -279,6 +313,7 @@ pub enum Command {
     Download(DownloadArgs),
 
     /// Execute arbitrary JavaScript (strict observation required). For passive DOM data use read/extract.
+    #[command(aliases = ["eval", "js"])]
     Evaluate(EvaluateArgs),
 
     /// Wait for a page-lifecycle event.
@@ -286,7 +321,7 @@ pub enum Command {
     WaitForNavigation(WaitForNavigationArgs),
 
     /// Wait until an element becomes visible / hidden / attached / detached.
-    #[command(name = "wait-for-element")]
+    #[command(name = "wait-for-element", alias = "wait")]
     WaitForElement(WaitForElementArgs),
 
     /// Sleep for a duration on the daemon side.

@@ -109,7 +109,13 @@ export class GeometryContext {
   }
 
   private endpointForFrame(frame: FrameDocumentInfo): GeometryEndpoint {
-    return this.frameHandles?.get(frame.frameId) ?? frameProcessBoundary(frame);
+    const explicit = this.frameHandles?.get(frame.frameId);
+    if (explicit) return explicit;
+    // Non-root frames that have their own frame-scoped coordinate system (e.g.
+    // Firefox content-script frames with `processKey !== "root"` and
+    // `isOutOfProcess: false`) must be queried via their own frame handle.
+    if (frame.processKey !== "root" && !frame.isOutOfProcess) return frame.handle;
+    return frameProcessBoundary(frame);
   }
 
   private async request<T>(
@@ -144,7 +150,9 @@ export class GeometryContext {
   }
 
   graph(): Promise<FrameDocumentGraph | null> {
-    this.graphPromise ??= this.cdp.getFrameDocuments(this.tabId).catch(() => null);
+    this.graphPromise ??= this.cdp
+      .getFrameDocuments(this.tabId, undefined, { skipQuietWaitWhenIdle: "single-frame" })
+      .catch(() => null);
     return this.graphPromise;
   }
 

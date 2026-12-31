@@ -14,6 +14,17 @@ with `bsk --version` (or its absolute path with `--version`).
 
 For remote setup or pairing, follow the [remote guide](https://github.com/Tencent/BrowserSkill/blob/main/docs/remote-extension-connection.md).
 
+## Diagnostics export
+
+When asked to diagnose a BrowserSkill failure, use the failing command's
+`BSK_HOME` and run `bsk diagnostics export --output diagnostics.zip` before
+restarting or repairing anything. Choose a fresh path. This works offline
+and without a session. Read `README.txt` for missing or truncated archive
+entries and `doctor.json` for check results and source errors. The ZIP stays
+local and may contain details from other sessions on this daemon. Review it
+before sharing. See the
+[diagnostics guide](https://github.com/Tencent/BrowserSkill/blob/main/docs/diagnostics.md).
+
 ## Local daemon startup
 
 Ordinary local commands auto-start the daemon. In WorkBuddy/CodeBuddy, or a host
@@ -115,6 +126,22 @@ old task ID. Idle exit or host shutdown may require a new launch. If the daemon
 was replaced, check session state before continuing; do not blindly replay actions.
 A local process identity warning permits browser commands when IPC works.
 For other startup failures, retry once, then use `bsk doctor`.
+
+## Idle timeouts
+
+Local sessions and daemons honor environment fallbacks when the corresponding
+CLI flags are omitted:
+
+- `BSK_SESSION_IDLE` (default `5m`): Inactive session lifetime before the
+  daemon reaps the session (e.g. `10m`, `30m`, `1h`). Overridden by
+  `bsk daemon start --session-idle <DURATION>`.
+- `BSK_DAEMON_IDLE` (default `10m`): Total inactivity window before an
+  unattached local daemon exits (e.g. `30m`, `2h`). Overridden by
+  `bsk daemon start --daemon-idle <DURATION>`; use `never` to let a host supervisor own the daemon's lifetime. Ignored in `--mode server`.
+
+Both variables apply to automatic startup (`ensure_daemon`) as well as explicit
+`bsk daemon start`, `bsk daemon restart`, and `bsk update` restarts. When a
+daemon is already running, pass `bsk daemon restart` to apply new timeout values.
 
 ## Extension connection
 

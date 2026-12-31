@@ -54,6 +54,22 @@ pub(crate) fn query_sock_with_wait(
 }
 
 fn render_human(s: &StatusResult) {
+    if let Some(mismatch) = &s.last_protocol_mismatch {
+        let yellow = "\x1b[33m";
+        let bold = "\x1b[1m";
+        let reset = "\x1b[0m";
+        eprintln!(
+            "{bold}{yellow}warning:{reset} browser extension handshake was rejected due to protocol mismatch; run `bsk doctor` for upgrade guidance{reset}"
+        );
+        eprintln!(
+            "  {} — protocol ext {} vs daemon {} (app ext v{}, daemon v{})",
+            mismatch.reason,
+            display_protocol(&mismatch.peer_protocol_version),
+            display_protocol(&mismatch.daemon_protocol_version),
+            mismatch.peer_version,
+            mismatch.daemon_version
+        );
+    }
     if !s.version_skew_browsers.is_empty() {
         // Emit the version-skew banner first so it's the first thing
         // a user sees on `bsk status`. Yellow text via the bare ANSI

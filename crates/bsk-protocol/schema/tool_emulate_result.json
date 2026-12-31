@@ -175,6 +175,13 @@
     "tab_id": {
       "format": "int64",
       "type": "integer"
+    },
+    "warnings": {
+      "description": "Non-fatal capability warnings (e.g. `[\"touch_unsupported\"]` on Firefox).",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
     }
   },
   "required": [

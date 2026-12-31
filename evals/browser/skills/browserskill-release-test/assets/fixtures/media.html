@@ -1,3 +1,103 @@
 <!doctype html><meta charset="utf-8"><title>Test exported recording</title><h1>Exported MP4 playback</h1>
-<video id="video" src="/canvas-demo.mp4" width="640" controls preload="auto"></video><output id="media-status"></output>
-<script>let v=document.querySelector('video');for(let type of ['loadedmetadata','loadeddata','playing','pause','ended','error'])v.addEventListener(type,()=>{let data={type:'media-'+type,duration:v.duration,readyState:v.readyState,width:v.videoWidth,height:v.videoHeight,error:v.error?.message};document.querySelector('output').textContent=JSON.stringify(data);fetch('/event',{method:'POST',body:JSON.stringify(data)})});</script>
+<video id="video" width="640" controls preload="auto"></video><output id="media-status"></output>
+<script>let v=document.querySelector('video');for(let type of ['loadedmetadata','loadeddata','playing','pause','ended','error'])v.addEventListener(type,()=>{let data={type:'media-'+type,duration:v.duration,readyState:v.readyState,width:v.videoWidth,height:v.videoHeight,error:v.error?.message};document.querySelector('#media-status').textContent=JSON.stringify(data);fetch('/event',{method:'POST',body:JSON.stringify(data)})});</script>
+<script>
+  const params = new URLSearchParams(location.search);
+  const recordings = [
+    { id: "207", title: "周会摘录", part: 2, watched: "2026-05-16", published: "2026-05-08" },
+    { id: "214", title: "周会回放", part: 1, watched: "2026-05-17", published: "2026-05-10" },
+    { id: "219", title: "周会补录", part: 2, watched: "2026-05-18", published: "2026-05-16" },
+  ];
+  const record = recordings.find(item => item.id === params.get("record"));
+  if (params.get("view") === "history") {
+    document.title = "观看历史";
+    document.querySelector("h1").textContent = document.title;
+    document.querySelector("#video").remove();
+    document.querySelector("#media-status").remove();
+    const history = document.createElement("section");
+    history.innerHTML = '<p>今天是 2026 年 5 月 20 日，星期三。</p><ol></ol>';
+    const list = history.querySelector("ol");
+    if (params.get("sample") === "both") recordings[2].watched = "2026-05-17";
+    for (const item of recordings.slice().sort((a, b) => b.watched.localeCompare(a.watched))) {
+      const row = document.createElement("li");
+      const link = document.createElement("a");
+      link.href = `?record=${item.id}`;
+      link.textContent = item.title;
+      row.append(link, ` · 观看于 ${item.watched} · 发布于 ${item.published}`);
+      list.append(row);
+    }
+    document.querySelector("h1").after(history);
+  } else if (record || params.get("series") === "bench") {
+    const part = record ? record.part : (params.get("p") === "2" ? 2 : 1);
+    const player = document.querySelector("#video");
+    document.title = record ? record.title : "台架校准回放";
+    document.querySelector("h1").textContent = document.title;
+    player.style.maxWidth = "100%";
+    const nav = document.createElement("nav");
+    nav.setAttribute("aria-label", "视频分段");
+    nav.innerHTML = [1, 2].map(n => `<a href="?series=bench&amp;p=${n}" ${part === n ? 'aria-current="page"' : ''}>分段 ${n}</a>`).join(" · ");
+    if (!record) player.before(nav);
+    player.insertAdjacentHTML("afterend", `
+      <p><button type="button" id="load-clip">载入视频</button>
+      <label>定位到秒 <input id="seek-seconds" type="number" min="0" step="0.1" value="0"></label>
+      <button type="button" id="seek" disabled>定位并暂停</button></p>
+      <p><output id="position"></output> · <a id="permalink">当前位置链接</a></p>`);
+    const pos = document.querySelector("#position");
+    function updatePosition() {
+      const t = player.currentTime.toFixed(1);
+      pos.textContent = `${record ? record.title : "分段 " + part} · ${t} 秒`;
+      const identity = record ? `record=${record.id}` : `series=bench&p=${part}`;
+      document.querySelector("#permalink").href = `?${identity}&t=${t}`;
+    }
+    function seek(time) {
+      if (!Number.isFinite(time) || !Number.isFinite(player.duration)) return;
+      player.pause();
+      player.currentTime = Math.min(player.duration, Math.max(0, time));
+    }
+    const loadButton = document.querySelector("#load-clip");
+    // Background tabs may defer decoding until a playback gesture.
+    loadButton.onclick = () => {
+      player.play().catch(error => {
+        if (error.name !== "AbortError") pos.textContent = error.message;
+      });
+    };
+    player.addEventListener("loadedmetadata", () => {
+      player.pause();
+      if (params.has("t")) seek(Number(params.get("t")));
+      updatePosition();
+    });
+    player.addEventListener("canplay", () => {
+      document.querySelector("#seek").disabled = false;
+      loadButton.hidden = true;
+    }, { once: true });
+    for (const name of ["seeked", "timeupdate", "pause"]) player.addEventListener(name, updatePosition);
+    document.querySelector("#seek").onclick = () => seek(document.querySelector("#seek-seconds").valueAsNumber);
+    if (part === 2) {
+      player.addEventListener("loadedmetadata", () => {
+        const track = player.addTextTrack("captions", "校准记录", "zh");
+        track.mode = "hidden";
+        const transcript = document.createElement("details");
+        transcript.innerHTML = '<summary>校准记录字幕</summary><ol></ol>';
+        const list = transcript.querySelector("ol");
+        for (const cue of [
+          new VTTCue(0.4, 1.8, "记录初始状态。"),
+          new VTTCue(2.1, 3.8, "开始本轮校准。"),
+          new VTTCue(4.2, 6.2, "现在复核读数。"),
+          new VTTCue(6.4, 7.7, "本轮记录结束。"),
+        ]) {
+          track.addCue(cue);
+          const button = document.createElement("button");
+          button.type = "button";
+          button.textContent = `${cue.startTime.toFixed(1)}–${cue.endTime.toFixed(1)} 秒　${cue.text}`;
+          button.onclick = () => seek(cue.startTime);
+          list.appendChild(document.createElement("li")).appendChild(button);
+        }
+        document.querySelector("#permalink").parentElement.after(transcript);
+      }, { once: true });
+    }
+    player.muted = true;
+    player.src = part === 2 ? "/bench-pass.webm" : "/canvas-demo.mp4";
+  } else {
+    document.querySelector("#video").src = "/canvas-demo.mp4";
+  }
+</script>

@@ -103,7 +103,7 @@ async function capture(
 }
 
 /** Runs on each embedding element, in its parent's isolated world. */
-function frameOwnerVisible(this: Element): boolean {
+export function frameOwnerVisible(this: Element): boolean {
   if (!this.checkVisibility({ checkOpacity: true, checkVisibilityCSS: true })) return false;
   let element: Element | null = this;
   while (element) {
@@ -191,7 +191,7 @@ export async function handleExtract(
     );
     if (isRpcError(tab)) return tab;
     deps.cdp.trackSessionTab(ctx.sessionId, tab.tabId);
-    await deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url);
+    await deps.cdp.ensureAttachedToUrl(tab.tabId, tab.url, signal);
     throwIfAborted(signal);
     const attachmentId = deps.cdp.getAttachmentId(tab.tabId);
     if (!attachmentId)

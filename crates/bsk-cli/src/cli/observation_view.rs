@@ -167,17 +167,35 @@ pub(crate) fn omit_saved_merge(reply: &mut Value) {
     }
 }
 
+/// `bsk view` never contacts the daemon, so its file failures are caller-side:
+/// name the saved reply it expects instead of falling back to the daemon hint.
+const VIEW_RECOVERY_HINT: &str = "check the saved observation file passed to `bsk view`: it must be a readable local `bsk step`, `bsk cooperate sync`, or `bsk sync --json` file";
+
+fn view_failure(error: anyhow::Error) -> CliError {
+    CliError::file_validation(error, VIEW_RECOVERY_HINT)
+}
+
 pub fn dispatch(args: ViewArgs, _format: Format) -> Result<(), CliError> {
-    println!(
-        "{}",
-        serde_json::to_string_pretty(&view_value(&args)?).context("render local view")?
-    );
+    let value = view_value(&args)?;
+    let rendered = serde_json::to_string_pretty(&value)
+        .context("render local view")
+        .map_err(CliError::invalid_params)?;
+    println!("{rendered}");
     Ok(())
 }
 
-pub(crate) fn view_value(args: &ViewArgs) -> anyhow::Result<Value> {
-    let value = read(&args.file)?;
-    project(&value, args)
+pub(crate) fn view_value(args: &ViewArgs) -> Result<Value, CliError> {
+    if args
+        .find
+        .as_ref()
+        .is_some_and(|find| find.trim().is_empty())
+    {
+        return Err(CliError::invalid_params(anyhow::anyhow!(
+            "--find must not be empty"
+        )));
+    }
+    let value = read(&args.file).map_err(view_failure)?;
+    project(&value, args).map_err(view_failure)
 }
 
 fn project(value: &Value, args: &ViewArgs) -> anyhow::Result<Value> {
@@ -185,10 +203,6 @@ fn project(value: &Value, args: &ViewArgs) -> anyhow::Result<Value> {
         .pointer("/observation/text")
         .and_then(Value::as_str)
         .context("file has no VOM; view its baseline file or synchronize with --baseline")?;
-    ensure!(
-        args.find.as_ref().is_none_or(|s| !s.trim().is_empty()),
-        "--find must not be empty"
-    );
     let lines: Vec<_> = text.lines().collect();
     let matches: Vec<_> = args
         .find
@@ -436,6 +450,52 @@ mod tests {
         assert!(read(&p).is_err());
         std::fs::write(&p, r#"{"post":null}"#).unwrap();
         assert!(read(&p).is_err());
+    }
+    #[test]
+    fn local_view_failures_are_caller_side_instead_of_daemon_failures() {
+        let d = tempfile::tempdir().unwrap();
+        let missing = ViewArgs {
+            file: d.path().join("missing.json"),
+            start_line: 1,
+            line_count: 120,
+            find: None,
+        };
+        let err = view_value(&missing).unwrap_err();
+        assert_eq!(err.code(), Some(bsk_protocol::ErrorCode::NotFound));
+        assert_eq!(err.exit_code(), 1);
+        assert_eq!(err.data().unwrap()["reason"], "local_file_error");
+        assert_eq!(err.data().unwrap()["recovery"], VIEW_RECOVERY_HINT);
+
+        for (name, contents) in [
+            ("malformed.json", "not json"),
+            ("no-reply.json", r#"{"post":null}"#),
+        ] {
+            let file = d.path().join(name);
+            std::fs::write(&file, contents).unwrap();
+            let args = ViewArgs {
+                file,
+                start_line: 1,
+                line_count: 120,
+                find: None,
+            };
+            let err = view_value(&args).unwrap_err();
+            assert_eq!(err.code(), Some(bsk_protocol::ErrorCode::InvalidParams));
+            assert_eq!(err.exit_code(), 1);
+            assert_eq!(err.data().unwrap()["reason"], "local_file_error");
+        }
+
+        let saved = d.path().join("saved.json");
+        std::fs::write(&saved, serde_json::to_vec(&old()).unwrap()).unwrap();
+        let empty_find = ViewArgs {
+            file: saved,
+            start_line: 1,
+            line_count: 120,
+            find: Some("  ".into()),
+        };
+        let err = view_value(&empty_find).unwrap_err();
+        assert_eq!(err.code(), Some(bsk_protocol::ErrorCode::InvalidParams));
+        assert_eq!(err.exit_code(), 1);
+        assert!(err.to_string().contains("--find must not be empty"));
     }
     #[test]
     fn search_window_includes_the_hit_even_when_smaller_than_leading_context() {

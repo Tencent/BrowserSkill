@@ -1,5 +1,10 @@
-import { describe, expect, it, vi } from "vitest";
-import { rootEventSource, toFrameDocumentHandle } from "@/browser-driver/frame-handles";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  rootEventSource,
+  StaleFrameHandleError,
+  toFrameDocumentHandle,
+} from "@/browser-driver/frame-handles";
+import { pointerTargetValidator } from "@/cooperation/pointer-target";
 import {
   INPUT_PASSTHROUGH,
   INPUT_PASSTHROUGH_TTL_MS,
@@ -49,6 +54,7 @@ function makeFakeCdp(
     )
       return { result: { value: visibility() } };
     if (method === "Page.captureScreenshot") return { data: (await rendered()) ? "pixel" : "" };
+    if (method === "Page.createIsolatedWorld") return { executionContextId: 3 };
     if (
       method === "Runtime.evaluate" &&
       String((params as { expression?: string })?.expression).includes("requestAnimationFrame")
@@ -704,6 +710,27 @@ describe("handleClick", () => {
     expect(res).toMatchObject({ code: "not_found", data: { reason: "selector_not_found" } });
   });
 
+  it("reports a selector Chrome cannot parse as invalid_params, not a CDP failure", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const fake = makeFakeCdp({
+      "DOM.getDocument": () => ({ root: { nodeId: 1 } }),
+      "DOM.querySelector": () => {
+        // The text chrome.debugger reports for a selector syntax error.
+        throw new Error('{"code":-32000,"message":"DOM Error while querying"}');
+      },
+    });
+    const res = await handleClick(
+      sm,
+      { session_id: "aa11", selector: 'button:has-text("Go")' },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    expect(res).toMatchObject({
+      code: "invalid_params",
+      message: 'Invalid CSS selector: button:has-text("Go")',
+    });
+  });
+
   it("respects the AbortSignal", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     const ctx = await sm.start("aa11");
@@ -750,7 +777,8 @@ describe("click input readiness", () => {
       visibility?: () => string;
       rendered?: () => boolean | Promise<boolean>;
       defaultTimeoutMs?: number;
-      onCommand?: (method: string, params: Record<string, unknown>) => void;
+      /** Return a promise to hold that command's reply. */
+      onCommand?: (method: string, params: Record<string, unknown>) => unknown;
       ownsBackgroundExecution?: boolean;
       restoreBackgroundExecution?: () => void | Promise<void>;
     } = {},
@@ -758,10 +786,8 @@ describe("click input readiness", () => {
     const manager = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     const ctx = await manager.start("aa11");
     ctx.refStore.set("e1", 1234, { tabId: 4 });
-    const handler = (method: string, value: object) => (params: unknown) => {
-      options.onCommand?.(method, params as Record<string, unknown>);
-      return value;
-    };
+    const handler = (method: string, value: object) => (params: unknown) =>
+      options.onCommand?.(method, params as Record<string, unknown>) ?? value;
     const fake = makeFakeCdp(
       {
         "DOM.scrollIntoViewIfNeeded": handler("scroll", {}),
@@ -869,12 +895,15 @@ describe("click input readiness", () => {
     );
     const restored = steps.indexOf("restoreBackgroundExecution");
     expect(steps.slice(0, restored)).toEqual(["visibility"]);
-    expect(steps.slice(restored, restored + 3)).toEqual([
+    expect(steps.slice(restored, restored + 5)).toEqual([
       "restoreBackgroundExecution",
       "visibility",
+      "Page.getFrameTree",
+      "Page.createIsolatedWorld",
       "frames",
     ]);
-    expect(steps.indexOf("Input.dispatchMouseEvent")).toBeGreaterThan(restored + 2);
+    expect(f.sent[restored + 4]?.params).toHaveProperty("contextId", 3);
+    expect(steps.indexOf("Input.dispatchMouseEvent")).toBeGreaterThan(restored + 4);
     expect(steps).not.toContain("Page.captureScreenshot");
     expect(steps).not.toContain("Page.bringToFront");
     expect(f.mouseCommands()).toHaveLength(3);
@@ -1125,6 +1154,145 @@ describe("click input readiness", () => {
       data: { effect_state: "unknown", cleanup_error: "cleanup failed" },
     });
     expect(f.mouseCommands()).toHaveLength(3);
+  });
+
+  describe("when the focus cleanup reply takes longer than a second", () => {
+    /** Click a hidden page and hold the reply that turns focus emulation off. */
+    async function clickWithHeldCleanup(status: "loading" | "complete", rendered = true) {
+      let resolve!: (reply: object) => void;
+      let reject!: (error: Error) => void;
+      const f = await fixture({
+        rendered: () => rendered,
+        onCommand: (method, params) =>
+          method === "focus" && !params.enabled
+            ? new Promise((...settle) => {
+                [resolve, reject] = settle;
+              })
+            : undefined,
+      });
+      f.tabsApi.get.mockImplementation(
+        async (id) => ({ id, windowId: 100, active: true, status }) as chrome.tabs.Tab,
+      );
+      const detach = vi.fn(async () => {});
+      f.cdp.detach = detach;
+      const click = f.click();
+      await vi.advanceTimersByTimeAsync(1000);
+      return { ...f, result: await click, detach, resolve, reject };
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("keeps a click whose navigation is still waiting for a response", async () => {
+      const f = await clickWithHeldCleanup("loading");
+      expect(f.result).not.toHaveProperty("code");
+      expect(f.mouseCommands()).toHaveLength(3);
+      f.resolve({});
+      await vi.runAllTimersAsync();
+      expect(f.detach).not.toHaveBeenCalled();
+    });
+
+    it("fences the attachment if the late reply is an error", async () => {
+      const f = await clickWithHeldCleanup("loading");
+      expect(f.result).not.toHaveProperty("code");
+      f.reject(new Error("command lost"));
+      await vi.runAllTimersAsync();
+      expect(f.detach).toHaveBeenCalledExactlyOnceWith(4, "original");
+    });
+
+    it("keeps the primary error of input that a loading page never received", async () => {
+      const f = await clickWithHeldCleanup("loading", false);
+      expect(f.result).toMatchObject({
+        code: "cdp_failed",
+        data: { reason: "input_not_ready", effect_state: "none" },
+      });
+      expect(f.result).not.toHaveProperty("data.cleanup_error");
+      expect(f.mouseCommands()).toEqual([]);
+      expect(f.detach).not.toHaveBeenCalled();
+    });
+
+    it("still reports and fences a page that is not loading", async () => {
+      const f = await clickWithHeldCleanup("complete");
+      expect(f.result).toMatchObject({
+        code: "cdp_failed",
+        data: {
+          reason: "input_cleanup_failed",
+          effect_state: "unknown",
+          cleanup_error: "Timed out disabling focus emulation after input",
+        },
+      });
+      expect(f.detach).toHaveBeenCalledExactlyOnceWith(4, "original");
+    });
+
+    it("keeps a click when pendingUrl or documentRevision already advanced at cleanup timeout", async () => {
+      let resolve!: (reply: object) => void;
+      const f = await fixture({
+        onCommand: (method, params) =>
+          method === "focus" && !params.enabled
+            ? new Promise((r) => {
+                resolve = r;
+              })
+            : undefined,
+      });
+      f.tabsApi.get.mockImplementation(
+        async (id) =>
+          ({
+            id,
+            windowId: 100,
+            active: true,
+            status: "complete",
+            pendingUrl: "https://example.test/next",
+          }) as chrome.tabs.Tab,
+      );
+      const detach = vi.fn(async () => {});
+      f.cdp.detach = detach;
+      const click = f.click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await click).not.toHaveProperty("code");
+      resolve({});
+      await vi.runAllTimersAsync();
+      expect(detach).not.toHaveBeenCalled();
+
+      // Also when a fast navigation already bumped documentRevision before the cleanup reply arrived.
+      const f2 = await fixture({
+        onCommand: (method, params) => {
+          if (method === "focus" && !params.enabled) {
+            f2.ctx.refStore.invalidateTab(4);
+            return new Promise((r) => {
+              resolve = r;
+            });
+          }
+          return undefined;
+        },
+      });
+      f2.tabsApi.get.mockImplementation(
+        async (id) => ({ id, windowId: 100, active: true, status: "complete" }) as chrome.tabs.Tab,
+      );
+      const click2 = f2.click();
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await click2).not.toHaveProperty("code");
+      resolve({});
+      await vi.runAllTimersAsync();
+    });
+
+    it("treats a detached attachment during non-timeout focus cleanup as benign navigation teardown", async () => {
+      let currentAttachment = "original";
+      const f = await fixture({
+        onCommand: (method, params) => {
+          if (method === "focus" && !params.enabled) {
+            currentAttachment = "replaced";
+            return Promise.reject(new Error("Target closed"));
+          }
+          return undefined;
+        },
+      });
+      f.cdp.getAttachmentId = () => currentAttachment;
+      expect(await f.click()).not.toHaveProperty("code");
+    });
   });
 
   it("does not classify an exception from a ready action as renderer unreadiness", async () => {
@@ -1669,6 +1837,71 @@ describe("handleHover", () => {
     expect(bypassOverlay).toHaveBeenCalledTimes(1);
     expect(bypassOverlay).toHaveBeenCalledWith(4, true);
   });
+
+  it("rejects an occluded target via verifyPointerTarget before moving the pointer", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e3", 1234, { tabId: 4 });
+    const fake = makeFakeCdp({
+      "DOM.scrollIntoViewIfNeeded": () => ({}),
+      "DOM.getContentQuads": () => ({ quads: [[10, 20, 110, 20, 110, 60, 10, 60]] }),
+      "Page.getFrameTree": () => ({ frameTree: { frame: { id: "main" } } }),
+      "DOM.getNodeForLocation": () => ({ backendNodeId: 9999 }),
+      "DOM.resolveNode": (params: unknown) => ({
+        object: {
+          objectId:
+            (params as { backendNodeId?: number }).backendNodeId === 1234 ? "target" : "blocker",
+        },
+      }),
+      "Runtime.callFunctionOn": () => ({ result: { value: false } }),
+      "Runtime.releaseObjectGroup": () => ({}),
+      "Input.dispatchMouseEvent": () => ({}),
+    });
+    fake.cdp.verifyPointerTarget = pointerTargetValidator(fake.cdp);
+
+    const res = await handleHover(
+      sm,
+      { session_id: "aa11", ref: "@e3", settle_ms: 0 },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    expect(res).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "target_covered", effect_state: "none" },
+    });
+    expect(fake.sent.some((c) => c.method === "Input.dispatchMouseEvent")).toBe(false);
+  });
+
+  it("wakes a hidden tab with preserveWindowFocus and maps StaleFrameHandleError to ref_not_found", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e3", 1234, { tabId: 4, frameId: "child", loaderId: "old-loader" });
+    const fake = makeFakeCdp(
+      {
+        "Emulation.setFocusEmulationEnabled": () => ({}),
+        "DOM.scrollIntoViewIfNeeded": () => {
+          throw new StaleFrameHandleError({ tabId: 4, frameId: "child" });
+        },
+      },
+      () => "hidden",
+    );
+
+    const res = await handleHover(
+      sm,
+      { session_id: "aa11", ref: "@e3", settle_ms: 0 },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    expect(res).toMatchObject({
+      code: "not_found",
+      data: { reason: "ref_not_found" },
+    });
+    expect(
+      fake.sent
+        .filter((c) => c.method === "Emulation.setFocusEmulationEnabled")
+        .map((c) => c.params),
+    ).toEqual([{ enabled: true }, { enabled: false }]);
+  });
 });
 
 describe("handleFocus and handleBlur", () => {
@@ -2124,6 +2357,25 @@ describe("resolveKeyDescriptor", () => {
   it("maps digits", () => {
     expect(resolveKeyDescriptor("3")).toMatchObject({ key: "3", code: "Digit3", text: "3" });
   });
+  it.each([
+    ["a", "A", "KeyA", 65],
+    ["A", "A", "KeyA", 65],
+    ["1", "!", "Digit1", 49],
+    ["0", ")", "Digit0", 48],
+    [";", ":", "Semicolon", 186],
+    ["\\", "|", "Backslash", 220],
+    ["?", "?", "Slash", 191],
+  ])("with shift, %s carries the shifted character %s on the same physical key", (key, typed, code, vk) => {
+    expect(resolveKeyDescriptor(key, true)).toEqual({
+      key: typed,
+      code,
+      text: typed,
+      windowsVirtualKeyCode: vk,
+    });
+  });
+  it("leaves named keys alone with shift", () => {
+    expect(resolveKeyDescriptor("Tab", true)).toEqual(resolveKeyDescriptor("Tab"));
+  });
   it("recognises arrow keys", () => {
     expect(resolveKeyDescriptor("ArrowLeft")).toMatchObject({ code: "ArrowLeft" });
   });
@@ -2467,6 +2719,27 @@ describe("handlePress", () => {
     expect(elapsed).toBeGreaterThanOrEqual(40); // generous lower bound
   });
 
+  it("stops holding at the command deadline instead of reporting success late", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const fake = makeFakeCdp({ "Input.dispatchKeyEvent": () => ({}) });
+    const start = Date.now();
+    const res = await handlePress(
+      sm,
+      { session_id: "aa11", key: "Enter", hold_ms: 5_000, timeout_ms: 150 },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    const elapsed = Date.now() - start;
+    // A hold that outlives `--timeout` must not answer 5s later with success.
+    expect(res).toMatchObject({ code: "timeout" });
+    expect(elapsed).toBeLessThan(2_000);
+    expect(
+      fake.sent
+        .filter((c) => c.method === "Input.dispatchKeyEvent")
+        .map((c) => (c.params as { type?: string }).type),
+    ).toEqual(["keyDown", "keyUp"]);
+  }, 8_000);
+
   it("returns cancelled after hold_ms abort while still sending keyUp", async () => {
     const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
     await sm.start("aa11");
@@ -2481,6 +2754,129 @@ describe("handlePress", () => {
     setTimeout(() => abort.abort(), 5);
     const res = await pressP;
     expect(res).toMatchObject({ code: "cancelled" });
+    expect(
+      fake.sent
+        .filter((c) => c.method === "Input.dispatchKeyEvent")
+        .map((c) => (c.params as { type?: string }).type),
+    ).toEqual(["rawKeyDown", "keyUp"]);
+  });
+
+  it("releases keyUp in finally when char dispatch throws and preserves the original error if keyUp fails", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const fake = makeFakeCdp({
+      "Input.dispatchKeyEvent": (params) => {
+        const type = (params as { type?: string }).type;
+        if (type === "char") throw new Error("char lost context");
+        if (type === "keyUp") throw new Error("cleanup disconnect");
+        return {};
+      },
+    });
+
+    const res = await handlePress(
+      sm,
+      { session_id: "aa11", key: "a" },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    expect(res).toMatchObject({
+      code: "cdp_failed",
+      message: expect.stringContaining("char lost context"),
+    });
+    expect(
+      fake.sent
+        .filter((c) => c.method === "Input.dispatchKeyEvent")
+        .map((c) => (c.params as { type?: string }).type),
+    ).toEqual(["rawKeyDown", "char", "keyUp"]);
+  });
+
+  it("maps StaleFrameHandleError during target focus to ref_not_found", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e1", 555, { tabId: 4, frameId: "child", loaderId: "old-loader" });
+    const fake = makeFakeCdp({
+      "DOM.focus": () => {
+        throw new StaleFrameHandleError({ tabId: 4, frameId: "child" });
+      },
+    });
+
+    const res = await handlePress(
+      sm,
+      { session_id: "aa11", key: "Enter", ref: "e1" },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+
+    expect(res).toMatchObject({
+      code: "not_found",
+      data: { reason: "ref_not_found" },
+    });
+  });
+
+  it("bounds a stalled rawKeyDown on abort and releases keyUp in finally", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const abort = new AbortController();
+    const types: string[] = [];
+    const fake = makeFakeCdp({
+      "Input.dispatchKeyEvent": (params) => {
+        const type = String((params as { type?: string }).type);
+        types.push(type);
+        if (type === "rawKeyDown") {
+          queueMicrotask(() => abort.abort());
+          return new Promise<never>(() => {});
+        }
+        return {};
+      },
+    });
+
+    const res = await handlePress(
+      sm,
+      { session_id: "aa11", key: "a", timeout_ms: 500 },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi, signal: abort.signal },
+    );
+
+    expect(res).toMatchObject({ code: "cancelled" });
+    expect(types).toEqual(["rawKeyDown", "keyUp"]);
+  });
+
+  it("aborts a queued char event on local timeout so it cannot fire after keyUp cleanup", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    await sm.start("aa11");
+    const dispatched: string[] = [];
+    let releaseChar!: () => void;
+    const queuedChar = new Promise<void>((resolve) => {
+      releaseChar = resolve;
+    });
+    const fake = makeFakeCdp({ "Input.dispatchKeyEvent": () => ({}) });
+    fake.cdp.sendToFrame = vi.fn(
+      async (
+        _handle,
+        method: string,
+        params?: object,
+        guard?: { signal?: AbortSignal; onDispatch?: () => void },
+      ) => {
+        if (method === "Input.dispatchKeyEvent" && (params as { type?: string })?.type === "char") {
+          await queuedChar;
+          if (guard?.signal?.aborted) throw new DOMException("aborted", "AbortError");
+        }
+        guard?.onDispatch?.();
+        if (method === "Input.dispatchKeyEvent") {
+          dispatched.push(String((params as { type?: string })?.type));
+        }
+        return fake.cdp.send(4, method, params) as never;
+      },
+    ) as CdpRunner["sendToFrame"];
+
+    const res = await handlePress(
+      sm,
+      { session_id: "aa11", key: "a", timeout_ms: 20 },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    releaseChar();
+    await new Promise((r) => setTimeout(r, 10));
+
+    expect(res).toMatchObject({ code: "timeout" });
+    expect(dispatched).toEqual(["rawKeyDown"]);
     expect(
       fake.sent
         .filter((c) => c.method === "Input.dispatchKeyEvent")
@@ -3006,6 +3402,96 @@ describe("handleSelect", () => {
         reason: "target_not_select",
         recovery: expect.stringContaining("Click @e7"),
       },
+    });
+  });
+
+  it("refuses disabled options and options inside a disabled optgroup without mutating selection", async () => {
+    const select = document.createElement("select");
+    select.innerHTML = [
+      '<option value="active" selected>Active</option>',
+      '<option value="sold_out" disabled>Sold Out</option>',
+      '<optgroup label="Archived" disabled><option value="legacy">Legacy</option></optgroup>',
+      '<option value="dup" disabled>Dup</option>',
+      '<option value="dup">Dup Enabled</option>',
+    ].join("");
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e1", 555, { tabId: 4 });
+    const fake = makeFakeCdp({
+      ...selectHandlers({ ok: true, multiple: false }),
+      "Runtime.callFunctionOn": (params) => {
+        const script = params as {
+          functionDeclaration: string;
+          arguments: Array<{ value: unknown }>;
+        };
+        const fn = new Function(`return (${script.functionDeclaration})`)();
+        return {
+          result: {
+            value: fn.apply(
+              select,
+              script.arguments.map((arg) => arg.value),
+            ),
+          },
+        };
+      },
+    });
+
+    const disabledOpt = await handleSelect(
+      sm,
+      { session_id: "aa11", ref: "e1", values: ["sold_out"] },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    expect(disabledOpt).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "target_disabled", effect_state: "none", disabled: "sold_out" },
+    });
+    expect(select.value).toBe("active");
+
+    const disabledGroup = await handleSelect(
+      sm,
+      { session_id: "aa11", ref: "e1", values: ["Legacy"] },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    expect(disabledGroup).toMatchObject({
+      code: "invalid_params",
+      data: { reason: "target_disabled", effect_state: "none", disabled: "Legacy" },
+    });
+    expect(select.value).toBe("active");
+
+    // When a disabled and an enabled option share a value, select the enabled one.
+    const dupEnabled = await handleSelect(
+      sm,
+      { session_id: "aa11", ref: "e1", values: ["dup"] },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    expect(dupEnabled).toMatchObject({
+      selected_values: ["dup"],
+      selected_labels: ["Dup Enabled"],
+    });
+  });
+
+  it("maps StaleFrameHandleError during option commit to ref_not_found", async () => {
+    const sm = new SessionManager({ agentWindow: fakeAgentWindow([100]) });
+    const ctx = await sm.start("aa11");
+    ctx.refStore.set("e1", 555, { tabId: 4, frameId: "child", loaderId: "old-loader" });
+    let callCount = 0;
+    const fake = makeFakeCdp({
+      ...selectHandlers({ ok: true, multiple: false }),
+      "Runtime.callFunctionOn": () => {
+        callCount++;
+        if (callCount === 1) return { result: { value: { ok: true } } };
+        throw new StaleFrameHandleError({ tabId: 4, frameId: "child" });
+      },
+    });
+
+    const res = await handleSelect(
+      sm,
+      { session_id: "aa11", ref: "e1", values: ["a"] },
+      { cdp: fake.cdp, tabsApi: fake.tabsApi },
+    );
+    expect(res).toMatchObject({
+      code: "not_found",
+      data: { reason: "ref_not_found" },
     });
   });
 });

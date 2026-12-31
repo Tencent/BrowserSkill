@@ -106,16 +106,152 @@ jobs:
           path: ${{ env.ARCHIVE }}
           if-no-files-found: error
 
-  release:
-    needs: [resolve, build-extension]
+  build-firefox-extension:
+    needs: [resolve, guard]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
 
-      - name: Download build artifact
+      - uses: pnpm/action-setup@v6
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Verify Firefox function registry
+        run: pnpm firefox:registry:check
+
+      - name: Build Firefox extension zip
+        env:
+          # Match source-archive rebuilds (no .git metadata) for reproducible AMO review diffs.
+          BSK_EXT_BUILD: unknown
+        run: pnpm ext:zip:firefox
+
+      - name: Locate and rename Firefox extension zip
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          ZIP=""
+          for dir in apps/extension/dist apps/extension/.output; do
+            if [ ! -d "$dir" ]; then
+              continue
+            fi
+            candidate="$(find "$dir" -maxdepth 1 -name '*firefox*.zip' ! -name '*sources*.zip' -type f 2>/dev/null | head -n 1 || true)"
+            if [ -n "$candidate" ]; then
+              ZIP="$candidate"
+              break
+            fi
+          done
+          if [ -z "$ZIP" ]; then
+            echo "Could not find Firefox extension zip under apps/extension/dist or apps/extension/.output"
+            find apps/extension -name '*.zip' -type f || true
+            exit 1
+          fi
+          OUT="browser-skill-extension-v${VERSION}-firefox.zip"
+          cp "$ZIP" "$OUT"
+          echo "ARCHIVE=$OUT" >> "$GITHUB_ENV"
+          echo "Packaged ${ZIP} -> ${OUT}"
+
+      - name: Package reproducible Firefox source archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION="${{ needs.resolve.outputs.version }}"
+          NODE_VERSION="$(node -v)"
+          PNPM_VERSION="$(pnpm -v)"
+          STAGING_DIR="$RUNNER_TEMP/amo-sources"
+          SOURCES_OUT="browser-skill-extension-v${VERSION}-firefox-sources.zip"
+
+          rm -rf "$STAGING_DIR"
+          mkdir -p "$STAGING_DIR"
+          git archive HEAD -- \
+            .gitignore \
+            package.json \
+            pnpm-workspace.yaml \
+            pnpm-lock.yaml \
+            LICENSE \
+            apps/extension \
+            packages \
+            scripts/firefox \
+            | tar -x -C "$STAGING_DIR"
+
+          node -e '
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const version = process.argv[1];
+            const nodeVersion = process.argv[2];
+            const pnpmVersion = process.argv[3];
+            const stagingDir = process.argv[4];
+            const content = [
+              `# BrowserSkill Firefox Extension v${version} — Source Build Instructions`,
+              "",
+              "## Build Environment",
+              "- OS: Linux (Ubuntu 24.04 on GitHub Actions `ubuntu-latest`)",
+              `- Node.js: ${nodeVersion} (v22.x)`,
+              `- pnpm: ${pnpmVersion} (pinned in \`package.json\` \`packageManager\`)`,
+              "",
+              "## Reproducible Build Commands",
+              "Run from the extracted archive root:",
+              "",
+              "```bash",
+              "corepack enable",
+              `corepack prepare pnpm@${pnpmVersion} --activate`,
+              "pnpm install --frozen-lockfile",
+              "pnpm firefox:registry:check",
+              "pnpm ext:zip:firefox",
+              "```",
+              "",
+              "## Build Output",
+              "- Unpacked MV3 bundle: `apps/extension/dist/firefox-mv3/`",
+              "- Packaged extension zip: `apps/extension/dist/*-firefox.zip` (excluding `*-sources.zip`)",
+              "",
+            ].join("\n");
+            fs.writeFileSync(path.join(stagingDir, "AMO-SOURCE-README.md"), content);
+          ' "$VERSION" "$NODE_VERSION" "$PNPM_VERSION" "$STAGING_DIR"
+
+          rm -f "$SOURCES_OUT"
+          (
+            cd "$STAGING_DIR"
+            zip -qr "$GITHUB_WORKSPACE/$SOURCES_OUT" .
+          )
+          echo "SOURCES_ARCHIVE=$SOURCES_OUT" >> "$GITHUB_ENV"
+          echo "Packaged reproducible AMO source archive -> ${SOURCES_OUT}"
+
+      - name: Upload Firefox artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-zip-firefox
+          path: ${{ env.ARCHIVE }}
+          if-no-files-found: error
+
+      - name: Upload Firefox source artifact
+        uses: actions/upload-artifact@v7
+        with:
+          name: extension-sources-firefox
+          path: ${{ env.SOURCES_ARCHIVE }}
+          if-no-files-found: error
+
+  release:
+    needs: [resolve, build-extension, build-firefox-extension]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+
+      - name: Download Chrome build artifact
         uses: actions/download-artifact@v8
         with:
           name: extension-zip
+          path: dist
+
+      - name: Download Firefox build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: extension-zip-firefox
           path: dist
 
       - name: Publish GitHub Release
@@ -502,3 +638,209 @@ jobs:
 
           echo "Microsoft Edge Add-ons submission created successfully:"
           jq '{status, message, errorCode, errors}' "$STATUS_RESPONSE"
+
+  publish-amo:
+    needs: [resolve, build-firefox-extension]
+    runs-on: ubuntu-latest
+    environment: firefox-amo
+    permissions:
+      contents: read
+    steps:
+      - name: Download Firefox build artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: extension-zip-firefox
+          path: dist
+
+      - name: Download Firefox source artifact
+        uses: actions/download-artifact@v8
+        with:
+          name: extension-sources-firefox
+          path: sources
+
+      - name: Validate Firefox Add-ons (AMO) configuration
+        shell: bash
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_EXTENSION_ID: ${{ vars.AMO_EXTENSION_ID }}
+          AMO_CHANNEL: ${{ vars.AMO_CHANNEL }}
+        run: |
+          set -euo pipefail
+          if [ -z "$AMO_JWT_ISSUER" ]; then
+            echo "::error::Environment secret AMO_JWT_ISSUER is not configured"
+            exit 1
+          fi
+          if [ -z "$AMO_JWT_SECRET" ]; then
+            echo "::error::Environment secret AMO_JWT_SECRET is not configured"
+            exit 1
+          fi
+          if [ -z "$AMO_EXTENSION_ID" ]; then
+            echo "::error::Environment variable AMO_EXTENSION_ID is not configured"
+            exit 1
+          fi
+
+          CHANNEL="${AMO_CHANNEL:-listed}"
+          if [ "$CHANNEL" != "listed" ] && [ "$CHANNEL" != "unlisted" ]; then
+            echo "::error::Environment variable AMO_CHANNEL must be 'listed' or 'unlisted' (got: $CHANNEL)"
+            exit 1
+          fi
+
+          ARCHIVE="$(find dist -maxdepth 1 -name '*.zip' -type f -print -quit)"
+          if [ -z "$ARCHIVE" ]; then
+            echo "::error::No Firefox extension zip found in the downloaded artifact"
+            exit 1
+          fi
+
+          SOURCES_ARCHIVE="$(find sources -maxdepth 1 -name '*.zip' -type f -print -quit)"
+          if [ -z "$SOURCES_ARCHIVE" ]; then
+            echo "::error::No Firefox source archive zip found in the downloaded artifact"
+            exit 1
+          fi
+
+          echo "ARCHIVE=$ARCHIVE" >> "$GITHUB_ENV"
+          echo "SOURCES_ARCHIVE=$SOURCES_ARCHIVE" >> "$GITHUB_ENV"
+          echo "AMO_RESOLVED_CHANNEL=$CHANNEL" >> "$GITHUB_ENV"
+
+      - name: Upload and publish Firefox Add-ons (AMO) extension
+        shell: bash
+        env:
+          AMO_JWT_ISSUER: ${{ secrets.AMO_JWT_ISSUER }}
+          AMO_JWT_SECRET: ${{ secrets.AMO_JWT_SECRET }}
+          AMO_EXTENSION_ID: ${{ vars.AMO_EXTENSION_ID }}
+          AMO_CHANNEL: ${{ env.AMO_RESOLVED_CHANNEL }}
+          RELEASE_VERSION: ${{ needs.resolve.outputs.version }}
+        run: |
+          set -euo pipefail
+          API_ROOT="https://addons.mozilla.org/api/v5"
+          UPLOAD_RESPONSE="$RUNNER_TEMP/amo-upload-response.json"
+          STATUS_RESPONSE="$RUNNER_TEMP/amo-status-response.json"
+          PUBLISH_RESPONSE="$RUNNER_TEMP/amo-publish-response.json"
+          NOTES_RESPONSE="$RUNNER_TEMP/amo-notes-response.json"
+
+          create_amo_jwt() {
+            node --input-type=module -e '
+              import { createHmac, randomUUID } from "node:crypto";
+              const encode = (v) => Buffer.from(JSON.stringify(v)).toString("base64url");
+              const iat = Math.floor(Date.now() / 1000);
+              const header = { alg: "HS256", typ: "JWT" };
+              const payload = {
+                iss: process.env.AMO_JWT_ISSUER,
+                jti: randomUUID(),
+                iat,
+                exp: iat + 120,
+              };
+              const unsigned = `${encode(header)}.${encode(payload)}`;
+              const sig = createHmac("sha256", process.env.AMO_JWT_SECRET)
+                .update(unsigned)
+                .digest("base64url");
+              process.stdout.write(`${unsigned}.${sig}`);
+            '
+          }
+
+          ENCODED_EXTENSION_ID="$(node -e 'process.stdout.write(encodeURIComponent(process.env.AMO_EXTENSION_ID))')"
+
+          JWT="$(create_amo_jwt)"
+          HTTP_STATUS="$(curl --silent --show-error \
+            --output "$UPLOAD_RESPONSE" \
+            --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: JWT $JWT" \
+            --form "upload=@$ARCHIVE;type=application/zip" \
+            --form "channel=$AMO_CHANNEL" \
+            "$API_ROOT/addons/upload/")"
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "::error::Firefox Add-ons (AMO) upload failed with HTTP $HTTP_STATUS"
+            jq . "$UPLOAD_RESPONSE" || cat "$UPLOAD_RESPONSE"
+            exit 1
+          fi
+
+          UPLOAD_UUID="$(jq -r '.uuid // empty' "$UPLOAD_RESPONSE")"
+          if [ -z "$UPLOAD_UUID" ]; then
+            echo "::error::Firefox Add-ons (AMO) upload response has no uuid"
+            jq . "$UPLOAD_RESPONSE" || cat "$UPLOAD_RESPONSE"
+            exit 1
+          fi
+
+          cp "$UPLOAD_RESPONSE" "$STATUS_RESPONSE"
+          PROCESSED="$(jq -r '.processed // false' "$STATUS_RESPONSE")"
+          echo "AMO upload UUID: $UPLOAD_UUID (processed=$PROCESSED)"
+
+          if [ "$PROCESSED" != "true" ]; then
+            for attempt in $(seq 1 60); do
+              sleep 10
+              JWT="$(create_amo_jwt)"
+              HTTP_STATUS="$(curl --silent --show-error \
+                --output "$STATUS_RESPONSE" \
+                --write-out '%{http_code}' \
+                --header "Authorization: JWT $JWT" \
+                "$API_ROOT/addons/upload/$UPLOAD_UUID/")"
+              if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+                echo "::error::Firefox Add-ons (AMO) upload status check failed with HTTP $HTTP_STATUS"
+                jq . "$STATUS_RESPONSE" || cat "$STATUS_RESPONSE"
+                exit 1
+              fi
+
+              PROCESSED="$(jq -r '.processed // false' "$STATUS_RESPONSE")"
+              VALID="$(jq -r '.valid // false' "$STATUS_RESPONSE")"
+              echo "AMO validation check $attempt/60: processed=$PROCESSED valid=$VALID"
+              if [ "$PROCESSED" = "true" ]; then
+                break
+              fi
+            done
+          fi
+
+          if [ "$PROCESSED" != "true" ]; then
+            echo "::error::Firefox Add-ons (AMO) upload validation did not finish after 60 checks"
+            jq . "$STATUS_RESPONSE" || cat "$STATUS_RESPONSE"
+            exit 1
+          fi
+
+          VALID="$(jq -r '.valid // false' "$STATUS_RESPONSE")"
+          if [ "$VALID" != "true" ]; then
+            echo "::error::Firefox Add-ons (AMO) package validation failed"
+            jq '.validation // .' "$STATUS_RESPONSE" || cat "$STATUS_RESPONSE"
+            exit 1
+          fi
+
+          JWT="$(create_amo_jwt)"
+          HTTP_STATUS="$(curl --silent --show-error \
+            --output "$PUBLISH_RESPONSE" \
+            --write-out '%{http_code}' \
+            --request POST \
+            --header "Authorization: JWT $JWT" \
+            --form "upload=$UPLOAD_UUID" \
+            --form "source=@$SOURCES_ARCHIVE;type=application/zip" \
+            "$API_ROOT/addons/addon/$ENCODED_EXTENSION_ID/versions/")"
+          if [ "$HTTP_STATUS" -lt 200 ] || [ "$HTTP_STATUS" -ge 300 ]; then
+            echo "::error::Firefox Add-ons (AMO) version creation failed with HTTP $HTTP_STATUS"
+            jq . "$PUBLISH_RESPONSE" || cat "$PUBLISH_RESPONSE"
+            exit 1
+          fi
+
+          VERSION_ID="$(jq -r '.id // empty' "$PUBLISH_RESPONSE")"
+          if [ -n "$VERSION_ID" ]; then
+            APPROVAL_NOTES="$(printf '%s\n' \
+              "Automated BrowserSkill Firefox extension v${RELEASE_VERSION} submission from GitHub Actions." \
+              "See AMO-SOURCE-README.md at the root of the attached source archive for exact build instructions." \
+              "Environment: Ubuntu Linux, Node.js 22, pnpm 10.17.0 (pinned in package.json)." \
+              "Commands: corepack enable && corepack prepare pnpm@10.17.0 --activate && pnpm install --frozen-lockfile && pnpm firefox:registry:check && pnpm ext:zip:firefox" \
+              "Output: apps/extension/dist/firefox-mv3/ and apps/extension/dist/*-firefox.zip (excluding *-sources.zip).")"
+            NOTES_PAYLOAD="$(jq -n --arg notes "$APPROVAL_NOTES" '{approval_notes: $notes}')"
+            JWT="$(create_amo_jwt)"
+            NOTES_STATUS="$(curl --silent --show-error \
+              --output "$NOTES_RESPONSE" \
+              --write-out '%{http_code}' \
+              --request PATCH \
+              --header "Authorization: JWT $JWT" \
+              --header "Content-Type: application/json" \
+              --data "$NOTES_PAYLOAD" \
+              "$API_ROOT/addons/addon/$ENCODED_EXTENSION_ID/versions/$VERSION_ID/")"
+            if [ "$NOTES_STATUS" -lt 200 ] || [ "$NOTES_STATUS" -ge 300 ]; then
+              echo "::warning::AMO version $VERSION_ID was created with source archive, but setting approval_notes returned HTTP $NOTES_STATUS"
+              jq . "$NOTES_RESPONSE" || cat "$NOTES_RESPONSE"
+            fi
+          fi
+
+          echo "Firefox Add-ons (AMO) submission created successfully:"
+          jq '{id, version, channel, source, edit_url}' "$PUBLISH_RESPONSE"

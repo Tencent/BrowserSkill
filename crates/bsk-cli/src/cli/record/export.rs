@@ -189,16 +189,16 @@ fn commit_staged_file(staged: &Path, target: &Path, backup: &Path) -> io::Result
     };
 
     if let Err(err) = fs::rename(staged, target) {
-        if let Some(old_file) = old_file.as_deref() {
-            if let Err(restore_err) = fs::rename(old_file, target) {
-                return Err(io::Error::new(
-                    restore_err.kind(),
-                    format!(
-                        "{err}; additionally failed to restore {}: {restore_err}",
-                        target.display()
-                    ),
-                ));
-            }
+        if let Some(old_file) = old_file.as_deref()
+            && let Err(restore_err) = fs::rename(old_file, target)
+        {
+            return Err(io::Error::new(
+                restore_err.kind(),
+                format!(
+                    "{err}; additionally failed to restore {}: {restore_err}",
+                    target.display()
+                ),
+            ));
         }
         return Err(err);
     }
@@ -217,10 +217,10 @@ fn rollback_installed_files(installed: &[(PathBuf, Option<PathBuf>)]) -> io::Res
                 continue;
             }
         }
-        if let Some(backup) = backup {
-            if let Err(err) = fs::rename(backup, target) {
-                rollback_error.get_or_insert(err);
-            }
+        if let Some(backup) = backup
+            && let Err(err) = fs::rename(backup, target)
+        {
+            rollback_error.get_or_insert(err);
         }
     }
     match rollback_error {
@@ -406,6 +406,10 @@ struct BundleTrace<'a> {
     recorder: &'a bsk_protocol::tools::RecorderInfo,
     states: Vec<BundleState<'a>>,
     steps: &'a [bsk_protocol::tools::StepV3],
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests: Option<&'a [bsk_protocol::tools::TraceRequest]>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests_dropped: Option<u32>,
 }
 
 pub(super) fn write_trace_bundle(output_dir: &Path, trace: &TraceV3) -> Result<PathBuf, CliError> {
@@ -470,6 +474,8 @@ pub(super) fn write_trace_bundle(output_dir: &Path, trace: &TraceV3) -> Result<P
         recorder: &trace.recorder,
         states: disk_states,
         steps: &trace.steps,
+        requests: trace.requests.as_deref(),
+        requests_dropped: trace.requests_dropped,
     };
     let json = serde_json::to_string_pretty(&disk_trace)
         .context("serialize trace JSON")
@@ -559,6 +565,8 @@ mod tests {
 
     fn sample_trace(state_id: &str, body: &str) -> TraceV3 {
         TraceV3 {
+            requests: None,
+            requests_dropped: None,
             version: TRACE_VERSION_V3,
             recorded_at: "2026-08-10T02:12:55.360Z".into(),
             stopped_by: StopReason::UserFinish,
@@ -596,7 +604,14 @@ mod tests {
     fn write_trace_bundle_writes_dir_layout() {
         let dir = tempfile::tempdir().unwrap();
         let output = dir.path().join("flow");
-        let trace = sample_trace("s1", "@vom 1\nL1 page");
+        let mut trace = sample_trace("s1", "@vom 1\nL1 page");
+        trace.requests_dropped = Some(2);
+        trace.requests = Some(vec![bsk_protocol::tools::TraceRequest {
+            step_id: Some(1),
+            method: "GET".into(),
+            url: "https://example.com/api".into(),
+            status: Some(200),
+        }]);
         let states_dir = write_trace_bundle(&output, &trace).unwrap();
         let trace_path = output.join("trace.json");
         assert!(trace_path.exists());
@@ -606,6 +621,11 @@ mod tests {
             serde_json::from_str(&fs::read_to_string(&trace_path).unwrap()).unwrap();
         assert_eq!(disk["states"][0]["page"], "s1.txt");
         assert!(disk["states"][0].get("body").is_none());
+        assert_eq!(disk["requests_dropped"], 2);
+        assert_eq!(
+            disk["requests"],
+            serde_json::to_value(&trace.requests).unwrap()
+        );
         assert_eq!(
             fs::read_to_string(states_dir.join("s1.txt")).unwrap(),
             "@vom 1\nL1 page"

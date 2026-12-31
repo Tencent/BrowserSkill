@@ -20,8 +20,15 @@ No arbitrary properties, functions or JavaScript are accepted. Transform returne
 JSON on the host when needed; use extract below for table/list normalization.
 
 Inspect `truncated`: default/max nodes are 100/1000; default bytes 262144,
-maximum 1048576; collection budget 3000ms, adjustable 100..10000ms. Byte overflow
-or an ambiguous field returns an error, not a plausible partial result. A read
+maximum 1048576; collection budget 3000ms, adjustable 100..10000ms. Human
+`bsk read` normalizes repeated HTML whitespace and caps stdout at 8 KiB
+(2,000 chars per item), and `bsk extract` prints a compact tabular/summary view
+capped at 12 KiB (omitting `row_sources`); pass `--full` or `--out <file>` for
+untruncated output, and narrow `--selector`/`--fields-json` on multi-page
+catalogs rather than dumping full containers. `bsk get-html` defaults to 16 KiB
+on human stdout (`--full`, `--max-bytes`, or `--out` for more), and
+`bsk evaluate` caps human stdout at 24 KiB (`--full` or `--out <file>`). Byte
+overflow or an ambiguous field returns an error, not a plausible partial result. A read
 binds to current document/attachment identity and never renews control or strict
 observations. Detached refs are not redirected. Use the returned refs plus exact
 `expect` facts for record IDs, labels, prices, recipients and form values before

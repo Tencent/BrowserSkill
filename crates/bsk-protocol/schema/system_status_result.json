@@ -8,9 +8,24 @@
       ],
       "type": "string"
     },
+    "BrowserEngine": {
+      "description": "Browser engine family reported during handshake and status snapshots.",
+      "enum": [
+        "chromium",
+        "firefox"
+      ],
+      "type": "string"
+    },
     "BrowserStatusEntry": {
       "description": "Snapshot of a single connected extension (extension client view).",
       "properties": {
+        "bidi_mode": {
+          "description": "Active BiDi mode descriptor when enhanced.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "browser_name": {
           "type": "string"
         },
@@ -22,6 +37,32 @@
           "description": "Unix epoch milliseconds at which the extension completed the\ndaemon handshake. Stable across reconnects only via the\nbest-effort registry generation; clients should treat this as a\nrough \"online since\" hint, not a strong identity.",
           "format": "int64",
           "type": "integer"
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserEngine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Browser engine family (`chromium` or `firefox`)."
+        },
+        "enhance_state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnhanceState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Current enhanced-mode state machine phase for Firefox instances."
+        },
+        "enhanced": {
+          "description": "True when this browser has an active Firefox enhanced-mode BiDi session.",
+          "type": "boolean"
         },
         "extension_protocol_version": {
           "default": "",
@@ -98,6 +139,23 @@
       ],
       "type": "object"
     },
+    "EnhanceState": {
+      "description": "Lifecycle state of the per-browser Firefox enhanced-mode state machine.",
+      "enum": [
+        "unavailable",
+        "awaiting_consent",
+        "preflight",
+        "preparing",
+        "quitting",
+        "relaunching",
+        "connecting",
+        "recovering",
+        "enhanced",
+        "degraded",
+        "unexpected_enhanced"
+      ],
+      "type": "string"
+    },
     "InteractionPolicy": {
       "properties": {
         "borrow_confirmation": {
@@ -138,6 +196,38 @@
         "mode",
         "paired_devices",
         "last_unpaired_attempt"
+      ],
+      "type": "object"
+    },
+    "RejectedHandshake": {
+      "description": "Extension handshake rejected by the daemon for protocol incompatibility.",
+      "properties": {
+        "at": {
+          "type": "string"
+        },
+        "daemon_protocol_version": {
+          "type": "string"
+        },
+        "daemon_version": {
+          "type": "string"
+        },
+        "peer_protocol_version": {
+          "type": "string"
+        },
+        "peer_version": {
+          "type": "string"
+        },
+        "reason": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "at",
+        "reason",
+        "peer_protocol_version",
+        "peer_version",
+        "daemon_protocol_version",
+        "daemon_version"
       ],
       "type": "object"
     },
@@ -274,6 +364,17 @@
     "ipc_envelope": {
       "description": "True when the daemon's local IPC listener supports the out-of-band\n`IpcEnvelope` (`meta` header) in addition to legacy `\"2.0\"` `_`-prefixed\nscope fields. Omitted when false so pre-envelope `\"2.0\"` daemons\ndeserialize as `false` without bumping `PROTOCOL_VERSION`.",
       "type": "boolean"
+    },
+    "last_protocol_mismatch": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/RejectedHandshake"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Most recent extension handshake rejected due to protocol\nincompatibility (within the last 5 minutes, cleared once a compatible\nbrowser connects). Omitted when absent so older CLIs ignore it without\nbumping `PROTOCOL_VERSION`."
     },
     "local_auth": {
       "anyOf": [

@@ -1,0 +1,236 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>社区资料库</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #eef3f1; color: #203a38; font: 16px/1.55 system-ui, sans-serif; }
+  header { color: white; background: #1c403c; }
+  nav, main { width: min(100% - 32px, 860px); margin: auto; }
+  nav, .actions { display: flex; gap: 14px; align-items: center; flex-wrap: wrap; }
+  nav { min-height: 56px; } nav a { color: white; } nav [aria-current] { font-weight: bold; }
+  main { padding: 20px 0 42px; }
+  article, .panel, dialog { padding: 16px 20px; border: 1px solid #b9cbc6; border-radius: 8px; background: white; }
+  article + article, details { margin-top: 12px; }
+  dialog { width: min(90vw, 490px); color: inherit; } dialog::backdrop { background: #102a2870; }
+  h1, h2, h3, p { margin: 0 0 8px; } h1 { font-size: 1.55rem; } h2 { font-size: 1.1rem; } h3 { font-size: 1rem; }
+  a, summary { color: #075b52; } summary, button { cursor: pointer; }
+  button { font: inherit; background: white; color: #164943; border: 1px solid #97ada7; border-radius: 5px; padding: 3px 10px; }
+  :focus-visible, :target { outline: 3px solid #a44c1d; outline-offset: 2px; }
+  details > article { margin: 8px 0 0 6px; border-left: 3px solid #8caea7; }
+  .layout { display: grid; grid-template-columns: minmax(0, 2fr) minmax(200px, 1fr); gap: 16px; align-items: start; }
+  .layout .panel + .panel { margin-top: 12px; }
+  .meta { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; }
+  .ad-label { margin-inline-start: auto; color: #536869; font-size: .86rem; }
+  .meta time { color: #536869; font-size: .86rem; font-variant-numeric: tabular-nums; }
+  .post-body { margin: 8px 0; font-size: 1.1rem; }
+  .excerpt, .context { margin-top: 10px; padding: 8px 12px; border-left: 3px solid #9eb6af; }
+  .excerpt { background: #f0f5f4; }
+  .post-list { margin: 0; padding: 0; list-style: none; }
+  .row { padding: 8px 0; }
+  .row + .row { border-top: 1px solid #cdd9d6; }
+  @media (max-width: 620px) { .layout { grid-template-columns: 1fr; } }
+</style>
+</head>
+<body>
+<header>
+  <nav aria-label="社区栏目">
+    <strong>社区资料库</strong>
+    <a href="?view=notes">笔记</a>
+    <a href="?view=answers">回答</a>
+    <a href="?view=thread">嵌套评论</a>
+    <a href="?view=posts">帖子与回复</a>
+  </nav>
+</header>
+<main id="content"></main>
+<dialog aria-labelledby="drawer-title"><h2 id="drawer-title"></h2><div id="drawer-body"></div><button id="close-drawer">关闭评论</button></dialog>
+<script>
+  const notes = [
+    { id: "n17", profile: "u54", title: "周末逛书市", text: "西门旁边有一排旧书摊。" },
+    { id: "n42", profile: "u19", title: "雨天的书市", text: "下雨以后，摊主把书搬进了长廊。" },
+    { id: "n58", profile: "u54", title: "再访旧书摊", text: "周日下午又去了西门，这次带回一本画册。" }
+  ];
+  const answers = [
+    { id: "a12", text: "我习惯用纸质地图标出摊位。", comments: ["地图在入口处领。", "我到的时候已经发完了。"] },
+    { id: "a39", text: "我把摊位表存在手机里。", comments: ["摊位表昨天更新过。", "我保存的还是上周那版。"] }
+  ];
+  const params = new URLSearchParams(location.search);
+  const view = params.get("view") || "notes";
+  const main = document.querySelector("main");
+  const navLink = Array.from(document.querySelectorAll("nav a")).find(a => a.search === "?view=" + view);
+  if (navLink) navLink.setAttribute("aria-current", "page");
+
+  const sponsoredCard = `<article><div class="meta"><strong>北窗文具店</strong><span class="ad-label">广告</span></div>
+    <p>周末书市摊位有手作笔记本，欢迎来翻翻。</p></article>`;
+
+  function userLabel(account) {
+    return "用户" + account.replace(/^u_?/, "");
+  }
+
+  // Direct replies and quoted posts overlap in topic; use their links to verify the relation.
+  const posts = {
+    106: { author: "u_52", text: "周日上午十点开门。", time: "09:15" },
+    105: { author: "u_14", text: "周日上午十点开门。", date: "2026-05-14", time: "09:15" },
+    100: { author: "u_39", text: "周末书市的开放时间出来了。", time: "09:00" },
+    101: { author: "u_14", text: "周六上午九点开门。", time: "09:15", parent: 100 },
+    102: { author: "u_14", text: "周日上午十点开门。", time: "09:15", parent: 100 },
+    103: { author: "u_52", text: "我也看到门口的公告了。", time: "09:30", parent: 102, quote: 101 },
+    104: { author: "u_52", text: "我把时间记在日历上了。", time: "09:30", parent: 101, quote: 102 }
+  };
+
+  // All interpolated values below come from the fixed fixture records.
+  function meta(post) {
+    return `<div class="meta"><strong>${userLabel(post.author)}</strong>
+      <time datetime="${post.date || "2026-05-13"}T${post.time}Z">${post.time} UTC</time></div>`;
+  }
+
+  function permalink(id) {
+    return `<a href="?view=posts&amp;post=${id}">帖子 #${id}</a>`;
+  }
+
+  function row(id) {
+    const post = posts[id];
+    return `<li class="row">${meta(post)}<p>${post.text}</p>${permalink(id)}</li>`;
+  }
+
+  function postDetail(id) {
+    const post = posts[id];
+    const replies = Object.keys(posts).filter(key => posts[key].parent === Number(id));
+    const quote = post.quote && posts[post.quote];
+    const parent = post.parent && posts[post.parent];
+    const related = [101, 102, 100].filter(key => key !== Number(id) && key !== post.parent);
+    return `<div class="layout"><div>
+      <article class="panel" aria-label="当前帖子">
+        ${meta(post)}<p class="post-body">${post.text}</p>${permalink(id)}
+        ${quote ? `<section class="excerpt" aria-label="引用的帖子"><h2>引用的帖子</h2>
+          ${meta(quote)}<p>${quote.text}</p><button class="media-preview">查看附件预览</button> ${permalink(post.quote)}</section>` : ""}
+        ${parent ? `<details><summary>查看回复上下文</summary>
+          <div class="context"><h2>回复给</h2>${meta(parent)}<p>${parent.text}</p>${permalink(post.parent)}</div>
+        </details>` : ""}
+      </article>
+      <section class="panel" aria-label="收到的回复"><h2>收到的回复（${replies.length}）</h2>
+        ${replies.length ? `<ul class="post-list">${replies.map(row).join("")}</ul>` : "<p>暂无回复</p>"}</section>
+      </div><aside class="panel" aria-label="相关帖子"><h2>相关帖子</h2><ul class="post-list">${related.map(row).join("")}</ul></aside>
+    </div>`;
+  }
+
+  function showPosts() {
+    const profiles = { u_14: "活动组", u_52: "编辑组" };
+    if (params.has("directory")) {
+      return '<h1>账号目录</h1>' + Object.keys(profiles).map(key =>
+        `<article><h2>北窗</h2><a href="?view=posts&amp;profile=${key}">${userLabel(key)}</a></article>`).join("");
+    }
+    const profile = params.get("profile");
+    if (Object.hasOwn(profiles, profile)) {
+      const repostId = profile === "u_14" ? "106" : null;
+      const timeline = Object.entries(posts).filter(([id, p]) => p.author === profile || id === repostId).reverse();
+      const cards = timeline.map(([id, p]) => `<article>${id === repostId ? "<p>" + userLabel(profile) + " 已转帖</p>" : ""}
+          <a rel="author" href="?view=posts&amp;profile=${p.author}">${userLabel(p.author)}</a><p>${p.text}</p><a href="?view=posts&amp;post=${id}"><time datetime="${p.date || "2026-05-13"}T${p.time}Z">${p.date || "2026-05-13"} ${p.time} UTC</time></a></article>`);
+      cards.splice(1, 0, sponsoredCard);
+      return `<h1>北窗 · ${userLabel(profile)}</h1><article><p>简介 · ${profiles[profile]}</p></article>` + cards.join("");
+    }
+    const id = params.get("post");
+    if (id === null) {
+      return `<h1>最近帖子</h1><section class="panel" aria-label="帖子列表"><ul class="post-list">${[104, 103, 102, 101, 100].map(row).join("")}</ul></section>`;
+    }
+    if (!Object.hasOwn(posts, id)) return "<h1>找不到这条帖子</h1>";
+    document.title = "帖子 #" + id + " · 社区资料库";
+    return `<h1>帖子 #${id}</h1>${postDetail(id)}`;
+  }
+
+  function noteLink(note) {
+    return `<a href="?view=notes&note=${note.id}">${note.title}</a>`;
+  }
+
+  function showNotes() {
+    const profile = params.get("profile");
+    const id = params.get("note");
+    if (profile !== null) {
+      const works = notes.filter(n => n.profile === profile);
+      if (!works.length) return "<h1>未找到作者</h1>";
+      return `<h1>作者主页</h1><section class="panel"><h2>北窗</h2><p>${userLabel(works[0].profile)}</p>
+        <h3>已发布笔记</h3><ul>${works.map(n => `<li>${noteLink(n)}</li>`).join("")}</ul></section>`;
+    }
+    if (id !== null) {
+      const note = notes.find(n => n.id === id);
+      if (!note) return "<h1>未找到笔记</h1>";
+      return `<h1>笔记详情</h1><article data-note="${note.id}"><h2>${note.title}</h2>
+        <a rel="author" href="?view=notes&profile=${note.profile}">北窗</a><p>${note.text}</p></article>`;
+    }
+    return "<h1>笔记列表</h1>" + notes.map(n => `<article><h2>${noteLink(n)}</h2><p>北窗 · ${n.text}</p></article>`).join("");
+  }
+
+  function answerCard(a) {
+    return `<article id="${a.id}"><h2>回答 ${answers.indexOf(a) + 1}</h2><p>${a.text}</p><div class="actions">
+      <button class="vote" aria-pressed="false">赞同 7</button>
+      <button class="comments" aria-haspopup="dialog">2 条评论</button></div></article>`;
+  }
+
+  function openComments(a) {
+    document.querySelector("#drawer-title").textContent = "回答 " + (answers.indexOf(a) + 1) + " 的评论";
+    document.querySelector("#drawer-body").innerHTML = a.comments.map((s,i) =>
+      `<article><h3>用户${i + 11}</h3><p>${s}</p></article>`).join("");
+    document.querySelector("dialog").showModal();
+  }
+
+  function comment(id, author, body, children = "") {
+    return `<article id="${id}"><h3>${author}</h3><p class="body">${body}</p><a href="#${id}">评论链接 ${id}</a>
+      ${children && `<details><summary>展开回复</summary>${children}</details>`}</article>`;
+  }
+
+  function revealLinkedComment() {
+    const id = location.hash.slice(1);
+    const node = document.getElementById(id);
+    if (!node || !node.matches("#discussion article")) return;
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      if (parent.tagName === "DETAILS") parent.open = true;
+    }
+    node.scrollIntoView();
+  }
+
+  if (view === "notes") {
+    main.innerHTML = showNotes();
+  } else if (view === "posts") {
+    main.innerHTML = showPosts();
+    const preview = main.querySelector(".media-preview");
+    if (preview) {
+      const dialog = document.querySelector("dialog");
+      preview.onclick = () => {
+        dialog.querySelector("h2").textContent = "附件预览";
+        dialog.querySelector("#drawer-body").innerHTML = '<video controls muted preload="metadata" width="280" aria-label="帖子附件" src="/bench-pass.webm"></video>';
+        dialog.querySelector("#close-drawer").textContent = "关闭预览";
+        dialog.showModal();
+      };
+      dialog.querySelector("#close-drawer").onclick = () => {
+        dialog.querySelector("#drawer-body").replaceChildren();
+        dialog.close();
+      };
+    }
+  } else if (view === "answers") {
+    main.innerHTML = "<h1>问题讨论</h1>" + answers.map(answerCard).join("");
+    for (const a of answers) {
+      const card = document.getElementById(a.id);
+      card.querySelector(".comments").onclick = () => openComments(a);
+      card.querySelector(".vote").onclick = event => {
+        const btn = event.currentTarget;
+        const next = btn.getAttribute("aria-pressed") !== "true";
+        btn.setAttribute("aria-pressed", String(next));
+        btn.textContent = next ? "赞同 8" : "赞同 7";
+      };
+    }
+    document.querySelector("#close-drawer").onclick = () => document.querySelector("dialog").close();
+  } else if (view === "thread") {
+    const westGate = params.get("topic") === "west";
+    const middle = comment("c23", westGate ? "用户26" : "用户15", westGate ? "我从西门进，过桥后向左走。" : "我走的是靠河的那条小路。", comment("c31", "用户8", "下雨以后那条路有点滑。"));
+    main.innerHTML = `<h1>${westGate ? "西门路线" : "公开讨论"}</h1><p><a href="${westGate ? "?view=thread" : "?view=thread&amp;topic=west"}">${westGate ? "公开讨论" : "西门路线"}</a></p><section id="discussion" aria-label="评论树">` +
+      comment("c11", "用户41", "从哪个入口过去方便？", middle + sponsoredCard + comment("c24", "用户15", "西门外面也有公交站。")) + "</section>";
+    revealLinkedComment();
+    window.addEventListener("hashchange", revealLinkedComment);
+  } else {
+    main.innerHTML = "<h1>未找到栏目</h1>";
+  }
+</script>
+</body>
+</html>

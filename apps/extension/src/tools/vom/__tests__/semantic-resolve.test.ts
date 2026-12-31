@@ -162,6 +162,30 @@ describe("semantic sibling context", () => {
     expect(byBackend(resolved, 30)?.selectOptions).toBeUndefined();
   });
 
+  it("does not concatenate option labels or steal a preceding checkbox label onto an unlabelled select", () => {
+    const resolved = resolveSemanticGraph(
+      graph([
+        dom(1, "div"),
+        { ...dom(2, "label"), parentBackendNodeId: 1, textContent: "Bamboo / Wood" },
+        { ...dom(3, "input"), parentBackendNodeId: 2, attrs: { type: "checkbox", id: "wood" } },
+        {
+          ...dom(4, "select"),
+          parentBackendNodeId: 1,
+          attrs: { id: "sorter" },
+          formValue: "price",
+        },
+        { ...dom(5, "option", "Relevance"), parentBackendNodeId: 4, attrs: { value: "rel" } },
+        { ...dom(6, "option", "Price"), parentBackendNodeId: 4, attrs: { value: "price" } },
+      ]),
+    );
+    const selectVom = byBackend(resolved, 4);
+    expect(selectVom?.name).toBe("Sorter");
+    expect(selectVom?.selectOptions).toEqual([
+      { value: "rel", label: "Relevance" },
+      { value: "price", label: "Price", selected: true },
+    ]);
+  });
+
   it("computes distinguishing rowAnchor for table rows and virtual-row pools while ignoring timers and form rows", () => {
     const vrows: CapturedNode[] = [];
     for (let slot = 0; slot < 6; slot++) {
@@ -246,5 +270,102 @@ describe("semantic sibling context", () => {
       hasPopup: true,
       expanded: false,
     });
+  });
+
+  it("never derives a sensitive input's name from AX StaticText value and masks AX-only textboxes when requested", () => {
+    const resolvedSensitive = resolveSemanticGraph(
+      graph(
+        [
+          dom(1, "main"),
+          {
+            ...dom(10, "input"),
+            attrs: { type: "text", "data-bsk-record-password": "", placeholder: "Secret" },
+          },
+        ],
+        [
+          {
+            nodeId: "ax-10",
+            backendDOMNodeId: 10,
+            role: { type: "role", value: "textbox" },
+            value: { value: "PLAIN_SECRET_VALUE" },
+            childIds: ["ax-11"],
+          },
+          {
+            nodeId: "ax-11",
+            parentId: "ax-10",
+            role: { type: "role", value: "StaticText" },
+            name: { type: "computed", value: "PLAIN_SECRET_VALUE" },
+          },
+        ],
+      ),
+    );
+    const sensitiveNode = byBackend(resolvedSensitive, 10);
+    expect(sensitiveNode?.sensitive).toBe(true);
+    expect(sensitiveNode?.value).toBeUndefined();
+    expect(sensitiveNode?.name).toBe("Secret");
+    expect(JSON.stringify(sensitiveNode)).not.toContain("PLAIN_SECRET_VALUE");
+
+    const resolvedAxOnly = resolveSemanticGraph(
+      graph(
+        [],
+        [
+          {
+            nodeId: "ax-20",
+            backendDOMNodeId: 20,
+            role: { type: "role", value: "textbox" },
+            name: { type: "computed", value: "Password" },
+            value: { value: "AX_ONLY_SECRET" },
+          },
+        ],
+      ),
+      { redactUnverifiedAxValues: true },
+    );
+    const axOnlyNode = byBackend(resolvedAxOnly, 20);
+    expect(axOnlyNode?.sensitive).toBe(true);
+    expect(axOnlyNode?.value).toBeUndefined();
+    expect(axOnlyNode?.name).toBe("Password");
+    expect(JSON.stringify(axOnlyNode)).not.toContain("AX_ONLY_SECRET");
+  });
+
+  it("omits derived descendant text names on unlabeled author-named landmarks and strips PUA icon glyphs when resolving names", () => {
+    const resolved = resolveSemanticGraph(
+      graph(
+        [
+          dom(1, "main"),
+          { ...dom(2, "h1", "Shoes"), parentBackendNodeId: 1 },
+          { ...dom(3, "p", "Items 1 - 12 of 4019"), parentBackendNodeId: 1 },
+          { ...dom(4, "nav"), attrs: { "aria-label": "Categories" } },
+          { ...dom(5, "a", "Home"), parentBackendNodeId: 4, attrs: { href: "/home" } },
+          { ...dom(6, "nav") },
+          { ...dom(7, "a", "Footer link"), parentBackendNodeId: 6, attrs: { href: "/footer" } },
+          {
+            ...dom(8, "a", "\uE611"),
+            parentBackendNodeId: 1,
+            attrs: { href: "/wishlist", title: "Add to Wish List" },
+          },
+          {
+            ...dom(9, "input"),
+            parentBackendNodeId: 1,
+            attrs: { type: "text", placeholder: "Search \uE615" },
+            formValue: "Val \uE608",
+          },
+        ],
+        [
+          {
+            nodeId: "ax-8",
+            backendDOMNodeId: 8,
+            role: { type: "role", value: "link" },
+            name: { type: "computed", value: "\uE611" },
+          },
+        ],
+      ),
+    );
+
+    expect(byBackend(resolved, 1)?.name).toBeUndefined();
+    expect(byBackend(resolved, 4)?.name).toBe("Categories");
+    expect(byBackend(resolved, 6)?.name).toBeUndefined();
+    expect(byBackend(resolved, 8)?.name).toBe("Add to Wish List");
+    expect(byBackend(resolved, 9)?.value).toBe("Val \uE608");
+    expect(byBackend(resolved, 9)?.placeholder).toBe("Search \uE615");
   });
 });

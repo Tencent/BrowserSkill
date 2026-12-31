@@ -43,6 +43,8 @@ fn bsk_status_json_returns_structured_payload() {
         .args(["daemon", "start", "--port", "0", "--daemon-idle", "60s"])
         .env("BSK_HOME", &home)
         .env("BSK_AUTO_UPDATE", "0")
+        // Keep the background version check local even when installation is off.
+        .env("BSK_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/disabled")
         .output()
         .unwrap();
     assert!(
@@ -103,6 +105,7 @@ fn bsk_doctor_runs_without_running_daemon() {
         .env("BSK_HOME", &home)
         .env("RUST_LOG", "warn")
         .env("BSK_DOCTOR_BROWSER_WAIT_MS", "200")
+        .env("BSK_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/disabled")
         .output()
         .expect("run bsk doctor");
     assert_eq!(out.status.code(), Some(1));
@@ -121,16 +124,15 @@ fn bsk_doctor_runs_without_running_daemon() {
     );
 
     // Clean up the daemon that was auto-spawned above.
-    if let Ok(bytes) = std::fs::read(home.join("daemon.json")) {
-        if let Ok(info) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(pid) = info["pid"].as_u64() {
-                let _ = Command::new(bsk_bin())
-                    .args(["daemon", "stop"])
-                    .env("BSK_HOME", &home)
-                    .output();
-                wait_for_pid_exit(pid as i32, Duration::from_secs(5));
-            }
-        }
+    if let Ok(bytes) = std::fs::read(home.join("daemon.json"))
+        && let Ok(info) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(pid) = info["pid"].as_u64()
+    {
+        let _ = Command::new(bsk_bin())
+            .args(["daemon", "stop"])
+            .env("BSK_HOME", &home)
+            .output();
+        wait_for_pid_exit(pid as i32, Duration::from_secs(5));
     }
 }
 
@@ -148,6 +150,7 @@ fn bsk_doctor_json_returns_structured_checks() {
         .env("BSK_HOME", &home)
         .env("RUST_LOG", "warn")
         .env("BSK_DOCTOR_BROWSER_WAIT_MS", "200")
+        .env("BSK_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/disabled")
         .output()
         .expect("run bsk doctor --json");
     assert_eq!(out.status.code(), Some(1));
@@ -169,16 +172,15 @@ fn bsk_doctor_json_returns_structured_checks() {
     );
 
     // Clean up the daemon that was auto-spawned above.
-    if let Ok(bytes) = std::fs::read(home.join("daemon.json")) {
-        if let Ok(info) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-            if let Some(pid) = info["pid"].as_u64() {
-                let _ = Command::new(bsk_bin())
-                    .args(["daemon", "stop"])
-                    .env("BSK_HOME", &home)
-                    .output();
-                wait_for_pid_exit(pid as i32, Duration::from_secs(5));
-            }
-        }
+    if let Ok(bytes) = std::fs::read(home.join("daemon.json"))
+        && let Ok(info) = serde_json::from_slice::<serde_json::Value>(&bytes)
+        && let Some(pid) = info["pid"].as_u64()
+    {
+        let _ = Command::new(bsk_bin())
+            .args(["daemon", "stop"])
+            .env("BSK_HOME", &home)
+            .output();
+        wait_for_pid_exit(pid as i32, Duration::from_secs(5));
     }
 }
 
@@ -246,6 +248,7 @@ fn bsk_doctor_flags_pid_mismatch_against_running_daemon() {
     let out = Command::new(bsk_bin())
         .args(["daemon", "start", "--port", "0", "--daemon-idle", "60s"])
         .env("BSK_HOME", &home)
+        .env("BSK_UPDATE_MANIFEST_URL", "http://127.0.0.1:1/disabled")
         .env("RUST_LOG", "warn")
         .output()
         .expect("daemon start");

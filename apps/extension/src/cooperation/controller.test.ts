@@ -17,7 +17,13 @@ import {
   withObjectGroup,
   withRemoteObject,
 } from "@/tools/shared";
-import { handleTabBorrow, handleTabCreate, handleTabReturn, handleTabSelect } from "@/tools/tabs";
+import {
+  handleTabBorrow,
+  handleTabClose,
+  handleTabCreate,
+  handleTabReturn,
+  handleTabSelect,
+} from "@/tools/tabs";
 import { validateToolResult } from "@/transport/protocol";
 import { CooperationController } from "./controller";
 import { FrameCollectionError, FrameUnresponsiveError } from "./frame-error";
@@ -2286,6 +2292,18 @@ describe("legacy capabilities under default cooperation", () => {
     expect(f.native).toHaveBeenCalledTimes(3);
   });
 
+  it("recaptures after a hover, whose CSS-only effects mutate no DOM", async () => {
+    const f = await fixture();
+    const move = (cdp: CdpRunner) =>
+      cdp.send(7, "Input.dispatchMouseEvent", { type: "mouseMoved", x: 4, y: 5 });
+    // Control: nothing was done, so the held observation still stands.
+    const held = await f.command("sync");
+    expect(held).toMatchObject({ kind: "unchanged" });
+    expect(await f.act(held.context_id, move, "tool.hover")).toEqual({});
+    // No frame reported a change, yet a `:hover` rule may have opened a menu.
+    expect(await f.command("sync")).toMatchObject({ kind: "baseline" });
+  });
+
   it("allows explicit hover observation with fresh context, and blocks stale probes", async () => {
     const f = await fixture();
     const run = (context: string) =>
@@ -4184,5 +4202,437 @@ describe("tool.record_start cooperation guard", () => {
       data: { reason: "cooperation_sync_required", effect_state: "none" },
     });
     expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("evicts sessionCdpRunner entries on release, migrates default tab across replaceTab, and refuses local tab_close on unmanaged tabs", async () => {
+    const f = await fixture();
+    // 1) Evicting sessionRunners on release: before release, sessionCdpRunner returns the cached runner;
+    //    after release(), a subsequent sessionCdpRunner call creates a brand-new wrapper instead of leaking the old one.
+    const cachedBefore = sessionCdpRunner(f.cdp, "shared", () => true);
+    expect(sessionCdpRunner(f.cdp, "shared", () => true)).toBe(cachedBefore);
+    f.controller.release("shared");
+    const createdAfter = sessionCdpRunner(f.cdp, "shared", () => true);
+    expect(createdAfter).not.toBe(cachedBefore);
+
+    // 2) replaceTab migrates defaultTabs and clears stale TabState on removedTabId.
+    const f2 = await fixture();
+    expect(f2.controller.view(7)).toBeDefined();
+    f2.tab.id = 77;
+    f2.sessions.replaceTab(77, 7);
+    f2.controller.replaceTab(77, 7);
+    expect(f2.controller.view(7)).toBeUndefined();
+    const statusAfterReplace = await f2.controller.command(
+      { session_id: "shared", action: "status" },
+      f2.cdp,
+      f2.abort.signal,
+    );
+    expect(statusAfterReplace).toMatchObject({ tab_id: 77 });
+
+    // 3) Local tool.tab_close routed through CooperationController refuses an unmanaged user tab in Agent Window.
+    const f3 = await fixture();
+    const userTab = {
+      id: 99,
+      windowId: 100,
+      active: false,
+      url: "https://user-opened.example/",
+      title: "User Tab",
+    } as chrome.tabs.Tab;
+    const tabsApi = {
+      get: vi.fn(async (tabId: number) =>
+        tabId === 99 ? userTab : ({ id: tabId, windowId: 100 } as chrome.tabs.Tab),
+      ),
+      query: vi.fn(async () => [userTab]),
+      remove: vi.fn(async () => {}),
+    };
+    const closed = await f3.controller.run(
+      {
+        id: "close-unmanaged",
+        method: "tool.tab_close",
+        params: { session_id: "shared", tab_id: 99 },
+      },
+      f3.cdp,
+      f3.abort.signal,
+      () =>
+        handleTabClose(
+          f3.sessions,
+          { session_id: "shared", tab_id: 99 },
+          { tabs: tabsApi as never },
+        ),
+    );
+    expect(closed).toMatchObject({
+      code: "permission_denied",
+      data: { effect_state: "none" },
+    });
+    expect(tabsApi.remove).not.toHaveBeenCalled();
+    // Direct handleTabClose in a local session also enforces controlled-tab scope.
+    const closedDirect = await handleTabClose(
+      f3.sessions,
+      { session_id: "shared", tab_id: 99 },
+      { tabs: tabsApi as never },
+    );
+    expect(closedDirect).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope" },
+    });
+    expect(tabsApi.remove).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    "hold",
+    "stop",
+  ] as const)("preserves user %s authority across replaceTab while invalidating the old document context", async (decision) => {
+    const f = await fixture();
+    if (decision === "hold") {
+      await f.controller.control(7, f.controller.view(7)!.revision, "hold");
+    } else {
+      f.controller.stopSession("shared");
+    }
+    expect(f.controller.view(7)).toMatchObject({ mode: "held" });
+    f.sessionActivity.mockClear();
+
+    // Chrome replaces tab 7 -> 77 (Memory Saver / prerender).
+    f.tab.id = 77;
+    f.sessions.replaceTab(77, 7);
+    f.controller.replaceTab(77, 7);
+
+    expect(f.controller.view(7)).toBeUndefined();
+    expect(f.controller.view(77)).toMatchObject({ mode: "held" });
+    if (decision === "hold") {
+      // Replacing a held tab must keep idle_protected=true without any intermediate false drop.
+      expect(f.sessionActivity).not.toHaveBeenCalledWith("shared", false);
+      expect(f.sessionActivity).toHaveBeenLastCalledWith("shared", true);
+    }
+
+    // Agent must remain blocked on the replacement tab without bypassing user Hold/Stop.
+    const blocked = await f.controller.run(
+      {
+        id: "post-replace-act",
+        method: "tool.click",
+        params: { session_id: "shared", tab_id: 77, context_id: f.first.context_id },
+      },
+      f.cdp,
+      f.abort.signal,
+      (runner) => runner.send(77, "Input.dispatchMouseEvent", { type: "mousePressed" }),
+    );
+    expect(blocked).toMatchObject({
+      code: decision === "stop" ? "user_aborted" : "permission_denied",
+      data: { effect_state: "none" },
+    });
+    expect(f.native).not.toHaveBeenCalled();
+  });
+
+  it("re-verifies strict observation evidence when the viewport changes without DOM mutations", async () => {
+    const sceneFor = (label: string): VomScene => ({
+      viewport: { width: 900, height: 700 },
+      rootFrameId: "root",
+      nodes: [
+        {
+          id: 1,
+          parentId: null,
+          frameId: "root",
+          tag: "body",
+          role: "RootWebArea",
+          rect: { x: 0, y: 0, w: 900, h: 700 },
+          paintOrder: 0,
+          position: "static",
+          pointerEvents: "auto",
+        },
+        {
+          id: 2,
+          parentId: 1,
+          frameId: "root",
+          backendNodeId: 20,
+          tag: "button",
+          role: "button",
+          name: label,
+          rect: { x: 20, y: 20, w: 120, h: 36 },
+          paintOrder: 1,
+          position: "static",
+          pointerEvents: "auto",
+          referenceable: true,
+        },
+      ],
+    });
+    vi.mocked(handleSnapshot).mockImplementationOnce(async (_sessions, _params, opts) => {
+      opts?.onScene?.(sceneFor("Desktop Publish"));
+      return { text: '@e1 button "Desktop Publish"', ref_count: 1, tab_id: 7, truncated: false };
+    });
+    vi.mocked(captureVomObservation).mockImplementationOnce(async (_cdp, _tabId, _url, opts) => {
+      opts?.onScene?.(sceneFor("Mobile Drawer Toggle"));
+      return { text: '@e1 button "Mobile Drawer Toggle"', refs: [], truncated: false } as never;
+    });
+
+    const f = await fixture({ sync: false });
+    f.change({ revision: 0, viewport: { width: 900, height: 700 } }, false);
+    const synced = await f.command("sync");
+    expect(synced.kind).toBe("baseline");
+
+    // Narrow viewport with zero DOM mutations (revision stays unchanged).
+    f.change({ revision: 0, viewport: { width: 500, height: 700 } }, true);
+
+    const invoke = vi.fn(async () => ({ ok: true }));
+    const res = await f.act(synced.context_id, invoke, "tool.press");
+    expect(res).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "cooperation_sync_required", effect_state: "none" },
+    });
+    expect(captureVomObservation).toHaveBeenCalledTimes(1);
+    expect(invoke).not.toHaveBeenCalled();
+  });
+
+  it("prevents stepped viewport height changes from drifting past the tolerance across unchanged syncs", async () => {
+    const f = await fixture({ sync: false });
+    f.change({ revision: 0, viewport: { width: 1000, height: 800 } }, false);
+    const s1 = await f.command("sync");
+    expect(s1.kind).toBe("baseline");
+
+    // Shrink by 50px (within 60px tolerance): stays unchanged, but keeps 800px as viewportBaseline.
+    f.change({ revision: 0, viewport: { width: 1000, height: 750 } }, true);
+    const s2 = await f.command("sync");
+    expect(s2.kind).toBe("unchanged");
+
+    // Shrink another 50px (cumulative 100px > 60px from the last full capture): must force full re-capture.
+    f.change({ revision: 0, viewport: { width: 1000, height: 700 } }, true);
+    const s3 = await f.command("sync");
+    expect(s3.kind).toBe("baseline");
+    expect(s3.baseline_reason).toBe("structure_changed");
+  });
+
+  it("preserves the live default tab and its target context on background tab_create(active:false)", async () => {
+    const f = await fixture({ sync: false });
+    const session = f.sessions.get("shared")!;
+    const synced = await f.controller.command(
+      { session_id: "shared", action: "sync", control_policy: "target" },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(synced).toMatchObject({ tab_id: 7, control_policy: "target" });
+    const ctxId = (synced as { context_id: string }).context_id;
+
+    // Tab 7 is the current live default tab; creating background tab 8 must keep both
+    // defaultTabs=7 and Tab 7's live control context intact.
+    const bgCreate = await f.controller.run(
+      {
+        id: "tab-create-bg",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://bg.test/", active: false },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(8);
+        return { tab_id: 8, window_id: session.agentWindowId, url: "https://bg.test/" };
+      },
+    );
+    expect(bgCreate).toMatchObject({ tab_id: 8 });
+    expect(f.controller.enabled(8)).toBe(true);
+
+    // An omitted-tab_id click using Tab 7's pre-create target context must succeed on Tab 7
+    // (never failing with `control_context_invalid` or routing to background tab 8).
+    const obsId = (synced as { observation_id: string }).observation_id;
+    let clickedTabId: number | undefined;
+    const clickReq = {
+      id: "click-omitted-tab",
+      method: "tool.click" as const,
+      params: { session_id: "shared", context_id: ctxId, observation_id: obsId },
+    };
+    const clickRes = await f.controller.run(clickReq, f.cdp, f.abort.signal, async () => {
+      clickedTabId = (clickReq.params as { tab_id?: number }).tab_id;
+      return { tab_id: clickedTabId, ok: true };
+    });
+    expect(clickRes).toMatchObject({ tab_id: 7, ok: true });
+    expect(clickedTabId).toBe(7);
+
+    // Foreground tab_create (default active: true) switches the default tab to 9.
+    const fgCreate = await f.controller.run(
+      {
+        id: "tab-create-fg",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://fg.test/" },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(9);
+        return { tab_id: 9, window_id: session.agentWindowId, url: "https://fg.test/" };
+      },
+    );
+    expect(fgCreate).toMatchObject({ tab_id: 9 });
+    expect(
+      (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
+    ).toBe(9);
+
+    // When the current default tab (9) is closed, a subsequent background tab_create(active:false)
+    // adopts the new tab (10) to match daemon `scopes.active_tab_id.is_none()`.
+    f.sessions.forgetClosedTab(9);
+    f.controller.releaseTab(9);
+    const recoverCreate = await f.controller.run(
+      {
+        id: "tab-create-recover",
+        method: "tool.tab_create",
+        params: { session_id: "shared", url: "https://recover.test/", active: false },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => {
+        session.agentCreatedTabs.add(10);
+        return { tab_id: 10, window_id: session.agentWindowId, url: "https://recover.test/" };
+      },
+    );
+    expect(recoverCreate).toMatchObject({ tab_id: 10 });
+    expect(
+      (f.controller as unknown as { defaultTabs: Map<string, number> }).defaultTabs.get("shared"),
+    ).toBe(10);
+  });
+
+  it("forwards default 8s frame reply budget for sync and non-navigation actions when timeout_ms is omitted", async () => {
+    const f = await fixture();
+    f.readFrames.mockClear();
+    const synced = (await f.controller.command(
+      { session_id: "shared", tab_id: 7, action: "sync" },
+      f.cdp,
+      f.abort.signal,
+    )) as { context_id?: string };
+    const syncCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(syncCall?.[5]).toBeGreaterThanOrEqual(7500);
+    expect(syncCall?.[5]).toBeLessThanOrEqual(8000);
+
+    f.readFrames.mockClear();
+    const res = await f.controller.run(
+      {
+        id: "default-action-budget",
+        method: "tool.click",
+        params: {
+          session_id: "shared",
+          tab_id: 7,
+          context_id: synced.context_id,
+          selector: "#btn",
+        },
+      },
+      f.cdp,
+      f.abort.signal,
+      async (cdp) => {
+        await cdp.send(7, "Input.dispatchMouseEvent", { type: "mousePressed", x: 1, y: 1 });
+        return { clicked: true, tab_id: 7 };
+      },
+    );
+    expect(res).toMatchObject({ clicked: true });
+    const actionCall = (f.readFrames.mock.calls as unknown[][])[0];
+    expect(actionCall?.[5]).toBe(8000);
+  });
+
+  it("reports isUserHeld across hold, resume, stopSession, and session release", async () => {
+    const f = await fixture();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    const rev = f.controller.view(7)!.revision;
+    await f.controller.control(7, rev, "hold");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    const heldRev = f.controller.view(7)!.revision;
+    await f.controller.control(7, heldRev, "resume");
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+
+    f.controller.stopSession("unknown");
+    expect(f.controller.isUserHeld("unknown")).toBe(false);
+
+    f.controller.stopSession("shared");
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    // Closing the stopped controlled tab keeps the session marked user-held until release or syncSessions.
+    f.controller.releaseTab(7);
+    expect(f.controller.isUserHeld("shared")).toBe(true);
+
+    f.sessions.release("shared");
+    f.controller.syncSessions();
+    expect(f.controller.isUserHeld("shared")).toBe(false);
+  });
+
+  it("populates live url and title on cooperate sync and status state views", async () => {
+    const f = await fixture({ url: "https://shop.test/shoes", sync: false });
+    const tab = {
+      id: 7,
+      windowId: 100,
+      active: true,
+      url: "https://shop.test/shoes",
+      title: "Shoes — OneStopShop",
+      pendingUrl: undefined as string | undefined,
+    };
+    vi.stubGlobal("chrome", { tabs: { get: async () => tab, query: async () => [tab] } });
+    f.change({ url: "https://shop.test/shoes?page=2" });
+
+    const synced = await f.command("sync");
+    expect(validateToolResult("tool.cooperate", synced)).toBeUndefined();
+    expect(synced.state).toMatchObject({
+      mode: "ready",
+      url: "https://shop.test/shoes?page=2",
+      title: "Shoes — OneStopShop",
+    });
+
+    const status = await f.command("status");
+    expect(validateToolResult("tool.cooperate", status)).toBeUndefined();
+    expect(status.state).toMatchObject({
+      url: "https://shop.test/shoes?page=2",
+      title: "Shoes — OneStopShop",
+    });
+  });
+
+  it("refuses unowned user tabs with agent_window_scope instead of cooperation_sync_required", async () => {
+    const f = await fixture();
+    const userTab = { id: 99, windowId: 1, active: true, url: "https://user.test/" };
+    vi.stubGlobal("chrome", {
+      tabs: {
+        get: async (id: number) => (id === 99 ? userTab : f.tab),
+        query: async () => [f.tab, userTab],
+      },
+    });
+
+    const syncRes = await f.controller.command(
+      { session_id: "shared", action: "sync", tab_id: 99 },
+      f.cdp,
+      f.abort.signal,
+    );
+    expect(syncRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const selectRes = await f.controller.run(
+      { id: "sel", method: "tool.tab_select", params: { session_id: "shared", tab_id: 99 } },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ tab_id: 99 }),
+    );
+    expect(selectRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const clickRes = await f.controller.run(
+      { id: "clk", method: "tool.click", params: { session_id: "shared", tab_id: 99 } },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ tab_id: 99 }),
+    );
+    expect(clickRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
+
+    const helpRes = await f.controller.run(
+      {
+        id: "hlp",
+        method: "tool.request_help",
+        params: { session_id: "shared", tab_id: 99, prompt: "Help" },
+      },
+      f.cdp,
+      f.abort.signal,
+      async () => ({ outcome: "continued" }),
+    );
+    expect(helpRes).toMatchObject({
+      code: "permission_denied",
+      data: { reason: "agent_window_scope", effect_state: "none" },
+    });
   });
 });

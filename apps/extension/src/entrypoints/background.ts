@@ -1,14 +1,22 @@
 import { i18n } from "@browser-skill/i18n";
 import { ChromiumCdp } from "@/browser-driver/chromium-cdp";
+import { FirefoxCdpDriver } from "@/browser-driver/firefox-cdp-shim";
+import { FirefoxBidiBackend } from "@/browser-driver/firefox-cdp-shim/bidi-backend";
 import { attachCooperation } from "@/cooperation/browser-bridge";
 import { LocalDebugArchive } from "@/debug/archive";
 import { attachDebugBridge } from "@/debug/bridge";
 import { DebugManager } from "@/debug/manager";
 import { getAuditEnabled } from "@/lib/audit";
 import { attachAuditBridge } from "@/lib/audit-bridge";
+import { isFirefoxRuntime, supportsNotificationButtons } from "@/lib/browser-runtime";
 import { ConnectionController } from "@/lib/connection-controller";
 import { watchDaemonConnection } from "@/lib/daemon-connection-preference";
 import { attachDaemonUpgradeNotice } from "@/lib/daemon-upgrade-notice";
+import {
+  attachFirefoxEnhanceBridge,
+  FIREFOX_ENHANCE_BRIDGE_METHODS,
+} from "@/lib/firefox-enhance-bridge";
+import { ensureFirefoxSitePermissionsPrompt } from "@/lib/firefox-onboarding";
 import { startHeartbeat } from "@/lib/heartbeat";
 import {
   getConnectionEnabled,
@@ -47,7 +55,12 @@ import { attachUiChannel } from "@/lib/ui-channel";
 import { attachLongScreenshot } from "@/long-screenshot/background";
 import { createDisconnectCleanup } from "@/session-manager/disconnect-cleanup";
 import { attachSessionEventHandler } from "@/session-manager/event-handler";
-import { isAgentControlledTab, SessionManager } from "@/session-manager/manager";
+import {
+  isAgentControlledTab,
+  type SessionContext,
+  SessionManager,
+} from "@/session-manager/manager";
+import { RefStore } from "@/session-manager/ref-store";
 import { AgentWindowRouting } from "@/session-manager/window-routing";
 import {
   attachBorrowNotificationButtonHandler,
@@ -73,13 +86,19 @@ import {
   type RecordRuntimeDeps,
   subscribeActiveRecordings,
 } from "@/tools/record";
-import { cdpBlockedUrlReason, chromeTabsApi } from "@/tools/shared";
-import { chromeTabMutationApi } from "@/tools/tabs";
-import { detectBrowserMeta } from "@/transport/handshake";
+import {
+  cdpBlockedUrlReason,
+  chromeTabsApi,
+  evictSessionCdpRunner,
+  isRpcError,
+} from "@/tools/shared";
+import { chromeTabMutationApi, returnBorrowedTab } from "@/tools/tabs";
+import { detectBrowserMeta, detectBrowserMetaAsync } from "@/transport/handshake";
 import { createLocalAuthenticator } from "@/transport/local-auth";
 import { watchRemoteAuthorization } from "@/transport/remote-authorization";
 import { type RemoteEndpoint, remoteSocket } from "@/transport/remote-endpoint";
 import type { Transport } from "@/transport/transport";
+import { isEventFrame } from "@/transport/types";
 import { WSTransport } from "@/transport/ws-transport";
 import { attachVideoBridge } from "@/video/bridge";
 import { browserVideoHost } from "@/video/host";
@@ -134,7 +153,10 @@ export default defineBackground(() => {
     },
     onSessionReleased: (ctx) => {
       dispatcher.cancelSession(ctx.sessionId);
+      void dispatcher.releaseHoverForSession(ctx.sessionId).catch(() => {});
+      void dispatcher.releaseScreenshotExports(ctx.sessionId).catch(() => {});
       cooperation.release(ctx.sessionId);
+      evictSessionCdpRunner(cdp, ctx.sessionId);
       debug.releaseSession(ctx.sessionId);
       void video.stopSession(ctx.sessionId).catch(() => {});
       clearRecordingForSession(ctx.sessionId, recordDeps);
@@ -146,6 +168,8 @@ export default defineBackground(() => {
   const cooperation = attachCooperation(
     sessions,
     (tabId) => {
+      // A hand-back can happen after the last tabs.onUpdated for an external link.
+      windowRouting.resumeDeferred();
       void chrome.tabs
         .get(tabId)
         .then((tab) => pushOverlayStateForTab(tabId, tab.windowId))
@@ -165,38 +189,91 @@ export default defineBackground(() => {
       void ensureOverlayInjected(details.tabId, { documentId: details.documentId });
     },
   );
-  // Default collaboration is always present; only explicit help or recording
-  // suspends routing of unrelated tabs out of the task window.
+  // Default collaboration is always present; explicit help, recording, or user-held
+  // control suspends routing of unrelated tabs out of the task window.
   const windowRouting = new AgentWindowRouting(
     sessions,
     chrome,
     (id) => hasActiveHelp(id) || hasActiveRecording(id),
+    (id) => cooperation.isUserHeld(id),
   );
   attachLongScreenshot({
     isTabBusy: (tabId) => sessions.list().some((session) => isAgentControlledTab(session, tabId)),
   });
   attachAuditBridge(controller, transport);
-  const cdp = new ChromiumCdp(undefined, {
-    onDocumentChanged: (tabId) => {
+  const firefox = isFirefoxRuntime();
+  const firefoxBidi = firefox ? new FirefoxBidiBackend(transport) : undefined;
+  const cdpHooks = {
+    onDocumentChanged: (tabId: number) => {
       sessions.invalidateTabRefs(tabId);
       cooperation.invalidate(tabId);
     },
-    onRouteChanged: (tabId, url) => {
+    onRouteChanged: (tabId: number, url?: string) => {
       cooperation.invalidateRoute(tabId, url);
     },
-    onChildFramesInvalidated: (tabId, staleFrameIds) => {
+    onChildFramesInvalidated: (tabId: number, staleFrameIds: ReadonlySet<string>) => {
       sessions.invalidateTabChildFrames(tabId, staleFrameIds);
       cooperation.invalidateChildFrames(tabId);
     },
-    onSoftDetached: (tabId) => {
+    onSoftDetached: (tabId: number) => {
       cooperation.markAccessibilityNeedsEnable(tabId);
     },
-    canControlDialog: async (tabId) => {
+    canControlDialog: async (tabId: number) => {
       const tab = await chrome.tabs.get(tabId);
       const session = sessions.findByWindowId(tab.windowId);
       return session !== null && isAgentControlledTab(session, tabId);
     },
-  });
+  };
+  const cdp = firefox
+    ? new FirefoxCdpDriver({
+        bidi: firefoxBidi,
+        onDocumentChanged: cdpHooks.onDocumentChanged,
+        onRouteChanged: cdpHooks.onRouteChanged,
+        onChildFramesInvalidated: cdpHooks.onChildFramesInvalidated,
+        canControlDialog: cdpHooks.canControlDialog,
+      })
+    : new ChromiumCdp(undefined, cdpHooks);
+  if (firefoxBidi) {
+    const firefoxCdp = cdp as FirefoxCdpDriver;
+    const applyEnhancedState = (enhanced: boolean, bidiMode: string | null) => {
+      const wasEnhanced = firefoxBidi.isEnhanced();
+      firefoxBidi.setEnhancedState(enhanced, bidiMode);
+      if (enhanced && !wasEnhanced) {
+        void firefoxCdp.onEnhancedModeActivated().catch(() => {});
+      }
+    };
+    attachFirefoxEnhanceBridge(transport, sessions, {
+      onSessionTabRestored: (sessionId, tabId) => cdp.trackSessionTab?.(sessionId, tabId),
+      onSessionsChanged: onOverlaySessionStateChanged,
+    });
+    // Sync enhanced state from `snap.handshake` only when a new handshake arrives or
+    // the connection drops so unrelated `ConnectionController` updates never clobber
+    // a live `browser.enhance_progress` transition with an older `Recovering` handshake.
+    let lastHandshake: unknown = undefined;
+    controller.subscribe((snap) => {
+      const connected = snap.state === "connected" || snap.state === "version_skew";
+      if (!connected) {
+        lastHandshake = null;
+        applyEnhancedState(false, null);
+        return;
+      }
+      if (snap.handshake === lastHandshake) return;
+      lastHandshake = snap.handshake;
+      const hs = snap.handshake as { enhanced?: boolean; bidi_mode?: string } | null;
+      applyEnhancedState(hs?.enhanced === true, hs?.bidi_mode ?? null);
+    });
+    transport.onMessage((frame) => {
+      if (isEventFrame(frame) && frame.event === "browser.enhance_progress") {
+        const payload = frame.payload as { state?: string; detail?: string | null } | undefined;
+        const isEnhanced =
+          payload?.state === "enhanced" || payload?.state === "unexpected_enhanced";
+        applyEnhancedState(
+          isEnhanced,
+          isEnhanced ? (payload?.detail ?? "restart_remote_agent") : null,
+        );
+      }
+    });
+  }
   const debug = new DebugManager(sessions, cdp, chrome.tabs, Date.now, new LocalDebugArchive());
   attachDebugBridge(sessions, debug);
   const videoHost = browserVideoHost;
@@ -257,33 +334,40 @@ export default defineBackground(() => {
   chrome.webNavigation.onBeforeNavigate.addListener((details) => {
     if (details.frameId !== 0) return;
     if (cdpBlockedUrlReason(details.url))
-      void video.stopTab(details.tabId, "capture_failed").catch(() => {});
-    else void video.navigationStarted(details.tabId, details.timeStamp).catch(() => {});
+      void video.stopTab(details.tabId, "capture_failed")?.catch(() => {});
+    else void video.navigationStarted(details.tabId, details.timeStamp)?.catch(() => {});
   });
   chrome.webNavigation.onCompleted.addListener((details) => {
     if (details.frameId === 0)
-      void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
+      void video.navigationSettled(details.tabId, details.timeStamp)?.catch(() => {});
   });
   chrome.webNavigation.onErrorOccurred.addListener((details) => {
     if (details.frameId === 0)
-      void video.navigationSettled(details.tabId, details.timeStamp).catch(() => {});
+      void video.navigationSettled(details.tabId, details.timeStamp)?.catch(() => {});
   });
-  chrome.debugger.onDetach.addListener((source) => {
-    if (source.tabId !== undefined) debug.stopTab(source.tabId, "debugger_detached");
-    if (source.tabId !== undefined)
-      void video.stopTab(source.tabId, "debugger_detached").catch(() => {});
-  });
+  if (typeof chrome.debugger?.onDetach?.addListener === "function") {
+    chrome.debugger.onDetach.addListener((source) => {
+      if (source.tabId !== undefined) debug.stopTab(source.tabId, "debugger_detached");
+      if (source.tabId !== undefined)
+        void video.stopTab(source.tabId, "debugger_detached")?.catch(() => {});
+    });
+  }
+  // On Firefox (Plan B / D10), never register `<all_urls>` dynamic content scripts;
+  // controlled tabs receive `cooperation.js` and `record-frame.js` per-tab on demand.
   const runtimeScripts = new RuntimeContentScriptCoordinator({
-    liveSessions: () => sessions.list().length,
-    activeRecordings: () => activeRecordingCount() ?? 0,
+    liveSessions: () => (firefox ? 0 : sessions.list().length),
+    activeRecordings: () => (firefox ? 0 : (activeRecordingCount() ?? 0)),
   });
-  subscribeActiveRecordings?.(() => runtimeScripts.sync());
+  subscribeActiveRecordings?.(() => {
+    windowRouting.resumeDeferred();
+    return runtimeScripts.sync();
+  });
   const popupSnapshotRefreshers = new Set<() => void>();
   const controlModes = new Map<string, OverlayMode>();
   const minimizedControlSessions = new Set<string>();
 
   attachLocalPairing(controller, transport);
-  watchRemoteAuthorization();
+  watchRemoteAuthorization({ onAuthorized: () => transport.resetAuthenticationBackoff() });
   const daemonPort = watchDaemonConnection(
     (url, remote) => {
       const key = JSON.stringify([remote ? "remote" : "local", url, remote?.deviceId ?? null]);
@@ -297,6 +381,7 @@ export default defineBackground(() => {
         remoteEndpoint.url === remote.url
       ) {
         remoteEndpoint = remote;
+        transport.resetAuthenticationBackoff();
         return;
       }
       // Connection identity is public metadata. Credential rotation updates the
@@ -304,6 +389,7 @@ export default defineBackground(() => {
       void controller.reconfigureTransport(key, () => {
         connectionPreferenceValid = true;
         remoteEndpoint = remote;
+        transport.resetAuthenticationBackoff();
         transport.setUrl(url);
       });
     },
@@ -373,16 +459,42 @@ export default defineBackground(() => {
     return ctx !== null && isAgentControlledTab(ctx, tabId);
   }
 
-  async function pushOverlayStateForTab(tabId: number, windowId?: number): Promise<void> {
+  const OVERLAY_MESSAGE_TIMEOUT_MS = 1_000;
+  const inflightOverlayPushes = new Map<number, Promise<void>>();
+  const queuedOverlayPushes = new Map<number, number | undefined>();
+
+  async function runOverlayPushForTab(tabId: number, windowId?: number): Promise<void> {
     if (isControlledTabInWindow(tabId, windowId)) {
       await ensureOverlayInjected(tabId);
     }
     const state = overlayStateForTab(tabId, windowId);
     try {
-      await sendTabMessageBounded(tabId, state);
+      await sendTabMessageBounded(tabId, state, OVERLAY_MESSAGE_TIMEOUT_MS, { frameId: 0 });
     } catch {
       // Restricted pages and uninjected free tabs cannot receive messages.
     }
+  }
+
+  function pushOverlayStateForTab(tabId: number, windowId?: number): Promise<void> {
+    if (inflightOverlayPushes.has(tabId)) {
+      queuedOverlayPushes.set(tabId, windowId);
+      return inflightOverlayPushes.get(tabId)!;
+    }
+    const run = (async () => {
+      try {
+        let nextWindowId = windowId;
+        while (true) {
+          await runOverlayPushForTab(tabId, nextWindowId);
+          if (!queuedOverlayPushes.has(tabId)) break;
+          nextWindowId = queuedOverlayPushes.get(tabId);
+          queuedOverlayPushes.delete(tabId);
+        }
+      } finally {
+        inflightOverlayPushes.delete(tabId);
+      }
+    })();
+    inflightOverlayPushes.set(tabId, run);
+    return run;
   }
 
   async function pushOverlayStateForWindow(windowId: number): Promise<void> {
@@ -465,13 +577,61 @@ export default defineBackground(() => {
   });
   chrome.tabs.onRemoved.addListener((tabId, removeInfo) => {
     forgetOverlayInjectedTab(tabId);
+    queuedOverlayPushes.delete(tabId);
     void video.stopTab(tabId, "tab_closed").catch(() => {});
     debug.stopTab(tabId, "tab_closed");
-    sessions.forgetClosedTab(tabId, { isWindowClosing: removeInfo.isWindowClosing });
+    const closedSessions = sessions.forgetClosedTab(tabId, {
+      isWindowClosing: removeInfo.isWindowClosing,
+    });
     cdp.forgetClosedTab?.(tabId);
     dispatcher.forgetClosedTab(tabId);
     clearObserveIdentityStreaksForTab(tabId);
     debug.sync();
+    if (!removeInfo.isWindowClosing) {
+      for (const sessionId of closedSessions) {
+        try {
+          transport.send({
+            event: "session.tab_closed",
+            payload: { session_id: sessionId, tab_id: tabId },
+          });
+        } catch (err) {
+          console.debug("[browser-skill] failed to send session.tab_closed", err);
+        }
+      }
+    }
+  });
+  chrome.tabs.onReplaced?.addListener((addedTabId, removedTabId) => {
+    forgetOverlayInjectedTab(removedTabId);
+    queuedOverlayPushes.delete(removedTabId);
+    const replacedSessions = sessions.replaceTab(addedTabId, removedTabId);
+    windowRouting.handleTabReplaced(addedTabId, removedTabId);
+    cdp.replaceTab(addedTabId, removedTabId);
+    cooperation.replaceTab(addedTabId, removedTabId);
+    dispatcher.forgetClosedTab(removedTabId);
+    void video.stopTab(removedTabId, "tab_closed").catch(() => {});
+    debug.stopTab(removedTabId, "tab_closed");
+    clearObserveIdentityStreaksForTab(removedTabId);
+    debug.sync();
+    for (const ctx of replacedSessions) {
+      try {
+        transport.send({
+          event: "session.tab_replaced",
+          payload: {
+            session_id: ctx.sessionId,
+            removed_tab_id: removedTabId,
+            added_tab_id: addedTabId,
+          },
+        });
+      } catch (err) {
+        console.debug("[browser-skill] failed to send session.tab_replaced", err);
+      }
+    }
+    if (replacedSessions.length > 0) {
+      void chrome.tabs
+        .get(addedTabId)
+        .then((tab) => pushOverlayStateForTab(addedTabId, tab.windowId))
+        .catch(() => {});
+    }
   });
   // Reconcile dynamic Tier B content-script registrations on SW startup so
   // idle browser startups always begin with zero registered content scripts.
@@ -481,16 +641,21 @@ export default defineBackground(() => {
     cdp,
     frameCoordinator: recordFrameCoordinator,
     sendToTab: (tabId: number, msg: Parameters<typeof chrome.tabs.sendMessage>[1]) =>
-      sendTabMessageBounded(tabId, msg),
+      sendTabMessageBounded(tabId, msg, undefined, { frameId: 0 }),
     bypassOverlay: async (tabId: number, enabled: boolean) => {
       if (enabled) {
         await ensureOverlayInjected(tabId);
       }
       try {
-        await sendTabMessageBounded(tabId, {
-          type: OVERLAY_AUTOMATION_BYPASS,
-          enabled,
-        });
+        await sendTabMessageBounded(
+          tabId,
+          {
+            type: OVERLAY_AUTOMATION_BYPASS,
+            enabled,
+          },
+          OVERLAY_MESSAGE_TIMEOUT_MS,
+          { frameId: 0 },
+        );
       } catch {
         // Content script may be unavailable on restricted pages.
       }
@@ -498,6 +663,19 @@ export default defineBackground(() => {
   } satisfies RecordRuntimeDeps;
   const cleanupAfterDisconnect = createDisconnectCleanup({
     manager: sessions,
+    cancelAll: () => dispatcher.beginDisconnectCleanup(),
+    awaitPendingStarts: () => dispatcher.awaitPendingStarts(),
+    cancelSession: (sessionId) => dispatcher.cancelSession(sessionId),
+    awaitSessionCancelled: (sessionId) => dispatcher.awaitSessionCancelled(sessionId),
+    releaseHover: (sessionId) => dispatcher.releaseHoverForSession(sessionId),
+    onSessionStopped: async (sessionId) => {
+      await video.stopSession(sessionId).catch(() => {});
+      debug.releaseSession(sessionId);
+      await dispatcher.releaseScreenshotExports(sessionId);
+      cooperation.release(sessionId);
+      clearObserveIdentityStreaksForSession(sessionId);
+      evictSessionCdpRunner(cdp, sessionId);
+    },
     // Same contract as the dispatcher's `tool.session_stop`: without these
     // deps the agent-tab cleanup and the window-release path are dead code.
     sessionStopDeps: {
@@ -513,14 +691,23 @@ export default defineBackground(() => {
   attachRecordFinishListener(recordDeps);
   attachRecordQueryListener(recordDeps);
 
+  let lastInteractionPolicy = interactionPolicy(interactionPreferences.get());
   interactionPreferences.subscribe((preferences) => {
+    const nextPolicy = interactionPolicy(preferences);
+    if (
+      nextPolicy.borrow_confirmation === lastInteractionPolicy.borrow_confirmation &&
+      nextPolicy.request_help === lastInteractionPolicy.request_help
+    ) {
+      return;
+    }
+    lastInteractionPolicy = nextPolicy;
     for (const ctx of sessions.list()) {
       try {
         transport.send({
           event: "session.interaction_changed",
           payload: {
             session_id: ctx.sessionId,
-            interaction: interactionPolicy(preferences),
+            interaction: nextPolicy,
           },
         });
       } catch {
@@ -540,6 +727,7 @@ export default defineBackground(() => {
     recording: recordDeps,
     onSessionsChanged: onOverlaySessionStateChanged,
     onBrowserControlResumed,
+    externalRequestMethods: firefoxBidi ? FIREFOX_ENHANCE_BRIDGE_METHODS : undefined,
     onAgentTabClaimed: (tabId, windowId) => {
       void injectCooperationAllFrames(tabId)
         .catch(() => {})
@@ -590,11 +778,14 @@ export default defineBackground(() => {
   // script was missing (extension just reloaded, page in BFCache, etc.).
   // Without this listener those button clicks would land nowhere and the
   // request would only resolve via the fail-closed background timeout.
-  if (typeof chrome.notifications?.onButtonClicked?.addListener === "function") {
+  if (
+    supportsNotificationButtons() &&
+    typeof chrome.notifications?.onButtonClicked?.addListener === "function"
+  ) {
     attachBorrowNotificationButtonHandler({
       onButtonClicked: chrome.notifications.onButtonClicked,
     });
-  } else {
+  } else if (supportsNotificationButtons()) {
     console.warn(
       "[browser-skill] chrome.notifications.onButtonClicked unavailable; borrow Allow/Deny buttons will be inactive",
     );
@@ -606,6 +797,14 @@ export default defineBackground(() => {
   // daemon also uses these beats to reap a silently-dead browser.
   const heartbeat = startHeartbeat({
     send: (frame) => transport.send(frame),
+    onBeat: firefox
+      ? () => {
+          // Firefox MV3 event pages do not reset their 30s idle timer on WebSocket
+          // traffic alone; issue a cheap WebExtension API call on each 20s beat to
+          // keep the daemon socket alive without 60s periodic disconnect churn.
+          void chrome.runtime?.getPlatformInfo?.().catch(() => {});
+        }
+      : undefined,
     onActiveChange: (cb) =>
       controller.subscribe((snap) =>
         cb(snap.state === "connected" || snap.state === "version_skew"),
@@ -621,6 +820,12 @@ export default defineBackground(() => {
   startKeepalive({
     transport,
     requestConnect: () => controller.requestConnect(),
+    // A live socket without a completed handshake still needs a retry: the
+    // transport reports "connected" while the controller is "disconnected".
+    isConnected: () => {
+      const { state } = controller.snapshot();
+      return state === "connected" || state === "version_skew";
+    },
     onConnectedTick: () => {
       const { state } = controller.snapshot();
       if (state === "connected" || state === "version_skew") {
@@ -650,13 +855,51 @@ export default defineBackground(() => {
   }
 
   void (async () => {
+    // A transient storage failure at cold start must not abort this IIFE:
+    // controller.attach() below would never run and `ready` would stay false.
     const [connectionEnabled, , auditEnabled] = await Promise.all([
-      getConnectionEnabled(),
+      getConnectionEnabled().catch((err) => {
+        console.warn("[browser-skill] connection preference unavailable", err);
+        return true;
+      }),
       daemonPort.ready,
-      getAuditEnabled(),
+      getAuditEnabled().catch((err) => {
+        console.warn("[browser-skill] audit preference unavailable", err);
+        return false;
+      }),
     ]);
+    await cdp
+      .reconcileOrphanedAttachments((tabId) => sessions.findControllingSession(tabId) !== null)
+      .catch((err) => console.warn("[browser-skill] orphan debugger reconciliation failed", err));
+    const orphanContexts = new Map<number, SessionContext>();
+    await sessions
+      .reapOrphanAgentWindows({
+        returnBorrowedTab: async (windowId, borrowed, entry, orphanWindowIds) => {
+          let orphanCtx = orphanContexts.get(windowId);
+          if (!orphanCtx) {
+            orphanCtx = {
+              sessionId: entry.sessionId ?? `orphan-${windowId}`,
+              agentWindowId: windowId,
+              refStore: new RefStore(),
+              borrowedTabs: new Map((entry.borrowedTabs ?? []).map((item) => [item.tabId, item])),
+              agentCreatedTabs: new Set(entry.ownedTabIds),
+              createdAtMs: entry.updatedAtMs,
+            };
+            orphanContexts.set(windowId, orphanCtx);
+          }
+          const outcome = await returnBorrowedTab(orphanCtx, borrowed.tabId, {
+            tabs: chromeTabMutationApi,
+            tabsQuery: chromeTabsApi,
+            isAgentWindowId: (id) => sessions.isTrackedAgentWindow(id) || orphanWindowIds.has(id),
+          });
+          if (!isRpcError(outcome)) orphanCtx.borrowedTabs.delete(borrowed.tabId);
+          return !isRpcError(outcome);
+        },
+      })
+      .catch((err) => console.warn("[browser-skill] orphan window reap failed", err));
     controller.setAuditEnabled(auditEnabled);
     const cleanup = async () => {
+      dispatcher.beginDisconnectCleanup();
       await video
         .disconnect()
         .catch((error) => console.warn("Video finalization failed during disconnect", error));
@@ -668,11 +911,14 @@ export default defineBackground(() => {
         );
       }
     };
-    await controller.attach(transport, detectBrowserMeta(), connectionEnabled, {
+    const browserMeta = firefox ? await detectBrowserMetaAsync() : detectBrowserMeta();
+    if (firefox) {
+      void ensureFirefoxSitePermissionsPrompt();
+    }
+    await controller.attach(transport, browserMeta, connectionEnabled, {
       beforeDisconnect: cleanup,
       onDisconnected: cleanup,
     });
-    await sessions.reapOrphanAgentWindows();
   })().catch((err) => {
     console.error("[browser-skill] controller failed to attach", err);
   });
@@ -752,6 +998,11 @@ export default defineBackground(() => {
       post({ kind: "snapshot", data: { ...snap, sessionCount: sessions.list().length } });
     });
     popupSnapshotRefreshers.add(postSnapshot);
+    // Opening the popup is an explicit "is it alive?" action; try a reconnect
+    // now instead of waiting up to 30s for the next alarm tick.
+    if (controller.isConnectionEnabled && !controller.snapshot().daemonUpgradeRequired) {
+      controller.requestConnect();
+    }
     connection.onMessage.addListener((raw: unknown) => {
       const msg = raw as PopupOutbound;
       if (msg && typeof msg === "object" && "kind" in msg) {

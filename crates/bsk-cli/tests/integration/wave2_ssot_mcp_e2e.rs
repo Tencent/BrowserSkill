@@ -739,7 +739,7 @@ async fn wave2_full_chain_ssot_mcp_parity_and_counterexamples() {
         ResponseBody::Ok(v) => serde_json::from_value(v).unwrap(),
         ResponseBody::Err(e) => panic!("2.0 handshake failed: {e:?}"),
     };
-    assert_eq!(hs_result.protocol_version, "2.0");
+    assert_eq!(hs_result.protocol_version, PROTOCOL_VERSION);
     assert_eq!(hs_result.min_compatible_protocol.as_deref(), Some("2.0"));
 
     // Enable operation audit over WS (`AuditRequestParams` -> `AuditRequestResult::Configure`)

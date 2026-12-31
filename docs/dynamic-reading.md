@@ -114,10 +114,9 @@ CLI and MCP share `ClientContext` and protocol `"2.0"` guarantees; peers below `
 fail handshake/request checks before forwarding this method.
 There is no downgrade to evaluate, no whitelist and no implicit resync/replay.
 
-`bsk plan` is not part of the 0.4.2 release. The plan client on main is
-tested against this daemon: each action reaches the same extension guards;
+`bsk plan` (`bsk_plan` in MCP) shares the same daemon and extension guards: each
+step checks its target, control context, and `expect` conditions independently, and
 a supplementary read never supplies a replacement context or weakens `expect`.
-No plan implementation is copied into this fix.
 
 For measured results and untested boundaries, see the
 [validation record](dynamic-reading-validation.md).

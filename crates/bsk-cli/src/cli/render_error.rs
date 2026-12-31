@@ -61,6 +61,56 @@ const fn info(
     }
 }
 
+/// Longest quoted value kept on the `observed:` diagnostic line, so a derived
+/// name from a whole subtree cannot flood the human error output.
+const OBSERVED_VALUE_LIMIT: usize = 160;
+
+/// One-line human diagnostic for the structured difference an evidence refusal
+/// carries as `data.observed_change` / `data.observed_changes`. JSON and MCP
+/// callers already receive those fields; the human renderer prints this line so
+/// the agent can see which part, node or field changed instead of only the
+/// generic "observed content changed" sentence.
+pub fn observed_change_line(data: &serde_json::Value) -> Option<String> {
+    let change = data.get("observed_change")?.as_object()?;
+    let mut fields = Vec::new();
+    for key in ["part", "change", "scope", "phase"] {
+        if let Some(value) = change.get(key).and_then(serde_json::Value::as_str) {
+            fields.push(format!("{key}={value}"));
+        }
+    }
+    for key in ["role", "name", "field", "before", "after"] {
+        if let Some(value) = change.get(key).and_then(serde_json::Value::as_str)
+            && !value.is_empty()
+        {
+            fields.push(format!("{key}={}", quote_observed(value)));
+        }
+    }
+    if fields.is_empty() {
+        return None;
+    }
+    let mut line = format!("observed: {}", fields.join(" "));
+    if let Some(summary) = data.get("observed_changes") {
+        let mut counts = Vec::new();
+        for key in ["changed", "added", "removed"] {
+            if let Some(count) = summary.get(key).and_then(serde_json::Value::as_u64) {
+                counts.push(format!("{key}={count}"));
+            }
+        }
+        if !counts.is_empty() {
+            line.push_str(&format!(" ({})", counts.join(" ")));
+        }
+    }
+    Some(line)
+}
+
+fn quote_observed(value: &str) -> String {
+    let mut shown: String = value.chars().take(OBSERVED_VALUE_LIMIT).collect();
+    if value.chars().count() > OBSERVED_VALUE_LIMIT {
+        shown.push('…');
+    }
+    serde_json::to_string(&shown).unwrap_or_else(|_| "\"\"".to_string())
+}
+
 /// Look up the rendering info for a given error code.
 pub fn info_for(code: ErrorCode) -> RenderInfo {
     match code {
@@ -70,7 +120,7 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "inspect `bsk dialog status --session <id> --json`; decide with dialog accept/dismiss, then retrieve the ORIGINAL result with `bsk operation await <operation-id> --session <id> --json`. Do not repeat the original action.",
             ),
             Some(
-                "call bsk_assist(action='dialog_status', session_id=...), decide with dialog_accept or dialog_dismiss, then retrieve the ORIGINAL result with bsk_assist(action='operation_await', operation_id=..., session_id=...). Do not repeat the original action.",
+                "call bsk_assist(action='dialog_status', session=...), decide with bsk_assist(action='dialog_accept', dialog_id=..., session=...) or bsk_assist(action='dialog_dismiss', dialog_id=..., session=...), then retrieve the ORIGINAL result with bsk_assist(action='operation_await', operation_id=..., session=...). Do not repeat the original action.",
             ),
             6,
         ),
@@ -84,13 +134,53 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
             ),
             1,
         ),
+        ErrorCode::EnhancedModeRequired => info(
+            "this operation requires Firefox enhanced mode (WebDriver BiDi)",
+            Some(
+                "run `bsk browser enhance --wait` (or wait for the pending confirmation prompt) and then re-observe before retrying",
+            ),
+            Some(
+                "this capability requires Firefox enhanced mode; call bsk_session(action='browser_enhance', wait=true) or ask the user to approve the restart prompt, then re-observe before retrying",
+            ),
+            1,
+        ),
+        ErrorCode::RestartBlocked => info(
+            "Firefox did not exit cleanly before entering enhanced mode",
+            Some(
+                "dismiss any open leave-page or download confirmation dialog in Firefox and retry `bsk browser enhance --wait`",
+            ),
+            Some(
+                "Firefox exit was blocked by an open dialog; ask the user to save/dismiss prompts in Firefox and retry",
+            ),
+            3,
+        ),
+        ErrorCode::EnhanceUnsupported => info(
+            "Firefox enhanced mode is not supported in this environment",
+            Some(
+                "check error data.reason (e.g. permanent private browsing, Snap/Flatpak sandbox, or enterprise RemoteAgent policy)",
+            ),
+            Some(
+                "Firefox enhanced mode is unavailable in this environment; inspect data.reason and continue with standard extension capabilities",
+            ),
+            1,
+        ),
+        ErrorCode::EnhanceFailed => info(
+            "Firefox enhanced mode restart or BiDi connection failed",
+            Some(
+                "check `bsk browser status` and retry `bsk browser enhance --wait`, or restore normal mode with `bsk browser restore-normal`",
+            ),
+            Some(
+                "Firefox enhanced mode failed and rolled back; check browser status before retrying",
+            ),
+            3,
+        ),
         ErrorCode::UnknownMethod => info(
             "daemon does not recognise this RPC method",
             Some(
                 "upgrade both bsk CLI and the browser-skill extension; CLI and daemon may be on mismatched protocol versions",
             ),
             Some(
-                "check bsk_session(action='status'); daemon and extension protocol versions may be out of sync — ask the user to update both to protocol 2.0",
+                "check bsk_session(action='browsers'); daemon and extension protocol versions may be out of sync — ask the user to update both to protocol 2.0",
             ),
             // Design §3.1 maps version / protocol incompatibility to
             // exit 5 and the design notes call out `unknown_method`
@@ -105,7 +195,7 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "check `bsk --version` and the bsk changelog to confirm whether the feature is available",
             ),
             Some(
-                "call bsk_session(action='status') to confirm supported capabilities on this build",
+                "call bsk_session(action='browsers') to confirm connected versions and supported capabilities on this build",
             ),
             1,
         ),
@@ -121,7 +211,7 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "the session, tab, or browser may have stopped; run `bsk session list` / `bsk browsers` to see current state",
             ),
             Some(
-                "the session, tab, or browser may have stopped; call bsk_session(action='list') or bsk_session(action='status') to see current state",
+                "the session, tab, or browser may have stopped; call bsk_session(action='list') or bsk_session(action='browsers') to see current state",
             ),
             1,
         ),
@@ -131,7 +221,7 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "tabs outside an Agent Window must first be borrowed via `bsk tab borrow <tab-id> --session <id>`",
             ),
             Some(
-                "tabs outside an Agent Window must first be borrowed via bsk_tabs(action='borrow', tab_id=..., session_id=...)",
+                "tabs outside an Agent Window must first be borrowed via bsk_tabs(action='borrow', tab_id=..., session=...)",
             ),
             1,
         ),
@@ -161,7 +251,7 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "ensure CLI and daemon protocol versions match — check `protocol version` in `bsk status`",
             ),
             Some(
-                "ensure MCP server and daemon protocol versions match — check bsk_session(action='status')",
+                "ensure MCP server and daemon protocol versions match — check bsk_session(action='browsers')",
             ),
             2,
         ),
@@ -195,7 +285,7 @@ pub fn info_for(code: ErrorCode) -> RenderInfo {
                 "use `--browser <instance_id-or-label>` to target a specific browser (run `bsk browsers` to list online browsers)",
             ),
             Some(
-                "pass browser=<instance_id-or-label> on bsk_session(action='open'|'start') after listing online browsers via bsk_session(action='status')",
+                "pass browser=<instance_id-or-label> on bsk_session(action='open'|'start') after listing online browsers via bsk_session(action='browsers')",
             ),
             1,
         ),
@@ -254,6 +344,24 @@ pub fn reason_info_for_error(
     let detail = data
         .and_then(|d| d.get("component"))
         .and_then(|value| value.as_str());
+    let unsubmitted = data.is_some_and(|d| {
+        d.get("press_sent").and_then(serde_json::Value::as_bool) == Some(false)
+            || d.get("dispatched").and_then(serde_json::Value::as_bool) == Some(false)
+    });
+    let context_valid = data
+        .and_then(|d| d.get("context_valid"))
+        .and_then(serde_json::Value::as_bool);
+    let observation_valid = data
+        .and_then(|d| d.get("observation_valid"))
+        .and_then(serde_json::Value::as_bool);
+    let effect_unknown = data
+        .and_then(|d| d.get("effect_state"))
+        .and_then(serde_json::Value::as_str)
+        == Some("unknown");
+    let agent_nav_obs_optional = data
+        .and_then(|d| d.get("agent_navigation_observation_optional"))
+        .and_then(serde_json::Value::as_bool)
+        == Some(true);
     match (code, reason) {
         (ErrorCode::Unsupported, RpcErrorReason::UnsupportedFeature) => info(
             "a connected component does not support the requested feature",
@@ -274,7 +382,7 @@ pub fn reason_info_for_error(
                     Some("ask the user to upgrade the BrowserSkill extension to protocol 2.0+")
                 }
                 _ => Some(
-                    "call bsk_session(action='status') and ask the user to upgrade both bsk CLI/daemon and extension to protocol 2.0+",
+                    "call bsk_session(action='browsers') and ask the user to upgrade both bsk CLI/daemon and extension to protocol 2.0+",
                 ),
             },
             base.exit_code,
@@ -395,13 +503,63 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
+        (_, RpcErrorReason::EnhanceDeclined) => info(
+            "the user declined restarting Firefox into enhanced mode",
+            Some(
+                "continue with standard extension mode, or ask the user before requesting enhanced mode again",
+            ),
+            Some(
+                "the user declined Firefox enhanced mode; continue with standard extension capabilities",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BrowserRestarted) => info(
+            "element reference or cache expired because Firefox restarted",
+            Some("run `bsk observe` (or `bsk snapshot`) to obtain fresh refs before retrying"),
+            Some(
+                "Firefox restarted and invalidated previous refs; call bsk_observe before retrying",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BrowserRestarting) => info(
+            "operation ended because Firefox is restarting",
+            Some("wait for `bsk browser enhance --wait` to complete, then re-observe"),
+            Some("Firefox is restarting; wait for enhancement to finish and re-observe"),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::DialogBeforeHook) => info(
+            "a JavaScript dialog opened before the page hook attached and blocked the tab",
+            Some(
+                "dismiss the dialog manually in Firefox or switch to enhanced mode via `bsk browser enhance --wait`",
+            ),
+            Some(
+                "an early dialog blocked the page before the hook attached; ask the user to dismiss it or enable Firefox enhanced mode",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::BidiSessionOrphaned) => info(
+            "Firefox enhanced mode BiDi session is orphaned and cannot be reclaimed",
+            Some(
+                "restart Firefox via `bsk browser restore-normal` or `bsk browser enhance --wait`",
+            ),
+            Some(
+                "the previous BiDi session is orphaned; ask the user to restart Firefox via restore-normal or enhance",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::TouchUnsupported) => info(
+            "touch emulation is not supported on Firefox",
+            Some("omit --touch / --max-touch-points when targeting Firefox"),
+            Some("touch emulation is unsupported on Firefox; omit touch overrides"),
+            base.exit_code,
+        ),
         (_, RpcErrorReason::UserMovedTab) => info(
             "the session ended because the user moved a controlled tab out of its Agent Window",
             Some(
                 "all pages were preserved and browser control ended; this session cannot resume. Ask the user before starting a new session or borrowing a page again",
             ),
             Some(
-                "all pages were preserved and browser control ended; this session cannot resume. Ask the user before calling bsk_session(action='open'|'start') or bsk_tabs(action='borrow')",
+                "all pages were preserved and browser control ended; this session cannot resume. Ask the user before calling bsk_session(action='open'|'start') or bsk_tabs(action='borrow', tab_id=...)",
             ),
             base.exit_code,
         ),
@@ -431,7 +589,7 @@ pub fn reason_info_for_error(
                 "use `bsk cooperate wait --session SID`, then `bsk cooperate sync --session SID`; replan toward the assigned goal and check existing effects before another action",
             ),
             Some(
-                "call bsk_assist(action='cooperate_wait', session_id=...), then bsk_session(action='sync', session_id=...); replan toward the assigned goal and check existing effects before another action",
+                "call bsk_session(action='wait', session=...), then bsk_session(action='sync', session=...); replan toward the assigned goal and check existing effects before another action",
             ),
             base.exit_code,
         ),
@@ -441,7 +599,7 @@ pub fn reason_info_for_error(
                 "reload the tab once; if it persists, use read-only commands such as `bsk get-html` or `bsk snapshot`",
             ),
             Some(
-                "reload once via bsk_page(action='reload'); if it persists, use read-only bsk_inspect(action='get_html'|'snapshot')",
+                "reload once via bsk_page(action='reload'); if it persists, use read-only bsk_inspect(action='html'|'snapshot')",
             ),
             base.exit_code,
         ),
@@ -483,7 +641,7 @@ pub fn reason_info_for_error(
                 "run `bsk open <url>` first to start a session and synchronize, or pass `--session <id>`",
             ),
             Some(
-                "call bsk_session(action='open', url=...) first to start a session and synchronize, or pass session_id",
+                "call bsk_session(action='open', url=...) first to start a session and synchronize, or pass session",
             ),
             base.exit_code,
         ),
@@ -493,7 +651,7 @@ pub fn reason_info_for_error(
                 "pass `--session <id>` (see `bsk session list`), set `BSK_SCOPE=<name>`, or run `bsk open --scope <name> <url>`",
             ),
             Some(
-                "pass session_id (see bsk_session(action='list')), or pass an explicit scope on bsk_session(action='open', scope=...)",
+                "pass session (see bsk_session(action='list')), or pass an explicit scope on bsk_session(action='open', url=..., scope=...)",
             ),
             base.exit_code,
         ),
@@ -509,7 +667,7 @@ pub fn reason_info_for_error(
                 "run `bsk close` first, or pass `--scope <new-scope>` to open another browser profile in parallel",
             ),
             Some(
-                "call bsk_session(action='stop') first, or pass a new `scope` on bsk_session(action='open') to open another browser profile in parallel",
+                "call bsk_session(action='stop') first, or pass a new `scope` on bsk_session(action='open', url=..., scope=...) to open another browser profile in parallel",
             ),
             base.exit_code,
         ),
@@ -519,7 +677,7 @@ pub fn reason_info_for_error(
                 "run `bsk close` first, or pass `--scope <new-scope>` to run normal and incognito sessions in parallel",
             ),
             Some(
-                "call bsk_session(action='stop') first, or pass a new `scope` on bsk_session(action='open') to run normal and incognito sessions in parallel",
+                "call bsk_session(action='stop') first, or pass a new `scope` on bsk_session(action='open', url=..., scope=...) to run normal and incognito sessions in parallel",
             ),
             base.exit_code,
         ),
@@ -533,13 +691,37 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
-        (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged) => info(
-            "this action needs an explicit current observation",
+        (_, RpcErrorReason::ObservationRequired | RpcErrorReason::ObservationChanged)
+            if agent_nav_obs_optional =>
+        {
+            info(
+                "this navigation requested an unnecessary strict whole-page observation",
+                Some(
+                    "on an unshared Agent Window tab, navigate/back/forward/reload only need `--context` — omit `--observation` unless asserting the whole page did not change, or run `bsk sync` for a fresh observation",
+                ),
+                Some(
+                    "on an unshared Agent Window tab, bsk_page(action='navigate', url=..., context=...) (or back/forward/reload) only needs context — retry with context only (omit observation) unless enforcing a strict whole-page check, or call bsk_session(action='sync') first",
+                ),
+                base.exit_code,
+            )
+        }
+        (_, RpcErrorReason::ObservationChanged) => info(
+            "the page changed since the supplied observation",
             Some(
-                "for DOM data use read/extract without syncing again; actual scripts/visual actions require a fresh sync and explicit --observation. Never replay uncertain actions",
+                "for DOM data use `bsk read`/`bsk extract` without syncing again. For scripts, read observed_changes and use `--expect` or `--unverified` (without `--observation`), or run `bsk sync` for a fresh `obs=oN`. Never replay uncertain actions",
             ),
             Some(
-                "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; scripts/visual actions require a fresh bsk_session(action='sync') and explicit observation_id. Never replay uncertain actions",
+                "for DOM data call bsk_inspect(action='read'|'extract') without syncing again; for scripts inspect observed_changes and use explicit expect checks or unverified (without observation), or call bsk_session(action='sync') for a fresh observation. Never replay uncertain actions",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::ObservationRequired) => info(
+            "this action needs an explicit current observation",
+            Some(
+                "observations (`obs=oN`) are single-use. For DOM data use `bsk read`/`bsk extract`, for key presses pass a target (`bsk press Enter @eN`, no `--observation` needed), or for read-only JS use `bsk eval --unverified`; otherwise run `bsk sync` and pass the fresh `obs=oN` with `--observation oN`. Never replay uncertain actions",
+            ),
+            Some(
+                "observations are single-use. For DOM data call bsk_inspect(action='read'|'extract') without syncing again; pass a DOM target on press/wheel to avoid needing observation, or call bsk_session(action='sync') and pass the fresh observation (on unshared Agent Window tabs, bsk_page(action='navigate', url=..., context=...) needs context only). Never replay uncertain actions",
             ),
             base.exit_code,
         ),
@@ -548,20 +730,140 @@ pub fn reason_info_for_error(
             RpcErrorReason::TargetDetached
             | RpcErrorReason::TargetHidden
             | RpcErrorReason::TargetDisabled
-            | RpcErrorReason::TargetReadonly
-            | RpcErrorReason::TargetMoved
-            | RpcErrorReason::TargetCovered
-            | RpcErrorReason::TargetFocusLost,
+            | RpcErrorReason::TargetReadonly,
         ) => info(
             "the selected target is not currently actionable",
             Some(
                 "inspect or wait for the target; unrelated page updates do not require a new control context",
             ),
             Some(
-                "inspect via bsk_inspect or wait via bsk_page(action='wait_for_element'); unrelated page updates do not require a new control context",
+                "inspect via bsk_inspect(action='observe') or wait via bsk_page(action='wait_for_element'); unrelated page updates do not require a new control context",
             ),
             base.exit_code,
         ),
+        (_, RpcErrorReason::TargetMoved) => {
+            if unsubmitted {
+                let (cli, mcp) = match (context_valid, observation_valid) {
+                    (Some(true), Some(false)) => (
+                        "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then retry",
+                        "no pointer input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then retry",
+                    ),
+                    (Some(true), _) => (
+                        "no pointer input was sent; the control context is still valid. Inspect the target's current position and retry, or run `bsk sync` for a fresh observation",
+                        "no pointer input was sent; the control context is still valid. Inspect the target via bsk_inspect(action='observe') and retry with the same context, or call bsk_session(action='sync') to refresh its position",
+                    ),
+                    (Some(false), _) => (
+                        "no pointer input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the target before acting again",
+                        "no pointer input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    (None, _) => (
+                        "no pointer input was sent; run `bsk sync` to refresh the target's position and control context before retrying",
+                        "no pointer input was sent; call bsk_session(action='sync') to refresh the target's position and control context before retrying",
+                    ),
+                };
+                info(
+                    "the pointer target moved before the input was sent",
+                    Some(cli),
+                    Some(mcp),
+                    base.exit_code,
+                )
+            } else if effect_unknown {
+                info(
+                    "the pointer target moved or disappeared",
+                    Some(
+                        "run `bsk sync` and inspect the current page before choosing another action; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before choosing another action; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "the pointer target moved or disappeared",
+                    Some("run `bsk sync` to refresh the target's position before acting again"),
+                    Some(
+                        "call bsk_session(action='sync') to refresh the target's position and context before acting again",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
+        (_, RpcErrorReason::TargetCovered) => {
+            if unsubmitted {
+                let (cli, mcp) = match (context_valid, observation_valid) {
+                    (Some(true), Some(false)) => (
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Run `bsk sync` for a fresh observation, then inspect or dismiss any covering layer and retry",
+                        "no primary input was sent; the control context is still valid, but the previous observation cannot be reused. Call bsk_session(action='sync') for a fresh observation, then inspect or dismiss any covering layer via bsk_inspect(action='observe') and retry",
+                    ),
+                    (Some(true), _) => (
+                        "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer, then retry",
+                        "no primary input was sent; the control context is still valid. Inspect or dismiss any covering layer via bsk_inspect(action='observe'), then retry with the same context",
+                    ),
+                    (Some(false), _) => (
+                        "no primary input was sent, but the control context is no longer valid. Run `bsk sync` and inspect the page before acting again",
+                        "no primary input was sent, but the control context is no longer valid. Call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before acting again",
+                    ),
+                    (None, _) => (
+                        "no primary input was sent; run `bsk sync` and inspect or dismiss any covering layer before retrying",
+                        "no primary input was sent; call bsk_session(action='sync') and inspect or dismiss any covering layer via bsk_inspect(action='observe') before retrying",
+                    ),
+                };
+                info(
+                    "the selected target is not currently actionable",
+                    Some(cli),
+                    Some(mcp),
+                    base.exit_code,
+                )
+            } else if effect_unknown {
+                info(
+                    "the selected target is not currently actionable",
+                    Some(
+                        "run `bsk sync` and inspect the page before choosing another action; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync') and inspect via bsk_inspect(action='observe') before choosing another action; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "the selected target is not currently actionable",
+                    Some(
+                        "inspect or wait for the target, and run `bsk sync` if the control context changed",
+                    ),
+                    Some(
+                        "inspect via bsk_inspect(action='observe') or wait via bsk_page(action='wait_for_element'), and call bsk_session(action='sync') if the control context changed",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
+        (_, RpcErrorReason::TargetFocusLost) => {
+            if effect_unknown {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "run `bsk sync`, inspect the page, and restore keyboard focus before acting again; do not replay an uncertain submission",
+                    ),
+                    Some(
+                        "call bsk_session(action='sync'), inspect via bsk_inspect(action='observe'), and restore keyboard focus via bsk_interact(action='focus') before acting again; do not replay an uncertain submission",
+                    ),
+                    base.exit_code,
+                )
+            } else {
+                info(
+                    "keyboard focus moved away from the requested target",
+                    Some(
+                        "inspect or wait for the target, restore keyboard focus, and run `bsk sync` if the control context changed",
+                    ),
+                    Some(
+                        "inspect via bsk_inspect(action='observe') or focus the target via bsk_interact(action='focus'), and call bsk_session(action='sync') if the control context changed",
+                    ),
+                    base.exit_code,
+                )
+            }
+        }
         (_, RpcErrorReason::VirtualRowRecycled) => info(
             "the target row was recycled in place and now belongs to a different record",
             Some(
@@ -576,7 +878,7 @@ pub fn reason_info_for_error(
             "the user has control of this tab",
             Some("wait for control to return, then synchronize before deciding on another action"),
             Some(
-                "call bsk_assist(action='cooperate_wait'), then bsk_session(action='sync') before deciding on another action",
+                "call bsk_session(action='wait'), then bsk_session(action='sync') before deciding on another action",
             ),
             base.exit_code,
         ),
@@ -586,7 +888,7 @@ pub fn reason_info_for_error(
                 "wait for the user to return control, then inspect the current operation or dialog before deciding again; status and cancellation remain available; do not replay the original action",
             ),
             Some(
-                "wait for the user to return control via bsk_assist(action='cooperate_wait'), then inspect the current operation or dialog before deciding again; status and cancellation remain available; do not replay the original action",
+                "wait for the user to return control via bsk_session(action='wait'), then inspect the current operation or dialog before deciding again; status and cancellation remain available; do not replay the original action",
             ),
             base.exit_code,
         ),
@@ -685,7 +987,7 @@ pub fn reason_info_for_error(
         (ErrorCode::PermissionDenied, RpcErrorReason::IncognitoBorrowDisabled) => info(
             "tab borrowing is unavailable for incognito sessions and tabs",
             Some("create a new task tab with `bsk tab create <url> --session <id>`"),
-            Some("create a new task tab with bsk_tabs(action='create', url=..., session_id=...)"),
+            Some("create a new task tab with bsk_tabs(action='create', url=..., session=...)"),
             base.exit_code,
         ),
         (ErrorCode::PermissionDenied, RpcErrorReason::BorrowConflict) => info(
@@ -694,7 +996,7 @@ pub fn reason_info_for_error(
                 "return the tab from the borrowing session via `bsk tab return <tab-id> --session <id>` or stop that session",
             ),
             Some(
-                "return the tab from the borrowing session via bsk_tabs(action='return', tab_id=..., session_id=...) or stop that session",
+                "return the tab from the borrowing session via bsk_tabs(action='return', tab_id=..., session=...) or stop that session",
             ),
             base.exit_code,
         ),
@@ -755,9 +1057,11 @@ pub fn reason_info_for_error(
         ),
         (ErrorCode::NotFound, RpcErrorReason::SelectorNotFound) => info(
             "selector did not match any element",
-            Some("verify the CSS selector or wait for the element to appear before retrying"),
             Some(
-                "verify the CSS selector or wait for the element via bsk_page(action='wait_for_element') before retrying",
+                "do not guess CSS selectors: inspect the page with `bsk extract discover` / `bsk observe` / `bsk read`, or wait for a known dynamic element with `bsk wait-for-element` before retrying",
+            ),
+            Some(
+                "do not guess CSS selectors: inspect the page with bsk_inspect(action='extract', extract_action='discover') or bsk_inspect(action='observe') / bsk_inspect(action='read'), or wait for a known dynamic element via bsk_page(action='wait_for_element') before retrying",
             ),
             base.exit_code,
         ),
@@ -865,7 +1169,7 @@ pub fn reason_info_for_error(
                 "select the tab with `bsk tab select <tab-id> --session <id>` or omit `--tab-id` to capture the Agent Window's active tab",
             ),
             Some(
-                "select the tab via bsk_tabs(action='select', tab_id=..., session_id=...) or omit tab_id to capture the Agent Window's active tab",
+                "select the tab via bsk_tabs(action='select', tab_id=..., session=...) or omit tab_id to capture the Agent Window's active tab",
             ),
             base.exit_code,
         ),
@@ -875,7 +1179,7 @@ pub fn reason_info_for_error(
                 "wait for the current command to finish, or cancel it through its parent process or with Ctrl-C in the terminal running that command, then retry; if the caller is gone and the session stays busy, use `bsk daemon restart` (interrupts all sessions)",
             ),
             Some(
-                "wait for the current command via bsk_debug(action='wait', session_id=...) or cancel it via bsk_assist(action='operation_cancel'); if a wedged process stays busy across restarts, ask the user to restart the daemon",
+                "wait for the current command via bsk_debug(action='wait', session=...) or cancel it via bsk_assist(action='operation_cancel', operation_id=..., session=...); if a wedged process stays busy across restarts, ask the user to restart the daemon",
             ),
             base.exit_code,
         ),
@@ -927,7 +1231,7 @@ pub fn reason_info_for_error(
                 "use --full-page --scope current only if the currently loaded document range satisfies the request",
             ),
             Some(
-                "pass full_page=true with full_page_scope='current' on bsk_inspect(action='screenshot') only if the currently loaded document range satisfies the request",
+                "call bsk_inspect(action='screenshot', full_page=true, full_page_scope='current') only if the currently loaded document range satisfies the request",
             ),
             4,
         ),
@@ -966,7 +1270,7 @@ pub fn reason_info_for_error(
                 "the page may use a non-input picker such as showOpenFilePicker(); when effect_state is none, re-observe and use `--mode drop` once only for a reliably identified attachment-receiving area — otherwise use `bsk request-help` with the exact original local path",
             ),
             Some(
-                "the page may use a non-input picker such as showOpenFilePicker(); when effect_state is none, re-observe and call bsk_interact(action='upload', mode='drop') once only for a reliably identified attachment-receiving area — otherwise call bsk_assist(action='request_help') with the exact original local path",
+                "the page may use a non-input picker such as showOpenFilePicker(); when effect_state is none, re-observe and call bsk_interact(action='upload', params={\"mode\": \"drop\", \"files\": [...]}) once only for a reliably identified attachment-receiving area — otherwise call bsk_assist(action='request_help', prompt=...) with the exact original local path",
             ),
             base.exit_code,
         ),
@@ -976,7 +1280,7 @@ pub fn reason_info_for_error(
                 "do not retry the same upload blindly; use `bsk request-help` when human help is available",
             ),
             Some(
-                "do not retry the same upload blindly; call bsk_assist(action='request_help') when human help is available",
+                "do not retry the same upload blindly; call bsk_assist(action='request_help', prompt=...) when human help is available",
             ),
             base.exit_code,
         ),
@@ -986,7 +1290,7 @@ pub fn reason_info_for_error(
                 "check that BrowserSkill has Chrome's 'Allow access to file URLs' permission; otherwise use `bsk request-help`",
             ),
             Some(
-                "check that BrowserSkill has Chrome's 'Allow access to file URLs' permission; otherwise call bsk_assist(action='request_help')",
+                "check that BrowserSkill has Chrome's 'Allow access to file URLs' permission; otherwise call bsk_assist(action='request_help', prompt=...)",
             ),
             base.exit_code,
         ),
@@ -996,7 +1300,7 @@ pub fn reason_info_for_error(
                 "do not retry the same drop; use a standard file-input target or `bsk request-help`",
             ),
             Some(
-                "do not retry the same drop; use a standard file-input target or bsk_assist(action='request_help')",
+                "do not retry the same drop; use a standard file-input target or bsk_assist(action='request_help', prompt=...)",
             ),
             base.exit_code,
         ),
@@ -1019,7 +1323,7 @@ pub fn reason_info_for_error(
                 "do not retry when effect_state is unknown; observe the page first, otherwise use `bsk request-help`",
             ),
             Some(
-                "do not retry when effect_state is unknown; call bsk_inspect(action='observe') first, otherwise call bsk_assist(action='request_help')",
+                "do not retry when effect_state is unknown; call bsk_inspect(action='observe') first, otherwise call bsk_assist(action='request_help', prompt=...)",
             ),
             base.exit_code,
         ),
@@ -1054,6 +1358,36 @@ pub fn reason_info_for_error(
             ),
             base.exit_code,
         ),
+        (ErrorCode::ProtocolError, RpcErrorReason::WindowResizeConstrained) => info(
+            "window resize was constrained by the browser or window manager",
+            Some(
+                "the window was resized to the largest size the OS work area allows; inspect the actual window size and retry with dimensions inside the work area",
+            ),
+            Some(
+                "the window was resized to the largest size the OS work area allows; call bsk_inspect(action='observe') to confirm the actual window size and retry with dimensions inside the work area",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::AgentWindowScope) => info(
+            "operation denied by the Agent Window sandbox",
+            Some(
+                "tabs outside an Agent Window must first be borrowed via `bsk tab borrow <tab-id> --session <id>`",
+            ),
+            Some(
+                "target tab is not controlled by this session; call bsk_tabs(action='list', scope='agent') to pick an owned tab, bsk_tabs(action='borrow', tab_id=...) to borrow a user tab, or bsk_tabs(action='create') / bsk_session(action='open', url=...) to open a new agent tab",
+            ),
+            base.exit_code,
+        ),
+        (_, RpcErrorReason::ExtractTargetAmbiguous) => info(
+            "multiple extractable containers matched or no unique container was selected",
+            Some(
+                "run `bsk extract discover` first and pass the returned target_id or a unique container selector/ref (do not pass item_selector alone); if discover finds no container, use `bsk read` instead of evaluate",
+            ),
+            Some(
+                "call bsk_inspect(action='extract', extract_action='discover') first and pass the returned target_id or a unique container selector/ref (do not pass item_selector alone); if discover finds no container (such as div cards), use bsk_inspect(action='read', selector=..., read_fields=[...]) instead of evaluate",
+            ),
+            base.exit_code,
+        ),
         (
             _,
             RpcErrorReason::ReadParamsInvalid
@@ -1063,7 +1397,6 @@ pub fn reason_info_for_error(
             | RpcErrorReason::ReadLimit
             | RpcErrorReason::ExtractParamsInvalid
             | RpcErrorReason::ExtractTargetStale
-            | RpcErrorReason::ExtractTargetAmbiguous
             | RpcErrorReason::ExtractTargetHidden
             | RpcErrorReason::ExtractSelectorInvalid
             | RpcErrorReason::ExtractStructureInvalid
@@ -1075,7 +1408,6 @@ pub fn reason_info_for_error(
             | RpcErrorReason::TaskStopping
             | RpcErrorReason::UiDeadline
             | RpcErrorReason::PreviewBusy
-            | RpcErrorReason::AgentWindowScope
             | RpcErrorReason::WindowResizeInactiveTab
             | RpcErrorReason::WindowResizeConstrained
             | RpcErrorReason::WindowResizeUnconfirmed
@@ -1182,6 +1514,10 @@ mod tests {
 
         assert_eq!(exit_code_for(ErrorCode::DialogPending), 6);
         assert_eq!(exit_code_for(ErrorCode::PairingRequired), 1);
+        assert_eq!(exit_code_for(ErrorCode::EnhancedModeRequired), 1);
+        assert_eq!(exit_code_for(ErrorCode::RestartBlocked), 3);
+        assert_eq!(exit_code_for(ErrorCode::EnhanceUnsupported), 1);
+        assert_eq!(exit_code_for(ErrorCode::EnhanceFailed), 3);
     }
 
     /// Every code must carry a non-empty summary; an empty `summary`
@@ -1269,6 +1605,31 @@ mod tests {
             "expected geometry-specific hint"
         );
         assert!(!info.summary.contains("sandbox"));
+    }
+
+    #[test]
+    fn window_resize_constrained_no_longer_reports_a_protocol_error() {
+        let data =
+            serde_json::json!({ "reason": RpcErrorReason::WindowResizeConstrained.as_str() });
+        let info = info_for_error(ErrorCode::ProtocolError, Some(&data));
+        assert_eq!(
+            info.summary,
+            "window resize was constrained by the browser or window manager"
+        );
+        assert!(
+            info.hint
+                .unwrap()
+                .contains("largest size the OS work area allows")
+        );
+        assert!(
+            info.mcp_hint
+                .unwrap()
+                .contains("bsk_inspect(action='observe')")
+        );
+        // Still a failure: the exit code stays in the ProtocolError
+        // bucket (2) and the daemon is no longer implicated.
+        assert_eq!(info.exit_code, 2);
+        assert!(!info.summary.contains("protocol error"));
     }
 
     #[test]
@@ -1707,7 +2068,9 @@ mod tests {
     }
 
     #[test]
-    fn mcp_hints_never_emit_cli_only_commands() {
+    fn mcp_hints_never_emit_cli_only_commands_and_match_real_mcp_schemas() {
+        use serde_json::{Map, Value, json};
+
         const FORBIDDEN_CLI_CMDS: &[&str] = &[
             "bsk sync",
             "bsk cooperate",
@@ -1730,36 +2093,249 @@ mod tests {
             "bsk status",
             "bsk daemon restart",
         ];
-        for &code in ErrorCode::ALL {
-            let base = info_for(code);
-            let effective = base.mcp_hint.or(base.hint).unwrap_or_default();
+        // Protocol/CLI wire field names that fail `deny_unknown_fields` on MCP tool args.
+        const FORBIDDEN_MCP_DRIFT: &[&str] = &[
+            "session_id",
+            "observation_id",
+            "cooperate_wait",
+            "action='get_html'",
+            "mode='drop'",
+        ];
+
+        let defs: std::collections::HashMap<String, Value> = crate::cli::mcp::tools::definitions()
+            .into_iter()
+            .map(|d| (d["name"].as_str().unwrap().to_owned(), d))
+            .collect();
+
+        fn split_top_level_args(body: &str) -> Vec<&str> {
+            let mut parts = Vec::new();
+            let mut start = 0;
+            let mut brace_depth = 0usize;
+            let mut in_single = false;
+            let mut in_double = false;
+            for (idx, ch) in body.char_indices() {
+                match ch {
+                    '\'' if !in_double => in_single = !in_single,
+                    '"' if !in_single => in_double = !in_double,
+                    '{' if !in_single && !in_double => brace_depth += 1,
+                    '}' if !in_single && !in_double => brace_depth = brace_depth.saturating_sub(1),
+                    ',' if !in_single && !in_double && brace_depth == 0 => {
+                        parts.push(body[start..idx].trim());
+                        start = idx + 1;
+                    }
+                    _ => {}
+                }
+            }
+            let tail = body[start..].trim();
+            if !tail.is_empty() {
+                parts.push(tail);
+            }
+            parts
+        }
+
+        fn parse_mcp_calls(hint: &str) -> Vec<(String, String)> {
+            let mut out = Vec::new();
+            let bytes = hint.as_bytes();
+            let mut i = 0;
+            while i < bytes.len() {
+                let Some(rel) = hint[i..].find("bsk_") else {
+                    break;
+                };
+                let start = i + rel;
+                let mut name_end = start + 4;
+                while name_end < bytes.len()
+                    && (bytes[name_end].is_ascii_lowercase() || bytes[name_end] == b'_')
+                {
+                    name_end += 1;
+                }
+                let tool = hint[start..name_end].to_owned();
+                if name_end < bytes.len() && bytes[name_end] == b'(' {
+                    let mut depth = 0usize;
+                    let mut close = None;
+                    for (off, ch) in hint[name_end..].char_indices() {
+                        match ch {
+                            '(' => depth += 1,
+                            ')' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    close = Some(name_end + off);
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let close = close
+                        .unwrap_or_else(|| panic!("unclosed MCP call `{tool}(` in hint: {hint}"));
+                    out.push((tool, hint[name_end + 1..close].to_owned()));
+                    i = close + 1;
+                } else {
+                    i = name_end;
+                }
+            }
+            out
+        }
+
+        fn sample_value_for(schema: &Value, raw: &str) -> Value {
+            let raw = raw.trim();
+            if raw.starts_with('{') {
+                let normalized = raw.replace("[...]", "[\"/tmp/sample.txt\"]");
+                return serde_json::from_str(&normalized).unwrap_or_else(|e| {
+                    panic!("invalid JSON object literal `{raw}` in hint: {e}")
+                });
+            }
+            if raw == "true" {
+                return Value::Bool(true);
+            }
+            if raw == "false" {
+                return Value::Bool(false);
+            }
+            if raw.starts_with('\'') && raw.ends_with('\'') && raw.len() >= 2 {
+                return Value::String(raw[1..raw.len() - 1].to_owned());
+            }
+            match schema.get("type").and_then(Value::as_str) {
+                Some("integer") => json!(1),
+                Some("number") => json!(1.0),
+                Some("boolean") => json!(true),
+                Some("array") => json!([]),
+                Some("object") => json!({}),
+                _ => json!("sample"),
+            }
+        }
+
+        let validate_hint = |label: &str, hint: &str| {
             for pat in FORBIDDEN_CLI_CMDS {
                 assert!(
-                    !effective.contains(pat),
-                    "base MCP hint for {code:?} leaked CLI command `{pat}`: {effective}"
+                    !hint.contains(pat),
+                    "{label} leaked CLI command `{pat}`: {hint}"
                 );
             }
-            for &reason in RpcErrorReason::ALL {
-                let rendered = info_for_error(
-                    code,
-                    Some(&serde_json::json!({ "reason": reason.as_str() })),
+            for pat in FORBIDDEN_MCP_DRIFT {
+                assert!(
+                    !hint.contains(pat),
+                    "{label} leaked drifted MCP name `{pat}`: {hint}"
                 );
-                let effective = rendered.mcp_hint.or(rendered.hint).unwrap_or_default();
-                for pat in FORBIDDEN_CLI_CMDS {
-                    assert!(
-                        !effective.contains(pat),
-                        "MCP hint for ({code:?}, {reason:?}) leaked CLI command `{pat}`: {effective}"
+            }
+            for (tool, body) in parse_mcp_calls(hint) {
+                let def = defs.get(&tool).unwrap_or_else(|| {
+                    panic!("{label} referenced unknown MCP tool `{tool}`: {hint}")
+                });
+                let props = def["inputSchema"]["properties"]
+                    .as_object()
+                    .unwrap_or_else(|| panic!("{tool} missing inputSchema.properties"));
+                let mut actions: Vec<String> = Vec::new();
+                let mut other_fields: Vec<(String, Value)> = Vec::new();
+                for arg in split_top_level_args(&body) {
+                    let Some((key, val)) = arg.split_once('=') else {
+                        panic!("{label} malformed arg `{arg}` in {tool}({body}): {hint}");
+                    };
+                    let key = key.trim();
+                    let val = val.trim();
+                    let prop_schema = props.get(key).unwrap_or_else(|| {
+                        panic!("{label} referenced unknown parameter `{key}` on `{tool}`: {hint}")
+                    });
+                    if key == "action" {
+                        let allowed_enum = prop_schema["enum"]
+                            .as_array()
+                            .unwrap_or_else(|| panic!("{tool}.action missing enum"));
+                        for variant in val.split('|') {
+                            let v = variant.trim().trim_matches('\'');
+                            assert!(
+                                allowed_enum.iter().any(|e| e.as_str() == Some(v)),
+                                "{label} referenced invalid action `{v}` on `{tool}` (allowed: {allowed_enum:?}): {hint}"
+                            );
+                            actions.push(v.to_owned());
+                        }
+                    } else {
+                        other_fields.push((key.to_owned(), sample_value_for(prop_schema, val)));
+                    }
+                }
+                assert!(
+                    !actions.is_empty(),
+                    "{label} call to `{tool}({body})` must specify a valid action: {hint}"
+                );
+                let is_union = actions.len() > 1;
+                for action in actions {
+                    let mut obj = Map::new();
+                    obj.insert("action".into(), Value::String(action));
+                    for (k, v) in &other_fields {
+                        obj.insert(k.clone(), v.clone());
+                    }
+                    crate::cli::mcp::tools::tests::assert_valid_mcp_args(
+                        &tool,
+                        &Value::Object(obj),
+                        is_union,
                     );
                 }
             }
+        };
+
+        let mut total_calls_validated = 0usize;
+        for &code in ErrorCode::ALL {
+            let base = info_for(code);
+            let effective = base.mcp_hint.or(base.hint).unwrap_or_default();
+            total_calls_validated += parse_mcp_calls(effective).len();
+            validate_hint(&format!("base {code:?}"), effective);
+
+            for &reason in RpcErrorReason::ALL {
+                for component in [None, Some("daemon"), Some("extension")] {
+                    let data = match component {
+                        Some(c) => json!({ "reason": reason.as_str(), "component": c }),
+                        None => json!({ "reason": reason.as_str() }),
+                    };
+                    let rendered = info_for_error(code, Some(&data));
+                    let effective = rendered.mcp_hint.or(rendered.hint).unwrap_or_default();
+                    total_calls_validated += parse_mcp_calls(effective).len();
+                    validate_hint(&format!("({code:?}, {reason:?}, {component:?})"), effective);
+                }
+            }
         }
+        // Also validate the local daemon fallback hint emitted by `mcp_json_error_value`.
+        let local_err = crate::cli::error::mcp_json_error_value(
+            &crate::cli::error::CliError::Local(anyhow::anyhow!("connect failed")),
+        );
+        let local_hint = local_err["hint"].as_str().unwrap_or_default();
+        total_calls_validated += parse_mcp_calls(local_hint).len();
+        validate_hint("CliError::Local", local_hint);
+        assert!(
+            total_calls_validated > 0,
+            "expected MCP hint validator to exercise real bsk_* calls"
+        );
+
+        // Diagnostic/missing-session errors must point at `bsk_session(action='browsers')`,
+        // never `bsk_session(action='status')` (which requires an active session).
+        for (code, data) in [
+            (ErrorCode::UnknownMethod, None),
+            (ErrorCode::Unsupported, None),
+            (ErrorCode::NotFound, None),
+            (ErrorCode::ProtocolError, None),
+            (ErrorCode::MultipleBrowsersOnline, None),
+            (
+                ErrorCode::Unsupported,
+                Some(json!({ "reason": RpcErrorReason::UnsupportedFeature.as_str() })),
+            ),
+        ] {
+            let effective = info_for_error(code, data.as_ref())
+                .mcp_hint
+                .unwrap_or_default();
+            assert!(
+                effective.contains("bsk_session(action='browsers')"),
+                "expected browsers diagnostic for ({code:?}, {data:?}): {effective}"
+            );
+            assert!(
+                !effective.contains("bsk_session(action='status')"),
+                "must not suggest session-requiring status for ({code:?}, {data:?}): {effective}"
+            );
+        }
+        assert!(local_hint.contains("bsk_session(action='browsers')"));
+        assert!(!local_hint.contains("bsk_session(action='status')"));
     }
     #[test]
     fn target_control_errors_point_to_the_failed_check() {
         for (reason, phrase) in [
             ("precondition_failed", "business fact"),
             ("target_covered", "not currently actionable"),
-            ("target_focus_lost", "not currently actionable"),
+            ("target_focus_lost", "keyboard focus"),
             ("control_context_invalid", "control context"),
             ("observation_required", "explicit current observation"),
             ("human_intervention", "user has control"),
@@ -1787,5 +2363,189 @@ mod tests {
             assert!(!info.hint.unwrap().contains("cooperate wait"));
             assert_ne!(info.exit_code, 0);
         }
+    }
+
+    #[test]
+    fn observed_change_line_names_the_first_difference() {
+        let data = serde_json::json!({
+            "reason": "cooperation_sync_required",
+            "observed_change": {
+                "part": "region",
+                "change": "changed",
+                "scope": "dialog",
+                "phase": "preparation",
+                "role": "StaticText",
+                "name": "6/30",
+                "field": "text",
+                "before": "6/30",
+                "after": "5/30"
+            },
+            "observed_changes": {"changed": 3, "added": 1, "removed": 0}
+        });
+        assert_eq!(
+            observed_change_line(&data).unwrap(),
+            "observed: part=region change=changed scope=dialog phase=preparation \
+             role=\"StaticText\" name=\"6/30\" field=\"text\" before=\"6/30\" after=\"5/30\" \
+             (changed=3 added=1 removed=0)"
+        );
+    }
+
+    #[test]
+    fn observed_change_line_omits_absent_fields_and_elides_long_values() {
+        assert!(
+            observed_change_line(&serde_json::json!({"reason": "cooperation_sync_required"}))
+                .is_none()
+        );
+        assert!(observed_change_line(&serde_json::json!({"observed_change": {}})).is_none());
+        assert!(
+            observed_change_line(&serde_json::json!({"observed_change": {"part": "scope"}}))
+                .unwrap()
+                .starts_with("observed: part=scope")
+        );
+
+        let long_name = "x".repeat(400);
+        let line = observed_change_line(&serde_json::json!({
+            "observed_change": {"part": "target", "change": "changed", "name": long_name}
+        }))
+        .unwrap();
+        assert!(line.contains('…'), "{line}");
+        assert!(line.chars().count() < 250, "{line}");
+    }
+
+    #[test]
+    fn target_moved_agent_window_scope_and_extract_ambiguous_hints_are_accurate() {
+        let moved_unsubmitted = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false,
+                "context_valid": true
+            })),
+        );
+        let moved_hint = moved_unsubmitted.mcp_hint.unwrap();
+        assert!(moved_hint.contains("no pointer input was sent"));
+        assert!(moved_hint.contains("control context is still valid"));
+        assert!(moved_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_hint.contains("invalidated the control context"));
+        assert!(!moved_hint.contains("do not require a new control context"));
+        assert!(!moved_hint.contains("read href"));
+        assert!(!moved_hint.contains("click"));
+
+        // When context_valid is absent (strict policy or older extension), never
+        // claim the control context is still valid.
+        let moved_unknown_ctx = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false
+            })),
+        );
+        let moved_unknown_hint = moved_unknown_ctx.mcp_hint.unwrap();
+        assert!(moved_unknown_hint.contains("no pointer input was sent"));
+        assert!(moved_unknown_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_unknown_hint.contains("control context is still valid"));
+        assert!(!moved_unknown_hint.contains("retry with the same context"));
+
+        // Real target_focus_lost happens after DOM.focus (effect_state: "unknown"
+        // without dispatched: false) and must still advise restoring keyboard focus.
+        let focus_lost = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_focus_lost",
+                "effect_state": "unknown"
+            })),
+        );
+        let focus_hint = focus_lost.mcp_hint.unwrap();
+        assert!(focus_lost.summary.contains("keyboard focus"));
+        assert!(focus_hint.contains("bsk_session(action='sync')"));
+        assert!(focus_hint.contains("bsk_interact(action='focus')"));
+        assert!(focus_hint.contains("do not replay an uncertain submission"));
+        assert!(!focus_hint.contains("covering layer"));
+        let focus_cli = focus_lost.hint.unwrap();
+        assert!(focus_cli.contains("restore keyboard focus"));
+        assert!(focus_cli.contains("do not replay an uncertain submission"));
+
+        let moved_invalid_context = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_moved",
+                "effect_state": "unknown",
+                "press_sent": false,
+                "context_valid": false
+            })),
+        );
+        let moved_invalid_hint = moved_invalid_context.mcp_hint.unwrap();
+        assert!(moved_invalid_hint.contains("bsk_session(action='sync')"));
+        assert!(!moved_invalid_hint.contains("control context is still valid"));
+        assert!(!moved_invalid_hint.contains("retry with the same context"));
+        let moved_invalid_cli = moved_invalid_context.hint.unwrap();
+        assert!(moved_invalid_cli.contains("bsk sync"));
+        assert!(!moved_invalid_cli.contains("control context is still valid"));
+
+        let covered_stale_observation = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "target_covered",
+                "effect_state": "unknown",
+                "dispatched": false,
+                "context_valid": true,
+                "observation_valid": false
+            })),
+        );
+        let covered_stale_hint = covered_stale_observation.mcp_hint.unwrap();
+        assert!(covered_stale_hint.contains("control context is still valid"));
+        assert!(covered_stale_hint.contains("fresh observation"));
+        assert!(covered_stale_hint.contains("bsk_session(action='sync')"));
+        assert!(!covered_stale_hint.contains("retry with the same context"));
+
+        let detached = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({ "reason": "target_detached" })),
+        );
+        assert!(
+            detached
+                .mcp_hint
+                .unwrap()
+                .contains("do not require a new control context")
+        );
+
+        let scope = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({ "reason": "agent_window_scope" })),
+        );
+        let scope_mcp = scope.mcp_hint.unwrap();
+        assert!(scope_mcp.contains("bsk_tabs(action='list', scope='agent')"));
+        assert!(scope_mcp.contains("bsk_tabs(action='borrow', tab_id=...)"));
+        assert!(scope_mcp.contains("bsk_tabs(action='create')"));
+
+        let extract_ambiguous = info_for_error(
+            ErrorCode::InvalidParams,
+            Some(&serde_json::json!({ "reason": "extract_target_ambiguous" })),
+        );
+        let extract_mcp = extract_ambiguous.mcp_hint.unwrap();
+        assert!(extract_mcp.contains("extract_action='discover'"));
+        assert!(extract_mcp.contains("target_id"));
+        assert!(extract_mcp.contains("bsk_inspect(action='read'"));
+
+        let agent_nav_obs = info_for_error(
+            ErrorCode::PermissionDenied,
+            Some(&serde_json::json!({
+                "reason": "observation_changed",
+                "agent_navigation_observation_optional": true
+            })),
+        );
+        let nav_mcp = agent_nav_obs.mcp_hint.unwrap();
+        assert!(nav_mcp.contains("omit observation"));
+        assert!(nav_mcp.contains("bsk_page(action='navigate', url=..., context=...)"));
+
+        let selector_not_found = info_for_error(
+            ErrorCode::NotFound,
+            Some(&serde_json::json!({ "reason": "selector_not_found" })),
+        );
+        let selector_mcp = selector_not_found.mcp_hint.unwrap();
+        assert!(selector_mcp.contains("extract_action='discover'"));
+        assert!(selector_mcp.contains("bsk_inspect(action='observe')"));
     }
 }

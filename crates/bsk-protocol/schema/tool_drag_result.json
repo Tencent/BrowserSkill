@@ -18,6 +18,14 @@
       ],
       "type": "object"
     },
+    "InputFidelity": {
+      "description": "Fidelity of input delivery on Firefox (`synthetic` JS events vs `trusted` BiDi input).",
+      "enum": [
+        "synthetic",
+        "trusted"
+      ],
+      "type": "string"
+    },
     "JavaScriptDialogHandledAction": {
       "description": "How the extension resolved the dialog so CDP could continue.",
       "enum": [
@@ -94,6 +102,16 @@
         "$ref": "#/definitions/JavaScriptDialogInfo"
       },
       "type": "array"
+    },
+    "input_fidelity": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/InputFidelity"
+        },
+        {
+          "type": "null"
+        }
+      ]
     },
     "source": {
       "$ref": "#/definitions/DragPoint"

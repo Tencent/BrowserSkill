@@ -23,6 +23,7 @@ import {
   type RecordingCaptureScope,
   recordFrameCoordinator,
 } from "@/lib/recording/frame-coordinator";
+import { RecordingNetworkCapture } from "@/lib/recording/network-capture";
 import { RecordingObservationRuntime } from "@/lib/recording/recording-runtime";
 import {
   appendRecordedPayload,
@@ -75,6 +76,7 @@ interface ActiveRecording {
   settled: boolean;
   finishAttempt: Promise<FinishOutcome> | null;
   observation: RecordingObservationRuntime | null;
+  network?: RecordingNetworkCapture;
   stoppedBy: StopReason;
   /** Navigation callbacks tracked from event receipt through action enqueue. */
   navigationCallbacks: Set<Promise<void>>;
@@ -243,6 +245,8 @@ function buildTrace(recording: ActiveRecording): TraceV3 {
     stoppedBy: recording.stoppedBy,
     bskVersion: BSK_TRACE_VERSION,
     includeTabSwitches: true,
+    requests: recording.network?.snapshot(),
+    droppedRequests: recording.network?.droppedRequests,
   });
 }
 
@@ -301,7 +305,7 @@ export interface RecordDeps {
   bypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
   frameCoordinator?: Pick<
     RecordFrameCoordinator,
-    "begin" | "armTab" | "sourceFor" | "stop" | "cancel"
+    "begin" | "armTab" | "sourceFor" | "stop" | "cleanup" | "cancel"
   >;
   cdp?: CdpRunner;
   signal?: AbortSignal;
@@ -316,7 +320,7 @@ function getDefaultDeps(): RecordDeps {
   if (!defaultDeps) {
     defaultDeps = {
       tabsApi: chromeTabsApi,
-      sendToTab: (tabId, msg) => sendTabMessageBounded(tabId, msg),
+      sendToTab: (tabId, msg) => sendTabMessageBounded(tabId, msg, undefined, { frameId: 0 }),
       frameCoordinator: recordFrameCoordinator,
     };
   }
@@ -426,6 +430,21 @@ export function attachRecordStepListener(deps: RecordDeps = getDefaultDeps()): (
         );
         if (draftIndex !== null) {
           await processRecordedStep(recording, draftIndex, sourceTabId, source?.producerId);
+          const capturedAt = message.step.captured_at_ms;
+          if (recording.network && typeof capturedAt === "number") {
+            const frameId =
+              recording.observation?.frameForAction(sourceTabId, source?.producerId) ??
+              ((source?.browserFrameId ?? sender.frameId) === 0
+                ? recording.observation?.frameForAction(sourceTabId)
+                : undefined);
+            if (frameId) {
+              recording.network.noteAction(sourceTabId, frameId, {
+                draftId: draftIndex + 1,
+                capturedAt,
+                pageUrl: message.step.page_url,
+              });
+            }
+          }
         }
       });
       sendResponse({ ok: true, sequence: message.sequence });
@@ -589,9 +608,11 @@ async function rearmRecording(
       startedAtMs: recording.startedAtMs,
     };
     try {
+      await recording.network?.armTab(targetTabId);
       if (deps.frameCoordinator) {
         const frameStarted = await deps.frameCoordinator.armTab(recording.requestId, targetTabId);
         if (!frameStarted) throw new Error("recording document did not start");
+        if (isFinishing()) return false;
       }
       recording.armedTabIds.add(targetTabId);
       await sendRecordStartWithAck(targetTabId, startMsg, deps.sendToTab, isFinishing);
@@ -793,12 +814,16 @@ export function attachRecordQueryListener(deps: RecordDeps = getDefaultDeps()): 
     }
     void (async () => {
       const recording = await findRecordingForTab(tabId, deps);
-      if (!recording) {
+      if (!recording || isRecordingFinishing(recording)) {
         sendResponse({ active: false });
         return;
       }
       const activation = sender.tab?.active ? recording.tabs.noteActivation(tabId) : undefined;
-      await rearmRecording(recording, tabId, deps, activation);
+      const rearmed = await rearmRecording(recording, tabId, deps, activation);
+      if (!rearmed || isRecordingFinishing(recording) || !recording.isTabAllowed(tabId)) {
+        sendResponse({ active: false });
+        return;
+      }
       sendResponse({
         active: true,
         requestId: recording.requestId,
@@ -853,9 +878,9 @@ async function finishRecordingAttempt(
 ): Promise<FinishOutcome> {
   await clearRearmTimersForRecording(recording, deps);
   try {
-    // Disposing content capture may commit a final dirty fill. Flush content
-    // first so all resulting RECORD_STEP messages enter actionQueue before it
-    // and the observation queues are drained.
+    // Stopping content capture commits any final dirty fill and flushes all
+    // resulting RECORD_STEP messages into actionQueue while preserving
+    // `data-bsk-record-password` markers until trailing VOM capture finishes.
     await stopRecordingOnAllAgentTabs(recording, deps);
   } catch (err) {
     return { error: err instanceof Error ? err.message : String(err) };
@@ -863,10 +888,18 @@ async function finishRecordingAttempt(
   if (!(await drainRecordingToStability(recording))) {
     return { error: "navigation and action queues did not settle" };
   }
-  await recording.observation?.settleTrailing(recording.tabs.currentTabId, recording.steps);
+  try {
+    await recording.observation?.settleTrailing(recording.tabs.currentTabId, recording.steps);
+  } finally {
+    await deps.frameCoordinator?.cleanup(recording.requestId);
+  }
+  if (recording.settled) {
+    return { error: "recording was cleared" };
+  }
 
   recording.settled = true;
-  recordings.delete(sessionId);
+  recording.network?.dispose();
+  if (recordings.get(sessionId) === recording) recordings.delete(sessionId);
   releaseBrowserObservationListenersIfIdle();
   await notifyActiveRecordingsChanged();
   const trace = buildTrace(recording);
@@ -922,7 +955,7 @@ export async function handleRecordStart(
   const recordingDeps: RecordDeps = { ...deps, signal: undefined };
   const armedTabIds = new Set<number>();
   const bypassedTabIds = new Set<number>();
-  recordings.set(params.session_id, {
+  const recordingEntry: ActiveRecording = {
     requestId,
     deps: recordingDeps,
     armedTabIds,
@@ -940,6 +973,10 @@ export async function handleRecordStart(
     rejectFinish,
     settled: false,
     finishAttempt: null,
+    network:
+      params.capture_network && sessionCdp
+        ? new RecordingNetworkCapture(sessionCdp, isTabAllowed)
+        : undefined,
     observation: sessionCdp
       ? new RecordingObservationRuntime({
           cdp: sessionCdp,
@@ -954,7 +991,8 @@ export async function handleRecordStart(
     acceptingNavigation: true,
     actionQueue: Promise.resolve(),
     lastStepSequenceByProducer: new Map(),
-  });
+  };
+  recordings.set(params.session_id, recordingEntry);
   deps.frameCoordinator?.begin(requestId, startedAtMs, target.tabId, async (scope) => {
     const recording = recordings.get(params.session_id);
     if (
@@ -977,15 +1015,25 @@ export async function handleRecordStart(
   await notifyActiveRecordingsChanged();
 
   const abortPending = async (notifyContent: boolean) => {
-    recordings.get(params.session_id)?.observation?.cancel();
+    if (!recordingEntry.settled) {
+      recordingEntry.settled = true;
+      recordingEntry.rejectFinish(new Error("record_start aborted"));
+    }
+    recordingEntry.observation?.cancel();
+    recordingEntry.network?.dispose();
     deps.frameCoordinator?.cancel(requestId);
-    recordings.delete(params.session_id);
+    if (recordings.get(params.session_id) === recordingEntry) {
+      recordings.delete(params.session_id);
+    }
+    await clearRearmTimersForRecording(recordingEntry, deps);
     releaseBrowserObservationListenersIfIdle();
     await notifyActiveRecordingsChanged();
-    if (notifyContent) {
-      armedTabIds.delete(target.tabId);
+    const cancelTabs = new Set<number>(armedTabIds);
+    if (notifyContent) cancelTabs.add(target.tabId);
+    armedTabIds.clear();
+    for (const tabId of cancelTabs) {
       try {
-        await deps.sendToTab(target.tabId, {
+        await deps.sendToTab(tabId, {
           type: RECORD_CANCEL,
           requestId,
         });
@@ -993,11 +1041,15 @@ export async function handleRecordStart(
         // Content may never have received RECORD_START.
       }
     }
-    if (deps.bypassOverlay && bypassedTabIds.delete(target.tabId)) {
-      try {
-        await deps.bypassOverlay(target.tabId, false);
-      } catch {
-        // Ignore cleanup errors.
+    if (deps.bypassOverlay && bypassedTabIds.size > 0) {
+      const bypassed = [...bypassedTabIds];
+      bypassedTabIds.clear();
+      for (const tabId of bypassed) {
+        try {
+          await deps.bypassOverlay(tabId, false);
+        } catch {
+          // Ignore cleanup errors.
+        }
       }
     }
   };
@@ -1020,6 +1072,12 @@ export async function handleRecordStart(
   }
 
   if (sessionCdp) {
+    try {
+      await recordings.get(params.session_id)?.network?.armTab(target.tabId);
+    } catch {
+      await abortPending(false);
+      return { code: "protocol_error", message: "failed to enable network capture for recording" };
+    }
     const nav = await handleNavigate(
       manager,
       {
@@ -1057,8 +1115,8 @@ export async function handleRecordStart(
   }
 
   const active = recordings.get(params.session_id);
-  if (!active) {
-    // Cleared by a concurrent abort / session teardown.
+  if (active !== recordingEntry) {
+    // Cleared or replaced by a concurrent abort / session teardown.
     return cancelledError();
   }
   active.startUrl = startUrl;
@@ -1116,7 +1174,7 @@ export async function handleRecordStart(
 
   if (active.observation) {
     const activeRecording = recordings.get(params.session_id);
-    if (activeRecording) {
+    if (activeRecording === recordingEntry) {
       try {
         await activeRecording.observation?.captureInitial(target.tabId);
       } catch {
@@ -1235,6 +1293,7 @@ export function clearRecordingForSession(
   if (!recording.settled) {
     effectiveDeps.frameCoordinator?.cancel(recording.requestId);
     recording.observation?.cancel();
+    recording.network?.dispose();
     recording.settled = true;
     recording.rejectFinish(new Error("recording cleared"));
   }

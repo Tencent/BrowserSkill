@@ -230,6 +230,12 @@ The remote server integration tests cover credential exchange, rotation retries,
 
 ### Popup observation lifetime
 
+For known in-page input, `tool.click` and `tool.press` accept the optional
+`no_popup_tracking: true` parameter. This skips popup observation and its
+wait for that action only. Any new tab follows normal unclaimed-tab routing.
+The task gains no control of that tab and does not restore focus for it.
+Omitting the option preserves the following behavior.
+
 Only `tool.click` and `tool.press` arm observation, immediately before sending native input rather than during target lookup, scrolling, navigation, evaluation or other RPC preparation. Each input phase opens 100 ms of observation. Operation completion waits for the remainder of the last input interval; cancellation closes the listener immediately. Events cannot extend the interval. There is no browser-global `tabs.onCreated` tail. This remains a best-effort source-and-time policy, not proof of causality. Targets delivered outside that interval require explicit borrowing.
 
 Only main-frame source events qualify. Source ownership and its actual window, target window, competing claims and borrow reservations are rechecked before granting non-destructive control. After the action and its observation interval finish, candidate processing has a 500 ms budget, so observation and candidate processing together can delay the tool result by at most 600 ms. Expiry or abort removes listeners and invalidates late continuations without granting ownership; no Chrome movement needs compensation because observation never moves tabs.

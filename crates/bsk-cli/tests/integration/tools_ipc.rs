@@ -419,6 +419,8 @@ async fn console_returns_buffered_entries() {
                 }],
                 next_since: 4,
                 truncated: false,
+                degraded: None,
+                capture_started_at: None,
             })
             .unwrap(),
         )
@@ -435,6 +437,7 @@ async fn console_returns_buffered_entries() {
             limit: Some(50),
             max_text_chars: Some(1000),
             include_stack: Some(false),
+            include_browser: None,
             context_id: None,
         },
     )

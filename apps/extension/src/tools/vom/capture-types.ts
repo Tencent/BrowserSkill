@@ -6,6 +6,8 @@ export interface CapturedNode {
   frameId?: string;
   /** Owning iframe backend node id; `null` for the top-level document. */
   ownerFrameBackendNodeId?: number | null;
+  /** Shadow root type (`"open"`, `"closed"`, `"user-agent"`) reported by Chrome DOMSnapshot for shadow-tree nodes. */
+  shadowRootType?: string;
   tag: string;
   attrs: Record<string, string>;
   /** Top-level viewport-relative CSS px, clipped to the owning frame viewport. */
@@ -13,8 +15,12 @@ export interface CapturedNode {
   /** Frame-local viewport-relative CSS px before top-level projection. */
   localRect?: Rect | null;
   paintOrder: number;
+  /** Parsed integer CSS `z-index` when explicitly set (absent for `auto`). */
+  zIndex?: number;
   position: string;
   pointerEvents: string;
+  /** True when clipped to <=1px along a collapsed non-root overflow:hidden/clip containing block. */
+  clippedOut?: boolean;
   /**
    * computed `cursor`. `cursor: pointer` is the strongest CDP-free signal
    * that a non-semantic element (a `<div>`/`<span>` with a click handler)

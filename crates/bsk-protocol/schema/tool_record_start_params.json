@@ -2,6 +2,13 @@
   "$schema": "http://json-schema.org/draft-07/schema#",
   "additionalProperties": false,
   "properties": {
+    "capture_network": {
+      "description": "Include HTTP request metadata in the trace.",
+      "type": [
+        "boolean",
+        "null"
+      ]
+    },
     "max_page_tokens": {
       "format": "uint32",
       "minimum": 0,

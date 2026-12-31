@@ -1,11 +1,32 @@
 import {
   OVERLAY_HOST_LEGACY_ATTR,
   RECORD_PASSWORD_ATTRIBUTE,
+  revealedPasswordInput,
   sensitiveAutocomplete,
 } from "@/lib/dom-predicates";
 import { isOverlayHostElementName, OVERLAY_HOST_MARKER_ATTR } from "@/lib/overlay-bridge";
 
 export const INTERNAL_BSK_ATTR_PREFIX = "data-bsk-";
+const FORMER_PASSWORDS_SYMBOL = Symbol.for("bsk.former_passwords");
+
+function sharedFormerPasswords(): WeakSet<Element> {
+  const scope = globalThis as unknown as Record<symbol, WeakSet<Element> | undefined>;
+  let set = scope[FORMER_PASSWORDS_SYMBOL];
+  if (!set) {
+    set = new WeakSet<Element>();
+    scope[FORMER_PASSWORDS_SYMBOL] = set;
+  }
+  return set;
+}
+
+/**
+ * Remembers an element that was previously `type="password"` in the extension's
+ * isolated world so sibling scripts (e.g. cooperation) keep masking it after
+ * recording cleanup removes the DOM attribute.
+ */
+export function rememberFormerPassword(element: Element): void {
+  sharedFormerPasswords().add(element);
+}
 
 export function primaryEventTarget(event: Event): EventTarget | null {
   return event.composedPath()[0] ?? event.target;
@@ -147,7 +168,22 @@ export function isInternalBskMutation(record: MutationRecord): boolean {
 export function isPasswordTypeMutation(
   record: MutationRecord,
 ): record is MutationRecord & { target: Element } {
-  return record.oldValue?.toLowerCase() === "password" && record.target instanceof Element;
+  return (
+    record.type === "attributes" &&
+    record.attributeName?.toLowerCase() === "type" &&
+    record.oldValue?.toLowerCase() === "password" &&
+    record.target instanceof Element &&
+    !isExtensionOverlayNode(record.target)
+  );
+}
+
+export function isNodeInsideShadowHost(node: Node, host: Element): boolean {
+  let root = node.getRootNode();
+  while (root instanceof ShadowRoot) {
+    if (root.host === host) return true;
+    root = root.host.getRootNode();
+  }
+  return false;
 }
 
 export function isSensitiveFormField(
@@ -158,7 +194,16 @@ export function isSensitiveFormField(
     (target instanceof HTMLInputElement && target.type.toLowerCase() === "password") ||
     target.hasAttribute(RECORD_PASSWORD_ATTRIBUTE) ||
     Boolean(formerPasswords?.has(target)) ||
-    sensitiveAutocomplete(target.getAttribute("autocomplete"))
+    sharedFormerPasswords().has(target) ||
+    sensitiveAutocomplete(target.getAttribute("autocomplete")) ||
+    // The sets above only know a type change they watched happen. This also
+    // covers a password shown before capture began and a toggle that swaps in
+    // a new text input.
+    revealedPasswordInput(target.tagName, {
+      type: target.getAttribute("type") ?? undefined,
+      name: target.getAttribute("name") ?? undefined,
+      id: target.id || undefined,
+    })
   );
 }
 
@@ -171,6 +216,48 @@ const NON_OVERLAY_ELEMENT_FILTER: NodeFilter = {
       : NodeFilter.FILTER_ACCEPT;
   },
 };
+
+export function scanSubtreeForShadowRootsAndSubframes(
+  target: Node,
+  onRoot: (root: Document | ShadowRoot) => void,
+  visited = new Set<Node>(),
+): boolean {
+  if (visited.has(target) || isExtensionOverlayNode(target)) return false;
+  visited.add(target);
+  const doc = target.ownerDocument ?? document;
+  let foundSubframe = false;
+  if (target.nodeType === Node.DOCUMENT_NODE || target instanceof ShadowRoot) {
+    onRoot(target as Document | ShadowRoot);
+  } else if (target instanceof Element) {
+    if (SUBFRAME_OWNER_TAGS.has(target.localName)) foundSubframe = true;
+    const nested = uncheckedElementShadowRoot(target);
+    if (nested && scanSubtreeForShadowRootsAndSubframes(nested, onRoot, visited)) {
+      foundSubframe = true;
+    }
+  } else {
+    return false;
+  }
+  const walker = doc.createTreeWalker(target, NodeFilter.SHOW_ELEMENT, NON_OVERLAY_ELEMENT_FILTER);
+  for (let current = walker.nextNode(); current; current = walker.nextNode()) {
+    if (visited.has(current)) continue;
+    visited.add(current);
+    const element = current as Element;
+    if (SUBFRAME_OWNER_TAGS.has(element.localName)) foundSubframe = true;
+    const nested = uncheckedElementShadowRoot(element);
+    if (nested && scanSubtreeForShadowRootsAndSubframes(nested, onRoot, visited)) {
+      foundSubframe = true;
+    }
+  }
+  return foundSubframe;
+}
+
+export function visitShadowRoots(
+  target: Node,
+  onRoot: (root: Document | ShadowRoot) => void,
+  visited = new Set<Node>(),
+): void {
+  scanSubtreeForShadowRootsAndSubframes(target, onRoot, visited);
+}
 
 function subtreeHasSubframeElement(root: Element | ShadowRoot, visited: Set<Node>): boolean {
   if (visited.has(root)) return false;
@@ -241,4 +328,34 @@ export function claimIdempotentContentScript(
       delete win[mountedSymbol];
     }
   };
+}
+
+const SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL = Symbol.for("bsk.cooperation.syntheticAgentInputDepth");
+
+/**
+ * Marks synchronous extension-owned synthetic DOM input (e.g. Firefox CDP shim
+ * mouse/key/insertText/drag dispatch) in the isolated-world global scope so the
+ * cooperation capture content script attributes browser-generated trusted side
+ * effects (such as checkbox/radio activation `input`/`change`, `<label>` click
+ * forwarding, or `execCommand("insertText")` on `contenteditable`) to the agent
+ * rather than to a human user. Main-world page JS cannot observe or forge this
+ * isolated-world symbol.
+ */
+export function withSyntheticAgentInput<T>(fn: () => T): T {
+  const scope = globalThis as Record<symbol, number | undefined>;
+  scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) + 1;
+  try {
+    return fn();
+  } finally {
+    const next = (scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 1) - 1;
+    if (next <= 0) delete scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL];
+    else scope[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] = next;
+  }
+}
+
+export function isSyntheticAgentInputActive(): boolean {
+  return (
+    ((globalThis as Record<symbol, number | undefined>)[SYNTHETIC_AGENT_INPUT_DEPTH_SYMBOL] ?? 0) >
+    0
+  );
 }

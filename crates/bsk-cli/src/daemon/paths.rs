@@ -31,10 +31,10 @@ pub(crate) const BSK_HOME_HINT: &str = "set BSK_HOME to a writable private direc
 /// 1. `BSK_HOME` env var (any non-empty value); or
 /// 2. `~/.bsk` (using [`dirs::home_dir`]).
 pub fn bsk_home() -> Result<PathBuf> {
-    if let Ok(p) = env::var(BSK_HOME_ENV) {
-        if !p.is_empty() {
-            return Ok(PathBuf::from(p));
-        }
+    if let Ok(p) = env::var(BSK_HOME_ENV)
+        && !p.is_empty()
+    {
+        return Ok(PathBuf::from(p));
     }
     let home = dirs::home_dir()
         .with_context(|| format!("could not determine user home directory; {BSK_HOME_HINT}"))?;
@@ -143,6 +143,11 @@ pub fn record_recovery_path() -> Result<PathBuf> {
 /// Path to the append-only Intent WAL ledger (`intent_ledger.jsonl`, `RM-03`).
 pub fn intent_ledger_path() -> Result<PathBuf> {
     Ok(bsk_home()?.join("intent_ledger.jsonl"))
+}
+
+/// Path to the Firefox enhanced-mode restart journal (`firefox-restart.json`, v0.5).
+pub fn firefox_restart_journal_path() -> Result<PathBuf> {
+    Ok(bsk_home()?.join("firefox-restart.json"))
 }
 
 /// Windows named-pipe name. Include the resolved `BSK_HOME` path in the

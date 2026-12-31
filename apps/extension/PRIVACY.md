@@ -1,6 +1,6 @@
 # BrowserSkill — Privacy Policy
 
-**Last updated:** November 2, 2026
+**Last updated:** December 14, 2026
 
 This Privacy Policy describes how the **BrowserSkill** browser extension (the "Extension") handles information when you install and use it. BrowserSkill is published as part of the open-source [BrowserSkill](https://github.com/Tencent/BrowserSkill) project. The source code is publicly auditable.
 
@@ -10,7 +10,9 @@ If you have questions about this policy, please open an issue in the project rep
 
 ## 1. What BrowserSkill Does
 
-BrowserSkill lets a user-directed AI agent drive a Chromium browser through the `bsk` command-line tool. By default the Extension connects to a daemon on the same computer. Users can instead explicitly pair with a server running `bsk` or a compatible third-party gateway. In that mode, automation data is sent to the selected server. The Extension does not independently call an AI provider.
+BrowserSkill lets a user-directed AI agent drive Chrome, Microsoft Edge (Chromium 125+), or Firefox 153+ through the `bsk` command-line tool. By default the Extension connects to a daemon on the same computer. Users can instead explicitly pair with a server running `bsk` or a compatible third-party gateway. In that mode, automation data is sent to the selected server. The Extension does not independently call an AI provider.
+
+On Firefox, the Extension operates in Standard Extension Mode by default with zero static content scripts on normal user tabs. Features that WebExtensions cannot perform natively (such as browser-level trusted input, arbitrary script evaluation, emulation, or native screencast video) are available only when the user explicitly confirms restarting Firefox into WebDriver BiDi Enhanced Mode (`bsk browser enhance`), which can be exited at any time (`bsk browser restore-normal`).
 
 ## 2. Single Purpose
 
@@ -27,7 +29,7 @@ Depending on the commands the user (via their AI agent) sends to the selected da
 | Category | What is accessed | Why |
 |---|---|---|
 | **Web page content** | The DOM, accessibility tree, HTML, and screenshots of pages controlled in the "Agent Window," tabs borrowed according to the browser's confirmation setting, or pages selected for user-initiated Quick Actions. | Required to read pages, locate elements, verify results, and capture requested screenshots. |
-| **User input simulated by the agent** | Mouse clicks, drags, keystrokes, and form values that the AI agent dispatches through the Chrome DevTools Protocol (CDP). | Required to perform automation actions the user has asked the agent to do. |
+| **User input simulated by the agent** | Mouse clicks, drags, keystrokes, and form values that the AI agent dispatches through the Chrome DevTools Protocol (CDP) on Chromium, synthetic DOM events in Firefox Standard Mode, or WebDriver BiDi in user-confirmed Firefox Enhanced Mode. | Required to perform automation actions the user has asked the agent to do. |
 | **Shared-control evidence** | Current observations of controlled pages, page and form changes, bounded manual-activity events, focus and control state, and observation context identifiers. | Used to coordinate human and agent actions, yield control during manual interaction, and reject actions based on stale page evidence. |
 | **Website debugging evidence** | For the selected tab while capture is active: request URLs, methods, headers, request and response bodies when available, status, timing, errors and related network metadata; console messages; agent actions and supported manual input, click, submission and navigation events; bounded visible page text, form-field values and page/performance context. Configured HTTP rules and replay outcomes are also recorded. | Used to inspect and reproduce website behavior, associate operations with requests and page changes, analyze performance, and review or export debugging history. |
 | **Tab and window metadata** | Tab IDs, URLs, titles and window IDs, including user tabs listed to select a tab for borrowing. | Required to target automation commands at the correct tab/window. |
@@ -52,21 +54,25 @@ Depending on the commands the user (via their AI agent) sends to the selected da
 
 ## 5. Permissions Justification
 
-The Extension requests the following Chrome permissions. Each is used solely for the single purpose described above.
+The Extension requests the following browser permissions (with Chromium-specific or Firefox-specific items noted where the two manifests differ). Each is used solely for the single purpose described above.
 
-- **`debugger`** — Attach the Chrome DevTools Protocol to tabs selected for automation or user-initiated capture, so BrowserSkill can observe, interact with, and capture those pages. For explicitly requested task videos, it captures rendered frames from the authorized tab. During explicitly started website debugging, it also reads network headers and bodies, console and performance evidence, observes page actions and field values, and applies explicitly configured task-local HTTP rules and request replays.
+- **`debugger`** *(Chromium)* — Attach the Chrome DevTools Protocol to tabs selected for automation or user-initiated capture, so BrowserSkill can observe, interact with, and capture those pages. For explicitly requested task videos, it captures rendered frames from the authorized tab. During explicitly started website debugging, it also reads network headers and bodies, console and performance evidence, observes page actions and field values, and applies explicitly configured task-local HTTP rules and request replays.
 - **`activeTab`** — Allow temporary access to the active tab when the user invokes the Extension, for user-initiated Quick Actions.
-- **`scripting`** — Inject the full-page screenshot helper into the selected page when it is missing, such as after an extension reload.
-- **`webNavigation`** — Track page navigation and frames so captures, recordings, and human-help completion checks follow the correct document.
+- **`scripting`** — Inject on-demand automation, shared-control, recording, and full-page screenshot helpers strictly into BrowserSkill-controlled or user-selected tabs. Neither the Chromium nor the Firefox build injects static content scripts into ordinary user tabs.
+- **`webNavigation`** — Track page navigation and frames so captures, recordings, on-demand controlled-tab helpers, and human-help completion checks follow the correct document.
 - **`tabs`** — Inspect, create, and close tabs in the Agent Window; query tab metadata.
-- **`windows`** — Create and manage the dedicated Agent Window that isolates agent activity from the user's normal browsing.
-- **`alarms`** — Periodically wake the service worker to keep the selected connection alive and renew remote device authorization.
+- **`tabGroups`** — Organize and preserve tab-group membership for tabs inside controlled Agent Windows.
+- **`windows`** *(Chromium)* — Create and manage the dedicated Agent Window that isolates agent activity from the user's normal browsing.
+- **`sessions`** *(Firefox)* — Reconcile and recover controlled tabs and Agent Windows across user-confirmed Firefox Enhanced Mode restarts (`bsk browser enhance` / `restore-normal`).
+- **`webRequest`**, **`webRequestBlocking`**, **`webRequestFilterResponse`** *(Firefox)* — Provide tab-scoped network capture, response-body inspection, and explicitly configured task-local HTTP block/modify/mock rules for controlled tabs during website debugging on Firefox, where Chrome's `debugger` API is unavailable.
+- **`alarms`** — Periodically wake the background worker/event page to keep the selected connection alive and renew remote device authorization.
 - **`idle`** — Detect when the device returns from idle/locked so the Extension can promptly re-establish the selected WebSocket connection after the machine wakes. No idle data is stored or transmitted.
 - **`notifications`** — Request user approval before borrowing a user-owned tab when browser confirmation is enabled, alert the user when an active task requests human assistance when enabled, and notify the user when an incompatible running daemon prevents connection. Notifications support the user's browser task and are not used for advertising or promotional messages.
 - **`downloads`** — Save screenshots, including full-page captures, and recorded MP4 videos when the user explicitly exports them. Track the requested video's download to distinguish successful saves from canceled or failed saves and release its temporary download URL. Also correlate and route the one browser download initiated by an active `bsk download` command. If that claimed transaction fails, BrowserSkill cancels an in-progress file or removes its completed temporary browser file. It is not used to enumerate download history or alter unrelated downloads.
-- **`offscreen`** — Run the video encoder worker and manage temporary video download URLs in an extension-owned offscreen document, allowing explicitly started recording and MP4 finalization to continue when the popup closes. This does not capture other tabs, the desktop or audio.
-- **`storage`** — Persist a random instance ID, optional label, and feature preferences in `chrome.storage.local`, and track pending video exports in `chrome.storage.session`. Local and remote credentials, local verification settings, website debugging history and the video catalog are stored separately in extension-origin IndexedDB; video files and recovery fragments use the origin-private file system (OPFS).
-- **Host permission `<all_urls>`** — Inject a small status overlay (showing "Agent Active") on pages controlled by the agent, and enable automation across whatever sites the user directs the agent to. Remote connections also use this permission for the selected endpoint. Remote page-content access requires a task-created or explicitly borrowed tab.
+- **`offscreen`** *(Chromium)* — Run the video encoder worker and manage temporary video download URLs in an extension-owned offscreen document, allowing explicitly started recording and MP4 finalization to continue when the popup closes. This does not capture other tabs, the desktop or audio.
+- **`storage`** — Persist a random instance ID, optional label, and feature preferences in extension local storage, and track pending video exports in extension session storage. Local and remote credentials, local verification settings, website debugging history and the video catalog are stored separately in extension-origin IndexedDB; video files and recovery fragments use the origin-private file system (OPFS).
+- **Host permission `<all_urls>`** — Inject the status overlay (showing "Agent Active") and on-demand controlled-tab helpers on pages controlled by the agent, and enable automation across whatever sites the user directs the agent to. Remote connections also use this permission for the selected endpoint. Remote page-content access requires a task-created or explicitly borrowed tab.
+- **Firefox `data_collection_permissions` (`websiteContent`, `websiteActivity`, `browsingActivity`)** *(Firefox)* — Declared in Firefox's `browser_specific_settings.gecko` manifest to accurately disclose the task-scoped page DOM/screenshots, controlled-tab interactions, and tab metadata described in Sections 3–4. All such data stays on the user's device or is sent exclusively to the user's selected local daemon or explicitly paired gateway; BrowserSkill's authors receive no telemetry.
 
 ## 6. Where Data Goes
 
@@ -104,7 +110,8 @@ When explicitly configured by the user or agent during an active capture, HTTP r
 
 Users can at any time:
 
-- Uninstall the Extension from `chrome://extensions`, which removes extension storage. Audit files on the daemon host and exported copies must be deleted separately.
+- Uninstall the Extension from `chrome://extensions` (Chromium) or `about:addons` (Firefox), which removes extension storage. Audit files on the daemon host and exported copies must be deleted separately.
+- Decline Firefox Enhanced Mode confirmation prompts, or leave Enhanced Mode at any time via `bsk browser restore-normal` or the extension prompt.
 - Stop website debugging from Quick Actions → Website debugging, or ask the agent to stop capture. Open its history page to review or export records and delete stopped records, including when no daemon is connected. Stop an active capture before deleting its record.
 - Stop video recording from its extension panel or ask the agent to stop it; stopping a video leaves the browser task running. Use the recent recordings page to preview, save or delete retained videos, including after a task ends. CLI users can use `bsk video stop`, `save` and `discard`. Stop an active recording before deleting it.
 - Turn operation audit off in Quick Features to stop collecting new audit operations while retaining existing audit history. Previously recorded tasks still receive their final lifecycle status. This switch does not stop website debugging capture or delete its history.

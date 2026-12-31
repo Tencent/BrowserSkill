@@ -1,5 +1,8 @@
 # Website debugging
 
+If BrowserSkill itself fails to connect or start a session, use the
+[CLI and daemon diagnostics export](diagnostics.md) to capture that failure.
+
 BrowserSkill lets a developer's agent investigate their own website through the
 same owned browser task. It records browser evidence for people and agents to inspect later:
 
@@ -70,10 +73,11 @@ Follow `next_offset` while present. Offsets count UTF-16 code units, matching th
 extension. RFC 6901 `--pointer` works only on a complete retained JSON body and is
 applied after redaction. No network request is repeated by these reads.
 
-The wire endpoint is `tool.debug` (exposed on the CLI via `bsk debug`; `bsk mcp`
-exposes the lightweight `console` and `network` actions on `bsk_inspect`); schemas
-are in `crates/bsk-protocol/schema`.
-Older extensions reject it without altering the existing `console`/`network` tools.
+The wire endpoint is `tool.debug`, exposed on the CLI via `bsk debug` and on MCP
+via the first-class `bsk_debug` tool (while `bsk_inspect` retains the lightweight
+`console` and `network` actions); schemas are in `crates/bsk-protocol/schema`.
+Protocol `2.0` peers support `tool.debug` directly without altering the existing
+`console`/`network` tools.
 
 ## Performance and request analysis
 

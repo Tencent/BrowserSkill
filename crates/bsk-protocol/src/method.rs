@@ -4,6 +4,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{MethodDescriptor, MethodOwner};
+use crate::enhance::*;
 use crate::local_auth::*;
 use crate::system::*;
 use crate::tools::*;
@@ -244,6 +245,15 @@ methods! {
     SessionList => ("session.list", SessionListParams, SessionListResult),
     SessionRunLog => ("session.run_log", SessionRunLogParams, RunLog),
     BrowserList => ("browser.list", BrowserListParams, BrowserListResult),
+    BrowserEnhance => ("browser.enhance", BrowserEnhanceParams, BrowserEnhanceResult),
+    BrowserEnhanceAwait => ("browser.enhance_await", BrowserEnhanceAwaitParams, BrowserEnhanceAwaitResult),
+    BrowserEnhanceStatus => ("browser.enhance_status", BrowserEnhanceStatusParams, BrowserEnhanceStatusResult),
+    BrowserRestoreNormal => ("browser.restore_normal", BrowserRestoreNormalParams, BrowserRestoreNormalResult),
+    BidiSend => ("bidi.send", BidiSendParams, BidiSendResult),
+    EnhanceConsent => ("enhance.consent", EnhanceConsentRequestParams, EnhanceConsentResult),
+    EnhancePrepare => ("enhance.prepare", EnhancePrepareParams, EnhancePrepareResult),
+    EnhanceRecover => ("enhance.recover", EnhanceRecoverParams, EnhanceRecoverResult),
+    EnhanceProbeWindow => ("enhance.probe_window", EnhanceProbeWindowParams, EnhanceProbeWindowResult),
     ToolSessionStart => ("tool.session_start", SessionStartParams, SessionStartResult),
     ToolSessionStop => ("tool.session_stop", SessionStopParams, SessionStopOutcome),
     ToolWindowResize => ("tool.window_resize", WindowResizeParams, WindowResizeResult),
@@ -533,6 +543,69 @@ impl Method {
                 deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
                 wal: Never, dialog: Bypass, queue: Serial, implicit_session: Never, auto_inject: Never, tab_transition: false,
                 background: None, resume: Effect, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserEnhance => method_spec!(
+                owner: Daemon, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Serial, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserEnhanceAwait => method_spec!(
+                owner: Daemon, effect: PassiveRead, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserEnhanceStatus => method_spec!(
+                owner: Daemon, effect: PassiveRead, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BrowserRestoreNormal => method_spec!(
+                owner: Daemon, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Serial, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::BidiSend => method_spec!(
+                owner: Daemon, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceConsent => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhancePrepare => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceRecover => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
+                debug_evidence: None, audit_key: None, recipe: Ignore
+            ),
+            Self::EnhanceProbeWindow => method_spec!(
+                owner: Shared, effect: ControlPlane, action_metadata: None, remote_allowed: false,
+                deadline: Standard, response_grace: false, cancel_at_deadline: false, outcome: Ordinary,
+                wal: Never, dialog: Bypass, queue: Unlocked, implicit_session: Never, auto_inject: Never, tab_transition: false,
+                background: None, resume: Never, opens_tabs: false, auto_borrow_write: false, cooperation: None, dom_targeted: false, bootstrap: false,
                 debug_evidence: None, audit_key: None, recipe: Ignore
             ),
             Self::ToolSessionStart => method_spec!(
@@ -1006,16 +1079,49 @@ impl Method {
         self.spec().audit_key.is_some()
     }
 
-    /// Debug reads/teardown remain available after interruption, while explicit
-    /// network interventions and replay are gated like other browser writes.
-    pub fn requires_interrupt_gate_with_params(&self, params: &serde_json::Value) -> bool {
-        let effect = if matches!(self, Method::ToolDebug) {
+    /// Param-aware effect classification. For `tool.debug`, resolves the sub-action's
+    /// effect so mutating debug interventions (`replay`, `rule_add`, `rule_enable`)
+    /// are distinguished from read-only / control-plane queries.
+    pub fn effect_with_params(&self, params: &serde_json::Value) -> MethodEffect {
+        if matches!(self, Method::ToolDebug) {
             parse_debug_action(params)
                 .map(|action| action.effect())
                 .unwrap_or(self.effect())
         } else {
             self.effect()
-        };
+        }
+    }
+
+    /// Param-aware outcome classification. Mutating `tool.debug` sub-actions
+    /// (`replay`, `rule_add`, `rule_enable`, `rule_disable`, `rule_remove`) use
+    /// `EffectAwarePage` so clean pre-dispatch cancellations preserve `effect_state: "none"`
+    /// while timeouts/disconnects emit `effect_state: "unknown"`.
+    pub fn outcome_with_params(&self, params: &serde_json::Value) -> OutcomeKind {
+        if matches!(self, Method::ToolDebug)
+            && parse_debug_action(params).is_some_and(|action| action.cooperation_guarded())
+        {
+            OutcomeKind::EffectAwarePage
+        } else {
+            self.spec().outcome
+        }
+    }
+
+    /// Param-aware deadline-cancellation policy. Mutating `tool.debug` sub-actions
+    /// forward a WS `cancel` frame at the daemon deadline and await bounded cleanup.
+    pub fn cancel_at_deadline_with_params(&self, params: &serde_json::Value) -> bool {
+        if matches!(self, Method::ToolDebug)
+            && parse_debug_action(params).is_some_and(|action| action.cooperation_guarded())
+        {
+            true
+        } else {
+            self.spec().cancel_at_deadline
+        }
+    }
+
+    /// Debug reads/teardown remain available after interruption, while explicit
+    /// network interventions and replay are gated like other browser writes.
+    pub fn requires_interrupt_gate_with_params(&self, params: &serde_json::Value) -> bool {
+        let effect = self.effect_with_params(params);
         (matches!(self, Method::ToolVideo)
             && parse_video_action(params).is_some_and(VideoAction::interrupt_gated))
             || matches!(
@@ -1087,6 +1193,17 @@ impl Method {
     /// Whether this RPC drives browser/page state in the traditional sense.
     pub fn is_mutating(&self) -> bool {
         self.effect() == MethodEffect::BrowserMutation
+    }
+
+    /// Param-aware mutating classification. Includes all cooperation-guarded
+    /// `tool.debug` sub-actions (`replay`, `rule_add`, `rule_enable`,
+    /// `rule_disable`, `rule_remove`) that modify active network/interception state.
+    pub fn is_mutating_with_params(&self, params: &serde_json::Value) -> bool {
+        if matches!(self, Method::ToolDebug) {
+            parse_debug_action(params).is_some_and(|action| action.cooperation_guarded())
+        } else {
+            self.effect_with_params(params) == MethodEffect::BrowserMutation
+        }
     }
 
     /// Whether a pending user interrupt should reject this method.
@@ -1165,6 +1282,38 @@ mod tests {
         assert!(Method::ToolDebug.wal_tracked_with_params(&json!({"action": "rule_add"})));
         assert!(Method::ToolDebug.wal_tracked_with_params(&json!({"action": "rule_enable"})));
         assert!(!Method::ToolDebug.wal_tracked_with_params(&json!({"action": "request"})));
+        for action in [
+            "replay",
+            "rule_add",
+            "rule_enable",
+            "rule_disable",
+            "rule_remove",
+        ] {
+            let params = json!({"action": action});
+            assert_eq!(
+                Method::ToolDebug.outcome_with_params(&params),
+                OutcomeKind::EffectAwarePage,
+                "{action} must use EffectAwarePage outcome"
+            );
+            assert!(
+                Method::ToolDebug.cancel_at_deadline_with_params(&params),
+                "{action} must cancel at deadline"
+            );
+            assert!(
+                Method::ToolDebug.is_mutating_with_params(&params),
+                "{action} must classify as mutating"
+            );
+        }
+        for action in ["request", "requests", "rules", "status", "stop", "export"] {
+            let params = json!({"action": action});
+            assert_eq!(
+                Method::ToolDebug.outcome_with_params(&params),
+                OutcomeKind::Ordinary,
+                "{action} must stay Ordinary"
+            );
+            assert!(!Method::ToolDebug.cancel_at_deadline_with_params(&params));
+            assert!(!Method::ToolDebug.is_mutating_with_params(&params));
+        }
         assert!(Method::ToolVideo.dialog_gated_with_params(&json!({"action": "start"})));
         assert!(!Method::ToolVideo.dialog_gated_with_params(&json!({"action": "stop"})));
         assert!(Method::ToolDownload.wal_tracked_with_params(&json!({})));

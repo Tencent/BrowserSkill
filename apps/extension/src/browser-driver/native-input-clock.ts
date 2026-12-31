@@ -14,6 +14,12 @@ export interface NativeInputTimestamp {
   timestamp: number;
   /** Epoch seconds compensated for the browser's actual native conversion. */
   nativeTimestamp: number;
+  /**
+   * Optional forward delivery window (ms) for backends (such as Firefox WebDriver BiDi)
+   * whose native input commands cannot carry a caller-supplied timestamp and instead
+   * stamp events upon arrival. Undefined on Chrome CDP (strict ±1.5ms clock match).
+   */
+  deliveryWindowMs?: number;
   /** Synchronous fence immediately before the native command is sent. */
   assertValid(): void;
 }

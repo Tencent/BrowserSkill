@@ -1,9 +1,24 @@
 {
   "$schema": "http://json-schema.org/draft-07/schema#",
   "definitions": {
+    "BrowserEngine": {
+      "description": "Browser engine family reported during handshake and status snapshots.",
+      "enum": [
+        "chromium",
+        "firefox"
+      ],
+      "type": "string"
+    },
     "BrowserStatusEntry": {
       "description": "Snapshot of a single connected extension (extension client view).",
       "properties": {
+        "bidi_mode": {
+          "description": "Active BiDi mode descriptor when enhanced.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "browser_name": {
           "type": "string"
         },
@@ -15,6 +30,32 @@
           "description": "Unix epoch milliseconds at which the extension completed the\ndaemon handshake. Stable across reconnects only via the\nbest-effort registry generation; clients should treat this as a\nrough \"online since\" hint, not a strong identity.",
           "format": "int64",
           "type": "integer"
+        },
+        "engine": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/BrowserEngine"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Browser engine family (`chromium` or `firefox`)."
+        },
+        "enhance_state": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/EnhanceState"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "Current enhanced-mode state machine phase for Firefox instances."
+        },
+        "enhanced": {
+          "description": "True when this browser has an active Firefox enhanced-mode BiDi session.",
+          "type": "boolean"
         },
         "extension_protocol_version": {
           "default": "",
@@ -60,6 +101,23 @@
         "unresponsive"
       ],
       "type": "object"
+    },
+    "EnhanceState": {
+      "description": "Lifecycle state of the per-browser Firefox enhanced-mode state machine.",
+      "enum": [
+        "unavailable",
+        "awaiting_consent",
+        "preflight",
+        "preparing",
+        "quitting",
+        "relaunching",
+        "connecting",
+        "recovering",
+        "enhanced",
+        "degraded",
+        "unexpected_enhanced"
+      ],
+      "type": "string"
     }
   },
   "description": "`browser.list` response payload.",

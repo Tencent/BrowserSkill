@@ -370,6 +370,7 @@ async fn click_round_trips_ref_and_modifiers() {
         let p: ClickParams = serde_json::from_value(params).unwrap();
         assert_eq!(p.ref_.as_deref(), Some("@e3"));
         assert_eq!(p.capture_id.as_deref(), Some("capture-test"));
+        assert_eq!(p.no_popup_tracking, Some(true));
         assert_eq!(p.image_x, Some(12.5));
         assert_eq!(p.image_y, Some(34.0));
         assert_eq!(p.button, Some(MouseButton::Right));
@@ -385,6 +386,7 @@ async fn click_round_trips_ref_and_modifiers() {
                 x: 12.5,
                 y: 34.0,
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -395,6 +397,7 @@ async fn click_round_trips_ref_and_modifiers() {
         &sock,
         Method::ToolClick,
         ClickParams {
+            no_popup_tracking: Some(true),
             capture_id: Some("capture-test".into()),
             image_x: Some(12.5),
             image_y: Some(34.0),
@@ -410,6 +413,7 @@ async fn click_round_trips_ref_and_modifiers() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -583,6 +587,7 @@ async fn fill_round_trips_clear_before_default() {
                 actual_value: Some("hello world".into()),
                 formatted: None,
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -604,6 +609,7 @@ async fn fill_round_trips_clear_before_default() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -623,6 +629,7 @@ async fn press_round_trips_compound_key() {
         assert_eq!(req.method, Method::ToolPress);
         let p: PressParams = serde_json::from_value(req.params.clone().unwrap()).unwrap();
         assert_eq!(p.key, "Ctrl+A");
+        assert_eq!(p.no_popup_tracking, Some(true));
         ResponseBody::Ok(
             serde_json::to_value(PressResult {
                 tab_id: 4,
@@ -630,6 +637,7 @@ async fn press_round_trips_compound_key() {
                 code: "KeyA".into(),
                 modifiers: vec![KeyModifier::Ctrl],
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -640,6 +648,7 @@ async fn press_round_trips_compound_key() {
         &sock,
         Method::ToolPress,
         PressParams {
+            no_popup_tracking: Some(true),
             session_id,
             key: "Ctrl+A".into(),
             modifiers: None,
@@ -652,6 +661,7 @@ async fn press_round_trips_compound_key() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -812,6 +822,7 @@ async fn m7_tools_propagate_extension_errors() {
         &sock,
         Method::ToolClick,
         ClickParams {
+            no_popup_tracking: None,
             capture_id: None,
             image_x: None,
             image_y: None,
@@ -827,6 +838,7 @@ async fn m7_tools_propagate_extension_errors() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -848,6 +860,7 @@ async fn m7_tools_propagate_extension_errors() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -858,6 +871,7 @@ async fn m7_tools_propagate_extension_errors() {
         &sock,
         Method::ToolPress,
         PressParams {
+            no_popup_tracking: None,
             session_id: session_id.clone(),
             key: "Enter".into(),
             modifiers: None,
@@ -870,6 +884,7 @@ async fn m7_tools_propagate_extension_errors() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
@@ -921,6 +936,7 @@ async fn wheel_round_trips_native_deltas_and_point() {
                 delta_x: 10.0,
                 delta_y: 600.0,
                 dialogs: vec![],
+                input_fidelity: None,
             })
             .unwrap(),
         )
@@ -943,6 +959,7 @@ async fn wheel_round_trips_native_deltas_and_point() {
             observation_id: None,
             depends_on: None,
             expect: None,
+            trusted: None,
         },
     )
     .await
