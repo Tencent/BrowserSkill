@@ -56,6 +56,26 @@
         }
       ]
     },
+    "HoverTarget": {
+      "additionalProperties": false,
+      "description": "Element to hover before a click so hover-revealed controls become visible.",
+      "properties": {
+        "ref": {
+          "description": "Optional `@e<N>` ref allocated by the last observation. Mutually exclusive with `selector`.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "selector": {
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "type": "object"
+    },
     "KeyModifier": {
       "description": "Keyboard modifier flags. Multiple flags may be combined; the\nextension folds them into CDP's bitfield (`alt=1, ctrl=2, meta=4,\nshift=8`).",
       "enum": [
@@ -122,6 +142,26 @@
       },
       "maxItems": 16,
       "type": "array"
+    },
+    "hover_settle_ms": {
+      "description": "Wait after moving to `hover_target` so hover-triggered UI can settle (default 200ms).",
+      "format": "uint32",
+      "minimum": 0,
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "hover_target": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/HoverTarget"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "Move the pointer over this element (ref or selector) and wait `hover_settle_ms`\nbefore resolving the click target. For controls that are only rendered while a\nrow is hovered (tree-node \"more\" icons, inline row actions), the target cannot pass\nthe pre-dispatch visibility check otherwise. The hover target must itself be visible."
     },
     "image_x": {
       "format": "double",

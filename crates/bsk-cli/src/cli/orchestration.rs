@@ -385,6 +385,8 @@ mod tests {
             session_id: "s1".into(),
             ref_: Some("@e1".into()),
             selector: None,
+            hover_target: None,
+            hover_settle_ms: None,
             tab_id: None,
             button: None,
             click_count: None,

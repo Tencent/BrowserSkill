@@ -1308,6 +1308,7 @@ export interface ProtocolTypes {
   HoverParams: HoverParams;
   HoverProbeReport: HoverProbeReport;
   HoverResult: HoverResult;
+  HoverTarget: HoverTarget;
   InputFidelity: InputFidelity;
   IntentState: IntentState;
   InteractionPolicy: InteractionPolicy;
@@ -1947,6 +1948,17 @@ export interface ClickParams {
    * @maxItems 16
    */
   expect?: ActionExpectation[];
+  /**
+   * Wait after moving to `hover_target` so hover-triggered UI can settle (default 200ms).
+   */
+  hover_settle_ms?: number;
+  /**
+   * Move the pointer over this element (ref or selector) and wait `hover_settle_ms`
+   * before resolving the click target. For controls that are only rendered while a
+   * row is hovered (tree-node "more" icons, inline row actions), the target cannot pass
+   * the pre-dispatch visibility check otherwise. The hover target must itself be visible.
+   */
+  hover_target?: HoverTarget;
   image_x?: number;
   image_y?: number;
   modifiers?: KeyModifier[];
@@ -1979,6 +1991,19 @@ export interface ClickParams {
    * Request trusted browser-level input (Firefox enhanced mode; ignored on Chromium).
    */
   trusted?: boolean;
+}
+/**
+ * Element to hover before a click so hover-revealed controls become visible.
+ *
+ * This interface was referenced by `ProtocolTypes`'s JSON-Schema
+ * via the `definition` "HoverTarget".
+ */
+export interface HoverTarget {
+  /**
+   * Optional `@e<N>` ref allocated by the last observation. Mutually exclusive with `selector`.
+   */
+  ref?: string;
+  selector?: string;
 }
 /**
  * This interface was referenced by `ProtocolTypes`'s JSON-Schema
