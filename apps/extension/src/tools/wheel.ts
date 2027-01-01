@@ -32,6 +32,8 @@ export interface WheelDeps {
   signal?: AbortSignal;
   /** Temporarily disable the Agent Window overlay's input blocker. */
   bypassOverlay?: (tabId: number, enabled: boolean) => Promise<void>;
+  /** Override unfocused-window tab-unselect protection (false when preserving an active hover menu). */
+  preserveWindowFocus?: boolean;
 }
 
 interface WheelPoint {
@@ -177,7 +179,7 @@ export async function handleWheel(
     return await withInputReady(
       ctx,
       target.tabId,
-      { ...deps, deadline, preserveWindowFocus: true },
+      { ...deps, deadline, preserveWindowFocus: deps.preserveWindowFocus ?? true },
       async (input) => {
         const dialogCursor = markDialogCursor(deps.cdp, target.tabId);
         cdp.trackSessionTab?.(ctx.sessionId, target.tabId);

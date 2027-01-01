@@ -15,7 +15,17 @@ use crate::cli::navigate::parse_timeout_ms;
 #[derive(Debug, Clone, Args)]
 pub struct WheelArgs {
     /// Optional snapshot ref (`@e3`, `e3`) or CSS selector used as the wheel hit-test point.
+    #[arg(allow_negative_numbers = true)]
     pub target: Option<String>,
+
+    /// Optional vertical wheel delta in CSS pixels (positional shortcut for `--delta-y`).
+    #[arg(
+        value_name = "DELTA_Y",
+        allow_negative_numbers = true,
+        conflicts_with = "delta_y",
+        value_parser = parse_finite_delta
+    )]
+    pub delta_y_pos: Option<f64>,
 
     #[arg(long = "ref")]
     pub ref_: Option<String>,
@@ -57,8 +67,23 @@ pub fn dispatch(
     ctx: &crate::cli::business_rpc::ClientContext,
     format: Format,
 ) -> Result<(), CliError> {
-    validate_deltas(args.delta_x, args.delta_y)?;
-    let (ref_, selector) = split_optional_target(args.target, args.ref_, args.selector)?;
+    let explicit_target = args.ref_.is_some() || args.selector.is_some();
+    let (positional_target, delta_y) = match (args.target, args.delta_y_pos) {
+        (Some(raw), None) if explicit_target => {
+            if args.delta_y != 0.0 {
+                return Err(CliError::invalid_params(anyhow::anyhow!(
+                    "pass either positional <delta_y> or --delta-y, not both"
+                )));
+            }
+            let parsed = parse_finite_delta(&raw)
+                .map_err(|e| CliError::invalid_params(anyhow::anyhow!("{e}")))?;
+            (None, parsed)
+        }
+        (target, Some(dy)) => (target, dy),
+        (target, None) => (target, args.delta_y),
+    };
+    validate_deltas(args.delta_x, delta_y)?;
+    let (ref_, selector) = split_optional_target(positional_target, args.ref_, args.selector)?;
     let modifiers = parse_modifiers(&args.modifiers)
         .map_err(|e| CliError::Local(anyhow::anyhow!("--modifiers: {e}")))?;
     let op_ctx = ctx.with_scope(args.scope.as_deref());
@@ -69,7 +94,7 @@ pub fn dispatch(
         selector,
         tab_id: args.tab_id,
         delta_x: args.delta_x,
-        delta_y: args.delta_y,
+        delta_y,
         modifiers: if modifiers.is_empty() {
             None
         } else {

@@ -12,19 +12,49 @@ description: Automate Chromium or Firefox via bsk CLI or MCP.
 3. For a required profile or multiple browsers, run `bsk browsers` and pass `--browser <id-or-label>`; never silently switch.
 4. Use the background **Agent Window** (`--focus` only if asked). User tabs need `bsk tab borrow <tab-id>`. Never alter Automation settings to bypass confirmation.
 
-## CLI
+## CLI Quick Reference
 
-1. **Open & Navigate**: `bsk open "<url>"` syncs (`goto`, `navigate-back`/`back`, `forward`, `reload`). Unshared Agent Window navigations (`back && forward && reload`), `tab close` & delta drags need no `--observation`; `eval`, visual clicks, untargeted `press`/`wheel` & borrowed tabs need `--observation oN`.
-2. **Chain First** (1-line receipts + `[state ... obs=oN url="..."]` + automatic `@vom-diff 1` on same-page updates):
-   - **Default (JSON-free `&&` chain)**: `bsk fill @e1 'Ada' && bsk select @e2 'CN' && bsk click @e3 && bsk sync` (1 action+sync: `bsk click @e3 && bsk sync`). Shortcuts: `click|hover|scroll @eN`, `fill|select @eN 'v'`, `press Key @eN`, `wheel @eN 600`, `drag @e1 @e2`.
-   - **Batch (`bsk plan`)** for `--until-visible '<css>'`, `--stdin <<'EOF'`, or [`bsk plan --steps` JSON](references/step-and-cache.md) (`expect`/multi-select): `bsk plan --until-visible '#ok' -- fill @e1 'Ada' click @e3`. Use `bsk step` only for `--expect`/`--save-full`.
-3. **Read & Extract** (prefer default human `bsk read`/`extract` over `--full --json`):
-   - `bsk extract discover`, then `bsk extract table|list --target <id>` (compact; `--full`/`--out`).
-   - `bsk read --selector '<css>' --fields-json '[{"key":"t","read":"text"},{"key":"href","read":"attribute","attribute":"href"}]'` (`--ref @eN`; `text|attribute|value|checked|exists`, attr key `"attribute"`; `--full`/`--out`). Fallback: compact `bsk eval '<expr>' --observation oN`.
-4. **Tabs, Media & Diagnostics**:
-   - `bsk tab list|new "<url>"|select|close|borrow|return <id>`; `bsk drag @e1 @e2` (`--dx`/`--dy`); `bsk screenshot [out.png]`; `bsk upload`/`download`; `bsk dialog accept|dismiss`.
-   - `bsk sync` after external changes (`@vom-diff 1`; `--find '<s>'` for omitted `@eN` refs; `read`/`extract` for data; `--start-line N` for ranges; `--save-full <f>` then `bsk view <f> --find 's'`. Don't repeat `--full`). `bsk network --failed`/`--url <s>`/`--out <f>` & `bsk console --level error` (limit 25).
-5. **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always `bsk close` (even on error).
+### 1. Open, Navigate & Observation Rules
+- `bsk open "<url>"` starts/reuses a scoped session, navigates, and prints `[state ... ctx=cN obs=oN url="..."]` + VOM.
+- `bsk navigate "<url>"` (`goto`), `bsk back` (`navigate-back`), `bsk forward`, `bsk reload`.
+- **`--observation oN` rules**:
+  - **Not needed**: targeted DOM actions (`click`, `fill`, `select`, `hover`, `scroll`, `wheel @eN 600`, targeted `press Enter @eN`, `drag`), unshared Agent Window navigations, `tab close`, and passive reads (`sync`, `read`, `extract`, `get-html`, `network`, `console`).
+  - **Required & single-use (consumed after 1 call)**: `bsk eval` (unless `--unverified` or `--expect`), untargeted `bsk press <Key>`, untargeted `wheel`, visual clicks, and borrowed-tab navigations.
+
+### 2. Batch & Chain First (Avoid One-Action-One-Sync Loops)
+Merge consecutive known actions and sync **once** at the end:
+- **Batch + auto-sync (`bsk plan`)** — default human output prints `[plan ok ...]` + `[state ... obs=oN]` + `@vom-diff 1` or preview (`--json` only for JSON parsing):
+  - `bsk plan -- fill @e1 'Ada' select @e2 'CN' click @e3`
+  - `bsk plan --until-visible '#done' -- fill @e1 'query' press @e1 Enter`
+  - Also supports `--stdin <<'EOF'` (1 action/line) and [`bsk plan --steps` JSON](references/step-and-cache.md) (`expect`/multi-select).
+- **`&&` chain**: `bsk fill @e1 'Ada' && bsk click @e2 && bsk sync` (or `bsk click @e2 && bsk sync`).
+- **Action signatures** (`TARGET` = `@eN` or CSS selector):
+  - `bsk click <TARGET>` · `bsk hover <TARGET>` (then `bsk sync --find '<item>'` for opened hover menus) · `bsk scroll <TARGET>` (`scroll-to`)
+  - `bsk fill <TARGET> '<value>'` (`--no-clear`) · `bsk select <TARGET> '<value>'...` (value or label)
+  - `bsk press <KEY> [TARGET]` — `bsk press Enter @e5`, `bsk press @e5 Enter`, and `bsk press '#search' Enter` all work; pass a target when known so no `--observation` is needed.
+  - `bsk wheel <TARGET> <delta_y>` · `bsk drag <SRC> <DST>` (`--dx`/`--dy`). Use `bsk step` only for `--expect`/`--save-full`.
+
+### 3. Synchronize & Search VOM (`bsk sync`)
+- `bsk sync` returns `[state ... obs=oN]` + `@vom-diff 1` on same-page updates (or `unchanged=true`).
+- **Search / paginate omitted VOM** (use `--line-count`; there is no `--max-lines`):
+  - `bsk sync --find '<text>'` (repeatable, case-insensitive + ancestors)
+  - `bsk sync --start-line <N> [--line-count <M>]` (default 100 lines, 8 KiB cap) · `--max-tokens <N>`
+  - `bsk sync --wait-for '<text>'` / `--wait-not '<text>'` (`--timeout-ms <ms>`)
+  - `bsk sync --save-full <file.json>`, then `bsk view <file.json> --find '<text>'`. Avoid repeating `--full`.
+
+### 4. Read Data, Links (`href`) & Extract
+Prefer passive `read`/`extract` over `eval`; **never dump full pages with `bsk get-html --full` on stdout**:
+- **Links / attributes**: `bsk read --selector 'main a' --attr href` (or `--ref @eN --attr href`, repeatable `--attr`).
+- **Multi-field read**: `bsk read --selector '<css>' --fields-json '[{"key":"t","read":"text"},{"key":"href","read":"attribute","attribute":"href"}]'` (`text|attribute|value|checked|exists`; `--full`/`--out <f>`).
+- **Tables / lists**: `bsk extract discover`, then `bsk extract table|list --target <id>` (`--full`/`--out <f>`).
+- **Element HTML**: `bsk get-html @eN` (or `--ref @eN`; use `--out <file>` if full HTML is needed).
+- **JS fallback (`bsk eval`)**: use `bsk eval '<expr>' --unverified` for read-only inspection without consuming `obs=oN` (never pair `--unverified` with `--observation`/`--expect`); use `--observation oN` or `--expect` for mutations.
+
+### 5. Tabs, Media, Diagnostics & Cleanup
+- `bsk tab list|new "<url>"|select <id>|close <id>|borrow <id>|return <id>`
+- `bsk dialog accept|dismiss` · `bsk upload` / `bsk download` · `bsk screenshot [out.png]`
+- `bsk network --failed` / `--url '<s>'` / `--out <f>` · `bsk console --level error`
+- **Firefox & Cleanup**: `--trusted` or `bsk browser enhance --wait`. Always run `bsk close` (even on error).
 
 ## MCP
 

@@ -17,6 +17,7 @@ use bsk_protocol::{
 use clap::{Args, ValueEnum};
 use serde_json::{Map, Value, json};
 use std::{
+    fmt::Write as _,
     io::Read,
     path::PathBuf,
     time::{Duration, Instant},
@@ -416,14 +417,8 @@ fn inline_steps(words: &[String]) -> anyhow::Result<Value> {
                 let missing = || format!("step {index}: use press TARGET KEY");
                 let first = words.next().with_context(missing)?;
                 let second = words.next().with_context(missing)?;
-                // Accept both `press @e5 Enter` and `press Enter @e5`; never send a ref as key.
-                let (target, key) = if !super::interaction::looks_like_ref(first)
-                    && super::interaction::looks_like_ref(second)
-                {
-                    (second, first)
-                } else {
-                    (first, second)
-                };
+                // Accept both `press @e5 Enter` / `press '#search' Enter` and `press Enter @e5` / `press Enter '#search'`.
+                let (key, target) = super::interaction::resolve_press_pair(first, second, true);
                 ensure!(
                     !super::interaction::looks_like_ref(key),
                     "step {index}: use press TARGET KEY (e.g. press @e5 Enter)"
@@ -744,6 +739,276 @@ fn prepare(args: &PlanArgs, flags: &GlobalFlags) -> anyhow::Result<Plan> {
     prepare_with_stdin(args, flags, read_bounded_stdin)
 }
 
+fn render_plan_human(reply: &Value, session_fallback: &str, full: bool) -> String {
+    let mut out = String::new();
+    let ok = reply["ok"].as_bool().unwrap_or(false);
+    let completed = reply["completed"].as_u64().unwrap_or(0);
+    let total = reply["total"].as_u64().unwrap_or(0);
+    let elapsed_ms = reply["elapsed_ms"].as_u64().unwrap_or(0);
+    if ok {
+        let _ = write!(
+            out,
+            "[plan ok completed={completed}/{total} elapsed_ms={elapsed_ms}"
+        );
+    } else {
+        let _ = write!(
+            out,
+            "[plan failed completed={completed}/{total} elapsed_ms={elapsed_ms}"
+        );
+    }
+    if let Some(path) = reply.get("full_output_path").and_then(Value::as_str) {
+        let _ = write!(
+            out,
+            " full_output_path={}",
+            serde_json::to_string(path).unwrap_or_else(|_| "\"\"".into())
+        );
+    }
+    if reply["cancelled"] == true {
+        out.push_str(" cancelled=true");
+    }
+    out.push_str("]\n");
+
+    if let Some(err) = reply.get("storage_error").and_then(Value::as_str) {
+        let _ = writeln!(out, "storage_error: {err}");
+    }
+    if let Some(notes) = reply.get("notes").and_then(Value::as_array) {
+        for note in notes {
+            let idx = note["index"].as_u64().unwrap_or(0);
+            let action = note["action"].as_str().unwrap_or("step");
+            let res = serde_json::to_string(&note["result"]).unwrap_or_default();
+            let _ = writeln!(out, "[note step={} action={action} {res}]", idx + 1);
+        }
+    }
+    if let Some(stopped) = reply.get("stopped") {
+        let idx = stopped["index"].as_u64().unwrap_or(0);
+        let action = stopped["action"].as_str().unwrap_or("step");
+        let effect = stopped["effect_state"].as_str().unwrap_or("unknown");
+        let _ = write!(
+            out,
+            "stopped step={}/{total} action={action} effect_state={effect}",
+            idx + 1
+        );
+        if let Some(reason) = stopped.get("reason").and_then(Value::as_str) {
+            let _ = write!(out, " reason={reason}");
+        }
+        if let Some(not_run) = reply
+            .get("not_run")
+            .and_then(Value::as_array)
+            .filter(|a| !a.is_empty())
+        {
+            let skipped: Vec<String> = not_run
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|i| (i + 1).to_string())
+                .collect();
+            if !skipped.is_empty() {
+                let _ = write!(out, " not_run=[{}]", skipped.join(","));
+            }
+        }
+        out.push('\n');
+        if let Some(err) = stopped.get("error") {
+            render_rendered_error(&mut out, err);
+        }
+    }
+    if let Some(readiness) = reply.get("readiness") {
+        if let Some(err) = readiness.get("error") {
+            out.push_str("readiness error:\n");
+            render_rendered_error(&mut out, err);
+        } else if readiness["satisfied"] == false {
+            let sel = readiness["selector"].as_str().unwrap_or("");
+            let _ = writeln!(out, "readiness unsatisfied selector={sel:?}");
+        }
+    }
+    if let Some(post_err) = reply.get("post_error") {
+        out.push_str("post-sync error:\n");
+        render_rendered_error(&mut out, post_err);
+    }
+    if let Some(post) = reply.get("post") {
+        render_plan_post_human(&mut out, post, session_fallback, full);
+    }
+    if !full {
+        cooperate::line_view::bound_receipt(&mut out);
+    }
+    out
+}
+
+fn render_rendered_error(out: &mut String, err: &Value) {
+    if let Some(msg) = err.get("message").and_then(Value::as_str) {
+        let _ = writeln!(out, "error: {msg}");
+    }
+    let op_id = err.pointer("/data/operation_id").and_then(Value::as_str);
+    let dialog_id = err
+        .pointer("/data/dialog/dialog_id")
+        .and_then(Value::as_str)
+        .or_else(|| err.pointer("/data/dialog_id").and_then(Value::as_str));
+    let dialog_type = err.pointer("/data/dialog/type").and_then(Value::as_str);
+    if op_id.is_some() || dialog_id.is_some() {
+        let mut first = true;
+        if let Some(op_id) = op_id {
+            let _ = write!(out, "operation_id={op_id}");
+            first = false;
+        }
+        if let Some(dialog_id) = dialog_id {
+            if !first {
+                out.push(' ');
+            }
+            let _ = write!(out, "dialog_id={dialog_id}");
+            first = false;
+        }
+        if let Some(dialog_type) = dialog_type {
+            if !first {
+                out.push(' ');
+            }
+            let _ = write!(out, "dialog_type={dialog_type}");
+        }
+        out.push('\n');
+    }
+    if let Some(dmsg) = err
+        .pointer("/data/dialog/message")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    {
+        let _ = writeln!(out, "dialog: {}", cooperate::line_view::quote_field(dmsg));
+    }
+    if let Some(hint) = err
+        .get("hint")
+        .and_then(Value::as_str)
+        .or_else(|| err.pointer("/data/recovery").and_then(Value::as_str))
+    {
+        let _ = writeln!(out, "hint: {hint}");
+    }
+    if let Some(details) = err
+        .get("details")
+        .and_then(Value::as_str)
+        .filter(|d| Some(*d) != err.get("message").and_then(Value::as_str))
+    {
+        let _ = writeln!(out, "details: {details}");
+    }
+}
+
+fn render_plan_post_human(out: &mut String, post: &Value, session_fallback: &str, full: bool) {
+    let session_id = post
+        .pointer("/observation_origin/session_id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| post.pointer("/state/session_id").and_then(Value::as_str))
+        .unwrap_or(session_fallback);
+    let tab_id = post.get("tab_id").and_then(Value::as_i64).unwrap_or(0);
+    let ctx = post
+        .get("ctx")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| post.get("context_id").and_then(Value::as_str))
+        .unwrap_or("");
+    let obs = post
+        .get("obs")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| post.get("observation_id").and_then(Value::as_str));
+    let kind = post.get("kind").and_then(Value::as_str);
+    let url = post
+        .pointer("/observation/url")
+        .and_then(Value::as_str)
+        .or_else(|| post.pointer("/state/url").and_then(Value::as_str))
+        .unwrap_or("");
+    let title = post
+        .pointer("/observation/title")
+        .and_then(Value::as_str)
+        .or_else(|| post.pointer("/state/title").and_then(Value::as_str))
+        .unwrap_or("");
+    let quoted_url = cooperate::line_view::quote_field(url);
+    let quoted_title = cooperate::line_view::quote_field(title);
+    let mut extra = String::new();
+    if let Some(obs) = obs {
+        let _ = write!(extra, " obs={obs}");
+    }
+    if kind == Some("unchanged") {
+        extra.push_str(" unchanged=true");
+    } else if kind == Some("delta") {
+        extra.push_str(" delta=true");
+    }
+    if post.get("vom_omitted").and_then(Value::as_bool) == Some(true) {
+        extra.push_str(" vom_omitted=true");
+    }
+    if post
+        .pointer("/observation/truncated")
+        .and_then(Value::as_bool)
+        == Some(true)
+    {
+        extra.push_str(" truncated=true");
+    }
+    if post.get("history_complete").and_then(Value::as_bool) == Some(false) {
+        extra.push_str(" history_complete=false");
+    }
+    let _ = writeln!(
+        out,
+        "[state session={session_id} tab={tab_id} ctx={ctx}{extra} url={quoted_url} title={quoted_title}]"
+    );
+    if let Some(p) = post.get("presentation") {
+        let strategy = p.get("strategy").and_then(Value::as_str);
+        let omitted = p.get("omitted_lines").and_then(Value::as_u64).unwrap_or(0);
+        let complete = p.get("complete").and_then(Value::as_bool).unwrap_or(false);
+        let mut line = format!("[presentation complete={complete}");
+        if let Some(strategy) = strategy {
+            let _ = write!(line, " strategy={strategy}");
+        }
+        if let Some(changed) = p.get("changed_lines").and_then(Value::as_u64) {
+            let _ = write!(line, " changed_lines={changed}");
+        }
+        let _ = write!(line, " omitted_lines={omitted}");
+        if let Some(recover) = p.get("recover").and_then(Value::as_str) {
+            let _ = write!(line, " recover={recover:?}");
+        }
+        line.push(']');
+        let _ = writeln!(out, "{line}");
+    }
+    if let Some(vom) = post.pointer("/observation/text").and_then(Value::as_str)
+        && !vom.is_empty()
+    {
+        if !full && vom.len() > cooperate::line_view::PAGE_BYTES {
+            out.push_str(&cooperate::line_view::outline(vom));
+        } else {
+            let _ = writeln!(out, "{}", vom.trim_end_matches('\n'));
+        }
+    } else if let Some(patch_lines) = post
+        .pointer("/observation_patch/lines")
+        .and_then(Value::as_array)
+        && !patch_lines.is_empty()
+    {
+        for entry in patch_lines {
+            if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                let _ = writeln!(out, "+ {text}");
+            }
+        }
+    }
+    if let Some(changes) = post.get("changes").and_then(Value::as_array) {
+        for change in changes {
+            let label = change.get("label").and_then(Value::as_str).unwrap_or("");
+            let value = change.get("value").and_then(Value::as_str).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "[change label={} value={}]",
+                serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into()),
+                serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into())
+            );
+        }
+    }
+    if let Some(activity) = post.get("activity").and_then(Value::as_array) {
+        for event in activity {
+            let kind = event
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("activity");
+            let label = event.get("label").and_then(Value::as_str).unwrap_or("");
+            let _ = writeln!(
+                out,
+                "[activity type={kind} label={}]",
+                serde_json::to_string(label).unwrap_or_else(|_| "\"\"".into())
+            );
+        }
+    }
+}
+
 pub fn dispatch(
     args: PlanArgs,
     flags: &GlobalFlags,
@@ -791,18 +1056,36 @@ pub fn dispatch(
             Ok((val, resp_meta.scope_meta))
         },
     );
-    output
+    let compact = args.output.is_compact() && args.max_tokens != Some(0);
+    let preview = matches!(format, Format::Human)
+        && args.output.is_compact()
+        && args.max_tokens.is_none()
+        && args.baseline.is_none();
+    let output = output
         .with_resolved_session(resolved_session.as_deref())
-        .with_incremental_diff(incremental_diff)
-        .finish(
-            reply,
-            exit,
-            args.output.is_compact() && args.max_tokens != Some(0),
-            matches!(format, Format::Human)
-                && args.output.is_compact()
-                && args.max_tokens.is_none()
-                && args.baseline.is_none(),
-        )
+        .with_incremental_diff(incremental_diff);
+    match format {
+        Format::Json => output.finish(reply, exit, compact, preview),
+        Format::Human => {
+            let effective_session = resolved_session.as_deref().unwrap_or(session);
+            let (final_reply, final_exit) = output.finalize(reply, exit, preview);
+            print!(
+                "{}",
+                render_plan_human(
+                    &final_reply,
+                    effective_session,
+                    args.output.full || args.max_tokens == Some(0),
+                )
+            );
+            if final_exit == 0 {
+                Ok(())
+            } else {
+                Err(CliError::RenderedExit {
+                    exit_code: final_exit,
+                })
+            }
+        }
+    }
 }
 
 #[cfg(test)]

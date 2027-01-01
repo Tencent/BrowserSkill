@@ -208,6 +208,19 @@ async function restoreLeasedInput(
   }
 }
 
+/** True when a navigation has started or already committed since input preparation began. */
+async function isTabNavigating(
+  tabId: number,
+  documentRevision: number,
+  ctx: SessionContext,
+  deps: InputReadinessDeps,
+): Promise<boolean> {
+  if (ctx.refStore.documentRevision(tabId) !== documentRevision) return true;
+  const tabsApi = deps.tabsApi ?? globalThis.chrome?.tabs;
+  const tab = await tabsApi?.get?.(tabId).catch(() => undefined);
+  return tab?.status === "loading" || Boolean(tab?.pendingUrl);
+}
+
 async function lacksForegroundPresentation(
   ctx: SessionContext,
   tabId: number,
@@ -385,6 +398,12 @@ export async function withInputReady<T extends object>(
     return cleanupPromise;
   };
   const cleanupFocus = async () => {
+    // A late or failed reply does not prove the override is gone. Fence the owned
+    // attachment so a later operation cannot inherit or be disabled by it.
+    const fence = () => {
+      if (attachmentId !== undefined && deps.cdp.getAttachmentId?.(tabId) === attachmentId)
+        void deps.cdp.detach?.(tabId, attachmentId).catch(() => {});
+    };
     try {
       await waitForInputReply(
         releaseFocus(),
@@ -394,10 +413,27 @@ export async function withInputReady<T extends object>(
         "Timed out disabling focus emulation after input",
       );
     } catch (error) {
-      // A timed-out reply does not prove the override is gone. Fence the owned
-      // attachment so a later operation cannot inherit or be disabled by it.
-      if (attachmentId !== undefined && deps.cdp.getAttachmentId?.(tabId) === attachmentId)
-        void deps.cdp.detach?.(tabId, attachmentId).catch(() => {});
+      // Chrome answers page commands only once a pending navigation commits, so a
+      // link that is slow to respond delays this reply without losing it. The sent
+      // command still reaches the next document, ahead of any later input.
+      if (
+        error instanceof Error &&
+        error.name === "TimeoutError" &&
+        (await isTabNavigating(tabId, documentRevision, ctx, deps))
+      ) {
+        void releaseFocus().catch(fence);
+        return;
+      }
+      // If the CDP send itself rejected because the owned attachment detached or
+      // was replaced during navigation/tab close, Chrome already dropped the override.
+      if (
+        !(error instanceof Error && error.name === "TimeoutError") &&
+        attachmentId !== undefined &&
+        deps.cdp.getAttachmentId?.(tabId) !== attachmentId
+      ) {
+        return;
+      }
+      fence();
       throw error;
     }
   };

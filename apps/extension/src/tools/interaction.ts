@@ -75,6 +75,8 @@ export interface InteractionDeps extends ClickOverlayDeps {
   defaultTimeoutMs?: number;
   /** Keep hover hit-testing active for the caller's next observation/action. */
   keepOverlayBypassAfterHover?: boolean;
+  /** Override unfocused-window tab-unselect protection (false when preserving an active hover menu). */
+  preserveWindowFocus?: boolean;
 }
 
 export interface ResolvedActionTarget {
@@ -88,7 +90,7 @@ export interface ResolvedActionTarget {
 }
 
 const DEFAULT_TIMEOUT_MS = 30_000;
-const DEFAULT_HOVER_SETTLE_MS = 200;
+const DEFAULT_HOVER_SETTLE_MS = 350;
 
 /**
  * Fold a list of `KeyModifier`s into CDP's bit layout (§4 of the
@@ -435,7 +437,11 @@ export async function handleClick(
   if (isRpcError(target)) return target;
   const denied = enforceAgentWindow(ctx, target, "click");
   if (denied) return denied;
-  const readiness = { ...deps, deadline, preserveWindowFocus: true };
+  const readiness = {
+    ...deps,
+    deadline,
+    preserveWindowFocus: deps.preserveWindowFocus ?? true,
+  };
   if (isVisualPointRequest(params)) {
     const consumed = consumeVisualCapture(ctx.refStore, target.tabId, params);
     if (isRpcError(consumed)) return consumed;
@@ -703,94 +709,92 @@ export async function handleHover(
   const cancelled = throwIfAborted(deps.signal);
   if (cancelled) return cancelled;
 
-  return withInputReady(
-    ctx,
-    target.tabId,
-    { ...deps, deadline, preserveWindowFocus: true },
-    async (input) => {
-      deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
-      const geometry = await resolveNodeGeometry(deps.cdp, target.tabId, node.handle, {
-        scrollIntoView: true,
-      });
-      if (isRpcError(geometry)) return geometry;
-      const centre = geometry.actionPoint;
+  // Do not pass preserveWindowFocus here: mouseMoved does not activate unfocused
+  // Linux windows, whereas temporarily unselecting and re-selecting the tab fires
+  // mouseout/mouseleave and collapses CSS `:hover` and JS hover menus before return.
+  return withInputReady(ctx, target.tabId, { ...deps, deadline }, async (input) => {
+    deps.cdp.trackSessionTab?.(ctx.sessionId, target.tabId);
+    const geometry = await resolveNodeGeometry(deps.cdp, target.tabId, node.handle, {
+      scrollIntoView: true,
+    });
+    if (isRpcError(geometry)) return geometry;
+    const centre = geometry.actionPoint;
 
+    if (throwIfAborted(deps.signal)) {
+      return { code: "cancelled", message: "hover aborted" };
+    }
+
+    const modifiers = modifiersBitfield(params.modifiers);
+    const overlayBlocking = await checkOverlayAtPoint(deps.cdp, target.tabId, centre.x, centre.y);
+    let automationBypassEnabled = false;
+    let hoverCompleted = false;
+    if (overlayBlocking && deps.bypassOverlay) {
+      try {
+        await deps.bypassOverlay(target.tabId, true);
+        automationBypassEnabled = true;
+      } catch (err) {
+        console.debug("[bsk interaction] overlay bypass enable failed", err);
+      }
+    }
+
+    try {
+      if (deps.cdp.verifyPointerTarget) {
+        await deps.cdp.verifyPointerTarget({ handle: node.handle }, centre);
+      }
       if (throwIfAborted(deps.signal)) {
         return { code: "cancelled", message: "hover aborted" };
       }
-
-      const modifiers = modifiersBitfield(params.modifiers);
-      const overlayBlocking = await checkOverlayAtPoint(deps.cdp, target.tabId, centre.x, centre.y);
-      let automationBypassEnabled = false;
-      let hoverCompleted = false;
-      if (overlayBlocking && deps.bypassOverlay) {
-        try {
-          await deps.bypassOverlay(target.tabId, true);
-          automationBypassEnabled = true;
-        } catch (err) {
-          console.debug("[bsk interaction] overlay bypass enable failed", err);
-        }
-      }
-
-      try {
-        if (deps.cdp.verifyPointerTarget) {
-          await deps.cdp.verifyPointerTarget({ handle: node.handle }, centre);
-        }
-        if (throwIfAborted(deps.signal)) {
-          return { code: "cancelled", message: "hover aborted" };
-        }
-        input.markSent();
-        await deps.cdp.send(target.tabId, "Input.dispatchMouseEvent", {
-          type: "mouseMoved",
-          x: centre.x,
-          y: centre.y,
-          modifiers,
-        });
-        const settleMs = params.settle_ms ?? DEFAULT_HOVER_SETTLE_MS;
-        if (settleMs > 0) {
-          await wait(settleMs, deps.signal);
-        }
-        hoverCompleted = true;
-      } catch (err) {
-        if (err instanceof ActionCheckError) {
-          return {
-            ...err.rpcError,
-            data: { ...err.rpcError.data, effect_state: "none" },
-          };
-        }
-        if (isStaleFrameHandleError(err)) {
-          return rpcError("not_found", "ref_not_found", err.message);
-        }
-        if (deps.signal?.aborted || isAbortLikeError(err) || isAbortError(err)) {
-          return { code: "cancelled", message: "hover aborted" };
-        }
-        return {
-          code: err instanceof Error && err.name === "TimeoutError" ? "timeout" : "cdp_failed",
-          message: err instanceof Error ? err.message : String(err),
-        };
-      } finally {
-        if (
-          automationBypassEnabled &&
-          deps.bypassOverlay &&
-          (!deps.keepOverlayBypassAfterHover || !hoverCompleted)
-        ) {
-          try {
-            await deps.bypassOverlay(target.tabId, false);
-          } catch (err) {
-            console.debug("[bsk interaction] overlay bypass disable failed", err);
-          }
-        }
-      }
-
-      return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
-        tab_id: target.tabId,
-        used_ref: node.usedRef,
-        used_selector: node.usedSelector,
+      input.markSent();
+      await deps.cdp.send(target.tabId, "Input.dispatchMouseEvent", {
+        type: "mouseMoved",
         x: centre.x,
         y: centre.y,
+        modifiers,
       });
-    },
-  );
+      const settleMs = params.settle_ms ?? DEFAULT_HOVER_SETTLE_MS;
+      if (settleMs > 0) {
+        await wait(settleMs, deps.signal);
+      }
+      hoverCompleted = true;
+    } catch (err) {
+      if (err instanceof ActionCheckError) {
+        return {
+          ...err.rpcError,
+          data: { ...err.rpcError.data, effect_state: "none" },
+        };
+      }
+      if (isStaleFrameHandleError(err)) {
+        return rpcError("not_found", "ref_not_found", err.message);
+      }
+      if (deps.signal?.aborted || isAbortLikeError(err) || isAbortError(err)) {
+        return { code: "cancelled", message: "hover aborted" };
+      }
+      return {
+        code: err instanceof Error && err.name === "TimeoutError" ? "timeout" : "cdp_failed",
+        message: err instanceof Error ? err.message : String(err),
+      };
+    } finally {
+      if (
+        automationBypassEnabled &&
+        deps.bypassOverlay &&
+        (!deps.keepOverlayBypassAfterHover || !hoverCompleted)
+      ) {
+        try {
+          await deps.bypassOverlay(target.tabId, false);
+        } catch (err) {
+          console.debug("[bsk interaction] overlay bypass disable failed", err);
+        }
+      }
+    }
+
+    return attachDialogs(deps.cdp, target.tabId, dialogCursor, {
+      tab_id: target.tabId,
+      used_ref: node.usedRef,
+      used_selector: node.usedSelector,
+      x: centre.x,
+      y: centre.y,
+    });
+  });
 }
 
 interface OverlayHitInspection {

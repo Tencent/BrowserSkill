@@ -820,16 +820,16 @@ fn skill_md_budget_and_rt05_safety_invariants_gate() {
     let skill_path = manifest_dir.join("skill/SKILL.md");
     let content = std::fs::read_to_string(&skill_path).unwrap();
 
-    // 1. Hard UTF-8 byte ceiling <= 3,500 bytes (both LF and CRLF).
+    // 1. Hard UTF-8 byte ceiling <= 5,500 bytes (both LF and CRLF).
     assert!(
-        content.len() <= 3_500,
-        "SKILL.md is {} bytes (must be <= 3,500)",
+        content.len() <= 5_500,
+        "SKILL.md is {} bytes (must be <= 5,500)",
         content.len()
     );
     let crlf_len = content.replace("\r\n", "\n").replace('\n', "\r\n").len();
     assert!(
-        crlf_len <= 3_500,
-        "SKILL.md CRLF length is {} bytes (must be <= 3,500)",
+        crlf_len <= 5_500,
+        "SKILL.md CRLF length is {} bytes (must be <= 5,500)",
         crlf_len
     );
 

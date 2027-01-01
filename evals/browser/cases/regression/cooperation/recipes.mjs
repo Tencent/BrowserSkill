@@ -338,7 +338,15 @@ export async function runRecipeScenarios({ send, bsk, cli, env, base, requests }
       (
         await exec(
           cli,
-          ["plan", ...scope, "--context", first.context_id, "--steps", JSON.stringify(steps)],
+          [
+            "plan",
+            "--json",
+            ...scope,
+            "--context",
+            first.context_id,
+            "--steps",
+            JSON.stringify(steps),
+          ],
           { env, timeout: 35000, maxBuffer: 2 ** 22 },
         )
       ).stdout,
