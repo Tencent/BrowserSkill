@@ -20,6 +20,7 @@ CLI 和扩展可以分别发布，能否连接由协议兼容性决定。更新�
 
 ### 修复
 
+- 观察结果正确处理静态或相对定位的模态对话框，包括容器不接收指针事件但内部控件仍可交互的情况，并保留对话框上方的弹出选项。
 - 进一步加固 `cleanupFocus` 对快速导航与目标销毁竞态的判定：当清理超时时若 `pendingUrl` 或 `documentRevision` 已推进，或非超时 CDP 清理因附着已断开/替换而失败，不再误报 `input_cleanup_failed`（退出码 3）。
 - 明确区分严格观察拒绝错误：`observation_changed` 现输出 `"the page changed since the supplied observation"` 而非与 `observation_required` 混用同一报错；复用已消耗的单次 `observation_id` 时明确提示已被消费并引导使用 `bsk read`/`extract`、`--unverified` 或重新 `bsk sync`；在 `target` 策略下无目标执行 `bsk press` 且未传 `--observation` 时，即使焦点已变化也直接引导改用带目标的 `bsk press Enter @eN`。
 - 修复 `bsk hover` 打开 CSS `:hover` 或 JS `mouseenter` 下拉菜单后在后续 `bsk sync` 中消失的问题：移除 `handleHover` 在后台窗口上的取消激活/重激活切换（避免立即触发 `mouseleave`），将默认悬停稳定等待时间提升至 `350ms` 以覆盖常见 300ms hover-intent 菜单，在 `tool.cooperate(sync|status)` 期间保持悬停锁存不提前释放，并在协作标签页后续动作完成后正确释放锁存。

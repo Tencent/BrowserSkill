@@ -24,6 +24,8 @@ determines which versions can connect.
 
 ### Fixed
 
+- Observations respect static and relative modal dialogs, including pointer-transparent
+  containers with interactive contents, and keep popups opened above the dialog visible.
 - Hardened `cleanupFocus` against fast navigation and target teardown races so clicking or pressing Enter on navigating links no longer falsely fails with `input_cleanup_failed` (`rc=3`) when `pendingUrl` or `documentRevision` already advanced at the cleanup timeout or the CDP attachment detached mid-cleanup.
 - Clarified strict observation refusals: `observation_changed` now reports `"the page changed since the supplied observation"` instead of the `observation_required` message, consumed single-use `observation_id` reuse reports that the observation was already consumed with actionable hints (`bsk read`/`extract`, `--unverified`, fresh `bsk sync`), and untargeted `bsk press` without `--observation` under `target` policy points directly to targeted `bsk press Enter @eN` even after focus moves.
 - Fixed `bsk hover` losing CSS `:hover` and JS `mouseenter` dropdown menus before a follow-up `bsk sync`: removed tab unselect/re-activation (`preserveWindowFocus`) from `handleHover` so `mouseleave` is not fired on background windows, increased the default hover settle window to `350ms` to cover 300ms hover-intent menus, preserved the hover latch across `tool.cooperate(sync|status)`, and ensured follow-up actions release the latch on cooperative tabs.

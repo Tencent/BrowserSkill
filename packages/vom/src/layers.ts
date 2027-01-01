@@ -4,6 +4,7 @@ import type { BlockingLayer, Rect, Viewport, VomNode } from "./types";
 const VIEWPORT_EDGE_TOLERANCE = 1;
 
 const POSITIONED = new Set(["fixed", "absolute", "sticky"]);
+const POPUP_ROLES = new Set(["listbox", "menu", "tree", "grid"]);
 const FORM_TAGS = new Set(["input", "textarea", "select"]);
 const ROOT_DOCUMENT_TAGS = new Set(["html", "body"]);
 const ROOT_DOCUMENT_ROLES = new Set(["rootwebarea", "webarea"]);
@@ -306,9 +307,14 @@ export function spansViewport(rect: Rect | null, vp: Viewport): boolean {
 }
 
 function isBlockingCandidate(node: VomNode): boolean {
+  if (node.modal === true) return true;
   if (node.pointerEvents === "none") return false;
   if (isNonBlockingPageStructure(node)) return false;
   return POSITIONED.has(node.position);
+}
+
+export function usesModalSubtree(node: VomNode): boolean {
+  return node.modal === true && !POSITIONED.has(node.position);
 }
 
 /** Naming only: dialog roles/tags do not determine whether a layer blocks. */
@@ -356,10 +362,13 @@ export function detectBlockingLayer(
       nodesById ??= new Map(nodes.map((item) => [item.id, item]));
       if (isBehindPageNormalFlow(node, nodesById)) continue;
     }
+    // A small confirmation dialog can be in front of a much larger modal.
+    const bothModal = node.modal && blocker?.node.modal;
     if (
       blocker === null ||
-      cov > blocker.coverage ||
-      (cov === blocker.coverage && node.paintOrder > blocker.node.paintOrder)
+      (bothModal || cov === blocker.coverage
+        ? node.paintOrder > blocker.node.paintOrder
+        : cov > blocker.coverage)
     ) {
       blocker = { node, coverage: cov };
     }
@@ -369,9 +378,25 @@ export function detectBlockingLayer(
 
   const threshold = blocker.node.paintOrder;
   const members = new Set<number>();
-  for (const node of nodes) {
-    if (node.frameId === blocker.node.frameId && node.paintOrder >= threshold) {
-      members.add(node.id);
+  if (usesModalSubtree(blocker.node)) {
+    // Static and relative modals can share a paint order with the background.
+    members.add(blocker.node.id);
+    // Popups can be portaled outside the dialog. A higher paint order alone
+    // is not enough: unrelated page controls can also paint above normal flow.
+    for (const node of nodes) {
+      if (node.frameId !== blocker.node.frameId || node.paintOrder <= threshold) continue;
+      if (
+        (node.position === "absolute" || node.position === "fixed") &&
+        (POPUP_ROLES.has(normalizedRole(node)) || looksLikeDialog(node))
+      ) {
+        members.add(node.id);
+      }
+    }
+  } else {
+    for (const node of nodes) {
+      if (node.frameId === blocker.node.frameId && node.paintOrder >= threshold) {
+        members.add(node.id);
+      }
     }
   }
 
