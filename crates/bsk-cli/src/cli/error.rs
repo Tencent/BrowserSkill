@@ -744,6 +744,10 @@ mod tests {
                 "use `bsk daemon start --foreground` in a persistent host task",
             ),
             (DaemonStartFailure::ResumeFailed, "retry `bsk daemon start`"),
+            (
+                DaemonStartFailure::ExistingIpcAccessDenied,
+                "do not start or delete another daemon",
+            ),
         ] {
             let error = anyhow::Error::new(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
