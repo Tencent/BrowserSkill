@@ -347,6 +347,41 @@ describe("debug network evidence", () => {
     expect(f.send).not.toHaveBeenCalled();
   });
 
+  it("keeps xml and structured-syntax +xml bodies readable and still skips binary xml", async () => {
+    const xml = '<?xml version="1.0"?><response><status>ok</status></response>';
+    const f = fixture(vi.fn(async () => ({ body: xml })));
+    f.request({ requestId: "plain" });
+    f.response({ requestId: "plain", response: { status: 200, mimeType: "application/xml" } });
+    f.event("loadingFinished", { requestId: "plain" });
+    f.request({ requestId: "soap" });
+    f.response({ requestId: "soap", response: { status: 200, mimeType: "application/soap+xml" } });
+    f.event("loadingFinished", { requestId: "soap" });
+    f.request({ requestId: "svg" });
+    f.response({ requestId: "svg", response: { status: 200, mimeType: "image/svg+xml" } });
+    f.event("loadingFinished", { requestId: "svg" });
+    f.request({ requestId: "xhtml" });
+    f.response({
+      requestId: "xhtml",
+      response: { status: 200, mimeType: "application/xhtml+xml" },
+    });
+    f.event("loadingFinished", { requestId: "xhtml" });
+    f.request({ requestId: "soap-charset" });
+    f.response({
+      requestId: "soap-charset",
+      response: { status: 200, mimeType: "application/soap+xml; charset=utf-8" },
+    });
+    f.event("loadingFinished", { requestId: "soap-charset" });
+    await settle();
+    const [plain, soap, svg, xhtml, soapCharset] = f.store.list();
+    expect(plain.response_body).toMatchObject({ state: "available", text: xml });
+    expect(soap.mime_type).toBe("application/soap+xml");
+    expect(soap.response_body).toMatchObject({ state: "available", text: xml });
+    expect(svg.response_body).toMatchObject({ state: "omitted", reason: "non_text" });
+    expect(xhtml.response_body).toMatchObject({ state: "available", text: xml });
+    expect(soapCharset.response_body).toMatchObject({ state: "available", text: xml });
+    expect(f.send).toHaveBeenCalledTimes(4);
+  });
+
   it("marks unavailable browser buffers and does not pretend truncated structured bodies are complete", async () => {
     const failing = fixture(
       vi.fn(async () => {
